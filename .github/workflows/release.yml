@@ -1,0 +1,104 @@
+name: Build Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v49.8)'
+        required: true
+        default: 'v49.8'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust GNU toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo +stable-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu
+
+      - name: Build release binary (with embedded Genie shaders)
+        shell: pwsh
+        run: cargo +stable-x86_64-pc-windows-gnu build --release --locked --target x86_64-pc-windows-gnu
+
+      - name: Build IconTool.exe
+        shell: pwsh
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Build-IconTool.ps1 -OutFile .\IconTool.exe
+
+      - name: Package portable ZIP and SHA-256
+        id: pkg
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
+          $ver = $tag.TrimStart('v', 'V')
+          $zipName = "MacDock-V$ver-Windows-x64.zip"
+          $notes = if (Test-Path "docs\release-$tag.md") { "docs\release-$tag.md" } else { "docs\release-v49.8.md" }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zipPath = Join-Path (Resolve-Path dist) $zipName
+
+          python -c @"
+          import os, zipfile
+
+          entries = [
+              (r'target\x86_64-pc-windows-gnu\release\macdock.exe', 'macdock.exe'),
+              (r'IconTool.exe', 'IconTool.exe'),
+              (r'docs\quick-start.zh-CN.txt', '先读我 - 使用说明.txt'),
+              (r'docs\quick-start.en.txt', 'Quick Start - English.txt'),
+              (r'$notes', 'Release Notes.md'),
+              (r'LICENSE', 'LICENSE'),
+              (r'scripts\Build-IconTool.ps1', 'scripts/Build-IconTool.ps1'),
+              (r'scripts\Set-DockIcon.ps1', 'scripts/Set-DockIcon.ps1'),
+              (r'scripts\IconTool.cs', 'scripts/IconTool.cs'),
+              (r'scripts\IconRules.cs', 'scripts/IconRules.cs'),
+              (r'fonts\Inter-OFL.txt', 'fonts/Inter-OFL.txt'),
+              (r'fonts\Inter.ttf', 'fonts/Inter.ttf'),
+              (r'fonts\PlateDisplay.ttf', 'fonts/PlateDisplay.ttf'),
+              (r'fonts\PlateText.ttf', 'fonts/PlateText.ttf'),
+              (r'fonts\SourceHanSans-OFL.txt', 'fonts/SourceHanSans-OFL.txt'),
+              (r'fonts\SourceHanSansCN-Regular.otf', 'fonts/SourceHanSansCN-Regular.otf'),
+          ]
+          with zipfile.ZipFile(r'$zipPath', 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for src, arc in entries:
+                  zf.write(src, arc)
+          "@
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path dist\SHA256SUMS.txt -Encoding ascii
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "ver=$ver" >> $env:GITHUB_OUTPUT
+          "zip=$zipPath" >> $env:GITHUB_OUTPUT
+          "notes=$notes" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.pkg.outputs.tag }}"
+          $ver = "${{ steps.pkg.outputs.ver }}"
+          $zip = "${{ steps.pkg.outputs.zip }}"
+          $notes = "${{ steps.pkg.outputs.notes }}"
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag $zip dist\SHA256SUMS.txt --clobber
+            gh release edit $tag --title "MacDock V$ver" --notes-file $notes
+          } else {
+            gh release create $tag $zip dist\SHA256SUMS.txt --title "MacDock V$ver" --notes-file $notes
+          }
