@@ -952,25 +952,4 @@ mod tests {
         assert!(matches!(s.open(0), Cmd::Launch(l) if l == "C:\\Recent\\notes.txt.lnk"));
         assert!(looks_like_file("a.tar") && !looks_like_file("Downloads") && !looks_like_file(".git") && !looks_like_file("v1.longext"));
     }
-
-    /// Spotlight with a search typed, on the real app list: target/spotlight.png (and spotlight_calc.png)
-    #[test]
-    #[ignore]
-    fn spotlight_snapshot() {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
-        crate::launchpad::load_now();
-        for (q, file) in [("co", "spotlight"), ("12*12", "spotlight_calc"), ("display", "spotlight_settings")] {
-            let mut s = Spotlight::empty(Vec::new(), false);
-            s.pick_up();
-            s.recent = vec![Recent { name: "contract.pdf".into(), link: "C:\\x.lnk".into(), folder: false }, Recent { name: "Code".into(), link: "C:\\y.lnk".into(), folder: true }];
-            typed(&mut s, q);
-            s.blink = Instant::now();
-            let (w, h, px) = crate::flyout::snapshot_glass(&mut s, 1.25);
-            let path = format!(r"{}\target\{file}.png", env!("CARGO_MANIFEST_DIR"));
-            assert!(crate::gfx::save_png(&path, w, h, &px));
-        }
-    }
 }

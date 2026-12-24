@@ -2,15 +2,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::widget_data::Media;
-#[cfg(test)]
-use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
-pub(crate) use crate::music::select as music_session;
+use crate::music::Media;
 
-use crate::fly_wifi::{self, spawn};
 use crate::flyout::{white, Cmd, Content, Ui, ACCENT4};
 use crate::menubar::net;
-use crate::sysctl;
+use crate::sysctl::{self, spawn};
 
 const OFF: (u8, u8, u8, u8) = (255, 255, 255, 0x30);
 
@@ -70,21 +66,6 @@ fn dock_player_excludes_browser_sessions() {
     }
 }
 
-#[cfg(test)]
-#[test]
-#[ignore]
-fn dock_player_probe() {
-    unsafe {let _=windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_MULTITHREADED);}
-    let m=Manager::RequestAsync().unwrap().get().unwrap();
-    let list=m.GetSessions().unwrap();
-    println!("sessions {}",list.Size().unwrap());
-    for i in 0..list.Size().unwrap(){
-        let s=list.GetAt(i).unwrap();
-        println!("source={:?}",s.SourceAppUserModelId());
-    }
-    println!("native music selected={}",music_session(None).is_some());
-}
-
 #[derive(Default)]
 struct State {
     revisions: [u64;2],
@@ -141,9 +122,9 @@ fn wifi_sub(on: Option<bool>) -> String {
     }
 }
 
-fn read_media(st:&Mutex<State>){
-    let current=crate::widget_data::control_song();
-    st.lock().unwrap().media=current;
+fn read_media(st: &Mutex<State>) {
+    let current = crate::music::control_song();
+    st.lock().unwrap().media = current;
 }
 
 impl ControlCenter {
@@ -174,7 +155,7 @@ impl ControlCenter {
         if start {
             let slot = slot.clone();
             std::thread::spawn(move || {
-                let _com=fly_wifi::mta();
+                let _com = sysctl::mta();
                 loop {
                     let next = {
                         let mut s = slot.lock().unwrap();
@@ -293,8 +274,8 @@ impl ControlCenter {
     }
 
     fn media_cmd(&self, id: u32) {
-        let state=self.st.lock().unwrap();
-        crate::widget_data::music_cmd(match id { ID_PREV=>0,ID_NEXT=>2,_=>1 },state.media.as_ref());
+        let state = self.st.lock().unwrap();
+        crate::music::music_cmd(match id { ID_PREV => 0, ID_NEXT => 2, _ => 1 }, state.media.as_ref());
     }
 }
 
@@ -318,7 +299,7 @@ impl Content for ControlCenter {
         self.hwnd = hwnd;
         self.refresh();
         self.work(|st| {
-            let on = fly_wifi::is_on();
+            let on = sysctl::wifi_on();
             let sub = wifi_sub(on);
             *LAST_WIFI.lock().unwrap() = sub.clone();
             {
@@ -432,10 +413,10 @@ impl Content for ControlCenter {
                     !current
                 };
                 self.work(move |st| {
-                    if fly_wifi::set_on(on) {
+                    if sysctl::set_wifi(on) {
                         std::thread::sleep(std::time::Duration::from_millis(if on { 1500 } else { 200 }));
                     }
-                    let actual = fly_wifi::is_on();
+                    let actual = sysctl::wifi_on();
                     let sub = if actual.is_some() && actual != Some(on) {
                         crate::i18n::t("Windows could not change Wi-Fi state").into()
                     } else { wifi_sub(actual) };
@@ -650,28 +631,28 @@ impl ControlCenter {
             y += h + 8.0;
         }
         y+=1.;
-        let actions=[
-            (ID_OVERVIEW,'\u{E7C4}',if zh {"窗口概览"} else {"Overview"}),
-            (ID_STAGE,'\u{E8A9}',if zh {"台前调度"} else {"Stage"}),
-            (ID_NOTIFICATIONS,'\u{EA8F}',if zh {"通知设置"} else {"Notifications"}),
-            (ID_MIXER,'\u{E9E9}',if zh {"混音器"} else {"Mixer"}),
-            (ID_SAVER_DOT,'\u{EC0A}',if zh {"节能模式"} else {"Saver"}),
+        let actions = [
+            (ID_NOTIFICATIONS, '\u{EA8F}', if zh { "通知设置" } else { "Notifications" }),
+            (ID_MIXER, '\u{E9E9}', if zh { "混音器" } else { "Mixer" }),
+            (ID_SAVER_DOT, '\u{EC0A}', if zh { "节能模式" } else { "Saver" }),
         ];
-        let count=if st.saver_tile.is_some(){5}else{4};
-        let step=w/count as f32;
-        for (i,&(id,g,label)) in actions[..count].iter().enumerate() {
-            let x=(i as f32+0.5)*step;
-            let cy=y+27.;
-            let hot=ui.hit(id,x-step/2.,y,step,70.);
-            let on=id==ID_SAVER_DOT && st.saver_tile==Some(true);
-            if id==ID_STAGE && crate::stage::enabled() {ui.circle(x,cy,22.,(41,134,252,255));}
-            else if on {ui.circle(x,cy,22.,(50,191,107,255));}
-            else {ui.inset(x-22.,cy-22.,44.,44.,false,hot);}
-            symbol(ui,id,x,cy,g);
-            let tw=ui.smooth_label_width(label,11.5).min(step-2.);
-            ui.smooth_label_mid(x-tw/2.,cy+36.,label,11.5,white(226),Some(step-2.));
+        let count = if st.saver_tile.is_some() { 3 } else { 2 };
+        let step = w / count as f32;
+        for (i, &(id, g, label)) in actions[..count].iter().enumerate() {
+            let x = (i as f32 + 0.5) * step;
+            let cy = y + 27.;
+            let hot = ui.hit(id, x - step / 2., y, step, 70.);
+            let on = id == ID_SAVER_DOT && st.saver_tile == Some(true);
+            if on {
+                ui.circle(x, cy, 22., (50, 191, 107, 255));
+            } else {
+                ui.inset(x - 22., cy - 22., 44., 44., false, hot);
+            }
+            symbol(ui, id, x, cy, g);
+            let tw = ui.smooth_label_width(label, 11.5).min(step - 2.);
+            ui.smooth_label_mid(x - tw / 2., cy + 36., label, 11.5, white(226), Some(step - 2.));
         }
-        y+73.
+        y + 73.
     }
 
     fn draw_power(&mut self, ui: &mut Ui, st: &State) -> f32 {
@@ -735,7 +716,6 @@ impl ControlCenter {
             let msg = if st.monitors.is_none() { "Looking for displays…" } else { "This display's brightness can't be changed from Windows (DDC/CI is off or unsupported)." };
             y += note(ui, y, w, crate::i18n::t(msg));
         }
-        // dark mode lives here too, as a switch row
         y += 2.0;
         let rh = 32.0;
         ui.row(ID_DARK, 0.0, y, w, rh);
@@ -758,17 +738,13 @@ impl ControlCenter {
             Some(false) => y += note(ui, y, w, crate::i18n::t("Bluetooth is off.")),
             Some(true) => {
                 y = section(ui, y, crate::i18n::t("My Devices"));
-                let batt = crate::wireless::devices().0;
                 match &st.bt_devs {
                     None => y += note(ui, y, w, crate::i18n::t("Looking for devices…")),
                     Some(d) if d.is_empty() => y += note(ui, y, w, crate::i18n::t("No paired devices")),
                     Some(devs) => {
                         for (i, d) in devs.iter().take(MAX_ROWS).enumerate() {
-                            let mut sub = crate::i18n::t(if d.connected { "Connected" } else { "Not Connected" }).to_string();
+                            let sub = crate::i18n::t(if d.connected { "Connected" } else { "Not Connected" }).to_string();
                             let n = d.name.to_lowercase();
-                            if let Some(b) = batt.iter().find(|b| b.known && { let bn = b.name.to_lowercase(); bn.contains(&n) || n.contains(&bn) }) {
-                                sub = format!("{sub} · {}%", b.level);
-                            }
                             let g = if ["headphone", "headset", "earbud", "buds", "airpods"].iter().any(|k| n.contains(k)) {
                                 '\u{E7F6}'
                             } else if n.contains("mouse") || n.contains("mx ") {
@@ -1017,94 +993,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "render control center to local preview"]
-    fn tahoe_controls_live() {
-        crate::i18n::set("zh-CN");
-        let mut cc=ControlCenter::new();
-        {
-            let mut st=cc.st.lock().unwrap();
-            st.wifi_on=Some(true);
-            st.wifi_sub="Tahoe_5G".into();
-            st.bt=Some(true);
-            st.saver_tile=Some(false);
-            st.brightness=Some(0.7);
-            st.volume=Some(0.42);
-            st.media=Some(Media{source:String::new(),buttons:7,liked:None,title:"夜曲".into(),artist:"周杰伦".into(),playing:false,art:None});
-        }
-        for scale in [1.,1.25,1.5,2.] {
-            let (pm,spots)=crate::flyout::control_preview(&mut cc,scale);
-            for id in [ID_BRIGHT,ID_VOL,ID_MIXER,ID_OVERVIEW,ID_STAGE,ID_NOTIFICATIONS,ID_PLAY,ID_POWER_DOT,ID_WIFI_DOT,ID_BT_DOT,ID_SAVER_DOT] {
-                let hit=spots.iter().find(|s|s.id==id).unwrap();
-                assert!(hit.x>=0. && hit.x+hit.w<=PANEL_W-2.*(PAD+crate::flyout::MARGIN)+0.1);
-                assert_eq!(spots.iter().rev().find(|s| (hit.x+hit.w/2.-s.x).abs()<=s.w && hit.x+hit.w/2.>=s.x &&
-                    hit.y+hit.h/2.>=s.y && hit.y+hit.h/2.<s.y+s.h).unwrap().id,id);
-            }
-            if scale==1.5 {
-                assert!(crate::gfx::save_png("target/cc-tahoe.png",pm.width(),pm.height(),pm.data()));
-                for (id,file) in [(ID_BT_DOT,"hover"),(ID_DARK,"moon"),(ID_DISPLAY_TEXT,"display"),(ID_BRIGHT,"sun"),(ID_VOL,"volume")] {
-                    let s=spots.iter().find(|s|s.id==id).unwrap();
-                    let down=ControlCenter::is_slider(id).then_some(id);
-                    let x=if id==ID_DARK {s.x+26.}else if down.is_none(){s.x+s.w/2.}else{s.x+THUMB+(s.w-2.*THUMB)*if id==ID_VOL{0.42}else{0.7}};
-                    cc.lift=down.map(|key|(key,std::time::Instant::now(),1.,true));
-                    let (lit,hits)=crate::flyout::pointer_preview(&mut cc,scale,Some((x,s.y+s.h/2.)),down);
-                    assert_eq!(hits.len(),spots.len());
-                    assert_ne!(pm.data(),lit.data());
-                    assert!(crate::gfx::save_png(&format!("target/cc-{file}.png"),lit.width(),lit.height(),lit.data()));
-                }
-                cc.lift=None;
-            }
-        }
-    }
-
-    #[test]
     fn slider_thumb_and_pointer_agree() {
         let cc = ControlCenter::new();
         for v in [0.,0.02,0.25,0.5,0.9,1.] {
             let fx=(TRACK_INSET+THUMB+(SLIDER_W-TRACK_INSET-2.*THUMB)*v)/SLIDER_W;
             assert!((cc.slider_value(ID_VOL,fx,SLIDER_W)-v).abs()<0.0001);
         }
-    }
-
-    /// Render every page with this machine's real devices to target/cc_<page>.png
-    /// (cargo test --release cc_snapshot -- --ignored --nocapture).
-    #[test]
-    #[ignore]
-    fn cc_snapshot() {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        }
-        let outs = sysctl::audio_outputs();
-        let mons = sysctl::monitors();
-        let devs = sysctl::bt_paired();
-        println!("outputs: {:?}", outs.iter().map(|o| (&o.name, o.default)).collect::<Vec<_>>());
-        println!("monitors: {:?}", mons.iter().map(|m| (&m.name, m.level)).collect::<Vec<_>>());
-        println!("energy saver: {:?}", sysctl::energy_saver_on());
-        println!("bt: {:?}", devs.iter().map(|d| (&d.name, d.connected)).collect::<Vec<_>>());
-        for (lang, sfx) in [("en", ""), ("id", "_id")] {
-            crate::i18n::set(lang);
-            let mut cc = ControlCenter::new();
-            {
-                let mut s = cc.st.lock().unwrap();
-                s.wifi_on = Some(true);
-                s.wifi_sub = "Home".into();
-                s.bt = Some(true);
-                s.bt_looked = true;
-                s.volume = sysctl::volume();
-                s.brightness = sysctl::brightness().map(|b| b as f32 / 100.0);
-                s.saver = Some(false);
-                // this machine's Energy Saver, or an off tile where it has none, so the row is always in the picture
-                s.saver_tile = sysctl::energy_saver_on().or(Some(false));
-                s.monitors = Some(sysctl::monitors());
-                s.outputs = Some(sysctl::audio_outputs());
-                s.bt_devs = Some(sysctl::bt_paired());
-            }
-            for (page, name) in [(Page::Main, "main"), (Page::Power, "power"), (Page::Sound, "sound"), (Page::Display, "display"), (Page::Bluetooth, "bluetooth")] {
-                cc.page = page;
-                let (w, h, px) = crate::flyout::snapshot(&mut cc, 1.25);
-                let path = format!(r"{}\target\cc_{name}{sfx}.png", env!("CARGO_MANIFEST_DIR"));
-                assert!(crate::gfx::save_png(&path, w, h, &px));
-            }
-        }
-        crate::i18n::set("en");
     }
 }

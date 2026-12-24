@@ -29,33 +29,7 @@ pub struct Surface {
     pub h: u32,
 }
 
-// Exact critically damped response. Share one decay factor across the row.
-pub(crate) fn glide(value: f64, goal: f64, speed: &mut f64, step: (f64,f64,f64)) -> f64 {
-    let (dt, omega, decay) = step;
-    let joint = *speed + omega*(value-goal);
-    let next = goal + (value-goal + joint*dt)*decay;
-    *speed = (*speed - omega*joint*dt)*decay;
-    if (next-goal).abs() < 0.001 && speed.abs() < 0.06 {
-        *speed = 0.;
-        goal
-    } else { next }
-}
-
-/// Shared reveal curve. Finite duration and zero velocity at the resting end.
-pub fn reveal(t: f32) -> f32 {
-    let p = t.clamp(0., 1.);
-    // Critically damped start, with a cubic envelope to stop at exactly t=1.
-    1. - (1. - p).powi(3) * (1. + 6. * p) * (-3. * p).exp()
-}
-
-#[test]
-fn reveal_settles_without_overshoot() {
-    assert_eq!((reveal(-1.), reveal(2.)), (0., 1.));
-    for i in 0..1000 {
-        assert!(reveal(i as f32 / 1000.) <= reveal((i+1) as f32 / 1000.));
-    }
-    assert!(1. - reveal(0.99) < 0.00001);
-}
+pub use crate::anim::reveal;
 
 impl Surface {
     pub fn new(w: u32, h: u32) -> Option<Surface> {
@@ -112,33 +86,6 @@ impl Surface {
         }
     }
 
-    /// Push only part of the surface (`src` origin, `w` x `h`) and put the window at `dst` with that size,
-    /// the whole layer faded by `alpha` (0..=255).
-    pub fn present_part_alpha(&self, hwnd: HWND, dst: (i32, i32), src: (i32, i32), w: i32, h: i32, alpha: u8) {
-        unsafe {
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
-            let pos = POINT { x: dst.0, y: dst.1 };
-            let size = SIZE { cx: w.max(1), cy: h.max(1) };
-            let sp = POINT { x: src.0, y: src.1 };
-            let _ = UpdateLayeredWindow(hwnd, HDC::default(), Some(&pos), Some(&size), self.dc, Some(&sp), COLORREF(0), Some(&blend), ULW_ALPHA);
-        }
-    }
-
-
-
-    // Only dirty coordinates are copied. Unchanged pixels stay in the compositor.
-    pub fn present_dirty(&self,hwnd:HWND,dirty:RECT)->bool {
-        use windows::Win32::UI::WindowsAndMessaging::{UPDATELAYEREDWINDOWINFO,UpdateLayeredWindowIndirect};
-        let size=SIZE{cx:self.w as i32,cy:self.h as i32};
-        let src=POINT::default();
-        let blend=BLENDFUNCTION{BlendOp:AC_SRC_OVER as u8,SourceConstantAlpha:255,AlphaFormat:AC_SRC_ALPHA as u8,..Default::default()};
-        let info=UPDATELAYEREDWINDOWINFO{
-            cbSize:size_of::<UPDATELAYEREDWINDOWINFO>() as u32,hdcSrc:self.dc,
-            psize:&size,pptSrc:&src,pblend:&blend,dwFlags:ULW_ALPHA,prcDirty:&dirty,..Default::default()
-        };
-        unsafe{UpdateLayeredWindowIndirect(hwnd,&info).as_bool()}
-    }
-
     pub(crate) fn dc(&self) -> HDC { self.dc }
 
     pub fn bytes(&mut self) -> &mut [u8] {
@@ -178,85 +125,6 @@ impl Drop for Surface {
             let _ = DeleteObject(self.bmp);
             let _ = DeleteDC(self.dc);
         }
-    }
-}
-
-// Read only the immutable, already refracted background. No screen capture or
-// allocation per movement. Local coordinates in pixels, distinct from the DIB.
-pub fn moving_lens(dst:&mut PixmapMut,src:&Pixmap,origin:(i32,i32),focus:(f32,f32),
-                   bounds:(f32,f32,f32,f32),dpi:f32,power:f32) {
-    if power<=0. {return}
-    let (left,top,w,h)=bounds;
-    let (cx,cy)=focus;
-    let (ox,oy)=origin;
-    let width=dst.width() as i32;
-    let height=dst.height() as i32;
-    let stride=src.width() as i32;
-    let rad=112.*dpi;
-    let lo=((cx-rad).floor() as i32).max(0).max(ox);
-    let hi=((cx+rad).ceil() as i32).min(width).min(ox+stride);
-    let data=src.data();
-    let out=dst.data_mut();
-    for y in (top.floor() as i32).max(oy).max(0)..((top+h).ceil() as i32).min(height).min(oy+src.height() as i32) {
-        let v=(y as f32+0.5-top)/h;
-        let dy=y as f32+0.5-cy;
-        let edge=v.min(1.-v).max(0.);
-        let rim=(1.-edge*12.).max(0.).powi(2);
-        for x in lo..hi {
-            let dx=x as f32+0.5-cx;
-            let u=dx/rad;
-            let fall=(1.-u*u-(dy/rad).powi(2)).max(0.).powi(2)*power;
-            if fall<0.001 {continue}
-            let i=((y*width+x)*4) as usize;
-            if data[(((y-oy)*stride+x-ox)*4+3) as usize]<8 {continue}
-            let alpha=out[i+3] as f32;
-            if alpha<8. {continue}
-            let sx=(x-ox) as f32-dx*0.12*fall;
-            let sy=(y-oy) as f32-dy*0.19*fall;
-            let (ix,iy)=(sx.floor() as i32,sy.floor() as i32);
-            if ix<0 || ix+1>=stride || iy<0 || iy+1>=src.height() as i32 {continue}
-            let j=((iy*stride+ix)*4) as usize;
-            let k=j+stride as usize*4;
-            let (fx,fy)=(sx-ix as f32,sy-iy as f32);
-            // No painted stripe through the centre. Reflect only along the
-            // two lips, with a common horizontal centre at every height.
-            let gleam=rim*fall*(if v<0.5 {0.31}else{0.17});
-            let shade=(1.-(edge-0.085).abs()*16.).max(0.)*fall*0.055;
-            let ends=((x as f32-left).min(left+w-x as f32)/(h*0.45)).clamp(0.,1.);
-            for c in 0..3 {
-                let mix=|a:usize|data[a+c] as f32*(1.-fx)+data[a+c+4] as f32*fx;
-                let sample=mix(j)*(1.-fy)+mix(k)*fy;
-                let base=out[i+c] as f32;
-                let bent=(base+(sample-base)*fall*ends)*(1.-shade);
-                out[i+c]=(bent+(alpha-bent)*gleam*[1.,0.93,0.81][c]).min(alpha).round() as u8;
-            }
-        }
-    }
-}
-
-#[test]
-fn flat_glass_has_no_sweeping_stripe() {
-    let mut src=Pixmap::new(260,60).unwrap();
-    src.fill(tiny_skia::Color::from_rgba8(36,61,87,220));
-    let mut dst=src.clone();
-    moving_lens(&mut dst.as_mut(),&src,(0,0),(130.,26.),(0.,0.,260.,60.),1.,1.);
-    assert_eq!(&dst.data()[10*260*4..50*260*4],&src.data()[10*260*4..50*260*4]);
-    assert_ne!(dst.data(),src.data());
-}
-
-#[test]
-fn moving_lens_is_local_and_preserves_coverage(){
-    let mut src=Pixmap::new(360,54).unwrap();
-    for (i,p) in src.data_mut().chunks_exact_mut(4).enumerate(){
-        p.copy_from_slice(&[(i%137) as u8,35,62,160]);
-    }
-    let mut dst=src.clone();
-    moving_lens(&mut dst.as_mut(),&src,(0,0),(170.,27.),(0.,0.,360.,54.),1.,1.);
-    assert_ne!(src.data(),dst.data());
-    for (i,(a,b)) in src.data().chunks_exact(4).zip(dst.data().chunks_exact(4)).enumerate(){
-        if !(58..282).contains(&(i%360)){assert_eq!(a,b);}
-        assert_eq!(a[3],b[3]);
-        assert!(b[..3].iter().all(|v|*v<=b[3]));
     }
 }
 
@@ -321,19 +189,18 @@ pub fn wallpaper(fw: u32, fh: u32) -> Option<Pixmap> {
     wallpaper_on(None, fw, fh)
 }
 
-/// Clip before conversion. Independent tiles should never each decode a monitor-sized bitmap.
-pub fn widget_wallpaper((x, y): (i32, i32), w: u32, h: u32) -> Option<Pixmap> {
-    if let Some((src, at)) = desktop_shot() {
-        let r = RECT { left: x - at.left, top: y - at.top, right: x - at.left + w as i32, bottom: y - at.top + h as i32 };
-        if let Some(p) = fill_from(&src, Some(wall_crop(r,at)), w, h).filter(|p| has_rgb(p.data())) { return Some(p); }
-    }
-    let mon = crate::display::at_point(windows::Win32::Foundation::POINT { x: x + 48, y: y + 48 }).rect;
-    let mut out = Pixmap::new(w, h)?;
-    out.fill(tiny_skia::Color::from_rgba8(0x40, 0x30, 0x28, 0xFF));
-    if let Some(full) = wallpaper_on(Some(mon), (mon.right-mon.left) as u32, (mon.bottom-mon.top) as u32) {
-        out.draw_pixmap(mon.left-x, mon.top-y, full.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
-    }
-    Some(out)
+/// Wallpaper crop for the edge behind a dock, plus `(sx, sy, ox, oy)` mapping into monitor screen pixels.
+pub fn wallpaper_band(mon: RECT, edge: crate::config::DockEdge) -> Option<(Pixmap, (f32, f32, f32, f32))> {
+    let mw = (mon.right - mon.left).max(1) as u32;
+    let mh = (mon.bottom - mon.top).max(1) as u32;
+    let (fw, fh) = if edge.vertical() {
+        (mw.min(240), mh.min(720))
+    } else {
+        (mw.min(720), mh.min(240))
+    };
+    let pm = wallpaper_on(Some(mon), fw, fh)?;
+    let map = (mw as f32 / pm.width().max(1) as f32, mh as f32 / pm.height().max(1) as f32, 0.0, 0.0);
+    Some((pm, map))
 }
 
 /// What the desktop shows on the monitor at `mon` (screen px; None = the primary one), fitted to `fw` x `fh`.
@@ -664,10 +531,6 @@ pub fn set_interface_font(face: &str) {
 // font selection and all symbol fonts untouched.
 static PRIVATE_FONTS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
 
-// Optional optical sizes derived from the packaged Inter variable font.
-// GDI cannot reliably select optical size on a variable font by family name.
-static WIDGET_FACES: std::sync::OnceLock<(bool,bool)> = std::sync::OnceLock::new();
-
 pub fn load_fonts() {
     PRIVATE_FONTS.get_or_init(|| {
         let add = |file: &str| {
@@ -679,36 +542,8 @@ pub fn load_fonts() {
             unsafe { AddFontResourceExW(PCWSTR(face.as_ptr()), FONT_RESOURCE_CHARACTERISTICS(FR_PRIVATE.0 | FR_NOT_ENUM.0), None) > 0 }
         };
         let base = (add("Inter.ttf"), add("SourceHanSansCN-Regular.otf"));
-        WIDGET_FACES.get_or_init(||(add("PlateDisplay.ttf"),add("PlateText.ttf")));
         base
     });
-}
-
-#[test]
-#[ignore = "requires the packaged fonts directory beside the test binary"]
-fn private_faces_resolve_in_gdi() {
-    load_fonts();
-    assert_eq!(PRIVATE_FONTS.get(), Some(&(true, true)));
-    for (s,face,weight) in [("Settings","Inter",400),("程序坞","Source Han Sans CN",400),
-        ("22:58","Plate Display",300),("6°","Plate Display",250),("32%","Plate Text",600)] {
-        let f = widget_type(s, Font {face: ui_face(),px:28,weight}).0;
-        assert_eq!(f.face, face);
-        unsafe {
-            let dc = CreateCompatibleDC(HDC::default());
-            let font = make_font(f);
-            let old = SelectObject(dc, font);
-            let mut name = [0; 64];
-            let n = GetTextFaceW(dc, Some(&mut name));
-            SelectObject(dc, old);
-            let _ = DeleteObject(font);
-            let _ = DeleteDC(dc);
-            assert!(n > 0);
-            let actual = String::from_utf16_lossy(&name[..n as usize]);
-            let actual = actual.trim_end_matches('\0');
-            assert!(actual == face || (face == "Source Han Sans CN" && actual == "思源黑体 CN"), "{actual}");
-        }
-        assert!(smooth_text(s, f).unwrap().data().iter().any(|b| *b != 0));
-    }
 }
 
 fn text_face(s: &str, mut f: Font) -> Font {
@@ -794,43 +629,6 @@ pub fn text_ex(s: &str, f: Font, rgb: (u8, u8, u8)) -> Option<Pixmap> {
     cached_text(s, f, rgb, 1)
 }
 
-fn widget_type(s:&str, mut f:Font) -> (Font,u8) {
-    if f.face==ui_face() && INTERFACE_FACE.load(std::sync::atomic::Ordering::Relaxed)==0 {
-        if PRIVATE_FONTS.get().is_some_and(|p|p.0) && s.chars().all(|c| c.is_ascii() || "°–−·…".contains(c)) {
-            f.face="Inter";
-        } else { f=text_face(s,f); }
-        // The bundled CJK face is Regular. GDI synthetic bold closes counters.
-        if f.face=="Source Han Sans CN" {f.weight=400;}
-        if f.face=="Inter" {
-            let (display,text)=WIDGET_FACES.get().copied().unwrap_or_default();
-            if display && f.weight<=400 && f.px>=20 && s.bytes().any(|c| c.is_ascii_digit()) {
-                f.face="Plate Display";
-                f.weight=400;
-            } else if text && f.weight>=500 {
-                f.face="Plate Text";
-                f.weight=400;
-            } else { f.weight=f.weight.clamp(350,550); }
-        }
-    }
-    let samples=if f.px<=26 && s.len()<=256 {4} else {2};
-    (f,samples)
-}
-
-pub fn widget_height(f: Font) -> f32 {
-    let (f,n) = widget_type("8",f);
-    measure("8",Font {px:f.px*n as i32,..f}).1 as f32/n as f32
-}
-
-pub fn widget_width(s:&str,f:Font)->f32 {
-    let (f,n)=widget_type(s,f);
-    measure(s,Font {px:f.px*n as i32,..f}).0 as f32/n as f32
-}
-
-pub fn widget_text(s: &str, f: Font, rgb: (u8,u8,u8)) -> Option<Pixmap> {
-    let (f,n)=widget_type(s,f);
-    cached_text(s, f, rgb, n)
-}
-
 /// Font is already measured at twice the target size. Cache the final
 /// coverage mask so panel animations never resample the glyphs again.
 pub fn panel_text(s:&str, doubled:Font, rgb:(u8,u8,u8))->Option<Pixmap> {
@@ -870,25 +668,6 @@ fn cached_text(s: &str, f: Font, rgb: (u8, u8, u8), smooth: u8) -> Option<Pixmap
             let a=(sum+2)/4;
             // Steepen the coverage curve without a halo outside the glyph.
             let a=(a+(a-98)*a*(255-a)/if f.px<=34 {36000}else{64000}).clamp(0,255) as u32;
-            p.copy_from_slice(&[(rgb.2 as u32*a/255) as u8,(rgb.1 as u32*a/255) as u8,(rgb.0 as u32*a/255) as u8,a as u8]);
-        }
-        Some(out)
-    } else if smooth==4 {
-        // Average all sixteen coverage samples. A single bilinear lookup would
-        // skip twelve of them and leave stems uneven at small point sizes.
-        let mask=text_gdi(s,Font {px:f.px*4,..f},rgb)?;
-        let mut out=Pixmap::new(mask.width().div_ceil(4),mask.height().div_ceil(4))?;
-        let width=mask.width() as usize;
-        let stride=out.width() as usize;
-        for (i,p) in out.data_mut().chunks_exact_mut(4).enumerate() {
-            let (x,y)=(i%stride*4,i/stride*4);
-            let mut sum=0u32;
-            for j in y..(y+4).min(mask.height() as usize) {
-                for k in x..(x+4).min(width) { sum+=mask.data()[(j*width+k)*4+3] as u32; }
-            }
-            let a=(sum+8)/16;
-            let strength = if f.face=="Source Han Sans CN" {790} else {1050};
-            let a=a+a*(255-a)/strength;
             p.copy_from_slice(&[(rgb.2 as u32*a/255) as u8,(rgb.1 as u32*a/255) as u8,(rgb.0 as u32*a/255) as u8,a as u8]);
         }
         Some(out)
@@ -1044,55 +823,6 @@ pub fn blit_over(dst: &mut tiny_skia::PixmapMut, src: &Pixmap, x: i32, y: i32) {
     }
 }
 
-/// A white wash over `pm`, fading from alpha `a0` at device row `top` to `a1` at `top + h` (rows relative to
-/// the pixmap), only where `pm` is already covered, so the shape's edge stays put.
-pub fn white_wash(pm: &mut Pixmap, top: f32, h: f32, a0: u8, a1: u8) {
-    let w = pm.width() as usize;
-    for (row, line) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
-        let u = ((row as f32 + 0.5 - top) / h.max(1.0)).clamp(0.0, 1.0);
-        let a = (a0 as f32 + (a1 as f32 - a0 as f32) * u).round() as u32;
-        if a == 0 {
-            continue;
-        }
-        for px in line.chunks_exact_mut(4) {
-            let cov = px[3] as u32;
-            if cov == 0 {
-                continue;
-            }
-            let s = a * cov / 255; // white at alpha a, clipped to this pixel's coverage
-            let k = 255 - s;
-            for c in &mut px[..3] {
-                *c = (s + (*c as u32 * k + 127) / 255).min(cov) as u8;
-            }
-        }
-    }
-}
-
-/// `white_wash` with a shade laid down first (`shade` = colour and alpha), in the same single pass: a glass
-/// window's tint and wash, which as two tiny-skia fills cost a few ms a frame while Spotlight grows.
-pub fn shade_wash(pm: &mut Pixmap, top: f32, h: f32, shade: (u8, u8, u8, u8), a0: u8, a1: u8) {
-    let w = pm.width() as usize;
-    let sa = shade.3 as u32;
-    for (row, line) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
-        let u = ((row as f32 + 0.5 - top) / h.max(1.0)).clamp(0.0, 1.0);
-        let a = (a0 as f32 + (a1 as f32 - a0 as f32) * u).round() as u32;
-        let row_shade = (sa as f32 * (0.48 + 0.52 * (u*h/2.5).min(1.))) as u32;
-        for px in line.chunks_exact_mut(4) {
-            let cov = px[3] as u32;
-            if cov == 0 {
-                continue;
-            }
-            let t = row_shade * cov / 255;
-            let s = a * cov / 255;
-            // pixels are BGRA: the shade's blue goes first
-            for (c, sc) in px[..3].iter_mut().zip([shade.2, shade.1, shade.0]) {
-                let v = (sc as u32 * t + *c as u32 * (255 - t) + 127) / 255;
-                *c = (s + (v * (255 - s) + 127) / 255).min(cov) as u8;
-            }
-        }
-    }
-}
-
 /// `src` over `dst` (same size, premultiplied): fast when `src` is mostly empty, like the layer of icons over the dock glass.
 pub fn over_sparse(dst: &mut [u8], src: &[u8]) {
     for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
@@ -1107,39 +837,6 @@ pub fn over_sparse(dst: &mut [u8], src: &[u8]) {
         let k = 255 - a;
         for i in 0..4 {
             d[i] = (s[i] as u32 + (d[i] as u32 * k + 127) / 255) as u8;
-        }
-    }
-}
-
-/// A light blur (about 1 px): two [1 2 1] passes each way, in integers. Cheap enough to run on every
-/// frame of video behind the dock.
-pub fn soften(pm: &mut Pixmap) {
-    let (w, h) = (pm.width() as usize, pm.height() as usize);
-    if w < 3 || h < 3 {
-        return;
-    }
-    let data = pm.data_mut();
-    let mut tmp = vec![0u8; data.len()];
-    let row = w * 4;
-    for _ in 0..2 {
-        // horizontal: data -> tmp
-        for y in 0..h {
-            let (s, d) = (&data[y * row..][..row], &mut tmp[y * row..][..row]);
-            d[..4].copy_from_slice(&s[..4]);
-            d[row - 4..].copy_from_slice(&s[row - 4..]);
-            for i in 4..row - 4 {
-                d[i] = ((s[i - 4] as u16 + 2 * s[i] as u16 + s[i + 4] as u16 + 2) >> 2) as u8;
-            }
-        }
-        // vertical: tmp -> data
-        data[..row].copy_from_slice(&tmp[..row]);
-        data[(h - 1) * row..].copy_from_slice(&tmp[(h - 1) * row..]);
-        for y in 1..h - 1 {
-            let (a, b, c) = (&tmp[(y - 1) * row..][..row], &tmp[y * row..][..row], &tmp[(y + 1) * row..][..row]);
-            let d = &mut data[y * row..][..row];
-            for i in 0..row {
-                d[i] = ((a[i] as u16 + 2 * b[i] as u16 + c[i] as u16 + 2) >> 2) as u8;
-            }
         }
     }
 }
@@ -1260,104 +957,6 @@ pub fn shrink(mut img: Pixmap, w: u32) -> Pixmap {
     img
 }
 
-/// Integrate the original premultiplied pixels over the destination grid.
-/// Each source texel spans at most two columns and two rows. No per-frame
-/// allocations or intermediate rounding; outside the artwork is transparent.
-pub(crate) fn sample_icon(src:&Pixmap, dst:&mut Pixmap, x:f32, y:f32, side:f32) {
-    let n=src.width() as usize;
-    let stride=dst.width() as usize;
-    debug_assert!(n<=192 && src.height()==src.width() && side<=n as f32);
-    debug_assert!(stride >= (x+side).ceil() as usize && dst.height() >= (y+side).ceil() as u32);
-    let scale=side/n as f32;
-    let split=|start:f32,i:usize| {
-        let pos=start+i as f32*scale;
-        let j=pos.floor() as usize;
-        let end=start+(i+1) as f32*scale;
-        let edge=j as f32+1.;
-        (j,end.min(edge)-pos,(end-edge).max(0.))
-    };
-    let mut cols=[(0usize,0f32,0f32);192];
-    for (i,col) in cols[..n].iter_mut().enumerate() {*col=split(x,i);}
-    let mut line=[[0f32;4];193];
-    let mut sum=[[0f32;4];193];
-    let out=dst.data_mut();
-    out.fill(0);
-    let count=(x+side).ceil() as usize;
-    let emit=|out:&mut [u8],row:usize,buf:&[[f32;4]]| {
-        for (p,v) in out[row*stride*4..].chunks_exact_mut(4).zip(&buf[..count]) {
-            for k in 0..4 {p[k]=(v[k]+0.5) as u8;}
-        }
-    };
-    let mut row=0;
-    for (i,pixels) in src.data().chunks_exact(n*4).enumerate() {
-        line[..count].fill([0.;4]);
-        for (p,&(j,a,b)) in pixels.chunks_exact(4).zip(&cols[..n]) {
-            for k in 0..4 {
-                line[j][k]+=p[k] as f32*a;
-                line[j+1][k]+=p[k] as f32*b;
-            }
-        }
-        let (j,a,b)=split(y,i);
-        if row!=j {
-            emit(out,row,&sum);
-            sum[..count].fill([0.;4]);
-            row=j;
-        }
-        for t in 0..count {
-            for k in 0..4 {sum[t][k]+=line[t][k]*a;}
-        }
-        if b>0. {
-            emit(out,row,&sum);
-            row+=1;
-            for t in 0..count {
-                for k in 0..4 {sum[t][k]=line[t][k]*b;}
-            }
-        }
-    }
-    emit(out,row,&sum);
-}
-
-#[test]
-fn tight_icon_cache_matches_full_sample() {
-    let mut src=Pixmap::new(128,128).unwrap();
-    for (i,p) in src.data_mut().chunks_exact_mut(4).enumerate() {
-        p.copy_from_slice(&[i as u8,(i/128) as u8,120,255]);
-    }
-    for size in [32.,46.75,63.,79.5,96.,127.75] {
-        let mut full=Pixmap::new(129,129).unwrap();
-        let n=(size as f32).ceil() as u32+1;
-        let mut small=Pixmap::new(n,n).unwrap();
-        for x in [0.,0.125,0.984375] {
-            sample_icon(&src,&mut full,x,x,size);
-            sample_icon(&src,&mut small,x,x,size);
-            for (a,b) in full.data().chunks_exact(129*4).zip(small.data().chunks_exact(n as usize*4)) {
-                assert_eq!(&a[..b.len()],b);
-                assert!(a[b.len()..].iter().all(|&p|p==0));
-            }
-        }
-    }
-}
-
-#[test]
-fn icon_returns_to_rest_without_pixel_snap() {
-    let mut src=Pixmap::new(59,59).unwrap();
-    src.fill(tiny_skia::Color::from_rgba8(35,200,90,255));
-    let mut dst=Pixmap::new(60,60).unwrap();
-    for i in 0..=64 {
-        let x=i as f32/64.;
-        let side=38.+(x-0.5).abs()*0.125;
-        sample_icon(&src,&mut dst,x,0.25,side);
-        let (mut mass,mut moment)=(0f64,0f64);
-        for (j,p) in dst.data().chunks_exact(4).enumerate() {
-            assert!(p[..3].iter().all(|v|*v<=p[3]));
-            mass+=p[3] as f64;
-            moment+=p[3] as f64*((j%60) as f64+0.5);
-        }
-        assert!((mass/255.-(side*side) as f64).abs()<0.5);
-        assert!((moment/mass-(x+side*0.5) as f64).abs()<0.01);
-    }
-}
-
 /// `img` resized to `w` x `h` by area averaging: every output pixel is the weighted mean of the source pixels it
 /// covers. For shrinking, where Bilinear / Bicubic sample only a few source pixels each and small text breaks up
 /// into jagged dots. Separable, premultiplied, all four channels.
@@ -1420,15 +1019,6 @@ pub fn resize_area(img: &Pixmap, w: u32, h: u32) -> Option<Pixmap> {
         }
     }
     Some(out)
-}
-
-/// `src` drawn through `t` like `draw_pixmap`, but with anti-aliased edges: tiny-skia's draw_pixmap fills its
-/// rectangle without anti-aliasing, which leaves a turned picture with stair-stepped sides.
-pub fn draw_pixmap_aa(dst: &mut PixmapMut, src: &Pixmap, opacity: f32, quality: tiny_skia::FilterQuality, t: tiny_skia::Transform) {
-    let Some(rect) = tiny_skia::Rect::from_xywh(0.0, 0.0, src.width() as f32, src.height() as f32) else { return };
-    let shader = tiny_skia::Pattern::new(src.as_ref(), tiny_skia::SpreadMode::Pad, quality, opacity, tiny_skia::Transform::identity());
-    let paint = tiny_skia::Paint { shader, anti_alias: true, ..Default::default() };
-    dst.fill_rect(rect, &paint, t, None);
 }
 
 /// Decode an image file (PNG etc.) with WIC into premultiplied BGRA, shrunk to fit `max_px` if larger.
@@ -1550,41 +1140,6 @@ pub fn icon_pixmap(h: HICON, px: u32) -> Option<Pixmap> {
     Pixmap::from_vec(out, IntSize::from_wh(px, px)?)
 }
 
-/// Write opaque BGRA pixels as a PNG with WIC. Callable from any thread (initializes COM for it).
-pub fn save_png(path: &str, w: u32, h: u32, bgra: &[u8]) -> bool {
-    unsafe {
-        let initialized = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok();
-        let run = || -> windows::core::Result<()> {
-            let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            let stream = f.CreateStream()?;
-            let wp = wide(path);
-            stream.InitializeFromFilename(PCWSTR(wp.as_ptr()), windows::Win32::Foundation::GENERIC_WRITE.0)?;
-            let enc = f.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-            enc.Initialize(&stream, WICBitmapEncoderNoCache)?;
-            let mut frame = None;
-            enc.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-            let frame = frame.ok_or_else(windows::core::Error::empty)?;
-            frame.Initialize(None)?;
-            frame.SetSize(w, h)?;
-            // PNG has no 32bppBGR: asking for it makes the encoder pick 24 bpp, and our 4-byte pixels would
-            // then be read as 3-byte ones (colour stripes). BGRA it takes as is; the encoder may still change
-            // the format, so check what it settled on.
-            let mut fmt = GUID_WICPixelFormat32bppBGRA;
-            frame.SetPixelFormat(&mut fmt)?;
-            if fmt != GUID_WICPixelFormat32bppBGRA {
-                return Err(windows::core::Error::empty());
-            }
-            frame.WritePixels(h, w * 4, bgra)?;
-            frame.Commit()?;
-            enc.Commit()?;
-            Ok(())
-        };
-        let saved = run().is_ok();
-        if initialized { windows::Win32::System::Com::CoUninitialize(); }
-        saved
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1665,22 +1220,6 @@ mod tests {
         unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED); }
         assert!(super::wallpaper(64, 36).is_some());
     }
-
-    /// A snapshot written to disk must come back with the same pixels (it used to come back striped).
-    #[test]
-    fn png_roundtrip() {
-        let (w, h) = (37u32, 11u32);
-        let mut px = vec![0u8; (w * h * 4) as usize];
-        for (i, p) in px.chunks_mut(4).enumerate() {
-            p.copy_from_slice(&[(i * 7) as u8, (i * 3) as u8, (i * 11) as u8, 255]);
-        }
-        let path = format!(r"{}\target\png_roundtrip.png", env!("CARGO_MANIFEST_DIR"));
-        assert!(super::save_png(&path, w, h, &px));
-        let back = super::image_file(&path, 4096).expect("decode");
-        let _ = std::fs::remove_file(&path);
-        assert_eq!((back.width(), back.height()), (w, h));
-        assert_eq!(back.data(), &px[..]);
-    }
 }
 
 /// macOS 26 "Liquid Glass" body for a rounded rect at device px (`x`, `y`, `w`, `h`, corner `r`): the wallpaper
@@ -1727,46 +1266,6 @@ fn panel_limits_bright_wallpaper_without_an_inset_seam() {
     assert!(p.data()[k+1]<90);
     assert_eq!(p.data()[k+3],255);
     assert!(p.data().chunks_exact(4).all(|v|v[..3].iter().all(|ch|*ch<=v[3])));
-}
-
-pub fn liquid_glass(
-    src: &Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, band: f32, origin: (f32, f32), src_at: (f32, f32),
-) -> Option<(Pixmap, i32, i32)> {
-    let (mut panel, px, py) = dock_glass(src,x,y,w,h,r,band,origin,src_at)?;
-    // Read the transmitted background, not the shadow or the surrounding monitor.
-    // Fixed grid, independent of panel resolution. Protect white labels on snow/light walls.
-    let mut light = 0u32;
-    let mut count = 0;
-    for j in 0..8 {
-        for i in 0..12 {
-            let row = panel.height()*(2*j+1)/16;
-            let col = panel.width()*(2*i+1)/24;
-            let at = ((row*panel.width()+col)*4) as usize;
-            let p = &panel.data()[at..at+4];
-            if p[3] < 240 { continue; }
-            light += (p[0] as u32 + 6*p[1] as u32 + 3*p[2] as u32)/10;
-            count += 1;
-        }
-    }
-    let l = light / count.max(1);
-    // Keep dark areas transparent and guard labels against isolated bright patches.
-    let shade = (29 + l.saturating_sub(54)*3/4).min(163) as u8;
-    shade_wash(&mut panel, y-py as f32, h, (20,21,27,shade), 18, 6);
-    let stride = panel.width() as usize;
-    let inset = band.ceil().max(2.) as usize;
-    let rows = panel.height() as usize;
-    if stride>2*inset && rows>2*inset {
-        for row in panel.data_mut().chunks_exact_mut(stride*4).skip(inset).take(rows-2*inset) {
-            for px in row[4*inset..4*(stride-inset)].chunks_exact_mut(4) {
-                let lum=(px[0] as u32+6*px[1] as u32+3*px[2] as u32)/10;
-                if lum>107 {
-                    let gain=256*(107+(lum-107)*12/(lum-95))/lum;
-                    for c in &mut px[..3] { *c=(*c as u32*gain/256) as u8; }
-                }
-            }
-        }
-    }
-    Some((panel,px,py))
 }
 
 /// Glancing highlights run along the long axis. The curved ends catch
@@ -1838,145 +1337,6 @@ fn icon_glow_favours_the_mark() {
     }
     let c=icon_reflection(&i);
     assert!(c[0]==255 && c[2]<50);
-}
-
-/// Two soft lobes provide a contact shadow and the tint of the icon
-/// reflected in the lower glass. No masks, temporary bitmaps or blur passes.
-pub(crate) fn icon_contact(pm:&mut tiny_skia::PixmapMut,center:(f32,f32),size:f32,
-                           rgb:[u8;3],opacity:f32) {
-    if size<5. || opacity<=0. {return;}
-    let (x,y)=center;
-    let (rx,ry)=(size*0.60,size*0.193);
-    let saturation=(rgb[0].max(rgb[1]).max(rgb[2])-rgb[0].min(rgb[1]).min(rgb[2])) as f32/255.;
-    let w=pm.width() as usize;
-    let h=pm.height() as usize;
-    let d=pm.data_mut();
-    for j in (y-ry) as usize..((y+ry*1.7).ceil() as usize).min(h) {
-        let v=(j as f32+0.5-y)/ry;
-        let shade=(1.-v*v).max(0.)*0.23;
-        let light=(1.-(v-0.79).powi(2)).max(0.)*(0.075+0.16*saturation)
-            +(1.-((v-1.37)*3.6).powi(2)).max(0.)*0.26*saturation;
-        for i in (x-rx) as usize..((x+rx).ceil() as usize).min(w) {
-            let u=(i as f32+0.5-x)/rx;
-            let weight=(1.-u*u).max(0.).powi(2)*opacity;
-            let a=((shade+light)*weight*255.) as u16;
-            if a==0 {continue;}
-            let p=&mut d[(j*w+i)*4..][..4];
-            for k in 0..3 {
-                let glow=((rgb[k] as f32*light*weight).round() as u16).min(a);
-                p[k]=((glow+(p[k] as u16*(255-a)+127)/255).min(255)) as u8;
-            }
-            p[3]=(a+(p[3] as u16*(255-a)+127)/255) as u8;
-        }
-    }
-}
-
-/// Add directional sky and floor reflections to the bevel. Work on
-/// the cached glass only; no second surface and no reads from the icon layer.
-pub fn dock_band(height:f32)->f32 {(height*0.17).clamp(5.,12.)}
-
-pub fn finish_dock(pm:&mut Pixmap,top:f32,h:f32) {
-    let w=pm.width() as usize;
-    let rows=pm.height() as usize;
-    if w<4 || rows<4 {return;}
-    // Read the undistorted middle scanline before icons are composited.
-    // This also leaves a clear transmission band without allocating a copy.
-    let mid=rows/2;
-    let (upper,tail)=pm.data_mut().split_at_mut(mid*w*4);
-    let (scene,lower)=tail.split_at_mut(w*4);
-    let band=h.min(w as f32).max(1.);
-    let offset=(band*0.32).round() as usize;
-    let inv=1./w as f32;
-    let u0=0.16;
-    let u1=0.81;
-    // Two broad grazing lobes depend only on horizontal coordinate; compute once per width.
-    let horiz: Vec<(f32, f32)> = (0..w).map(|i| {
-        let u=(i as f32+0.5)*inv;
-        let key=(1.-((u-u0)*3.8).powi(2)).max(0.).powi(2);
-        let fill=(1.-((u-u1)*4.5).powi(2)).max(0.).powi(2);
-        (key, fill)
-    }).collect();
-    for (j,row) in upper.chunks_exact_mut(w*4).enumerate()
-        .chain(lower.chunks_exact_mut(w*4).enumerate().map(|(j,r)|(j+mid+1,r))) {
-        let v=((j as f32+0.5-top)/h.max(1.)).clamp(0.,1.);
-        if (0.24..=0.76).contains(&v) {continue;}
-        let sky=(1.-v/0.24).max(0.);
-        let floor=((v-0.76)/0.24).max(0.).powi(2);
-        let grazing=sky+floor;
-        let reach=(offset as f32*grazing).round() as usize;
-        for (i,px) in row.chunks_exact_mut(4).enumerate() {
-            let a=px[3] as i32;
-            if a==0 {continue;}
-            let (key, fill) = horiz[i];
-            let near=if v<0.5 {i.saturating_sub(reach)} else {(i+reach).min(w-1)};
-            let env=&scene[near*4..][..4];
-            let luma=(env[0] as f32+2.*env[1] as f32+env[2] as f32)/1020.;
-            let focus=(1.-((v-0.957+0.009*fill)*28.).powi(2)).max(0.);
-            // A broad, slightly bowed sky reflection and a narrower lower
-            // return give even flat wallpaper a visible change of curvature.
-            let ridge=(1.-((v-0.126-0.032*key+0.016*fill)*8.).powi(2)).max(0.).powi(2);
-            let caustic=(1.-((v-0.929-0.022*fill+0.018*key)*43.).powi(2)).max(0.).powi(2);
-            let spec=sky*(6.+42.*key+13.*fill)+floor*(3.+7.*fill)
-                +focus*(15.+25.*fill+16.*key)+ridge*(1.+3.*key)
-                +caustic*(3.+46.*fill+19.*key);
-            let light=(spec*(1.06-0.64*luma)).round() as i32;
-            let shade=((floor*39.*(1.-0.85*focus)+sky*8.+ridge*5.)*(0.42+1.32*luma)).round() as i32;
-            let reflect=(grazing*54.+focus*59.).round() as i32;
-            for k in 0..3 {
-                let c=px[k] as i32;
-                let reflected=(env[k] as i32*a-c*env[3] as i32)/255;
-                px[k]=(c+((a-c)*light-c*shade+reflected*reflect)/256).clamp(0,a) as u8;
-            }
-        }
-    }
-}
-
-#[test]
-fn contact_clips_to_surface_and_preserves_alpha() {
-    let mut p=Pixmap::new(40,38).unwrap();
-    for x in [-20.,0.,12.,45.,82.] {
-        icon_contact(&mut p.as_mut(),(x,35.),48.,[255,100,35],0.9);
-    }
-    assert!(p.data().iter().any(|&v|v>0));
-    assert!(p.data().chunks_exact(4).all(|p|p[..3].iter().all(|&v|v<=p[3])));
-}
-
-#[test]
-fn dock_bevel_tracks_local_scene_and_direction() {
-    let mut p=Pixmap::new(400,60).unwrap();
-    p.fill(tiny_skia::Color::from_rgba8(35,35,35,255));
-    for x in 170..190 {
-        let i=4*(30*400+x);
-        p.data_mut()[i]=220;
-    }
-    finish_dock(&mut p,0.,60.);
-    let at=|x:usize,y:usize| &p.data()[4*(y*400+x)..][..3];
-    // Compare the neutral channel so the red reflection cannot mask the light gradient.
-    assert!(at(65,2)[1]>at(200,2)[1]+20);
-    assert!(at(200,1)[0]>at(200,1)[1]);
-    assert_eq!(at(175,30), &[220,35,35]);
-}
-
-#[test]
-fn dock_finish_leaves_the_optical_center_clear() {
-    let mut p=Pixmap::new(100,60).unwrap();
-    p.fill(tiny_skia::Color::from_rgba8(48,98,155,255));
-    finish_dock(&mut p,0.,60.);
-    assert_eq!(&p.data()[12000..12004], &[48,98,155,255]);
-    assert!(p.data()[0] > 48 && p.data()[56*400] > 48);
-}
-
-#[test]
-fn dock_finish_preserves_transparency() {
-    let mut p=Pixmap::new(67,43).unwrap();
-    for (i,c) in p.data_mut().chunks_exact_mut(4).enumerate() {
-        c.copy_from_slice(&[(i%256) as u8,0,0,(i%256) as u8]);
-    }
-    finish_dock(&mut p,1.,41.);
-    for (i,c) in p.data().chunks_exact(4).enumerate() {
-        assert_eq!(c[3],(i%256) as u8);
-        assert!(c[..3].iter().all(|v| *v<=c[3]));
-    }
 }
 
 pub fn dock_glass(
@@ -2053,22 +1413,6 @@ mod dock_lens_tests {
     use super::*;
 
     #[test]
-    fn flat_backdrops_show_depth_at_normal_dock_size() {
-        let mut src=Pixmap::new(480,61).unwrap();
-        for gray in [40,132,225] {
-            src.fill(tiny_skia::Color::from_rgba8(gray,gray,gray,255));
-            let (mut p,_,_)=dock_glass(&src,0.,0.,480.,61.,20.,17.,(0.,0.),(0.,0.)).unwrap();
-            finish_dock(&mut p,0.,61.);
-            let at=|x:usize,y:usize|p.data()[4*(480*y+x)];
-            assert_eq!(at(240,30),gray);
-            // Compare the inner return and the shadow on both light and dark surfaces.
-            assert!(at(240,58)>at(240,55)+24);
-            assert!(at(240,0)>at(240,4)+16);
-            assert!(at(0,30)>at(5,30)+12);
-        }
-    }
-
-    #[test]
     fn rim_keeps_contrast_and_preserves_the_center() {
         let mut src = Pixmap::new(240, 100).unwrap();
         src.fill(tiny_skia::Color::from_rgba8(225, 185, 150, 255));
@@ -2081,19 +1425,6 @@ mod dock_lens_tests {
         assert!(at(23, 0).abs_diff(at(24, 0)) <= 2);
         assert_eq!(at(24, 0), at(110, 0));
         assert_eq!(img.data()[3], 0);
-    }
-
-    #[test]
-    fn panel_adapts_without_clipping_or_losing_the_rim() {
-        let mut src = Pixmap::new(180,100).unwrap();
-        for v in [0,42,128,230,255] {
-            src.fill(tiny_skia::Color::from_rgba8(v,v,v,255));
-            let (p,_,_) = liquid_glass(&src,0.,0.,180.,100.,22.,12.,(0.,0.),(0.,0.)).unwrap();
-            let center = p.data()[(50*180+90)*4];
-            assert!((6..=140).contains(&center));
-            assert!(p.data()[90*4] > center);
-            assert!(p.data().chunks_exact(4).all(|px| px[..3].iter().all(|&c|c<=px[3])));
-        }
     }
 
     #[test]
@@ -2257,10 +1588,6 @@ pub fn release_idle_caches() {
     });
 }
 
-pub fn release_idle_device() {
-    D3D.with(|slot| { slot.borrow_mut().take(); });
-}
-
 pub fn d3d() -> Option<(windows::Win32::Graphics::Direct3D11::ID3D11Device, windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext)> {
     D3D.with(|c| {
         let mut c = c.borrow_mut();
@@ -2294,18 +1621,43 @@ mod smooth_text_tests {
     }
 }
 
-/// A new D3D11 device with BGRA support and multithread protection on, for whoever must not share `d3d()`.
+/// A new D3D11 device with BGRA support and multithread protection (hardware first, seamless WARP fallback).
 pub fn new_d3d() -> Option<(windows::Win32::Graphics::Direct3D11::ID3D11Device, windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext)> {
     use windows::core::Interface;
-    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0};
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
+    };
     use windows::Win32::Graphics::Direct3D11::*;
     let (mut dev, mut ctx) = (None, None);
-    unsafe {
+    let levels = [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
+    let ok = unsafe {
         D3D11CreateDevice(
-            None, D3D_DRIVER_TYPE_HARDWARE, windows::Win32::Foundation::HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1]), D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx),
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            windows::Win32::Foundation::HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut dev),
+            None,
+            Some(&mut ctx),
         )
-        .ok()?;
+        .is_ok()
+            || D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+            .is_ok()
+    };
+    if !ok {
+        return None;
     }
     let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev?, ctx?);
     if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {

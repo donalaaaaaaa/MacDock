@@ -33,27 +33,6 @@ impl Display {
     pub fn dimensions(self) -> (f64, f64, f64) {
         ((self.rect.right - self.rect.left) as f64 / self.scale, (self.rect.bottom - self.rect.top) as f64 / self.scale, self.scale)
     }
-
-    pub fn bottom_strip(self, height: i32) -> RECT { RECT { top: self.rect.bottom - height, ..self.rect } }
-
-    pub fn left_strip(self, width: i32) -> RECT { RECT { right: self.rect.left + width, ..self.rect } }
-
-    pub fn right_strip(self, width: i32) -> RECT { RECT { left: self.rect.right - width, ..self.rect } }
-
-    pub fn at_bottom(self, p: POINT) -> bool {
-        let r = self.bottom_strip(2);
-        p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
-    }
-
-    pub fn at_left(self, p: POINT) -> bool {
-        let r = self.left_strip(2);
-        p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
-    }
-
-    pub fn at_right(self, p: POINT) -> bool {
-        let r = self.right_strip(2);
-        p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
-    }
 }
 
 /// Work area and scale of the monitor from which the user opens the Apps window.
@@ -120,16 +99,6 @@ mod tests {
     fn secondary_above_left_with_mixed_dpi() {
         let d = Display { id: HMONITOR::default(), primary: false, scale: 1.5, rect: RECT { left: -1920, top: -1080, right: 0, bottom: 0 } };
         assert_eq!(d.dimensions(), (1280.0, 720.0, 1.5));
-        assert_eq!(d.bottom_strip(90).top, -90);
-        assert_eq!(d.left_strip(40), RECT { left: -1920, top: -1080, right: -1880, bottom: 0 });
-        assert_eq!(d.right_strip(40), RECT { left: -40, top: -1080, right: 0, bottom: 0 });
-        assert!(d.at_bottom(POINT { x: -1920, y: -2 }));
-        assert!(!d.at_bottom(POINT { x: 0, y: -1 }));
-        assert!(!d.at_bottom(POINT { x: -1, y: 0 }));
-        assert!(d.at_left(POINT { x: -1919, y: -500 }));
-        assert!(!d.at_left(POINT { x: -1800, y: -500 }));
-        assert!(d.at_right(POINT { x: -1, y: -500 }));
-        assert!(!d.at_right(POINT { x: -100, y: -500 }));
     }
 
     fn mon(primary: bool, left: i32, top: i32, right: i32, bottom: i32) -> Display {

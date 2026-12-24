@@ -76,8 +76,6 @@ fn fade_tick(h:HWND) {
     if opacity<=0. || !motion() {finish_exit(None);}
     else {gfx::set_alpha(h,(opacity*255.).round() as u8);}
 }
-/// how long a full-screen panel takes to zoom and fade in
-const STAGE_IN_MS: f32 = 240.0;
 /// a panel under the menu bar: fade and grow in, fade out
 const PANEL_IN_MS: f32 = 170.0;
 const PANEL_OUT_MS: u64 = 140;
@@ -97,20 +95,6 @@ pub fn motion() -> bool {
     MOTION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The blurred, dimmed wallpaper behind full-screen panels, kept for the next open (screen px).
-static BACKDROP: std::sync::Mutex<Option<std::sync::Arc<Pixmap>>> = std::sync::Mutex::new(None);
-
-// Keep the exact pre-blurred source rather than a full monitor of pixels when closed.
-static SEED: std::sync::Mutex<Option<std::sync::Arc<Pixmap>>> = std::sync::Mutex::new(None);
-fn blurred_seed(w:u32,h:u32)->Option<std::sync::Arc<Pixmap>>{
-    let mut cache=SEED.lock().ok()?;
-    if let Some(s)=cache.as_ref().filter(|s|s.width()==w && s.height()==h){return Some(s.clone());}
-    let mut small=gfx::wallpaper(w,h)?;
-    gfx::blur(&mut small,9.);
-    let small=std::sync::Arc::new(small);
-    *cache=Some(small.clone());
-    Some(small)
-}
 thread_local! {
     static LAST_COMPACT: std::cell::Cell<Option<std::time::Instant>> = const {std::cell::Cell::new(None)};
     static PANEL_CLOSED: std::cell::Cell<Option<std::time::Instant>> = const {std::cell::Cell::new(None)};
@@ -130,49 +114,7 @@ pub fn release_closed_panels(){
             });
         }
     });
-    if let Ok(mut cache)=BACKDROP.try_lock(){cache.take();}
     SCALED.with(|m|m.borrow_mut().clear());
-}
-pub fn forget_backdrop() {
-    *BACKDROP.lock().unwrap() = None;
-    *SEED.lock().unwrap() = None;
-}
-
-/// Build the backdrop on a worker (decoding and blurring the wallpaper takes ~150 ms) so the Launchpad's first frame doesn't wait.
-pub fn warm_backdrop() {
-    std::thread::spawn(|| unsafe {
-        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        if sw > 0 && sh > 0 {
-            let _ = blurred_seed((sw as u32/8).max(8)+16,(sh as u32/8).max(8)+16);
-        }
-    });
-}
-
-/// The wallpaper at `w` x `h`, heavily blurred and dimmed like the macOS Launchpad background.
-fn stage_backdrop(w: u32, h: u32) -> std::sync::Arc<Pixmap> {
-    let mut cache = BACKDROP.lock().unwrap();
-    if let Some(b) = cache.as_ref().filter(|b| b.width() == w && b.height() == h) {
-        return b.clone();
-    }
-    let mut pm = Pixmap::new(w, h).unwrap();
-    pm.fill(Color::from_rgba8(0x1E, 0x22, 0x30, 0xFF));
-    // blur a small copy and stretch it: smooth, and cheap enough to do on open
-    let (bw, bh) = ((w / 8).max(8), (h / 8).max(8));
-    // blurred with a margin that is cut off after, so the edges don't fade into the dark outside
-    const M: u32 = 8;
-    if let Some(small) = blurred_seed(bw + 2 * M, bh + 2 * M) {
-        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
-        let (kx, ky) = (w as f32 / bw as f32, h as f32 / bh as f32);
-        let tf = Transform::from_row(kx, 0.0, 0.0, ky, -(M as f32) * kx, -(M as f32) * ky);
-        pm.draw_pixmap(0, 0, small.as_ref().as_ref(), &paint, tf, None);
-    }
-    let mut veil = Paint::default();
-    veil.set_color(Color::from_rgba8(0, 0, 0, 0x5A));
-    pm.fill_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(), &veil, Transform::identity(), None);
-    let b = std::sync::Arc::new(pm);
-    *cache = Some(b.clone());
-    b
 }
 
 /// Straight (r, g, b, a) to the BGRA layout our surfaces use.
@@ -211,7 +153,6 @@ pub enum Cmd {
     Launch(String),
     /// Control Center's Wi-Fi row: swap to the Wi-Fi flyout
     OpenWifi,
-    Notices,
     Overview,
     Stage,
     /// close and keep this app in the dock
@@ -219,9 +160,6 @@ pub enum Cmd {
     Manage(String, usize),
     /// close and put this text on the clipboard (Spotlight's sums)
     Copy(String),
-    /// window panels only (traffic lights): minimize, and fill the screen / back
-    Minimize,
-    Zoom,
     /// close and open MacDock's Settings
     Settings,
 }
@@ -421,17 +359,6 @@ impl Ui<'_> {
         }
     }
 
-    pub fn gradient(&mut self, path:&tiny_skia::Path, from:(f32,f32), to:(f32,f32),
-                    colors:&[(f32,(u8,u8,u8,u8))]){
-        use tiny_skia::{GradientStop,LinearGradient,Point,SpreadMode};
-        let stops=colors.iter().map(|&(v,c)|GradientStop::new(v,rgba(c))).collect();
-        if let Some(shader)=LinearGradient::new(Point::from_xy(from.0,from.1),Point::from_xy(to.0,to.1),
-            stops,SpreadMode::Pad,Transform::identity()){
-            let tf=self.tf();
-            self.pm.fill_path(path,&Paint{shader,anti_alias:true,..Default::default()},FillRule::Winding,tf,None);
-        }
-    }
-
     pub fn outline(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: (u8, u8, u8, u8)) {
         if let Some(p) = gfx::rrect(x + width / 2.0, y + width / 2.0, w - width, h - width, r) {
             let mut paint = Paint::default();
@@ -607,11 +534,6 @@ impl Ui<'_> {
         self.pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, Some(&mask));
     }
 
-    pub fn divider(&mut self, y: f32) {
-        let w = self.w;
-        self.fill(0.0, y, w, 1.0, 0.0, white(0x1A));
-    }
-
     /// macOS switch, 36x20 at (x, y).
     pub fn switch(&mut self, id: u32, x: f32, y: f32, on: bool) {
         self.hit(id, x, y, 36.0, 20.0);
@@ -620,12 +542,6 @@ impl Ui<'_> {
         let kx = if on { x + 36.0 - 18.0 } else { x + 2.0 };
         self.circle(kx + 8.0, y + 11.0, 8.0, (0, 0, 0, 0x30));
         self.circle(kx + 8.0, y + 10.0, 8.0, white(255));
-    }
-
-    /// Wi-Fi bars as a dot and two arcs, dimmed past `bars`.
-    pub fn battery(&mut self, x: f32, y: f32, w: f32, h: f32, pct: u8, plugged: bool, charging: bool) {
-        let s = self.s;
-        crate::menubar::draw_battery(self.pm, (self.ox + x) * s, (self.oy + y) * s, w * s, h * s, pct, plugged, charging);
     }
 
     /// Height of one text line at this size.
@@ -736,11 +652,6 @@ pub trait Content {
     fn opened(&mut self, _hwnd: isize) {}
     /// Window panels: a press here (not on a spot) drags the window, like a title bar.
     fn drag_area(&self, _x: f32, _y: f32) -> bool {
-        false
-    }
-    /// Full-screen panels (Launchpad) say yes and get the screen size in DIPs; they draw over the blurred
-    /// wallpaper with no panel, and a click on nothing closes them.
-    fn stage(&mut self, _w: f32, _h: f32) -> bool {
         false
     }
     /// Something is moving (a page sliding): keep ticking at the frame rate.
@@ -910,7 +821,6 @@ pub struct Flyout {
     spots: Vec<Spot>,
     surface: Option<Surface>,
     /// the Launchpad's frame: the backdrop with the content drawn straight over it
-    stage_pm: Option<Pixmap>,
     // Reuse the unscaled foreground only during the 170ms reveal.
     opening_layer: Option<Pixmap>,
     /// the glass window's body (shadow, lens of the screen behind it, tint), built once when it opens
@@ -927,11 +837,8 @@ pub struct Flyout {
     /// where the user dragged the window to (screen px of its top-left), if anywhere
     moved: Option<(i32, i32)>,
     /// filling the screen (the green light)
-    full: bool,
     /// scale and content origin (DIPs) of the last render, for mapping the mouse
     view: (f32, f32, f32),
-    /// full screen over the blurred wallpaper (Launchpad), and when it opened (for the zoom in)
-    stage: bool,
     resume_ms:f32,
     born: std::time::Instant,
     anim_timer: bool,
@@ -944,10 +851,6 @@ pub struct Flyout {
 impl Flyout {
     pub fn active_origin(&self)->Option<(HWND,u32)> {
         self.origin.filter(|_|unsafe{GetForegroundWindow()==self.hwnd})
-    }
-
-    pub fn inherit_origin(&mut self, origin:Option<(HWND,u32)>) {
-        if !self.kind.centred() && origin.is_some() {self.origin=origin;}
     }
 
     pub fn restore_focus(&self) {
@@ -973,8 +876,8 @@ impl Flyout {
         let screen_w_px = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut f = Flyout {
             hwnd, kind, content, notice_area, origin, dpi: dpi as f32, right_px, top_px, screen_w_px, pos: (0, 0), mouse: None, hot: None,
-            press: None, spots: Vec::new(), surface: None, stage_pm: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, tray_menu: None, window, moved: None,
-            full: false, view: (dpi as f32, 0.0, 0.0), stage: false, resume_ms, born: std::time::Instant::now(), anim_timer: false, last_anim: std::time::Instant::now(),
+            press: None, spots: Vec::new(), surface: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, tray_menu: None, window, moved: None,
+            view: (dpi as f32, 0.0, 0.0), resume_ms, born: std::time::Instant::now(), anim_timer: false, last_anim: std::time::Instant::now(),
             scroll: 0.0, overflow: 0.0,
         };
         f.content.opened(hwnd.0 as isize);
@@ -1031,15 +934,6 @@ impl Flyout {
             let _ = SetForegroundWindow(self.hwnd);
         }
         self.render();
-    }
-
-    fn set_full(&mut self, on: bool) {
-        self.full = on;
-        unsafe {
-            // full screen covers the dock and menu bar like a macOS full-screen app; a window sits among apps
-            let z = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            let _ = SetWindowPos(self.hwnd, z, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        }
     }
 
     /// Start a title-bar drag: Windows moves the window until the button comes up.
@@ -1111,15 +1005,12 @@ impl Flyout {
                 if let Some(s) = self.spot_at(p) {
                     self.press = Some(s.id);
                     self.content.press(s.id, Self::frac(&s, p));
-                } else if self.window && !self.full && self.content.drag_area(p.0, p.1) {
+                } else if self.window && self.content.drag_area(p.0, p.1) {
                     self.drag_window();
                 }
             }
             FlyEv::Up(x, y) => {
                 let p = self.to_content(x, y);
-                if self.stage && self.press.is_none() && self.spot_at(p).is_none() {
-                    cmd = Cmd::Close; // a click on the background, like macOS Launchpad
-                }
                 if let Some(id) = self.press.take() {
                     if let Some(s) = self.spots.iter().find(|s| s.id == id).copied() {
                         self.content.release(id, Self::frac(&s, p));
@@ -1141,7 +1032,7 @@ impl Flyout {
                     cmd = self.content.right_click(s.id);
                 }
             }
-            FlyEv::Wheel(d) if self.overflow > 0.0 && !self.stage && self.content.glass().is_none() => {
+            FlyEv::Wheel(d) if self.overflow > 0.0 && self.content.glass().is_none() => {
                 // a panel cut to the screen's height: the wheel (or two fingers) scrolls it
                 let before = self.scroll;
                 self.scroll = (self.scroll - d as f32 / 120.0 * 56.0).clamp(0.0, self.overflow);
@@ -1153,7 +1044,6 @@ impl Flyout {
             FlyEv::Wheel(d) => self.content.wheel(d),
             FlyEv::HWheel(d) => self.content.hwheel(d),
             FlyEv::Char(c) => cmd = self.content.char(c),
-            FlyEv::Key(0x1B) if self.full => self.set_full(false),
             FlyEv::Key(0x1B) => {
                 cmd=self.content.escape();
                 if matches!(cmd,Cmd::Close) {self.restore_focus();}
@@ -1186,14 +1076,6 @@ impl Flyout {
                     self.tray_menu = Some(crate::fly_tray::MenuWatch::new(owner));
                 }
             },
-            Cmd::Minimize => unsafe {
-                self.set_full(false);
-                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-            },
-            Cmd::Zoom => {
-                let on = !self.full;
-                self.set_full(on);
-            }
             cmd => return Some(cmd),
         }
         self.render();
@@ -1208,27 +1090,21 @@ impl Flyout {
             self.anim_timer = false; // and no frames for it meanwhile
             return;
         }
-        let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        self.stage = self.content.stage(sw as f32 / self.dpi, sh as f32 / self.dpi);
-        if self.stage {
-            self.render_stage(sw, sh);
-        } else {
-            self.render_panel();
-        }
+        self.render_panel();
         self.keep_ticking();
     }
 
     /// Whether the open zoom or the content is moving: then the main loop ticks this flyout once per screen
     /// refresh (`animating`, `anim_tick`). A 15 ms timer used to: it runs at 64 Hz, which skips a few steps a
     /// second on a 60 Hz screen and is under half the frames at 144 Hz.
-    fn pointer_light(&self)->bool {
+    fn pointer_light(&self) -> bool {
         use crate::menubar::Extra;
-        matches!(self.kind,Extra::ControlCenter|Extra::Battery|Extra::Wifi|Extra::Calendar|Extra::Ai|Extra::Tray)
+        matches!(self.kind, Extra::ControlCenter | Extra::Tray)
     }
 
     fn keep_ticking(&mut self) {
-        let dur = if self.stage { STAGE_IN_MS } else if self.content.glass().is_some() { GLASS_IN_MS } else { PANEL_IN_MS };
-        let opening = motion() && self.content.motion() && !self.full && self.born.elapsed().as_secs_f32() * 1000.0 < dur + 40.0; // one frame past the end, so the last one is whole
+        let dur = if self.content.glass().is_some() { GLASS_IN_MS } else { PANEL_IN_MS };
+        let opening = motion() && self.content.motion() && self.born.elapsed().as_secs_f32() * 1000.0 < dur + 40.0; // one frame past the end, so the last one is whole
         self.anim_timer = opening || self.content.animating();
     }
 
@@ -1257,39 +1133,6 @@ impl Flyout {
         } else {
             let _ = self.handle(FlyEv::Tick);
         }
-    }
-
-    /// Full screen over the blurred wallpaper, no panel; zooms down and fades in when it opens.
-    /// The content is drawn straight over a copy of the backdrop at the zoom's scale (no second full-screen
-    /// layer to transform), and the fade is the window's own opacity, so a frame costs about a copy and a draw.
-    fn render_stage(&mut self, sw: i32, sh: i32) {
-        let (pw, ph) = (sw as u32, sh as u32);
-        let s = self.dpi;
-        let t = if motion() && self.content.motion() { (self.born.elapsed().as_secs_f32() * 1000.0 / STAGE_IN_MS).min(1.0) } else { 1.0 };
-        let e = crate::gfx::reveal(t);
-        let back = stage_backdrop(pw, ph);
-        if self.stage_pm.as_ref().is_none_or(|p| p.width() != pw || p.height() != ph) {
-            self.stage_pm = Pixmap::new(pw, ph);
-        }
-        let Some(frame) = self.stage_pm.as_mut() else { return };
-        frame.data_mut().copy_from_slice(back.data());
-        // the icons settle from slightly larger, as on macOS: scale about the screen's centre
-        let z = 1.0 + 0.08 * (1.0 - e);
-        let (ox, oy) = (sw as f32 / 2.0 * (1.0 - z) / (s * z), sh as f32 / 2.0 * (1.0 - z) / (s * z));
-        let mut spots = Vec::new();
-        {
-            let mut ui = Ui { pm: frame, s: s * z, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: sw as f32 / s, fs: s, still: e >= 1.0 };
-            self.content.draw(&mut ui);
-        }
-        self.spots = spots;
-        self.view = (s, 0.0, 0.0);
-        self.pos = (0, 0);
-        if self.surface.as_ref().is_none_or(|sf| sf.w != pw || sf.h != ph) {
-            self.surface = Surface::new(pw, ph);
-        }
-        let Some(sf) = self.surface.as_mut() else { return };
-        sf.bytes().copy_from_slice(frame.data());
-        sf.present_alpha(self.hwnd, 0, 0, (e * 255.0).round().clamp(1.0, 255.0) as u8);
     }
 
     /// The glass window: what is on screen behind it, blurred and bent at the rim like a lens, with a dark tint
@@ -1415,8 +1258,9 @@ impl Flyout {
         let control=!self.kind.centred();
         // Start at the visible height. A longer device list or session history
         // falls back to the original bound, with fresh hit regions.
-        let hint=match self.kind {
-            Extra::Calendar=>420.,Extra::ControlCenter=>490.,Extra::Ai=>624.,_=>max_h+2.*MARGIN,
+        let hint = match self.kind {
+            Extra::ControlCenter => 490.,
+            _ => max_h + 2. * MARGIN,
         };
         let mut rows=self.surface.as_ref().filter(|_|control).map_or((hint*s).ceil() as u32,|sf|sf.h).min(ph_max);
         let (foreground,ch,mut spots)=if let Some(h)=self.content.fixed_height(){
@@ -1438,7 +1282,7 @@ impl Flyout {
         let top_y = self.moved.map_or(self.top_px - (7.0 * s) as i32, |m| m.1);
         let room = (self.notice_area.map_or_else(work_bottom_px,|r|r.bottom) - top_y) as f32 / s - 2.0 * MARGIN;
         let panel_h = (ch + 2.0 * pady).min(max_h).min(room.max(160.0));
-        self.overflow = if self.full { 0.0 } else { (ch + 2.0 * pady - panel_h).max(0.0) };
+        self.overflow = (ch + 2.0 * pady - panel_h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.overflow);
         let total_h = ((panel_h + 2.0 * MARGIN) * s).ceil() as u32;
         // right-align under the anchor, inside the screen
@@ -1455,15 +1299,12 @@ impl Flyout {
         // Capture once before showing the panel. Reuse this strip on subpages
         // so resizing never feeds a copy of the visible panel into its own lens.
         if control && self.under.is_none() && self.surface.is_none() {
-            let max_px = ((room.max(160.).min(if matches!(self.kind,Extra::Ai|Extra::Wifi|Extra::Notifications) {1000.} else {680.})+2.*MARGIN)*s).ceil() as u32;
-            let seed_h=match self.kind {
-                Extra::Calendar=>total_h,
-                Extra::Tray=>total_h.max(max_px.min((340.*s).ceil() as u32)),
-                _=>total_h.max(max_px)
+            let max_px = ((room.max(160.).min(if matches!(self.kind, Extra::Notifications) { 1000. } else { 680. }) + 2. * MARGIN) * s).ceil() as u32;
+            let seed_h = match self.kind {
+                Extra::Tray => total_h.max(max_px.min((340. * s).ceil() as u32)),
+                _ => total_h.max(max_px),
             };
-            // Store the raw pre-open image. Both opening and live frames
-            // must pass through exactly one blur of the same size.
-            self.under=Self::raw_under(x,y,pw,seed_h);
+            self.under = Self::raw_under(x, y, pw, seed_h);
         }
         if control && (self.glass.is_none() || self.glass_h != panel_h) {
             self.glass=None;
@@ -1474,11 +1315,10 @@ impl Flyout {
                 gfx::blur(&mut pm,17.*s);
                 Self::glass_body(&pm,pw,total_h,w,panel_h,s)
             });
-            if self.kind==Extra::Calendar && !crate::backdrop::PANEL_LIVE.load(std::sync::atomic::Ordering::Relaxed) && self.glass.is_some() {self.under=None;}
             self.glass_h = panel_h;
             if self.surface.is_none() { self.born = std::time::Instant::now()-std::time::Duration::from_secs_f32(self.resume_ms/1000.); }
         }
-        if control && self.overflow==0. && !self.full {
+        if control && self.overflow==0. {
             if let (Some(glass),Some(layer))=(&self.glass,&foreground) {
                 if self.surface.as_ref().is_none_or(|sf|sf.w!=pw || sf.h!=total_h) {
                     self.surface=None;
@@ -1521,9 +1361,6 @@ impl Flyout {
                 paint.anti_alias = true;
                 pm.stroke_path(&p, &paint, &Stroke { width: s, ..Default::default() }, Transform::identity(), None);
             }
-        }
-        if self.full {
-            return self.render_full(w, panel_h, padx, pady);
         }
         let oy = oy - self.scroll;
         let foreground=foreground.filter(|_|self.overflow==0.);
@@ -1578,47 +1415,6 @@ impl Flyout {
         }
     }
 
-    /// Full screen: an opaque backdrop over the whole monitor, the panel's content scaled up in its middle.
-    fn render_full(&mut self, w: f32, panel_h: f32, padx: f32, pady: f32) {
-        let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        let Some(mut pm) = Pixmap::new(sw as u32, sh as u32) else { return };
-        pm.fill(Color::from_rgba8(0x1C, 0x1C, 0x1E, 0xFF));
-        let s0 = self.dpi;
-        let z = ((sh as f32 * 0.9) / (panel_h * s0)).min((sw as f32 * 0.9) / (w * s0)).clamp(1.0, 1.6);
-        let s = s0 * z;
-        let ox = (sw as f32 / s - w) / 2.0 + padx;
-        let oy = (sh as f32 / s - panel_h) / 2.0 + pady;
-        let mut spots = Vec::new();
-        {
-            let cw = w - 2.0 * padx;
-            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
-            self.content.draw(&mut ui);
-        }
-        self.spots = spots;
-        self.view = (s, ox, oy);
-        self.pos = (0, 0);
-        let (pw, ph) = (sw as u32, sh as u32);
-        if self.surface.as_ref().is_none_or(|sf| sf.w != pw || sf.h != ph) {
-            self.surface = Surface::new(pw, ph);
-        }
-        if let Some(sf) = self.surface.as_mut() {
-            sf.bytes().copy_from_slice(pm.data());
-            sf.present(self.hwnd, 0, 0);
-        }
-    }
-}
-
-/// Test aid: a full-screen panel over the blurred wallpaper at `w` x `h` DIPs and scale `s`.
-#[cfg(test)]
-pub fn snapshot_stage(content: &mut dyn Content, w: f32, h: f32, s: f32) -> (u32, u32, Vec<u8>) {
-    let (pw, ph) = ((w * s) as u32, (h * s) as u32);
-    assert!(content.stage(w, h));
-    let back = stage_backdrop(pw, ph);
-    let mut pm = (*back).clone();
-    let mut spots = Vec::new();
-    let mut ui = Ui { pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w, fs: s, still: true };
-    content.draw(&mut ui);
-    (pw, ph, pm.data().to_vec())
 }
 
 /// Test aid: a glass window the way `render_glass` paints it, over what is on screen in the middle right now.
@@ -1642,66 +1438,6 @@ pub fn snapshot_glass(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) 
 }
 
 #[cfg(test)]
-pub fn control_preview(content: &mut dyn Content, s: f32) -> (Pixmap,Vec<Spot>) {
-    pointer_preview(content,s,None,None)
-}
-
-#[cfg(test)]
-pub fn pointer_preview(content:&mut dyn Content,s:f32,mouse:Option<(f32,f32)>,pressed:Option<u32>)->(Pixmap,Vec<Spot>) {
-    let w = content.width()-2.*MARGIN;
-    let (px,py) = content.padding();
-    let pw = (content.width()*s).ceil() as u32;
-    let mut layer=Pixmap::new(pw,(800.*s) as u32).unwrap();
-    let mut spots=Vec::new();
-    let mut ui=Ui{pm:&mut layer,s,ox:MARGIN+px,oy:MARGIN+py,
-        mouse,pressed,spots:&mut spots,w:w-2.*px,fs:s,still:true};
-    let ch=content.draw(&mut ui);
-    ui.panel_light(px,py,ch);
-    let h=ch+2.*py;
-    let ph = ((h+2.*MARGIN)*s).ceil() as u32;
-    let mut bg=Pixmap::new(pw,ph).unwrap();
-    for (i,p) in bg.data_mut().chunks_exact_mut(4).enumerate() {
-        let x=(i as u32%pw) as f32/pw as f32;
-        let y=(i as u32/pw) as f32/ph as f32;
-        let glow=(1.-((x-0.9).powi(2)+(y-0.17).powi(2))*2.).max(0.).powi(2);
-        let blue=(1.-((x-0.14).powi(2)+(y-0.57).powi(2))*2.).max(0.).powi(2);
-        p.copy_from_slice(&[(43.+92.*glow+85.*blue) as u8,(26.+39.*glow+47.*blue) as u8,(21.+68.*glow+8.*blue) as u8,255]);
-    }
-    let mut pm=Flyout::glass_body(&bg,pw,ph,w,h,s).unwrap();
-    gfx::blit_over(&mut pm.as_mut(),&layer,0,0);
-    (pm,spots)
-}
-
-/// Test aid: paint a panel the way `Flyout::render` does, on a dark backdrop, and return (w, h, BGRA).
-#[cfg(test)]
-pub fn snapshot(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) {
-    let w = content.width() - 2.0 * MARGIN;
-    let (padx, pady) = content.padding();
-    let cw = w - 2.0 * padx;
-    let pw = ((w + 2.0 * MARGIN) * s).ceil() as u32;
-    let mut spots = Vec::new();
-    let mut scratch = Pixmap::new(pw, (1200.0 * s) as u32).unwrap();
-    let ch = {
-        let mut ui = Ui { pm: &mut scratch, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
-        content.draw(&mut ui)
-    };
-    let panel_h = ch + 2.0 * pady;
-    let ph = ((panel_h + 2.0 * MARGIN) * s).ceil() as u32;
-    let mut pm = Pixmap::new(pw, ph).unwrap();
-    pm.fill(Color::from_rgba8(0x40, 0x30, 0x28, 255));
-    if let Some(path) = gfx::rrect(MARGIN * s, MARGIN * s, w * s, panel_h * s, 16.0 * s) {
-        let mut paint = Paint::default();
-        paint.set_color(rgba(content.panel_fill()));
-        paint.anti_alias = true;
-        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-    }
-    let mut ui = Ui { pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
-    content.draw(&mut ui);
-    (pw, ph, pm.data().to_vec())
-}
-
-
-#[cfg(test)]
 #[test]
 fn smooth_labels_measure_the_text_that_is_drawn() {
     for s in [1.0, 1.25, 1.5, 2.0] {
@@ -1715,33 +1451,3 @@ fn smooth_labels_measure_the_text_that_is_drawn() {
     }
 }
 
-#[cfg(test)]
-mod glass_bench {
-    /// How long cutting Spotlight's glass takes at its tallest (it is re-cut every frame while it grows).
-    #[test]
-    #[ignore]
-    fn glass_cut_time() {
-        let s = 1.25;
-        let (w, h) = (660.0, 400.0);
-        let (pw, ph) = (((w + 2.0 * super::MARGIN) * s) as u32, ((h + 2.0 * super::MARGIN) * s) as u32);
-        let t = std::time::Instant::now();
-        let under = super::Flyout::glass_under(400, 300, pw, ph, s).unwrap();
-        let cap = t.elapsed();
-        let _ = super::Flyout::glass_body(&under, pw, ph, w, 60.0, s); // the shadow's base, once
-        let t = std::time::Instant::now();
-        for k in 0..20 {
-            let _ = super::Flyout::glass_body(&under, pw, ph, w, 60.0 + k as f32 * 17.0, s);
-        }
-        println!("capture+blur {:?}, cut {:?} per frame", cap, t.elapsed() / 20);
-        let (gx, gy, gw, gh, r) = (super::MARGIN * s, super::MARGIN * s, w * s, 300.0 * s, super::GLASS_R * s);
-        let t = std::time::Instant::now();
-        let _ = crate::gfx::rrect_shadow(gx, gy, gw, gh, r, 12.0 * s, (0, 0, 0, 0x70));
-        println!("shadow {:?}", t.elapsed());
-        let t = std::time::Instant::now();
-        let (mut g, _, _) = crate::gfx::liquid_glass(&under, gx, gy, gw, gh, r, 16.0 * s, (0.0, 0.0), (0.0, 0.0)).unwrap();
-        println!("lens {:?}", t.elapsed());
-        let t = std::time::Instant::now();
-        crate::gfx::white_wash(&mut g, gy, gh, 0x20, 0x0E);
-        println!("wash {:?}", t.elapsed());
-    }
-}

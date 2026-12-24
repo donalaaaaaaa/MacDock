@@ -1,1360 +1,470 @@
-//! MacDock Settings: every setting in one floating window, applied as it changes.
-//!
-//! The window keeps its own copy of the config for drawing and sends each change to the app as
-//! `Ev::Settings`; the app writes it into the dock's config (the one that gets saved) and redoes what
-//! depends on it. Menu bar, desktop widgets, the Alt+Tab switcher and the Claude login option are set up at
-//! start, so changing them lights up "Restart MacDock". Close / minimize / full screen are macOS traffic
-//! lights; the title row drags the window.
+//! Lean floating Settings window: immediate live preview for Dock, Motion, Menu Bar, and System.
 
-use crate::config::{self, Config};
-use crate::flyout::{white, Cmd, Content, Ui, ACCENT};
-use crate::i18n::{t, LANGUAGES};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, DestroyMenu, SetMenuInfo, TrackPopupMenu, MENUINFO, MIM_MAXHEIGHT, TPM_BOTTOMALIGN, MF_CHECKED, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD};
+use crate::config::{Config, DOCK_GAP, GENIE_MS, HIDE_DELAY_MS, ICON_SIZE, MAGNIFY, POSITIONS, SPEED, TINTS, TINT_COLORS};
+use crate::flyout::{white, Cmd, Content, Ui, ACCENT4};
+use crate::i18n::{self, t};
 use crate::{push, Ev};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Key {
-    Stage,
-    StageSidebar,
     IconSize,
     Magnify,
+    DockGap,
+    Position,
     AutoHide,
-    Recents,
-    WindowFan,
-    Downloads,
-    Batteries,
-    Tiles,
+    LiveGlass,
+    DockTint,
+    DockTintColor,
+    DockTintStrength,
+    IconTiles,
+    ShowRecents,
+    DownloadsStack,
+    WindowPreview,
     Badges,
-    HideTaskbar,
-    MenuBar,
-    Widgets,
-    Switcher,
-    ThisScreen,
-    PerWindow,
-    UpdateCheck,
-    WinSpotlight,
-    /// Alt+Space opens Spotlight (main.rs registers the hotkey)
-    SpotlightHotkey,
-    BatteryPct,
+    WindowDots,
+    ClickCycles,
     SecondaryDocks,
-    AiUsage,
-    ClaudeOAuth,
-    TrayIcons,
+    FullscreenReveal,
     Genie,
     GenieMs,
     MagnifySpeed,
-    HideDelay,
     HideSpeed,
-    ReduceMotion,
-    LiveGlass,
+    HideDelay,
     LaunchBounce,
-    BounceUntilOpened,
-    /// index into config::TINTS
-    DockTint,
-    /// index into config::TINT_COLORS
-    DockTintColor,
-    DockTintStrength,
-    /// the gap between the dock and the screen edge it sits on, in DIPs
-    DockGap,
-    /// 0 left, 1 bottom, 2 right
-    DockPosition,
-    /// 0 auto, 1 English, 2 Indonesian, 3 Simplified Chinese
+    AttentionRepeat,
+    ReduceMotion,
+    MenuBar,
+    MenuBarSolid,
+    MenuBarFullscreen,
+    TrayIcons,
+    BatteryPct,
+    HideTaskbar,
+    AppSwitcher,
+    AltBacktick,
+    SpotlightHotkey,
     Language,
     InterfaceFont,
-    /// 0 the Apps window, 1 the classic full-screen Launchpad
-    LaunchpadStyle,
-    /// 0 auto (December), 1 on, 2 off
-    Seasonal,
-    Snow,
-    /// the menu bar goes solid while a maximized window is under it
-    MenuBarSolid,
-    FullscreenReveal,
-    /// 0 the fan of cards, 1 the picker (live previews)
-    WindowPreview,
-    WindowDots,
-    ClickCycles,
-    MenuBarFullscreen,
-    /// Alt+` cycles through an app's windows while the switcher is on
-    AltBacktick,
 }
 
 pub enum Change {
-    /// a switch (value 0/1), a slider value or a choice; `done` is false while a slider is still being dragged
     Set(Key, f64, bool),
     ResetAnimations,
-    /// every setting in this window back to its default (pinned apps, icons and widget layout stay)
     ResetAll,
     Restart,
-    OpenConfig,
-    Open,
-    /// the Edit Widgets window, with this tile picked (usize::MAX: none)
-    EditWidgets(usize),
 }
 
-const STYLES: [&str; 2] = ["apps", "classic"];
-const STYLE_NAMES: [&str; 2] = ["Apps window", "Full screen"];
-pub const EFFECTS: [&str; 4] = ["weather", "rain", "snow", "off"];
-pub const EFFECT_NAMES: [&str; 4] = ["Weather sync", "Always rain", "Always snow", "Off"];
-const SEASONS: [&str; 3] = ["auto", "on", "off"];
-const SEASON_NAMES: [&str; 3] = ["December", "On", "Off"];
-const PREVIEWS: [&str; 2] = ["fan", "picker"];
-const PREVIEW_NAMES: [&str; 2] = ["Fan", "Previews"];
+const LANGS: [&str; 4] = ["auto", "en", "zh-CN", "id"];
+const LANG_NAMES: [&str; 4] = ["System", "English", "简体中文", "Bahasa Indonesia"];
 const POS_NAMES: [&str; 3] = ["Left", "Bottom", "Right"];
-/// the choice rows, in the order their option ids are numbered (ID_CHOICE + 10 * row + option)
-const CHOICES: [Key; 6] = [Key::Snow, Key::LaunchpadStyle, Key::Seasonal, Key::DockTint, Key::DockTintColor, Key::WindowPreview];
 const TINT_NAMES: [&str; 5] = ["None", "Auto", "Dark", "Light", "Colour"];
-const TINT_COLOR_NAMES: [&str; 6] = ["Blue", "Purple", "Pink", "Orange", "Green", "Custom…"];
-/// Tint colour option that opens the Windows colour picker (any colour)
-const TINT_CUSTOM: usize = 5;
-/// A picked colour travels as a value: CUSTOM_RGB + 0xRRGGBB
-const CUSTOM_RGB: f64 = 1000.0;
 
-/// Write a change into a config. Returns false if nothing changed.
 pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
-    let on = v >= 0.5;
-    let before = (c.icon_size, c.magnify, c.genie_ms, c.magnify_speed, c.hide_delay_ms, c.hide_speed, c.dock_gap);
-    let flag = match k {
-        Key::IconSize => {
-            c.icon_size = v.round().clamp(config::ICON_SIZE.0, config::ICON_SIZE.1);
-            None
-        }
-        Key::Magnify => {
-            c.magnify = ((v * 20.0).round() / 20.0).clamp(config::MAGNIFY.0, config::MAGNIFY.1);
-            None
-        }
-        Key::GenieMs => {
-            c.genie_ms = ((v / 10.0).round() * 10.0).clamp(config::GENIE_MS.0, config::GENIE_MS.1);
-            None
-        }
-        Key::MagnifySpeed => {
-            c.magnify_speed = ((v * 20.0).round() / 20.0).clamp(config::SPEED.0, config::SPEED.1);
-            None
-        }
-        Key::HideDelay => {
-            c.hide_delay_ms = ((v / 10.0).round() * 10.0).clamp(config::HIDE_DELAY_MS.0, config::HIDE_DELAY_MS.1);
-            None
-        }
-        Key::HideSpeed => {
-            c.hide_speed = ((v * 20.0).round() / 20.0).clamp(config::SPEED.0, config::SPEED.1);
-            None
-        }
+    let b = v >= 0.5;
+    let i = v.round().max(0.0) as usize;
+    match k {
+        Key::IconSize => set_f(&mut c.icon_size, v.clamp(ICON_SIZE.0, ICON_SIZE.1)),
+        Key::Magnify => set_f(&mut c.magnify, v.clamp(MAGNIFY.0, MAGNIFY.1)),
+        Key::DockGap => set_f(&mut c.dock_gap, v.clamp(DOCK_GAP.0, DOCK_GAP.1)),
+        Key::Position => set_s(&mut c.dock_position, POSITIONS.get(i).copied().unwrap_or("bottom")),
+        Key::AutoHide => set_b(&mut c.auto_hide, b),
+        Key::LiveGlass => set_b(&mut c.live_glass, b),
+        Key::DockTint => set_s(&mut c.dock_tint, TINTS.get(i).copied().unwrap_or("none")),
+        Key::DockTintColor => set_s(&mut c.dock_tint_color, TINT_COLORS.get(i).copied().unwrap_or("blue")),
+        Key::DockTintStrength => set_f(&mut c.dock_tint_strength, v.clamp(0.0, 1.0)),
+        Key::IconTiles => set_b(&mut c.icon_tiles, b),
+        Key::ShowRecents => set_b(&mut c.show_recents, b),
+        Key::DownloadsStack => set_b(&mut c.downloads_stack, b),
+        Key::WindowPreview => set_b(&mut c.window_preview, b),
+        Key::Badges => set_b(&mut c.badges, b),
+        Key::WindowDots => set_b(&mut c.window_dots, b),
+        Key::ClickCycles => set_b(&mut c.click_cycles, b),
+        Key::SecondaryDocks => set_b(&mut c.secondary_docks, b),
+        Key::FullscreenReveal => set_b(&mut c.fullscreen_reveal, b),
+        Key::Genie => set_b(&mut c.genie, b),
+        Key::GenieMs => set_f(&mut c.genie_ms, v.clamp(GENIE_MS.0, GENIE_MS.1)),
+        Key::MagnifySpeed => set_f(&mut c.magnify_speed, v.clamp(SPEED.0, SPEED.1)),
+        Key::HideSpeed => set_f(&mut c.hide_speed, v.clamp(SPEED.0, SPEED.1)),
+        Key::HideDelay => set_f(&mut c.hide_delay_ms, v.clamp(HIDE_DELAY_MS.0, HIDE_DELAY_MS.1)),
+        Key::LaunchBounce => set_b(&mut c.launch_bounce, b),
+        Key::AttentionRepeat => set_b(&mut c.attention_repeat, b),
+        Key::ReduceMotion => set_b(&mut c.reduce_motion, b),
+        Key::MenuBar => set_b(&mut c.menu_bar, b),
+        Key::MenuBarSolid => set_b(&mut c.menu_bar_solid, b),
+        Key::MenuBarFullscreen => set_b(&mut c.menu_bar_fullscreen, b),
+        Key::TrayIcons => set_b(&mut c.tray_icons, b),
+        Key::BatteryPct => set_b(&mut c.battery_percent, b),
+        Key::HideTaskbar => set_b(&mut c.hide_taskbar, b),
+        Key::AppSwitcher => set_b(&mut c.app_switcher, b),
+        Key::AltBacktick => set_b(&mut c.alt_backtick, b),
+        Key::SpotlightHotkey => set_b(&mut c.spotlight_hotkey, b),
+        Key::Language => set_s(&mut c.language, LANGS.get(i).copied().unwrap_or("auto")),
         Key::InterfaceFont => {
             let fonts = crate::gfx::interface_fonts();
-            let face = &fonts[(v.round() as usize).min(fonts.len() - 1)];
-            let changed = &c.interface_font != face;
-            c.interface_font.clone_from(face);
-            return changed;
+            let face = if i == 0 { "auto" } else { fonts.get(i - 1).map(String::as_str).unwrap_or("auto") };
+            set_s(&mut c.interface_font, face)
         }
-        Key::Language => {
-            let l = LANGUAGES[(v.round() as usize).min(LANGUAGES.len() - 1)].0;
-            let changed = c.language != l;
-            c.language = l.into();
-            return changed;
-        }
-        Key::LaunchpadStyle => {
-            let l = STYLES[(v.round() as usize).min(STYLES.len() - 1)];
-            let changed = c.launchpad_style != l;
-            c.launchpad_style = l.into();
-            return changed;
-        }
-        Key::Seasonal => {
-            let s = SEASONS[(v.round() as usize).min(SEASONS.len() - 1)];
-            let changed = c.seasonal != s;
-            c.seasonal = s.into();
-            return changed;
-        }
-        Key::WindowPreview => {
-            let p = PREVIEWS[(v.round() as usize).min(PREVIEWS.len() - 1)];
-            let changed = c.window_preview != p;
-            c.window_preview = p.into();
-            return changed;
-        }
-        Key::DockPosition => {
-            let p = config::POSITIONS[(v.round() as usize).min(config::POSITIONS.len() - 1)];
-            let changed = c.dock_position != p;
-            c.dock_position = p.into();
-            return changed;
-        }
-        Key::FullscreenReveal => Some(&mut c.fullscreen_reveal),
-        Key::WindowDots => Some(&mut c.window_dots),
-        Key::ClickCycles => Some(&mut c.click_cycles),
-        Key::MenuBarFullscreen => Some(&mut c.menu_bar_fullscreen),
-        Key::DockTint => {
-            let s = config::TINTS[(v.round() as usize).min(config::TINTS.len() - 1)];
-            let changed = c.dock_tint != s;
-            c.dock_tint = s.into();
-            return changed;
-        }
-        Key::DockTintColor => {
-            let s = if v >= CUSTOM_RGB {
-                format!("#{:06X}", (v - CUSTOM_RGB).round() as u32 & 0xFF_FFFF)
-            } else if (v.round() as usize) < config::TINT_COLORS.len() {
-                config::TINT_COLORS[v.round() as usize].0.to_string()
-            } else {
-                return false; // "Custom…" itself: the picker sends the colour
-            };
-            let changed = c.dock_tint_color != s || c.dock_tint != "color";
-            c.dock_tint_color = s;
-            c.dock_tint = "color".into(); // picking a colour is asking for it
-            return changed;
-        }
-        Key::DockGap => {
-            c.dock_gap = v.round().clamp(config::DOCK_GAP.0, config::DOCK_GAP.1);
-            None
-        }
-        Key::DockTintStrength => {
-            let s = ((v * 20.0).round() / 20.0).clamp(0.0, 1.0);
-            let changed = c.dock_tint_strength != s;
-            c.dock_tint_strength = s;
-            return changed;
-        }
-        Key::Snow => {
-            let mode = EFFECTS[(v.round() as usize).min(3)];
-            let changed = c.precipitation != mode;
-            c.snow = mode != "off";
-            c.precipitation = mode.into();
-            return changed;
-        }
-        Key::StageSidebar => Some(&mut c.stage_sidebar),
-        Key::Stage => Some(&mut c.stage_manager),
-        Key::AutoHide => Some(&mut c.auto_hide),
-        Key::Recents => Some(&mut c.show_recents),
-        Key::WindowFan => Some(&mut c.window_fan),
-        Key::Downloads => Some(&mut c.downloads_stack),
-        Key::Batteries => Some(&mut c.dock_batteries),
-        Key::Tiles => Some(&mut c.icon_tiles),
-        Key::Badges => Some(&mut c.badges),
-        Key::HideTaskbar => Some(&mut c.hide_taskbar),
-        Key::MenuBar => Some(&mut c.menu_bar),
-        Key::Widgets => Some(&mut c.desktop_widgets),
-        Key::Switcher => Some(&mut c.app_switcher),
-        Key::ThisScreen => Some(&mut c.switcher_this_screen),
-        Key::PerWindow => Some(&mut c.switcher_per_window),
-        Key::AltBacktick => Some(&mut c.alt_backtick),
-        Key::UpdateCheck => Some(&mut c.update_check),
-        Key::WinSpotlight => Some(&mut c.win_spotlight),
-        Key::SpotlightHotkey => Some(&mut c.spotlight_hotkey),
-        Key::BatteryPct => Some(&mut c.battery_percent),
-        Key::SecondaryDocks => Some(&mut c.secondary_docks),
-        Key::AiUsage => Some(&mut c.ai_usage),
-        Key::ClaudeOAuth => Some(&mut c.claude_usage_oauth),
-        Key::TrayIcons => Some(&mut c.tray_icons),
-        Key::MenuBarSolid => Some(&mut c.menu_bar_solid),
-        Key::Genie => Some(&mut c.genie),
-        Key::ReduceMotion => Some(&mut c.reduce_motion),
-        Key::LiveGlass => Some(&mut c.live_glass),
-        Key::LaunchBounce => Some(&mut c.launch_bounce),
-        Key::BounceUntilOpened => Some(&mut c.attention_repeat),
-    };
-    match flag {
-        Some(f) => {
-            let changed = *f != on;
-            *f = on;
-            changed
-        }
-        None => before != (c.icon_size, c.magnify, c.genie_ms, c.magnify_speed, c.hide_delay_ms, c.hide_speed, c.dock_gap),
     }
+}
+
+fn set_b(dst: &mut bool, v: bool) -> bool {
+    let ch = *dst != v;
+    *dst = v;
+    ch
+}
+fn set_f(dst: &mut f64, v: f64) -> bool {
+    let ch = (*dst - v).abs() > 1e-4;
+    *dst = v;
+    ch
+}
+fn set_s(dst: &mut String, v: &str) -> bool {
+    let ch = dst != v;
+    if ch {
+        *dst = v.to_string();
+    }
+    ch
 }
 
 pub fn reset_animations(c: &mut Config) {
     let d = Config::default();
+    c.genie = d.genie;
     c.genie_ms = d.genie_ms;
     c.magnify_speed = d.magnify_speed;
-    c.hide_delay_ms = d.hide_delay_ms;
     c.hide_speed = d.hide_speed;
-    c.reduce_motion = d.reduce_motion;
+    c.hide_delay_ms = d.hide_delay_ms;
     c.launch_bounce = d.launch_bounce;
     c.attention_repeat = d.attention_repeat;
+    c.reduce_motion = d.reduce_motion;
 }
 
-/// The settings in this window whose value differs from the default, with the default value.
 pub fn defaults_differing(c: &Config) -> Vec<(Key, f64)> {
     let d = Config::default();
-    let mut all=d.clone();
-    all.stage_manager=true;
-    all.menu_bar=true;
-    all.ai_usage=true;
-    all.app_switcher=true;
-    let mut keys=Vec::new();
-    for pane in 0..PANES.len(){
-        for (_,rows) in pane_groups(pane,&all){
-            for row in rows{
-                match row{
-                    Row::Switch(k,_)|Row::Choice(k,..)|Row::Dropdown(k)=>keys.push(k),
-                    _=>{}
-                }
-            }
+    let mut out = Vec::new();
+    let mut chk = |k: Key, cur: f64, def: f64| {
+        if (cur - def).abs() > 1e-4 {
+            out.push((k, def));
         }
-    }
-    keys.into_iter().filter_map(|k| {
-        let v = value_of(&d, k);
-        (value_of(c, k) != v).then_some((k, v))
-    }).collect()
-}
-
-/// Set up once at start: a change only takes effect after a restart.
-fn needs_restart(k: Key) -> bool {
-    matches!(k, Key::MenuBar | Key::Widgets | Key::Switcher | Key::ClaudeOAuth)
-}
-
-/// The restart-only settings, in the order `Settings::started` keeps them.
-fn restart_state(c: &Config) -> [bool; 4] {
-    [c.menu_bar, c.desktop_widgets, c.app_switcher, c.claude_usage_oauth]
+    };
+    chk(Key::IconSize, c.icon_size, d.icon_size);
+    chk(Key::Magnify, c.magnify, d.magnify);
+    chk(Key::DockGap, c.dock_gap, d.dock_gap);
+    chk(Key::AutoHide, c.auto_hide as u8 as f64, d.auto_hide as u8 as f64);
+    chk(Key::LiveGlass, c.live_glass as u8 as f64, d.live_glass as u8 as f64);
+    chk(Key::IconTiles, c.icon_tiles as u8 as f64, d.icon_tiles as u8 as f64);
+    chk(Key::ShowRecents, c.show_recents as u8 as f64, d.show_recents as u8 as f64);
+    chk(Key::DownloadsStack, c.downloads_stack as u8 as f64, d.downloads_stack as u8 as f64);
+    chk(Key::WindowPreview, c.window_preview as u8 as f64, d.window_preview as u8 as f64);
+    chk(Key::Badges, c.badges as u8 as f64, d.badges as u8 as f64);
+    chk(Key::Genie, c.genie as u8 as f64, d.genie as u8 as f64);
+    chk(Key::GenieMs, c.genie_ms, d.genie_ms);
+    chk(Key::MagnifySpeed, c.magnify_speed, d.magnify_speed);
+    chk(Key::HideSpeed, c.hide_speed, d.hide_speed);
+    chk(Key::HideDelay, c.hide_delay_ms, d.hide_delay_ms);
+    chk(Key::LaunchBounce, c.launch_bounce as u8 as f64, d.launch_bounce as u8 as f64);
+    chk(Key::ReduceMotion, c.reduce_motion as u8 as f64, d.reduce_motion as u8 as f64);
+    chk(Key::MenuBar, c.menu_bar as u8 as f64, d.menu_bar as u8 as f64);
+    chk(Key::MenuBarSolid, c.menu_bar_solid as u8 as f64, d.menu_bar_solid as u8 as f64);
+    chk(Key::TrayIcons, c.tray_icons as u8 as f64, d.tray_icons as u8 as f64);
+    chk(Key::BatteryPct, c.battery_percent as u8 as f64, d.battery_percent as u8 as f64);
+    chk(Key::HideTaskbar, c.hide_taskbar as u8 as f64, d.hide_taskbar as u8 as f64);
+    chk(Key::AppSwitcher, c.app_switcher as u8 as f64, d.app_switcher as u8 as f64);
+    chk(Key::SpotlightHotkey, c.spotlight_hotkey as u8 as f64, d.spotlight_hotkey as u8 as f64);
+    out
 }
 
 enum Row {
-    Dropdown(Key),
-    /// label on the left, a popup menu of these options on the right
-    Menu(Key, &'static str, &'static [&'static str]),
+    Header(&'static str),
     Switch(Key, &'static str),
     Slider(Key, &'static str, f64, f64),
-    /// a segmented control: one of these options
-    Choice(Key, &'static str, &'static [&'static str]),
-    /// grey explanation under the rows above
-    Note(&'static str),
-    /// colour dots for a choice, the last one opening the colour picker
-    Swatches(Key, &'static str),
+    Cycle(Key, &'static str, &'static [&'static str]),
+    Action(u32, &'static str),
 }
 
-const ID_CHECK: u32 = 116;
-const ID_RESTART: u32 = 100;
-const ID_RESET_ALL: u32 = 103;
-const ID_OVERVIEW:u32=105;
-const ID_NOTICES:u32=106;
-const ID_WIDGETS: u32 = 104;
-const ID_CLOSE: u32 = 110;
-const ID_MIN: u32 = 111;
-const ID_ZOOM: u32 = 112;
-const ID_CHOICE: u32 = 200; // 200 + option index
-const ID_LANGUAGE: u32 = 113;
-const ID_FONT: u32 = 114;
-const ID_DOCK_POS: u32 = 115;
+const ID_TAB_BASE: u32 = 10;
+const ID_ROW_BASE: u32 = 100;
+const ID_RESET_ANIM: u32 = 901;
+const ID_RESET_ALL: u32 = 902;
+const ID_RESTART: u32 = 903;
 
-const W: f32 = 768.0;
-const COL_GAP: f32 = 30.0;
-const SWITCH_H: f32 = 36.0;
-const SLIDER_H: f32 = 56.0;
-const CHOICE_H: f32 = 44.0;
-const GROUP_R: f32 = 16.0;
-const INSET: f32 = 16.0;
-/// the title row, which drags the window
-const TITLE_H: f32 = 22.0;
+const TABS: [&str; 4] = ["Dock", "Motion", "Menu Bar", "General"];
 
-/// Navigation order and localized titles.
-const PANES: [&str;4]=["Dock","Menu Bar","Desktop","General"];
-const ID_PANE: u32 = 120; // 120 + page
-const SIDE_W: f32 = 170.0;
-/// Reserve enough space for all twelve Dock switches at the same window height.
-const PANE_H: f32 = 606.0;
-
-fn claude_login_present()->bool{
-    std::env::var_os("USERPROFILE").is_some_and(|h|
-        std::path::PathBuf::from(h).join(".claude").join(".credentials.json").is_file())
-}
-
-/// A page's groups: (title, rows); rows that do nothing in the current setup are left out.
-fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
-    let mut v: Vec<(&'static str, Vec<Row>)> = Vec::new();
-    use Key::*;
-    use Row::Switch as S;
-    match p {
-        0 => {
-            v.push(("Dock behavior",vec![
-                S(AutoHide,"Automatically hide the dock"),
-                S(FullscreenReveal,"Reveal Dock at the edge in full screen"),
-                S(SecondaryDocks,"Bottom dock on every monitor"),
-                S(WindowFan,"Preview windows on hover"),
-                S(ClickCycles,"Click cycles through an app's windows"),
-            ]));
-            v.push(("Dock items",vec![
-                S(Recents,"Show recent apps"), S(Downloads,"Show Downloads stack"),
-                S(Batteries,"Show battery when a supported device connects"), S(Badges,"Notification badges"),
-            ]));
-            v.push(("Animation",vec![
-                S(Genie,"Animate minimize and restore"),
-                S(LaunchBounce,"Bounce icons while apps open"), S(ReduceMotion,"Reduce motion"),
-            ]));
-        }
-        1 => {
-            let mut bar=vec![S(MenuBar,"Menu bar")];
-            if c.menu_bar {
-                bar.push(S(MenuBarFullscreen,"Keep menu bar over non-exclusive full screen"));
-                bar.push(S(BatteryPct,"Battery percentage"));
-                bar.push(S(TrayIcons,"Background apps button"));
-            }
-            v.push(("Status area",bar));
-            if c.menu_bar {
-                let mut ai=vec![S(AiUsage,"AI usage in the menu bar")];
-                if c.ai_usage {
-                    ai.push(S(ClaudeOAuth,"Read limits from Claude Code login"));
-                }
-                ai.push(Row::Note("Usage comes from local logs. Only Claude quota lookup sends a request to Anthropic."));
-                v.push(("Usage tracking",ai));
-            }
-            v.push(("Windows taskbar",vec![S(HideTaskbar,"Hide the Windows taskbar")]));
-        }
-        2 => {
-            let mut group=vec![S(Stage,"Stage Manager")];
-            if c.stage_manager {
-                group.push(S(StageSidebar,"Show recent apps on the left"));
-                group.push(Row::Note(if c.stage_sidebar{"The sidebar steps aside for overlapping windows. Scroll to browse groups."}else{"Move to the middle of the left edge to reveal window groups."}));
-            }
-            v.push(("Window groups",group));
-            v.push(("Widgets",vec![S(Widgets,"Desktop widgets")]));
-            v.push(("Weather effects",vec![Row::Choice(Snow,"Mode",&EFFECT_NAMES)]));
-        }
-        _ => {
-            v.push(("",vec![Row::Dropdown(Language), S(UpdateCheck,"Automatically check GitHub for updates")]));
-            v.push(("Search",vec![S(WinSpotlight,"Windows key opens Spotlight"),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
-            let mut tab=vec![S(Switcher,"Mac-style Alt+Tab")];
-            if c.app_switcher {
-                tab.push(S(ThisScreen,"Alt+Tab: windows on this screen only"));
-                tab.push(S(PerWindow,"Alt+Tab: one entry per window"));
-                tab.push(S(AltBacktick,"Alt+` switches between an app's windows"));
-            }
-            v.push(("Window switching",tab));
-        }
+fn rows_for(tab: usize) -> Vec<Row> {
+    match tab {
+        0 => vec![
+            Row::Header("Layout & Glass"),
+            Row::Slider(Key::IconSize, "Icon size", ICON_SIZE.0, ICON_SIZE.1),
+            Row::Slider(Key::Magnify, "Magnification", MAGNIFY.0, MAGNIFY.1),
+            Row::Slider(Key::DockGap, "Edge gap", DOCK_GAP.0, DOCK_GAP.1),
+            Row::Cycle(Key::Position, "Position", &POS_NAMES),
+            Row::Switch(Key::AutoHide, "Automatically hide and show"),
+            Row::Switch(Key::LiveGlass, "Live glass backdrop"),
+            Row::Cycle(Key::DockTint, "Glass tint", &TINT_NAMES),
+            Row::Switch(Key::IconTiles, "macOS icon tiles"),
+            Row::Header("Items & Behavior"),
+            Row::Switch(Key::ShowRecents, "Show recent apps"),
+            Row::Switch(Key::DownloadsStack, "Show Downloads stack"),
+            Row::Switch(Key::WindowPreview, "Window hover previews"),
+            Row::Switch(Key::Badges, "Unread badges"),
+            Row::Switch(Key::WindowDots, "One dot per window"),
+            Row::Switch(Key::ClickCycles, "Click cycles windows"),
+            Row::Switch(Key::SecondaryDocks, "Show on all displays"),
+            Row::Switch(Key::FullscreenReveal, "Reveal over full-screen apps"),
+        ],
+        1 => vec![
+            Row::Header("GPU Genie & Springs"),
+            Row::Switch(Key::Genie, "GPU Genie minimize effect"),
+            Row::Slider(Key::GenieMs, "Genie duration (ms)", GENIE_MS.0, GENIE_MS.1),
+            Row::Slider(Key::MagnifySpeed, "Magnification spring speed", SPEED.0, SPEED.1),
+            Row::Slider(Key::HideSpeed, "Auto-hide spring speed", SPEED.0, SPEED.1),
+            Row::Slider(Key::HideDelay, "Auto-hide delay (ms)", HIDE_DELAY_MS.0, HIDE_DELAY_MS.1),
+            Row::Switch(Key::LaunchBounce, "Bounce icons on launch"),
+            Row::Switch(Key::AttentionRepeat, "Keep bouncing for attention"),
+            Row::Switch(Key::ReduceMotion, "Reduce motion"),
+            Row::Action(ID_RESET_ANIM, "Reset motion defaults"),
+        ],
+        2 => vec![
+            Row::Header("Menu Bar"),
+            Row::Switch(Key::MenuBar, "Show menu bar (restart)"),
+            Row::Switch(Key::MenuBarSolid, "Solid bar over maximized windows"),
+            Row::Switch(Key::MenuBarFullscreen, "Keep bar over full-screen apps"),
+            Row::Switch(Key::TrayIcons, "Show system tray chevron"),
+            Row::Switch(Key::BatteryPct, "Show battery percentage"),
+        ],
+        _ => vec![
+            Row::Header("System & Shortcuts"),
+            Row::Switch(Key::HideTaskbar, "Hide Windows taskbar"),
+            Row::Switch(Key::AppSwitcher, "macOS Alt+Tab switcher (restart)"),
+            Row::Switch(Key::AltBacktick, "Alt+` cycles app windows"),
+            Row::Switch(Key::SpotlightHotkey, "Alt+Space opens Spotlight"),
+            Row::Cycle(Key::Language, "Language", &LANG_NAMES),
+            Row::Action(ID_RESET_ALL, "Reset all settings"),
+        ],
     }
-    v
-}
-
-// Dimensions and coordinates are in screen pixels, including on monitors above the primary.
-fn font_menu_layout(anchor_y: i32, top: i32, bottom: i32, dpi: u32) -> (i32, u32, bool) {
-    let px = |dip: i32| (dip * dpi as i32 + 48) / 96;
-    let field_top = anchor_y - px(26);
-    let above = (field_top - top - px(8)).max(0);
-    let below = (bottom - anchor_y - px(8)).max(0);
-    let limit = px(280);
-    if below < limit && above > below {
-        (field_top, above.min(limit).max(1) as u32, true)
-    } else {
-        (anchor_y, below.min(limit).max(1) as u32, false)
-    }
-}
-
-fn font_name(index: usize) -> &'static str {
-    if index == 0 { t("Auto") } else { &crate::gfx::interface_fonts()[index] }
 }
 
 pub struct Settings {
-    claude_login:bool,
     cfg: Config,
-    /// the restart-only settings as this process started with them
-    started: [bool; 4],
-    /// "Reset to Defaults" was clicked once: the next click on it resets
-    confirm_reset: bool,
-    /// the sidebar page shown
-    pane: usize,
+    started: [bool; 2], // [menu_bar, app_switcher]
+    tab: usize,
+    rows: Vec<Row>,
 }
 
 impl Settings {
-    pub fn new(cfg: &Config) -> Settings {
-        Settings { claude_login:claude_login_present(), cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
+    pub fn new(cfg: Config, started: [bool; 2]) -> Self {
+        Self { cfg, started, tab: 0, rows: rows_for(0) }
     }
 
-    /// The restart-only settings this process is actually running with.
-    pub fn set_started(&mut self, started: [bool; 4]) {
-        self.started = started;
-    }
-
-    fn restart_due(&self) -> bool {
-        restart_state(&self.cfg) != self.started
-    }
-
-    fn value(&self, k: Key) -> f64 {
-        value_of(&self.cfg, k)
-    }
-
-    fn label(&self, k: Key) -> String {
-        let v = self.value(k);
+    fn bool_of(&self, k: Key) -> bool {
         match k {
-            Key::IconSize | Key::DockGap => crate::i18n::fmt!("{v:.0} px", "{v:.0} 像素"),
-            Key::Magnify => {
-                if v <= 1.001 {
-                    t("Off").into()
-                } else {
-                    format!("{v:.2}×")
-                }
-            }
-            Key::GenieMs | Key::HideDelay => crate::i18n::fmt!("{:.2} s", "{:.2} 秒", v / 1000.0),
-            Key::MagnifySpeed | Key::HideSpeed => format!("{v:.2}×"),
-            Key::DockTintStrength => format!("{:.0}%", v * 100.0),
-            _ => String::new(),
+            Key::AutoHide => self.cfg.auto_hide,
+            Key::LiveGlass => self.cfg.live_glass,
+            Key::IconTiles => self.cfg.icon_tiles,
+            Key::ShowRecents => self.cfg.show_recents,
+            Key::DownloadsStack => self.cfg.downloads_stack,
+            Key::WindowPreview => self.cfg.window_preview,
+            Key::Badges => self.cfg.badges,
+            Key::WindowDots => self.cfg.window_dots,
+            Key::ClickCycles => self.cfg.click_cycles,
+            Key::SecondaryDocks => self.cfg.secondary_docks,
+            Key::FullscreenReveal => self.cfg.fullscreen_reveal,
+            Key::Genie => self.cfg.genie,
+            Key::LaunchBounce => self.cfg.launch_bounce,
+            Key::AttentionRepeat => self.cfg.attention_repeat,
+            Key::ReduceMotion => self.cfg.reduce_motion,
+            Key::MenuBar => self.cfg.menu_bar,
+            Key::MenuBarSolid => self.cfg.menu_bar_solid,
+            Key::MenuBarFullscreen => self.cfg.menu_bar_fullscreen,
+            Key::TrayIcons => self.cfg.tray_icons,
+            Key::BatteryPct => self.cfg.battery_percent,
+            Key::HideTaskbar => self.cfg.hide_taskbar,
+            Key::AppSwitcher => self.cfg.app_switcher,
+            Key::AltBacktick => self.cfg.alt_backtick,
+            Key::SpotlightHotkey => self.cfg.spotlight_hotkey,
+            _ => false,
         }
     }
 
-    /// A slider's min and max as drawn; None for switches and choices.
-    fn range(k: Key) -> Option<(f64, f64)> {
-        let mut every = Config::default();
-        (every.dock_tint, every.seasonal) = ("color".into(), "on".into());
-        (every.menu_bar, every.ai_usage, every.app_switcher, every.genie) = (true, true, true, true);
-        (0..PANES.len()).flat_map(|p| pane_groups(p, &every)).flat_map(|(_, rows)| rows).find_map(|r| match r {
-            Row::Slider(key, _, lo, hi) if key == k => Some((lo, hi)),
-            _ => None,
-        })
-    }
-
-    fn key_of(id: u32) -> Option<Key> {
-        ALL.get(id.checked_sub(1)? as usize).copied()
-    }
-
-    fn slider_of(id: u32) -> Option<(Key, f64, f64)> {
-        let k = Self::key_of(id)?;
-        Self::range(k).map(|(lo, hi)| (k, lo, hi))
-    }
-
-    fn set(&mut self, k: Key, v: f64, done: bool) {
-        if apply(&mut self.cfg, k, v) || done {
-            if k == Key::Language {
-                crate::i18n::set(&self.cfg.language); // this window redraws before the app sees the change
-            }
-            if k == Key::InterfaceFont { crate::gfx::set_interface_font(&self.cfg.interface_font); }
-            push(Ev::Settings(Change::Set(k, v, done)));
+    fn num_of(&self, k: Key) -> f64 {
+        match k {
+            Key::IconSize => self.cfg.icon_size,
+            Key::Magnify => self.cfg.magnify,
+            Key::DockGap => self.cfg.dock_gap,
+            Key::GenieMs => self.cfg.genie_ms,
+            Key::MagnifySpeed => self.cfg.magnify_speed,
+            Key::HideSpeed => self.cfg.hide_speed,
+            Key::HideDelay => self.cfg.hide_delay_ms,
+            Key::DockTintStrength => self.cfg.dock_tint_strength,
+            _ => 0.0,
         }
     }
 
-    fn slide(&mut self, id: u32, fx: f32, done: bool) {
-        let Some((k, lo, hi)) = Self::slider_of(id) else { return };
-        self.set(k, lo + (hi - lo) * fx.clamp(0.0, 1.0) as f64, done);
-    }
-
-    fn group(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, title: &str, rows: &[Row]) -> f32 {
-        let top = if title.is_empty() { y } else {
-            ui.text(x + 6.0, y, t(title), 12.5, 600, (207,220,242,211), w-12.);
-            y + 22.0
-        };
-        let h: f32 = rows
-            .iter()
-            .map(|r| match r {
-                Row::Switch(..) => SWITCH_H,
-                Row::Slider(..) => SLIDER_H,
-                Row::Dropdown(_) | Row::Menu(..) | Row::Choice(..) | Row::Swatches(..) => CHOICE_H,
-                Row::Note(s) => note_h(ui, t(s), w),
-            })
-            .sum();
-        if let Some(path)=crate::gfx::rrect(x,top,w,h,GROUP_R) {
-            ui.gradient(&path,(x,top),(x+w*0.08,top+h),&[(0.,(210,222,255,25)),(1.,(192,207,238,15))]);
-        }
-        ui.outline(x,top,w,h,GROUP_R,0.8,white(23));
-        let mut ry = top;
-        let n = rows.len();
-        for (i, r) in rows.iter().enumerate() {
-            match *r {
-                Row::Switch(k, label) => {
-                    let on=self.value(k)>=0.5;
-                    let id=id_of(k);
-                    let cy=ry+SWITCH_H/2.;
-                    let hover=ui.hit(id,x+3.,ry,w-6.,SWITCH_H);
-                    if hover {ui.fill(x+4.,ry+2.,w-8.,SWITCH_H-4.,12.,white(if ui.pressed==Some(id){26}else{13}));}
-                    let label=t(label);
-                    let note=t("restart");
-                    let nw=if needs_restart(k){ui.text_w(note,10.5,500)+14.}else{0.};
-                    let right=x+w-INSET-34.;
-                    ui.text_mid(x+INSET,cy,label,13.5,400,white(242),right-x-INSET-20.-nw);
-                    if nw>0. {
-                        let nx=right-nw-12.;
-                        ui.fill(nx,cy-8.,nw,16.,8.,white(16));
-                        ui.text_mid(nx+7.,cy,note,10.5,500,(203,215,236,205),nw-10.);
-                    }
-                    ui.fill(right,cy-10.,34.,20.,10.,if on{(32,136,255,255)}else{white(59)});
-                    ui.outline(right,cy-10.,34.,20.,10.,0.7,white(39));
-                    let cx=right+if on{24.}else{10.};
-                    ui.circle(cx,cy+0.7,8.6,(0,0,0,48));
-                    ui.circle(cx,cy,if ui.pressed==Some(id){7.}else{8.},white(255));
-                    ry += SWITCH_H;
-                }
-                Row::Slider(k, label, lo, hi) => {
-                    ui.text_mid(x + INSET, ry + 17.0, t(label), 13.0, 400, white(0xEB), w - 110.0);
-                    let val = self.label(k);
-                    let vw = ui.text_w(&val, 12.0, 400);
-                    ui.text_mid(x + w - INSET - vw, ry + 17.0, &val, 12.0, 400, white(0x8C), 0.0);
-                    let f = ((self.value(k) - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
-                    slider(ui, id_of(k), x + INSET, ry + 30.0, w - 2.0 * INSET, f);
-                    ry += SLIDER_H;
-                }
-                Row::Menu(key, caption, opts) => {
-                    let selected = (self.value(key) as usize).min(opts.len() - 1);
-                    let cy = ry + CHOICE_H / 2.0;
-                    ui.text_mid(x + INSET, cy, t(caption), 13.0, 400, white(0xEB), 0.0);
-                    let name = t(opts[selected]);
-                    let width = 132.0;
-                    let left = x + w - INSET - width;
-                    let hover = ui.hit(ID_DOCK_POS, left, cy - 13.0, width, 26.0);
-                    ui.fill(left, cy - 13.0, width, 26.0, 7.0, white(if hover { 0x42 } else { 0x28 }));
-                    ui.text_mid(left + 10.0, cy, name, 12.0, 500, white(0xEB), width - 36.0);
-                    ui.glyph(left + width - 14.0, cy, '\u{E70D}', 10.0, white(0xC0));
-                    ry += CHOICE_H;
-                }
-                Row::Dropdown(key) => {
-                    let selected = self.value(key) as usize;
-                    let (id, caption, name) = if key == Key::InterfaceFont {
-                        (ID_FONT, "Interface font", font_name(selected))
-                    } else {
-                        (ID_LANGUAGE, "Language", t(LANGUAGES[selected].1))
-                    };
-                    let cy = ry + CHOICE_H / 2.0;
-                    ui.text_mid(x + INSET, cy, t(caption), 13.0, 400, white(0xEB), 0.0);
-                    let width = if key == Key::InterfaceFont {
-                        w - 2.0 * INSET - ui.text_w(t(caption), 13.0, 400) - 12.0
-                    } else { 132.0 };
-                    let left = x + w - INSET - width;
-                    let hover = ui.hit(id, left, cy - 13.0, width, 26.0);
-                    ui.fill(left, cy - 13.0, width, 26.0, 7.0, white(if hover { 0x42 } else { 0x28 }));
-                    ui.text_mid(left + 10.0, cy, name, 12.0, 500, white(0xEB), width - 36.0);
-                    ui.glyph(left + width - 14.0, cy, '\u{E70D}', 10.0, white(0xC0));
-                    ry += CHOICE_H;
-                }
-                Row::Choice(k, label, opts) => {
-                    ui.text_mid(x + INSET, ry + CHOICE_H / 2.0, t(label), 13.0, 400, white(0xEB), 0.0);
-                    let cur = self.value(k).round() as usize;
-                    // segments shrink their padding to leave room for the label (five options: Glass tint)
-                    let text_w: Vec<f32> = opts.iter().map(|o| ui.text_w(t(o), 12.0, 500)).collect();
-                    let room = w - 2.0 * INSET - ui.text_w(t(label), 13.0, 400) - 16.0;
-                    let pad = ((room - text_w.iter().sum::<f32>()) / opts.len() as f32).clamp(10.0, 22.0);
-                    let seg_w: Vec<f32> = text_w.iter().map(|tw| tw + pad).collect();
-                    let total: f32 = seg_w.iter().sum();
-                    let (sx, sy, sh) = (x + w - INSET - total, ry + (CHOICE_H - 26.0) / 2.0, 26.0);
-                    ui.fill(sx, sy, total, sh, 13.0, (8,14,29,110));
-                    let mut cx = sx;
-                    for (j, o) in opts.iter().enumerate() {
-                        let sw = seg_w[j];
-                        let row = CHOICES.iter().position(|&key| key == k).unwrap() as u32;
-                        let hov = ui.hit(ID_CHOICE + 10 * row + j as u32, cx, sy, sw, sh);
-                        if j == cur {
-                            ui.fill(cx + 2.0, sy + 2.0, sw - 4.0, sh - 4.0, 11., (40,133,245,245));
-                        } else if hov {
-                            ui.fill(cx + 2.0, sy + 2.0, sw - 4.0, sh - 4.0, 11., white(0x24));
-                        }
-                        ui.text_mid(cx + pad / 2.0, sy + sh / 2.0, t(o), 12.0, 500, white(if j == cur { 0xFF } else { 0xB3 }), 0.0);
-                        cx += sw;
-                    }
-                    ry += CHOICE_H;
-                }
-                Row::Swatches(k, label) => {
-                    let cy = ry + CHOICE_H / 2.0;
-                    ui.text_mid(x + INSET, cy, t(label), 13.0, 400, white(0xEB), 0.0);
-                    let row = CHOICES.iter().position(|&key| key == k).unwrap() as u32;
-                    let cur = self.value(k).round() as usize;
-                    let custom = config::tint_rgb(&self.cfg.dock_tint_color).filter(|_| cur == TINT_CUSTOM);
-                    const R: f32 = 9.0;
-                    const STEP: f32 = 28.0;
-                    let n = TINT_COLOR_NAMES.len();
-                    let x0 = x + w - INSET - R - (n - 1) as f32 * STEP;
-                    for j in 0..n {
-                        let cx = x0 + j as f32 * STEP;
-                        let hov = ui.hit(ID_CHOICE + 10 * row + j as u32, cx - R - 3.0, cy - R - 3.0, 2.0 * R + 6.0, 2.0 * R + 6.0);
-                        if hov || j == cur { ui.circle(cx, cy, R + 3.0, white(if j == cur { 0xD0 } else { 0x40 })); }
-                        if j < config::TINT_COLORS.len() {
-                            let (r, g, b) = config::TINT_COLORS[j].1;
-                            ui.circle(cx, cy, R, (r, g, b, 255));
-                        } else if let Some((r, g, b)) = custom {
-                            ui.circle(cx, cy, R, (r, g, b, 255));
-                        } else {
-                            // the picker: a ring of the named colours around a plus
-                            for (q, (_, (r, g, b))) in config::TINT_COLORS.iter().enumerate() {
-                                let a = q as f32 / config::TINT_COLORS.len() as f32 * std::f32::consts::TAU;
-                                ui.circle(cx + 4.5 * a.cos(), cy + 4.5 * a.sin(), 4.6, (*r, *g, *b, 255));
-                            }
-                            ui.glyph(cx, cy, '\u{E710}', 8.0, white(0xFF));
-                        }
-                        if j == cur { ui.circle(cx, cy, 3.0, white(0xFF)); }
-                    }
-                    ry += CHOICE_H;
-                }
-                Row::Note(s) => {
-                    let s = t(s);
-                    let nh = note_h(ui, s, w);
-                    ui.text_wrap(x + INSET, ry + 8.0, s, 11.5, 400, (203,215,237,190), w - 2.0 * INSET);
-                    ry += nh;
-                }
-            }
-            if i + 1 < n && !matches!(rows[i + 1], Row::Note(_)) {
-                ui.fill(x + INSET, ry - 0.35, w - 2.0 * INSET, 0.7, 0.0, white(22));
-            }
-        }
-        ry
-    }
-}
-
-/// A setting's value as the window shows it: a switch as 0/1, a choice as its index.
-fn value_of(c: &Config, k: Key) -> f64 {
-    let b = |x: bool| if x { 1.0 } else { 0.0 };
-    match k {
-        Key::IconSize => c.icon_size,
-        Key::Magnify => c.magnify,
-        Key::GenieMs => c.genie_ms,
-        Key::MagnifySpeed => c.magnify_speed,
-        Key::HideDelay => c.hide_delay_ms,
-        Key::HideSpeed => c.hide_speed,
-        Key::InterfaceFont => crate::gfx::interface_font_index(&c.interface_font) as f64,
-        Key::Language => LANGUAGES.iter().position(|&(code, _)| code == c.language).unwrap_or(0) as f64,
-        Key::LaunchpadStyle => STYLES.iter().position(|l| *l == c.launchpad_style).unwrap_or(0) as f64,
-        Key::Seasonal => SEASONS.iter().position(|l| *l == c.seasonal).unwrap_or(0) as f64,
-        Key::WindowPreview => PREVIEWS.iter().position(|l| *l == c.window_preview).unwrap_or(0) as f64,
-        Key::DockPosition => config::POSITIONS.iter().position(|l| *l == c.dock_position).unwrap_or(1) as f64,
-        Key::FullscreenReveal => b(c.fullscreen_reveal),
-        Key::WindowDots => b(c.window_dots),
-        Key::ClickCycles => b(c.click_cycles),
-        Key::MenuBarFullscreen => b(c.menu_bar_fullscreen),
-        Key::DockTint => config::TINTS.iter().position(|l| *l == c.dock_tint).unwrap_or(0) as f64,
-        // a #RRGGBB from config.json highlights none of the named ones
-        Key::DockTintColor => config::TINT_COLORS.iter().position(|(n, _)| n.eq_ignore_ascii_case(&c.dock_tint_color)).map_or(TINT_CUSTOM as f64, |i| i as f64),
-        Key::DockTintStrength => c.dock_tint_strength,
-        Key::DockGap => c.dock_gap,
-        Key::Snow => EFFECTS.iter().position(|x| *x == c.precipitation).unwrap_or(0) as f64,
-        Key::StageSidebar => b(c.stage_sidebar),
-        Key::Stage => b(c.stage_manager),
-        Key::AutoHide => b(c.auto_hide),
-        Key::Recents => b(c.show_recents),
-        Key::WindowFan => b(c.window_fan),
-        Key::Downloads => b(c.downloads_stack),
-        Key::Batteries => b(c.dock_batteries),
-        Key::Tiles => b(c.icon_tiles),
-        Key::Badges => b(c.badges),
-        Key::HideTaskbar => b(c.hide_taskbar),
-        Key::MenuBar => b(c.menu_bar),
-        Key::Widgets => b(c.desktop_widgets),
-        Key::Switcher => b(c.app_switcher),
-        Key::ThisScreen => b(c.switcher_this_screen),
-        Key::PerWindow => b(c.switcher_per_window),
-        Key::AltBacktick => b(c.alt_backtick),
-        Key::UpdateCheck => b(c.update_check),
-        Key::WinSpotlight => b(c.win_spotlight),
-        Key::SpotlightHotkey => b(c.spotlight_hotkey),
-        Key::BatteryPct => b(c.battery_percent),
-        Key::SecondaryDocks => b(c.secondary_docks),
-        Key::AiUsage => b(c.ai_usage),
-        Key::ClaudeOAuth => b(c.claude_usage_oauth),
-        Key::TrayIcons => b(c.tray_icons),
-        Key::MenuBarSolid => b(c.menu_bar_solid),
-        Key::Genie => b(c.genie),
-        Key::ReduceMotion => b(c.reduce_motion),
-        Key::LiveGlass => b(c.live_glass),
-        Key::LaunchBounce => b(c.launch_bounce),
-        Key::BounceUntilOpened => b(c.attention_repeat),
-    }
-}
-
-fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
-    let lines = ui.wrapped_lines(s, 11.5, 400, w - 2.0 * INSET);
-    lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
-}
-
-const ALL: [Key; 51] = [
-    Key::StageSidebar,
-    Key::Stage,
-    Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
-    Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
-    Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
-    Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
-    Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
-    Key::FullscreenReveal, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck,
-];
-
-fn id_of(k: Key) -> u32 {
-    ALL.iter().position(|&x| x == k).unwrap_or(0) as u32 + 1
-}
-
-const KNOB: f32 = 9.0;
-
-/// macOS settings slider: thin track, accent fill up to a white knob.
-pub(crate) fn slider(ui: &mut Ui, id: u32, x: f32, y: f32, w: f32, f: f32) {
-    // the spot spans the track exactly, so the press fraction is the value
-    ui.hit(id, x, y - 6.0, w, 2.0 * KNOB + 12.0);
-    let cy = y + KNOB;
-    ui.fill(x, cy - 2.0, w, 4.0, 2.0, white(0x33));
-    let kx = x + w * f;
-    ui.fill(x, cy - 2.0, (kx - x).max(4.0), 4.0, 2.0, (ACCENT.0, ACCENT.1, ACCENT.2, 255));
-    let kx = kx.clamp(x + KNOB, x + w - KNOB);
-    ui.circle(kx, cy + 1.0, KNOB, (0, 0, 0, 0x40));
-    ui.circle(kx, cy, KNOB, white(255));
-}
-
-pub(crate) fn button(ui: &mut Ui, id: u32, x: f32, y: f32, w: f32, text: &str, primary: bool) {
-    let hov = ui.hit(id, x, y, w, 30.0);
-    let fill = match (primary, hov) {
-        (true, false) => (ACCENT.0, ACCENT.1, ACCENT.2, 255),
-        (true, true) => (0x30, 0x98, 0xFF, 255),
-        (false, false) => white(0x1C),
-        (false, true) => white(0x2A),
-    };
-    ui.fill(x, y, w, 30.0, 8.0, fill);
-    let tw = ui.text_w(text, 13.0, 500);
-    ui.text_mid(x + (w - tw) / 2.0, y + 15.0, text, 13.0, 500, white(0xF2), 0.0);
-}
-
-/// A button for a step that cannot be undone, asking to be clicked again.
-pub(crate) fn button_red(ui: &mut Ui, id: u32, x: f32, y: f32, w: f32, text: &str) {
-    let hov = ui.hit(id, x, y, w, 30.0);
-    ui.fill(x, y, w, 30.0, 8.0, if hov { (0xFF, 0x4D, 0x45, 255) } else { (0xE5, 0x3E, 0x36, 255) });
-    let tw = ui.text_w(text, 13.0, 500);
-    ui.text_mid(x + (w - tw) / 2.0, y + 15.0, text, 13.0, 500, white(0xFF), 0.0);
-}
-
-/// Close, minimize, zoom: macOS window buttons at the left of the title row, their marks shown on hover.
-pub(crate) fn traffic_lights(ui: &mut Ui, cy: f32) {
-    const R: f32 = 6.0;
-    const STEP: f32 = 20.0;
-    let x0 = 2.0 + R;
-    // one hover for the group, like macOS: all three marks show together
-    let over: Vec<bool> = (0..3).map(|i| ui.hit(ID_CLOSE + i, x0 + i as f32 * STEP - R - 2.0, cy - R - 3.0, 2.0 * R + 4.0, 2.0 * R + 6.0)).collect();
-    let hov = over.iter().any(|&h| h);
-    let colors = [(0xFF, 0x5F, 0x57, 255), (0xFE, 0xBC, 0x2E, 255), (0x28, 0xC8, 0x40, 255)];
-    let mark = (0x4D, 0x00, 0x00, 0xCC);
-    for (i, c) in colors.iter().enumerate() {
-        let cx = x0 + i as f32 * STEP;
-        ui.circle(cx, cy, R, *c);
-        if !hov {
-            continue;
-        }
-        let d = 2.6;
-        match i {
-            0 => {
-                ui.line(cx - d, cy - d, cx + d, cy + d, 1.2, mark);
-                ui.line(cx - d, cy + d, cx + d, cy - d, 1.2, mark);
-            }
-            1 => ui.line(cx - 3.2, cy, cx + 3.2, cy, 1.2, mark),
-            _ => {
-                ui.line(cx - 3.2, cy, cx + 3.2, cy, 1.2, mark);
-                ui.line(cx, cy - 3.2, cx, cy + 3.2, 1.2, mark);
-            }
+    fn idx_of(&self, k: Key) -> usize {
+        match k {
+            Key::Position => POSITIONS.iter().position(|&s| s == self.cfg.dock_position).unwrap_or(1),
+            Key::DockTint => TINTS.iter().position(|&s| s == self.cfg.dock_tint).unwrap_or(0),
+            Key::Language => LANGS.iter().position(|&s| s == self.cfg.language).unwrap_or(0),
+            _ => 0,
         }
     }
-}
 
-// A small vector desktop, rendered only when the settings window redraws.
-// The elements follow the current configuration without a screenshot cache.
-fn miniature(ui:&mut Ui,x:f32,y:f32,c:&Config,pane:usize){
-    let (w,h)=(139.,78.);
-    ui.fill(x-4.,y-2.,w+8.,h+8.,13.,(4,8,22,85));
-    ui.fill(x-3.,y-3.,w+6.,h+6.,12.,white(62));
-    if let Some(path)=crate::gfx::rrect(x,y,w,h,10.){
-        ui.gradient(&path,(x,y),(x+w,y+h),&[(0.,(41,77,172,255)),(0.48,(110,203,255,255)),(1.,(243,179,229,255))]);
+    fn needs_restart(&self) -> bool {
+        self.cfg.menu_bar != self.started[0] || self.cfg.app_switcher != self.started[1]
     }
-    for (i,colors) in [
-        [(0.,(62,136,249,255)),(0.62,(74,82,219,255)),(1.,(157,101,250,255))],
-        [(0.,(22,52,137,255)),(0.6,(65,103,232,255)),(1.,(212,123,219,255))],
-        [(0.,(15,31,99,255)),(0.65,(29,70,171,255)),(1.,(129,72,192,255))],
-    ].iter().enumerate(){
-        let d=i as f32;
-        let mut b=tiny_skia::PathBuilder::new();
-        b.move_to(x,y+21.+d*15.);
-        b.cubic_to(x+43.,y+64.+d*4.,x+74.,y+8.+d*32.,x+w,y+18.+d*17.);
-        b.line_to(x+w,y+h-10.);
-        b.quad_to(x+w,y+h,x+w-10.,y+h);
-        b.line_to(x+10.,y+h);
-        b.quad_to(x,y+h,x,y+h-10.);
-        b.close();
-        if let Some(path)=b.finish(){ui.gradient(&path,(x,y),(x+w,y+h),colors);}
-    }
-    if c.menu_bar{
-        ui.fill(x+4.,y+4.,131.,8.,4.,white(if pane==1{215}else{118}));
-        for (dx,len) in [(8.,4.),(16.,16.),(36.,9.),(49.,10.),(115.,3.),(121.,9.)]{
-            ui.fill(x+dx,y+7.,len,2.,1.,(16,35,83,175));
-        }
-        if c.tray_icons{ui.circle(x+104.,y+8.,1.4,(24,45,95,205));}
-        if c.ai_usage{ui.circle(x+110.,y+8.,1.4,(37,74,198,220));}
-    }
-    if c.desktop_widgets{
-        for i in 0..2{
-            let dx=x+94.+i as f32*20.;
-            ui.fill(dx,y+17.,18.,18.,5.,(26,38,99,117));
-            ui.outline(dx,y+17.,18.,18.,5.,0.65,white(112));
-            if i==0{
-                ui.circle(dx+9.,y+26.,6.,white(230));
-                ui.line(dx+9.,y+22.,dx+9.,y+26.,1.,(24,38,70,240));
-                ui.line(dx+9.,y+26.,dx+12.,y+28.,1.,(24,38,70,240));
-            }else{
-                ui.circle(dx+9.,y+26.,4.,(255,210,91,255));
-                ui.fill(dx+3.,y+26.,10.,4.,2.,white(224));
-            }
-        }
-    }
-    if c.stage_manager && c.stage_sidebar{
-        for i in 0..2{
-            ui.fill(x+5.,y+23.+i as f32*15.,17.,12.,2.5,(14,26,58,201));
-            ui.outline(x+5.,y+23.+i as f32*15.,17.,12.,2.5,0.5,white(154));
-        }
-    }
-    if c.auto_hide {ui.fill(x+53.,y+73.,33.,2.,1.,white(182));}
-    else{
-        ui.fill(x+23.,y+58.,93.,16.,7.,white(103));
-        ui.outline(x+23.,y+58.,93.,16.,7.,0.8,white(162));
-        for (i,(r,g,b)) in [(38,150,255),(255,252,250),(102,87,229),(255,114,104),(76,209,136),(254,182,63),(73,124,240)].into_iter().enumerate(){
-            let a=x+28.+12.2*i as f32;
-            ui.fill(a,y+61.,10.,10.,3.,(r,g,b,255));
-            ui.outline(a,y+61.,10.,10.,3.,0.6,white(125));
-            if i%2==0 {ui.circle(a+5.,y+66.,2.3,white(220));}
-            else{ui.fill(a+2.,y+64.,6.,2.,1.,(23,50,126,154));}
-        }
-    }
-    ui.outline(x,y,w,h,10.,0.8,white(88));
-}
-
-fn action(ui:&mut Ui,id:u32,x:f32,y:f32,w:f32,icon:char,title:&str,danger:bool){
-    let hot=ui.hit(id,x,y,w,40.);
-    ui.fill(x,y,w,40.,14.,white(if hot{36}else{19}));
-    ui.outline(x,y,w,40.,14.,0.8,white(25));
-    let tint=if danger{(255,146,139,255)}else{(146,197,255,255)};
-    ui.glyph(x+21.,y+20.,icon,15.,tint);
-    ui.text_mid(x+39.,y+20.,t(title),13.,500,if danger{tint}else{white(241)},w-65.);
-    ui.glyph(x+w-17.,y+20.,'\u{E76C}',10.,white(137));
 }
 
 impl Content for Settings {
-    fn fixed_height(&self)->Option<f32>{Some(TITLE_H+14.+PANE_H)}
-    // This window has no backdrop blur. Keep desktop text out of the reading surface.
-    fn panel_fill(&self)->(u8,u8,u8,u8){(26,28,34,255)}
-    fn sync_settings(&mut self,c:&Config){
-        self.cfg=c.clone();
-    }
     fn width(&self) -> f32 {
-        W
+        520.0
     }
 
-    fn padding(&self) -> (f32, f32) {
-        (20.0, 14.0)
-    }
-
-    fn drag_area(&self, _x: f32, y: f32) -> bool {
-        y < TITLE_H + 11.0
-    }
-
-    fn redraw_on_move(&self) -> bool {
-        false // rows light up per spot; a slider being dragged redraws through the press
+    fn sync_settings(&mut self, cfg: &Config) {
+        self.cfg = cfg.clone();
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
-        let cw = ui.w;
-        let top=TITLE_H+14.;
-        let bottom=top+PANE_H;
-        let due=self.restart_due();
-        // A single tinted material for the navigation column.
-        if let Some(path)=crate::gfx::rrect(-11.,-5.,SIDE_W+22.,bottom+10.,17.){
-            ui.gradient(&path,(-11.,0.),(SIDE_W,bottom),&[
-                (0.,(66,97,153,124)),(0.47,(74,86,127,89)),(1.,(74,63,111,62))]);
-        }
-        ui.outline(-11.,-5.,SIDE_W+22.,bottom+10.,17.,0.85,white(26));
-        traffic_lights(ui,TITLE_H/2.+4.);
-        miniature(ui,(SIDE_W-139.)/2.,53.,&self.cfg,self.pane);
-        let brand="MacDock";
-        ui.text_mid((SIDE_W-ui.text_w(brand,18.,650))*0.5,160.,brand,18.,650,white(252),SIDE_W);
-        let mut sy=193.;
-        for (i,&name) in PANES.iter().enumerate(){
-            let current=i==self.pane;
-            let hot=ui.hit(ID_PANE+i as u32,0.,sy,SIDE_W,38.);
-            if current{
-                if let Some(path)=crate::gfx::rrect(0.,sy,SIDE_W,38.,12.){
-                    ui.gradient(&path,(0.,sy),(SIDE_W,sy+38.),&[(0.,(36,142,255,244)),(1.,(40,103,234,240))]);
-                }
-                ui.outline(0.,sy,SIDE_W,38.,12.,0.8,white(59));
-            }else if hot{ui.fill(0.,sy,SIDE_W,38.,12.,white(22));}
-            let col=if current{white(255)}else{(185,206,244,255)};
-            let cy=sy+19.;
-            match i{
-                0=>{
-                    ui.outline(11.,cy-6.,20.,12.,4.,1.4,col);
-                    for j in 0..3{ui.fill(14.+j as f32*5.2,cy-2.,3.6,4.,1.,col);}
-                }
-                1=>{
-                    ui.outline(11.,cy-7.,20.,14.,3.,1.4,col);
-                    ui.line(12.,cy-2.,30.,cy-2.,1.2,col);
-                    ui.circle(26.,cy-4.5,0.8,col);
-                }
-                2=>{
-                    ui.outline(11.,cy-8.,20.,14.,3.,1.4,col);
-                    ui.line(21.,cy+6.,21.,cy+9.,1.4,col);
-                    ui.line(16.,cy+9.,26.,cy+9.,1.4,col);
-                }
-                _=>ui.glyph(21.,cy,'\u{E713}',18.,col),
+        let w = self.width();
+        let mut y = 14.0;
+
+        // Top segmented tabs
+        let tab_w = (w - 32.0) / TABS.len() as f32;
+        ui.fill(16.0, y, w - 32.0, 30.0, 9.0, white(16));
+        for (i, &name) in TABS.iter().enumerate() {
+            let tx = 16.0 + i as f32 * tab_w;
+            let active = i == self.tab;
+            let hot = ui.hit(ID_TAB_BASE + i as u32, tx, y, tab_w, 30.0);
+            if active {
+                ui.fill(tx + 2.0, y + 2.0, tab_w - 4.0, 26.0, 7.0, ACCENT4);
+            } else if hot {
+                ui.fill(tx + 2.0, y + 2.0, tab_w - 4.0, 26.0, 7.0, white(20));
             }
-            ui.text_mid(42.,cy,t(name),14.,if current{600}else{450},white(if current{255}else{225}),SIDE_W-48.);
-            sy+=44.;
+            let lbl = t(name);
+            let tw = ui.text_w(lbl, 12.5, if active { 600 } else { 500 });
+            ui.text(
+                tx + (tab_w - tw) * 0.5,
+                y + 7.0,
+                lbl,
+                12.5,
+                if active { 600 } else { 500 },
+                white(if active { 255 } else { 210 }),
+                tab_w - 6.0,
+            );
         }
-        if due {
-            let msg = t("Restart Dock to apply the menu bar, widgets and Alt+Tab changes.");
-            let mh = ui.wrapped_lines(msg, 11.5, 400, SIDE_W - 8.0).len() as f32 * ui.line_h(11.5, 400);
-            ui.text_wrap(4.0, bottom - 40.0 - mh - 8.0, msg, 11.5, 400, white(0xD9), SIDE_W - 8.0);
-            button(ui, ID_RESTART, 0.0, bottom - 30.0, SIDE_W, t("Restart Dock"), true);
+        y += 42.0;
+
+        if self.needs_restart() {
+            let hot = ui.hit(ID_RESTART, 16.0, y, w - 32.0, 32.0);
+            ui.fill(16.0, y, w - 32.0, 32.0, 8.0, if hot { (10, 148, 255, 220) } else { (10, 132, 255, 175) });
+            ui.text(28.0, y + 8.0, t("Restart MacDock to apply changes"), 12.5, 600, white(255), w - 56.0);
+            y += 40.0;
         }
 
-        // the page
-        let x=SIDE_W+COL_GAP;
-        let pw=cw-x;
-        let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts"];
-        ui.text_mid(x+5.,19.,t(PANES[self.pane]),23.,700,white(250),pw);
-        ui.text_mid(x+6.,47.,t(captions[self.pane]),12.5,400,(203,215,237,195),pw);
-        let mut y=76.;
-        for (title, mut rows) in pane_groups(self.pane, &self.cfg) {
-            if rows.iter().any(|row|matches!(row,Row::Switch(Key::ClaudeOAuth,_))) && self.cfg.claude_usage_oauth && !self.claude_login{
-                rows.push(Row::Note("no Claude Code login"));
-            }
-            y = self.group(ui, x, y, pw, title, &rows) + 18.0;
-            if matches!(rows.first(),Some(Row::Switch(Key::Widgets,_))) && self.cfg.desktop_widgets && self.started[1] {
-                action(ui,ID_WIDGETS,x,y-10.,pw,'\u{E70F}',"Edit Widgets…",false);
-                y+=48.;
-            }
-        }
-        let bw=(pw-12.)/2.;
-        match self.pane{
-            2=>{
-                ui.text(x+6.,y,t("Quick actions"),12.5,600,(207,220,242,211),pw);
-                y+=22.;
-                action(ui,ID_OVERVIEW,x,y,bw,'\u{E7C4}',"Mission Control",false);
-                action(ui,ID_NOTICES,x+bw+12.,y,bw,'\u{EA8F}',"Notification Center",false);
-                y+=48.;
-            }
-            3=>{
-                ui.text(x+6.,y,&format!("MacDock  {}",crate::update::VERSION),12.5,600,(207,220,242,211),pw);
-                y+=22.;
-                action(ui,ID_CHECK,x,y,pw,'\u{E895}',"Check for updates",false);
-                y+=48.;
-                if !due{action(ui,ID_RESTART,x,y,bw,'\u{E72C}',"Restart Dock",false);}
-                let bx=if due{x}else{x+bw+12.};
-                if self.confirm_reset{
-                    button_red(ui,ID_RESET_ALL,bx,y+5.,bw,t("Click again to reset"));
-                }else{
-                    action(ui,ID_RESET_ALL,bx,y,bw,'\u{E777}',"Reset to Defaults",true);
+        for (idx, row) in self.rows.iter().enumerate() {
+            let id = ID_ROW_BASE + idx as u32;
+            match *row {
+                Row::Header(title) => {
+                    if idx > 0 {
+                        y += 8.0;
+                    }
+                    ui.text(20.0, y, t(title), 12.0, 600, white(155), w - 40.0);
+                    y += 22.0;
                 }
-                y+=48.;
+                Row::Switch(k, label) => {
+                    let hot = ui.hit(id, 16.0, y, w - 32.0, 34.0);
+                    ui.fill(16.0, y, w - 32.0, 34.0, 8.0, white(if hot { 22 } else { 12 }));
+                    ui.text(28.0, y + 9.0, t(label), 13.0, 400, white(238), w - 104.0);
+                    ui.switch(id, w - 64.0, y + 7.0, self.bool_of(k));
+                    y += 38.0;
+                }
+                Row::Slider(k, label, lo, hi) => {
+                    ui.fill(16.0, y, w - 32.0, 38.0, 8.0, white(12));
+                    ui.text(28.0, y + 10.0, t(label), 13.0, 400, white(238), w - 240.0);
+                    let val = self.num_of(k);
+                    let frac = ((val - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+                    let (sx, sy, sw) = (w - 204.0, y + 16.0, 136.0);
+                    let _ = ui.hit(id, sx - 6.0, y + 4.0, sw + 12.0, 30.0);
+                    ui.fill(sx, sy, sw, 6.0, 3.0, white(44));
+                    ui.fill(sx, sy, (sw * frac).max(6.0), 6.0, 3.0, ACCENT4);
+                    ui.circle(sx + sw * frac, sy + 3.0, 7.5, white(255));
+                    let txt = if hi <= 5.0 { format!("{val:.2}") } else { format!("{val:.0}") };
+                    ui.text(w - 58.0, y + 11.0, &txt, 12.0, 500, white(180), 42.0);
+                    y += 42.0;
+                }
+                Row::Cycle(k, label, names) => {
+                    let hot = ui.hit(id, 16.0, y, w - 32.0, 34.0);
+                    ui.fill(16.0, y, w - 32.0, 34.0, 8.0, white(if hot { 22 } else { 12 }));
+                    ui.text(28.0, y + 9.0, t(label), 13.0, 400, white(238), w - 160.0);
+                    let cur = names.get(self.idx_of(k)).copied().unwrap_or("");
+                    let cur = if k == Key::Language { cur } else { t(cur) };
+                    let tw = ui.text_w(cur, 12.5, 500);
+                    ui.fill(w - tw - 44.0, y + 5.0, tw + 20.0, 24.0, 6.0, white(24));
+                    ui.text(w - tw - 34.0, y + 9.0, cur, 12.5, 500, white(240), tw + 4.0);
+                    y += 38.0;
+                }
+                Row::Action(aid, label) => {
+                    y += 6.0;
+                    let hot = ui.hit(aid, 16.0, y, w - 32.0, 34.0);
+                    ui.fill(16.0, y, w - 32.0, 34.0, 8.0, white(if hot { 32 } else { 18 }));
+                    let lbl = t(label);
+                    let tw = ui.text_w(lbl, 13.0, 500);
+                    ui.text((w - tw) * 0.5, y + 9.0, lbl, 13.0, 500, white(235), w - 48.0);
+                    y += 40.0;
+                }
             }
-            _=>{}
         }
-        debug_assert!(y<=bottom,"Settings page {} exceeds its layout: {y}",self.pane);
-        bottom
+        y + 12.0
     }
 
-    fn press(&mut self, id: u32, fx: f32) {
-        self.slide(id, fx, false);
+    fn click(&mut self, id: u32, fx: f32) -> Cmd {
+        if (ID_TAB_BASE..ID_TAB_BASE + TABS.len() as u32).contains(&id) {
+            self.tab = (id - ID_TAB_BASE) as usize;
+            self.rows = rows_for(self.tab);
+            return Cmd::None;
+        }
+        match id {
+            ID_RESET_ANIM => {
+                reset_animations(&mut self.cfg);
+                push(Ev::Settings(Change::ResetAnimations));
+            }
+            ID_RESET_ALL => push(Ev::Settings(Change::ResetAll)),
+            ID_RESTART => push(Ev::Settings(Change::Restart)),
+            _ if id >= ID_ROW_BASE => {
+                let idx = (id - ID_ROW_BASE) as usize;
+                match self.rows.get(idx) {
+                    Some(&Row::Switch(k, _)) => {
+                        let next = (!self.bool_of(k)) as u8 as f64;
+                        apply(&mut self.cfg, k, next);
+                        push(Ev::Settings(Change::Set(k, next, true)));
+                    }
+                    Some(&Row::Slider(k, _, lo, hi)) => {
+                        let raw = lo + (hi - lo) * fx.clamp(0.0, 1.0) as f64;
+                        let val = if hi <= 5.0 { (raw * 20.0).round() / 20.0 } else { raw.round() };
+                        apply(&mut self.cfg, k, val);
+                        push(Ev::Settings(Change::Set(k, val, true)));
+                    }
+                    Some(&Row::Cycle(k, _, names)) => {
+                        let next = ((self.idx_of(k) + 1) % names.len()) as f64;
+                        apply(&mut self.cfg, k, next);
+                        if k == Key::Language {
+                            i18n::set(&self.cfg.language);
+                        }
+                        push(Ev::Settings(Change::Set(k, next, true)));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Cmd::None
     }
 
     fn drag(&mut self, id: u32, fx: f32) {
-        self.slide(id, fx, false);
-    }
-
-    fn release(&mut self, id: u32, fx: f32) {
-        self.slide(id, fx, true);
-    }
-
-    fn click_at(&mut self, id: u32, fx: f32, owner: HWND, anchor: (i32, i32)) -> Cmd {
-        let (key, options): (Key, Vec<&str>) = match id {
-            ID_LANGUAGE => (Key::Language, LANGUAGES.iter().map(|&(_, name)| t(name)).collect()),
-            ID_DOCK_POS => (Key::DockPosition, POS_NAMES.iter().copied().map(t).collect()),
-            ID_FONT => (Key::InterfaceFont, (0..crate::gfx::interface_fonts().len()).map(font_name).collect()),
-            _ if id == ID_CHOICE + 10 * CHOICES.iter().position(|&k| k == Key::DockTintColor).unwrap() as u32 + TINT_CUSTOM as u32 => {
-                if let Some(rgb) = pick_colour(owner, config::tint_rgb(&self.cfg.dock_tint_color).unwrap_or((10, 132, 255))) {
-                    self.set(Key::DockTintColor, CUSTOM_RGB + ((rgb.0 as u32) << 16 | (rgb.1 as u32) << 8 | rgb.2 as u32) as f64, true);
-                }
-                return Cmd::None;
-            }
-            _ => return self.click(id, fx),
-        };
-        let selected = self.value(key) as usize;
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return Cmd::None };
-            for (index, name) in options.iter().enumerate() {
-                let label = crate::shell::wide(name);
-                let flags = if index == selected { MF_STRING | MF_CHECKED } else { MF_STRING };
-                if AppendMenuW(menu, flags, index + 1, PCWSTR(label.as_ptr())).is_err() {
-                    let _ = DestroyMenu(menu);
-                    return Cmd::None;
-                }
-            }
-            let mut flags = TPM_RETURNCMD | TPM_NONOTIFY;
-            let mut y = anchor.1;
-            if id == ID_FONT {
-                let dpi = GetDpiForWindow(owner).max(96);
-                let monitor = MonitorFromPoint(POINT { x: anchor.0, y }, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let height = if GetMonitorInfoW(monitor, &mut mi).as_bool() {
-                    let (edge, height, upwards) = font_menu_layout(y, mi.rcWork.top, mi.rcWork.bottom, dpi);
-                    y = edge;
-                    if upwards { flags |= TPM_BOTTOMALIGN; }
-                    height
-                } else {
-                    280 * dpi / 96
-                };
-                let info = MENUINFO { cbSize: std::mem::size_of::<MENUINFO>() as u32, fMask: MIM_MAXHEIGHT, cyMax: height, ..Default::default() };
-                if SetMenuInfo(menu, &info).is_err() {
-                    let _ = DestroyMenu(menu);
-                    return Cmd::None;
-                }
-            }
-            let choice = TrackPopupMenu(menu, flags, anchor.0, y, 0, owner, None).0;
-            let _ = DestroyMenu(menu);
-            if choice > 0 {
-                self.set(key, (choice - 1) as f64, true);
-            }
+        if id < ID_ROW_BASE {
+            return;
         }
-        Cmd::None
-    }
-
-    fn click(&mut self, id: u32, _fx: f32) -> Cmd {
-        // a second click on Reset to Defaults confirms it; anything else in between cancels
-        let confirming = std::mem::take(&mut self.confirm_reset);
-        match id {
-            ID_RESET_ALL if !confirming => self.confirm_reset = true,
-            ID_RESET_ALL => {
-                for (k, v) in defaults_differing(&self.cfg) {
-                    apply(&mut self.cfg, k, v);
-                }
-                crate::i18n::set(&self.cfg.language);
-                push(Ev::Settings(Change::ResetAll));
-            }
-            ID_CLOSE => return Cmd::Close,
-            ID_MIN => return Cmd::Minimize,
-            ID_ZOOM => return Cmd::Zoom,
-            ID_CHECK => crate::update::check(true),
-            ID_RESTART => push(Ev::Settings(Change::Restart)),
-            _ if (ID_PANE..ID_PANE + PANES.len() as u32).contains(&id) => self.pane = (id - ID_PANE) as usize,
-            ID_OVERVIEW => crate::overview::open(),
-            ID_NOTICES => push(Ev::Notices),
-            ID_WIDGETS if self.cfg.desktop_widgets && self.started[1] => push(Ev::Settings(Change::EditWidgets(usize::MAX))),
-            _ if (ID_CHOICE..ID_CHOICE + 10 * CHOICES.len() as u32).contains(&id) => {
-                let offset = id - ID_CHOICE;
-                self.set(CHOICES[(offset / 10) as usize], (offset % 10) as f64, true)
-            }
-            _ => {
-                if let Some(k) = Self::key_of(id).filter(|&k| Self::range(k).is_none()) {
-                    let v = if self.value(k) >= 0.5 { 0.0 } else { 1.0 };
-                    self.set(k, v, true);
-                }
-            }
-        }
-        Cmd::None
-    }
-}
-
-/// The Windows colour picker, opened on `start`; the picked colour, or None when cancelled.
-fn pick_colour(owner: HWND, start: (u8, u8, u8)) -> Option<(u8, u8, u8)> {
-    use windows::Win32::Foundation::COLORREF;
-    use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CHOOSECOLORW, CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT};
-    thread_local! {
-        // the picker's 16 custom colour slots, kept while MacDock runs
-        static SLOTS: std::cell::RefCell<[COLORREF; 16]> = const { std::cell::RefCell::new([COLORREF(0xFFFFFF); 16]) };
-    }
-    let bgr = |(r, g, b): (u8, u8, u8)| COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16);
-    SLOTS.with(|slots| {
-        let mut slots = slots.borrow_mut();
-        let mut cc = CHOOSECOLORW {
-            lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
-            hwndOwner: owner,
-            rgbResult: bgr(start),
-            lpCustColors: slots.as_mut_ptr(),
-            Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
-            ..Default::default()
-        };
-        unsafe { ChooseColorW(&mut cc) }.as_bool().then(|| {
-            let c = cc.rgbResult.0;
-            ((c & 0xFF) as u8, (c >> 8 & 0xFF) as u8, (c >> 16 & 0xFF) as u8)
-        })
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tint_colour_from_the_picker() {
-        let mut c = Config::default();
-        assert!(apply(&mut c, Key::DockTintColor, CUSTOM_RGB + 0x12AB34 as f64));
-        assert_eq!((c.dock_tint.as_str(), c.dock_tint_color.as_str()), ("color", "#12AB34"));
-        assert_eq!(value_of(&c, Key::DockTintColor), TINT_CUSTOM as f64);
-        assert!(!apply(&mut c, Key::DockTintColor, TINT_CUSTOM as f64), "Custom… alone changes nothing");
-        assert!(apply(&mut c, Key::DockTintColor, 1.0));
-        assert_eq!(c.dock_tint_color, "purple");
-    }
-
-    #[test]
-    fn switches_toggle_and_sliders_clamp() {
-        let mut c = Config::default();
-        assert!(apply(&mut c, Key::SecondaryDocks, 0.0));
-        assert!(!c.secondary_docks);
-        assert!(apply(&mut c, Key::SecondaryDocks, 1.0));
-        assert!(c.secondary_docks);
-        assert!(apply(&mut c, Key::AutoHide, 1.0));
-        assert!(c.auto_hide);
-        assert!(!apply(&mut c, Key::AutoHide, 1.0));
-        apply(&mut c, Key::GenieMs, 99999.0);
-        assert_eq!(c.genie_ms, config::GENIE_MS.1);
-        apply(&mut c, Key::IconSize, 47.6);
-        assert_eq!(c.icon_size, 48.0);
-        assert!(apply(&mut c, Key::Language, 2.0));
-        assert_eq!(c.language, "id");
-        assert!(apply(&mut c, Key::Language, 3.0));
-        assert_eq!(c.language, "zh-CN");
-        c.reduce_motion = true;
-        reset_animations(&mut c);
-        assert!(!c.reduce_motion);
-        assert_eq!(c.genie_ms, 500.0);
-    }
-
-    #[test]
-    fn font_menu_fits_the_work_area() {
-        assert_eq!(font_menu_layout(100, 0, 900, 96), (100, 280, false));
-        assert_eq!(font_menu_layout(830, 0, 900, 96), (804, 280, true));
-        assert_eq!(font_menu_layout(-90, -400, 0, 144), (-129, 259, true));
-        assert_eq!(font_menu_layout(140, 0, 300, 96), (140, 152, false));
-    }
-
-    #[test]
-    fn reset_all_brings_every_setting_back() {
-        let mut c = Config::default();
-        assert!(defaults_differing(&c).is_empty());
-        c.pinned = vec!["x.exe".into()];
-        apply(&mut c, Key::IconSize, 80.0);
-        apply(&mut c, Key::WindowFan, 0.0);
-        apply(&mut c, Key::Language, 2.0);
-        apply(&mut c, Key::ReduceMotion, 1.0);
-        let diff = defaults_differing(&c);
-        assert_eq!(diff.len(), 3);
-        assert!(!diff.iter().any(|(k,_)|*k==Key::IconSize));
-        for (k, v) in diff {
-            apply(&mut c, k, v);
-        }
-        assert!(defaults_differing(&c).is_empty());
-        assert_eq!(c.pinned, vec!["x.exe".to_string()]); // not a setting of this window
-    }
-
-    #[test]
-    fn dock_gap_rounds_and_clamps() {
-        let mut c = Config::default();
-        assert_eq!(c.dock_gap, 5.0, "use the calibrated bottom inset");
-        assert!(apply(&mut c, Key::DockGap, 0.4));
-        assert_eq!(c.dock_gap, 0.0);
-        assert!(apply(&mut c, Key::DockGap, 99.0));
-        assert_eq!(c.dock_gap, config::DOCK_GAP.1);
-    }
-
-    #[test]
-    fn four_pages_route_every_switch(){
-        let mut c=Config::default();
-        c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
-        let mut seen=Vec::new();
-        for (page,count) in [12,7,3,7].into_iter().enumerate(){
-            let before=seen.len();
-            for (_,rows) in pane_groups(page,&c){
-                for row in rows{
-                    if let Row::Switch(k,_)=row{
-                        assert!(!seen.contains(&k),"{k:?}");
-                        assert_eq!(Settings::key_of(id_of(k)),Some(k));
-                        let mut copy=c.clone();
-                        let next=1.-value_of(&copy,k);
-                        assert!(apply(&mut copy,k,next),"{k:?}");
-                        assert_eq!(value_of(&copy,k),next);
-                        assert_eq!(restart_state(&copy)!=restart_state(&c),needs_restart(k));
-                        seen.push(k);
-                    }
-                }
-            }
-            assert_eq!(seen.len()-before,count);
-        }
-        assert_eq!(seen.len(),29);
-        for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
-            apply(&mut c,key,0.);
-        }
-        for page in 0..4{
-            for (_,rows) in pane_groups(page,&c){
-                assert!(!rows.iter().any(|r|matches!(r,Row::Switch(Key::StageSidebar|Key::BatteryPct|Key::AiUsage|Key::ClaudeOAuth|Key::TrayIcons|Key::MenuBarFullscreen|Key::AltBacktick|Key::PerWindow|Key::ThisScreen,_))));
-            }
-        }
-    }
-    #[test]
-    fn precipitation_menu_matches_settings() {
-        let mut c = Config::default();
-        for n in [1,2,3,0] {
-            assert!(apply(&mut c,Key::Snow,n as f64));
-            assert_eq!(c.precipitation,EFFECTS[n]);
-            assert_eq!(c.snow,n!=3);
-        }
-        for p in 0..PANES.len() {
-            for (_,rows) in pane_groups(p,&c) {
-                for row in rows {
-                    assert!(!matches!(row,Row::Slider(..)|Row::Swatches(..)|Row::Dropdown(Key::InterfaceFont)));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn every_key_has_an_id() {
-        for (i, k) in ALL.iter().enumerate() {
-            assert_eq!(id_of(*k), i as u32 + 1);
-            assert_eq!(Settings::key_of(i as u32 + 1), Some(*k));
-        }
-        assert!(ALL.len() < ID_RESTART as usize);
-    }
-
-    /// Render the window to target/settings.png and settings_id.png (cargo test snapshot -- --ignored).
-    #[test]
-    #[ignore]
-    fn rendered_controls_dispatch() {
-        let mut c=Config::default();
-        c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true; c.desktop_widgets=true;
-        let mut s=Settings::new(&c);
-        for page in 0..4{
-            s.click(ID_PANE+page,0.);
-            assert_eq!(s.pane,page as usize);
-            let (_,spots)=crate::flyout::pointer_preview(&mut s,1.25,None,None);
-            for (i,a) in spots.iter().enumerate(){
-                for b in &spots[i+1..]{
-                    assert!(a.x+a.w<=b.x+0.01 || b.x+b.w<=a.x+0.01 || a.y+a.h<=b.y+0.01 || b.y+b.h<=a.y+0.01,
-                        "overlapping controls {} and {}",a.id,b.id);
-                }
-            }
-            let hit=|id|assert_eq!(spots.iter().filter(|p|p.id==id && p.w>0. && p.h>0. && p.y+p.h<TITLE_H+14.+PANE_H).count(),1,"page {page} id {id}");
-            for (_,rows) in pane_groups(s.pane,&c){
-                for row in rows{
-                    if let Row::Switch(k,_)=row{
-                        hit(id_of(k));
-                        for want in [1.-value_of(&c,k),value_of(&c,k)]{
-                            s.click(id_of(k),0.);
-                            assert_eq!(s.value(k),want);
-                            let event=crate::EVENTS.with(|q|q.borrow_mut().pop());
-                            assert!(matches!(event,Some(Ev::Settings(Change::Set(key,n,true))) if key==k && n==want));
-                        }
-                    }
-                }
-            }
-            if page==2{
-                for id in [ID_WIDGETS,ID_OVERVIEW,ID_NOTICES,ID_CHOICE,ID_CHOICE+1,ID_CHOICE+2,ID_CHOICE+3]{hit(id);}
-            }
-            if page==3{
-                for id in [ID_CHECK,ID_RESTART,ID_RESET_ALL,ID_LANGUAGE]{hit(id);}
-            }
-        }
-    }
-    #[test]
-    #[ignore]
-    fn snapshot() {
-        for (lang, file) in [("en", "settings"), ("id", "settings_id"), ("zh-CN", "settings_zh_cn")] {
-            crate::i18n::set(lang);
-            let mut s = Settings::new(&Config::default());
-            s.cfg.menu_bar=true; s.cfg.ai_usage=true; s.cfg.stage_manager=true; s.cfg.stage_sidebar=true;
-            s.cfg.language = lang.into();
-            let (w, h, px) = crate::flyout::snapshot(&mut s, 1.25);
-            let path = format!(r"{}\target\{file}.png", env!("CARGO_MANIFEST_DIR"));
-            assert!(crate::gfx::save_png(&path, w, h, &px));
-            for pane in 1..PANES.len() {
-                s.pane = pane;
-                let (w,h,px) = crate::flyout::snapshot(&mut s,1.25);
-                assert!(crate::gfx::save_png(&format!("{path}.{pane}.png"),w,h,&px));
-            }
-            s.pane = 0;
-            if crate::gfx::interface_fonts().len() > 1 {
-                assert!(apply(&mut s.cfg, Key::InterfaceFont, 1.0));
-                crate::gfx::set_interface_font(&s.cfg.interface_font);
-                assert_eq!(crate::gfx::ui_face(), s.cfg.interface_font);
-                let (_, _, alternate) = crate::flyout::snapshot(&mut s, 1.25);
-                assert_ne!(alternate.as_slice(), px.as_slice(), "font selection should repaint Settings");
-                crate::gfx::set_interface_font("auto");
-            }
-        }
-        crate::i18n::set("en");
+        let idx = (id - ID_ROW_BASE) as usize;
+        let Some(&Row::Slider(k, _, lo, hi)) = self.rows.get(idx) else { return };
+        let raw = lo + (hi - lo) * fx.clamp(0.0, 1.0) as f64;
+        let val = if hi <= 5.0 { (raw * 20.0).round() / 20.0 } else { raw.round() };
+        apply(&mut self.cfg, k, val);
+        push(Ev::Settings(Change::Set(k, val, false)));
     }
 }

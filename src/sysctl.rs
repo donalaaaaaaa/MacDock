@@ -490,3 +490,57 @@ pub fn bt_paired() -> Vec<BtDevice> {
     out.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     out
 }
+
+// ---- COM MTA guard & Wi-Fi radio control
+
+pub struct Mta(bool);
+impl Drop for Mta {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { windows::Win32::System::Com::CoUninitialize(); }
+        }
+    }
+}
+
+pub fn mta() -> Mta {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    Mta(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() })
+}
+
+pub fn spawn(hwnd: isize, f: impl FnOnce() + Send + 'static) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    std::thread::spawn(move || {
+        let _com = mta();
+        f();
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd as *mut _), crate::flyout::WM_FLY_DATA, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+fn wifi_radio() -> Option<Radio> {
+    let list = Radio::GetRadiosAsync().and_then(|o| o.get()).ok()?;
+    list.into_iter().find(|r| r.Kind().ok() == Some(RadioKind::WiFi))
+}
+
+pub fn wifi_on() -> Option<bool> {
+    match wifi_radio()?.State().ok()? {
+        RadioState::On => Some(true),
+        RadioState::Off => Some(false),
+        _ => None,
+    }
+}
+
+pub fn set_wifi(on: bool) -> bool {
+    use windows::Devices::Radios::RadioAccessStatus;
+    let Some(r) = wifi_radio() else { return false };
+    if Radio::RequestAccessAsync().and_then(|o| o.get()).ok() != Some(RadioAccessStatus::Allowed) {
+        return false;
+    }
+    r.SetStateAsync(if on { RadioState::On } else { RadioState::Off })
+        .and_then(|o| o.get())
+        .ok()
+        == Some(RadioAccessStatus::Allowed)
+}
+

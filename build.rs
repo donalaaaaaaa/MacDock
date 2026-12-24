@@ -15,28 +15,53 @@ const DESCRIPTION: &str = "Dock and desktop controls";
 const COPYRIGHT: &str = "Copyright (c) 2026 Jayson Christopher Lim. MIT License.";
 
 #[cfg(windows)]
-fn compile_genie() {
+fn compile_shaders() {
     use windows::{core::s, Win32::Graphics::Direct3D::Fxc::D3DCompile};
-    let src = include_bytes!("src/genie.hlsl");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for (entry, profile, name) in [(s!("vs"),s!("vs_4_0"),"genie.vs"),(s!("ps"),s!("ps_4_0"),"genie.ps")] {
+    let genie_src = include_bytes!("src/genie.hlsl");
+    for (entry, profile, name) in [(s!("vs"), s!("vs_4_0"), "genie.vs"), (s!("ps"), s!("ps_4_0"), "genie.ps")] {
         unsafe {
             let mut code = None;
-            D3DCompile(src.as_ptr().cast(), src.len(), None, None, None, entry, profile, 0, 0,
-                &mut code, None).expect("compile genie shader");
+            D3DCompile(genie_src.as_ptr().cast(), genie_src.len(), None, None, None, entry, profile, 0, 0, &mut code, None)
+                .expect("compile genie shader");
             let blob = code.unwrap();
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             fs::write(out.join(name), bytes).expect("write genie shader");
         }
     }
     println!("cargo:rustc-cfg=genie_embedded");
+
+    let dock_src = include_bytes!("src/dock.hlsl");
+    for (entry, profile, name) in [
+        (s!("vs_plate"), s!("vs_4_0"), "dock_plate.vs"),
+        (s!("ps_plate"), s!("ps_4_0"), "dock_plate.ps"),
+        (s!("vs_sprite"), s!("vs_4_0"), "dock_sprite.vs"),
+        (s!("ps_sprite"), s!("ps_4_0"), "dock_sprite.ps"),
+    ] {
+        unsafe {
+            let mut code = None;
+            let mut err = None;
+            if let Err(e) = D3DCompile(dock_src.as_ptr().cast(), dock_src.len(), None, None, None, entry, profile, 0, 0, &mut code, Some(&mut err)) {
+                let msg = err
+                    .map(|b| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned())
+                    .unwrap_or_default();
+                panic!("compile dock shader {name}: {e}: {msg}");
+            }
+            let blob = code.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            fs::write(out.join(name), bytes).expect("write dock shader");
+        }
+    }
+    println!("cargo:rustc-cfg=dock_embedded");
 }
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(genie_embedded)");
+    println!("cargo:rustc-check-cfg=cfg(dock_embedded)");
     println!("cargo:rerun-if-changed=src/genie.hlsl");
+    println!("cargo:rerun-if-changed=src/dock.hlsl");
     #[cfg(windows)]
-    compile_genie();
+    compile_shaders();
     println!("cargo:rerun-if-changed=build.rs");
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;

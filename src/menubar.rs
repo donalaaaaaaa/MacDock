@@ -61,33 +61,24 @@ pub enum BarEv {
 
 /// What the bar asks the app to do.
 pub enum BarAct {
-    Overview,
     Quit,
-
     ToggleAutoHide,
     Fullscreen,
-    /// a menu bar setting was switched; the app saves it to config.json
     Option(BarOpt, bool),
-    /// open (or close, if it is the open one) a menu bar extra under the item spanning these screen px
-    Flyout(Extra, i32, i32),
+    Flyout(Extra, i32),
     OpenSettings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BarOpt {
     BatteryPercent,
-    AiUsage,
     TrayIcons,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Extra {
     Tray,
-    Ai,
-    Battery,
-    Wifi,
     ControlCenter,
-    Calendar,
     Notifications,
     Settings,
     Launchpad,
@@ -95,12 +86,10 @@ pub enum Extra {
 }
 
 impl Extra {
-    /// A panel of its own in the middle of the screen, not a drop-down under its menu bar item.
     pub fn centred(self) -> bool {
         matches!(self, Extra::Settings | Extra::Launchpad | Extra::Spotlight)
     }
 
-    /// A window of its own (traffic lights, stays open, can be dragged), not a drop-down.
     pub fn is_window(self) -> bool {
         self == Extra::Settings
     }
@@ -112,7 +101,6 @@ enum Item {
     App,
     Menu(&'static str),
     Chevron,
-    Ai,
     Battery,
     Net,
     Apps,
@@ -173,14 +161,6 @@ pub mod net {
         let ssid = p.WlanConnectionProfileDetails().ok()?.GetConnectedSsid().ok()?.to_string();
         let bars = p.GetSignalBars().ok().and_then(|r| r.Value().ok()).map(bars).unwrap_or(3);
         (!ssid.is_empty()).then_some((ssid, bars))
-    }
-
-    /// The connected network wants a web sign-in before it passes traffic (hotel or campus Wi-Fi): Windows reports
-    /// ConstrainedInternetAccess for it. Cheap, but the flyout calls it on its worker thread like the other reads.
-    pub fn captive() -> bool {
-        NetworkInformation::GetInternetConnectionProfile()
-            .and_then(|p| p.GetNetworkConnectivityLevel())
-            .is_ok_and(|l| l == NetworkConnectivityLevel::ConstrainedInternetAccess)
     }
 
     pub fn bars(signal: u8) -> u8 {
@@ -656,13 +636,7 @@ pub struct MenuBar {
     /// up over a full-screen app: drawn on a dark strip of its own (see set_over_app)
     over_app: bool,
     tray: bool,
-    ai: bool,
     battery_pct: bool,
-    ai_gen: u64,
-
-    ai_pct: Option<f64>,
-    ai_available: bool,
-    ai_active: bool,
     surface: Option<Surface>,
     dark_text: bool, // the wallpaper behind the bar is bright, so the content is drawn black
     slots: Vec<Slot>,
@@ -681,7 +655,6 @@ pub struct MenuBar {
     tracking: bool,
     dirty: bool,
     pub auto_hide_dock: bool,
-    pub effect: usize,
     solid_opt: bool,      // Settings: go solid while a maximized window is under the bar
     covered: bool,        // such a window is under the bar now
     solid_mix: f32,       // 0 = the usual bar, 1 = solid; crossfades to `covered`
@@ -690,17 +663,16 @@ pub struct MenuBar {
 }
 
 impl MenuBar {
-    pub fn new(hwnd: HWND, tray: bool, ai: bool, battery_pct: bool) -> MenuBar {
+    pub fn new(hwnd: HWND, tray: bool, battery_pct: bool) -> MenuBar {
         let (sw, sh, dpi) = crate::dock::primary_screen();
         let b = power();
         let n = read_net();
         watch_net();
         MenuBar {
             hwnd, shell: Shell::default(), dpi, screen_w: sw, screen_h: sh, appbar: false, hidden: false, over_app: false, tray, battery_pct,
-            ai, ai_gen: u64::MAX, ai_pct: None, ai_available: false, ai_active: false,
             surface: None, dark_text: false, slots: Vec::new(), light:BarLight::default(), hover: None, open: None, target: HWND::default(),
             profile: AppMenu::Generic, target_pid:0, app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), battery: b, net: n,
-            tracking: false, dirty: true, auto_hide_dock: false, effect: 0,
+            tracking: false, dirty: true, auto_hide_dock: false,
             solid_opt: false, covered: false, solid_mix: 0.0, solid_dark: false, reduce_motion: false,
         }
     }
@@ -888,32 +860,8 @@ impl MenuBar {
             self.battery = b;
             self.dirty = true;
         }
-        if self.ai {
-            self.read_ai();
-        }
         if let Some(n) = net_now().filter(|n| *n != self.net) {
             self.net = n;
-            self.dirty = true;
-        }
-    }
-
-    /// Pick up a new AI usage summary: ring = the limit closest to running out, text = burn rate while busy.
-    fn read_ai(&mut self) {
-        let g = crate::ai_usage::generation();
-        if g == self.ai_gen {
-            return;
-        }
-        self.ai_gen = g;
-        let Some(s) = crate::ai_usage::summary() else { return };
-        let rate = s.active_rate();
-        let pct = s.worst_pct();
-
-        let available = s.providers().next().is_some();
-        if pct != self.ai_pct || available != self.ai_available || rate.is_some() != self.ai_active {
-
-            self.ai_pct = pct;
-            self.ai_available = available;
-            self.ai_active = rate.is_some();
             self.dirty = true;
         }
     }
@@ -980,7 +928,6 @@ impl MenuBar {
             BarEv::Timer(TIMER_WALLPAPER) => {
                 unsafe { let _ = KillTimer(self.hwnd, TIMER_WALLPAPER); }
                 crate::gfx::forget_desktop();
-                crate::flyout::forget_backdrop();
                 self.load_frost();
             }
             BarEv::Timer(TIMER_SOLID) => self.step_solid(),
@@ -999,7 +946,6 @@ impl MenuBar {
 
             BarEv::Wallpaper => {
                 crate::gfx::forget_desktop();
-                crate::flyout::forget_backdrop();
                 self.load_frost();
                 unsafe { SetTimer(self.hwnd, TIMER_WALLPAPER, 3500, None) };
                 self.render();
@@ -1069,29 +1015,30 @@ impl MenuBar {
         self.render();
     }
 
-    /// A menu bar option changed in the Settings panel.
     pub fn set_option(&mut self, o: BarOpt, on: bool) {
         let f = match o {
             BarOpt::BatteryPercent => &mut self.battery_pct,
-            BarOpt::AiUsage => &mut self.ai,
             BarOpt::TrayIcons => &mut self.tray,
         };
         if *f == on {
             return;
         }
         *f = on;
-        if o == BarOpt::AiUsage && on {
-            self.ai_gen = u64::MAX;
-        }
         self.dirty = true;
         self.render();
     }
 
-    /// The extra under this item has closed (or opened): keep its button lit while it is up.
     pub fn set_open_extra(&mut self, e: Option<Extra>) {
         let want = e.and_then(|e| {
             self.slots.iter().position(|s| {
-                matches!((s.item, e), (Item::Chevron, Extra::Tray) | (Item::Ai, Extra::Ai) | (Item::Battery, Extra::Battery) | (Item::Net, Extra::Wifi) | (Item::Cc, Extra::ControlCenter) | (Item::Clock, Extra::Calendar) | (Item::Apps, Extra::Launchpad) | (Item::Search, Extra::Spotlight))
+                matches!(
+                    (s.item, e),
+                    (Item::Chevron, Extra::Tray)
+                        | (Item::Cc, Extra::ControlCenter)
+                        | (Item::Clock, Extra::Notifications)
+                        | (Item::Apps, Extra::Launchpad)
+                        | (Item::Search, Extra::Spotlight)
+                )
             })
         });
         if want != self.open {
@@ -1101,24 +1048,16 @@ impl MenuBar {
         }
     }
 
-    /// Screen px span of an extra's button, for placing its flyout.
     pub fn extra_span(&self, e: Extra) -> Option<(i32, i32)> {
         let item = match e {
             Extra::Tray => Item::Chevron,
-            Extra::Ai => Item::Ai,
-            Extra::Battery => Item::Battery,
-            Extra::Wifi => Item::Net,
             Extra::ControlCenter => Item::Cc,
-            Extra::Calendar | Extra::Notifications => Item::Clock,
+            Extra::Notifications => Item::Clock,
             Extra::Settings => Item::Logo,
             Extra::Launchpad => Item::Apps,
             Extra::Spotlight => Item::Search,
         };
         self.slots.iter().find(|s| s.item == item).map(|s| (self.px(s.x), self.px(s.x + s.w)))
-    }
-
-    pub fn dpi(&self) -> f64 {
-        self.dpi
     }
 
     pub fn bottom_px(&self) -> i32 {
@@ -1132,17 +1071,19 @@ impl MenuBar {
 
     fn click(&mut self, i: usize) -> Option<BarAct> {
         let s = &self.slots[i];
-        let (l, r) = (self.px(s.x), self.px(s.x + s.w));
+        let r = self.px(s.x + s.w);
         match s.item {
             Item::Logo | Item::App | Item::Menu(_) => return self.show_menu(i),
-            Item::Chevron => return Some(BarAct::Flyout(Extra::Tray, l, r)),
-            Item::Ai => return Some(BarAct::Flyout(Extra::Ai, l, r)),
-            Item::Battery => return Some(BarAct::Flyout(Extra::Battery, l, r)),
-            Item::Net => return Some(BarAct::Flyout(Extra::Wifi, l, r)),
-            Item::Cc => return Some(BarAct::Flyout(Extra::ControlCenter, l, r)),
-            Item::Search => return Some(BarAct::Flyout(Extra::Spotlight, l, r)),
-            Item::Apps => return Some(BarAct::Flyout(Extra::Launchpad, l, r)),
-            Item::Clock => return Some(BarAct::Flyout(Extra::Calendar, l, r)),
+            Item::Chevron => return Some(BarAct::Flyout(Extra::Tray, r)),
+            Item::Battery => {
+                shell::launch("ms-settings:powersleep");
+                return None;
+            }
+            Item::Net => return Some(BarAct::Flyout(Extra::ControlCenter, r)),
+            Item::Cc => return Some(BarAct::Flyout(Extra::ControlCenter, r)),
+            Item::Search => return Some(BarAct::Flyout(Extra::Spotlight, r)),
+            Item::Apps => return Some(BarAct::Flyout(Extra::Launchpad, r)),
+            Item::Clock => return Some(BarAct::Flyout(Extra::Notifications, r)),
         }
     }
 
@@ -1153,12 +1094,6 @@ impl MenuBar {
         loop {
             let (entries, acts) = if path.is_empty() {
                 self.menu_entries(self.slots[i].item)
-            } else if matches!(self.slots[i].item, Item::Logo) {
-                let mut rows = vec![(Entry::item("‹  Rain & Snow"), Do::Parent), (Entry::Sep, Do::None)];
-                for (n, label) in crate::fly_settings::EFFECT_NAMES.iter().enumerate() {
-                    rows.push((Entry::item(*label).checked(self.effect == n), Do::Effect(n)));
-                }
-                split(rows)
             } else {
                 let Item::Menu(name) = self.slots[i].item else { return None };
                 let Some(rows) = native_level(self.target, name, &path) else {
@@ -1264,7 +1199,6 @@ impl MenuBar {
                     (Entry::item("Move to Left Half").gesture("Win+←"), Do::Keys(&[VK_LWIN, 0x25])),
                     (Entry::item("Move to Right Half").gesture("Win+→"), Do::Keys(&[VK_LWIN, 0x27])),
                     (Entry::Sep, Do::None),
-                    (Entry::item("Mission Control"), Do::Overview),
                     (Entry::item("通知中心").gesture("Ctrl+Alt+N"), Do::Notifications),
                     (Entry::item("Show Desktop").gesture("Win+D"), Do::KeysNow(&[VK_LWIN, b'D'])),
                     (Entry::item("New Desktop").gesture("Win+Ctrl+D"), Do::KeysNow(&[VK_LWIN, VK_CONTROL, b'D'])),
@@ -1293,11 +1227,8 @@ impl MenuBar {
     fn system_menu(&self) -> (Vec<Entry>, Vec<Do>) {
         split(vec![
             (Entry::item("About This PC"), Do::Launch("ms-settings:about")),
-
             (Entry::Sep, Do::None),
             (Entry::item("System Settings…"), Do::Launch("ms-settings:")),
-            (Entry::item("Edit Widgets…"), Do::Widgets),
-            (Entry::item("Rain & Snow").gesture("›"), Do::Child(0, String::new())),
             (Entry::item("Microsoft Store…"), Do::Launch("ms-windows-store:")),
             (Entry::Sep, Do::None),
             (Entry::item("Force Quit…").gesture("Ctrl+Shift+Esc"), Do::Launch("taskmgr.exe")),
@@ -1309,7 +1240,6 @@ impl MenuBar {
             (Entry::item("Lock Screen").gesture("Win+L"), Do::Lock),
             (Entry::Sep, Do::None),
             (Entry::item("Show Battery Percentage").checked(self.battery_pct), Do::Opt(BarOpt::BatteryPercent)),
-            (Entry::item("Show AI Usage").checked(self.ai), Do::Opt(BarOpt::AiUsage)),
             (Entry::item("Background apps button").checked(self.tray), Do::Opt(BarOpt::TrayIcons)),
             (Entry::Sep, Do::None),
             (Entry::item("Automatically Hide Dock").checked(self.auto_hide_dock), Do::AutoHide),
@@ -1350,8 +1280,7 @@ impl MenuBar {
                 }
             }
             Do::Raise(h, pid) => if pid != 0 && shell::window_pid(h) == pid { shell::activate(h); },
-            Do::Overview => return Some(BarAct::Overview),
-            Do::Notifications =>return Some(BarAct::Flyout(Extra::Notifications,0,unsafe{GetSystemMetrics(SM_CXSCREEN)}-10)),
+            Do::Notifications => return Some(BarAct::Flyout(Extra::Notifications, unsafe { GetSystemMetrics(SM_CXSCREEN) } - 10)),
             Do::KeysNow(k) => key(k),
             Do::Launch(t) => shell::launch(t),
             Do::HideApp | Do::QuitApp | Do::HideOthers => {
@@ -1406,23 +1335,16 @@ impl MenuBar {
             Do::Opt(o) => {
                 let f = match o {
                     BarOpt::BatteryPercent => &mut self.battery_pct,
-                    BarOpt::AiUsage => &mut self.ai,
                     BarOpt::TrayIcons => &mut self.tray,
                 };
                 *f = !*f;
                 let on = *f;
-                if o == BarOpt::AiUsage && on {
-                    self.ai_gen = u64::MAX; // read the summary again on the next tick
-                }
                 self.dirty = true;
                 self.render();
                 return Some(BarAct::Option(o, on));
             }
             Do::Login => toggle_login(),
-            Do::Widgets => push(Ev::Settings(crate::fly_settings::Change::EditWidgets(usize::MAX))),
-            Do::Effect(n) => push(Ev::Settings(crate::fly_settings::Change::Set(crate::fly_settings::Key::Snow,n as f64,true))),
             Do::Settings => return Some(BarAct::OpenSettings),
-
             Do::Quit => if crate::dock::confirm_exit(self.hwnd) { return Some(BarAct::Quit); },
         }
         None
@@ -1467,7 +1389,6 @@ impl MenuBar {
             Item::App => self.text_w(self.display_app_name(), self.font(600)),
             Item::Menu(m) => self.text_w(bar_caption(m), self.font(500)),
             Item::Chevron => 18.,
-            Item::Ai => 19.,
             Item::Battery => {
                 let t = self.battery_text();
                 if t.is_empty() { 26.0 } else { self.text_w(&t, self.font(400)) + 6.0 + 26.0 }
@@ -1493,9 +1414,6 @@ impl MenuBar {
         let mut right = vec![];
         if self.tray {
             right.push(Item::Chevron);
-        }
-        if self.ai {
-            right.push(Item::Ai);
         }
         if self.battery.is_some() {
             right.push(Item::Battery);
@@ -1621,7 +1539,6 @@ impl MenuBar {
                         }
                     }
                 }
-                Item::Ai => draw_activity(&mut content,cx,mid,dpi,self.ai_pct,self.ai_active),
                 Item::Battery => {
                     let t = self.battery_text();
                     self.draw_text(&mut content, &t, self.font(400), cx, mid);
@@ -1824,10 +1741,7 @@ fn native_level(hwnd: HWND, name: &'static str, path: &[(i32, String)]) -> Optio
 }
 
 enum Do {
-    Widgets,
-    Effect(usize),
     Notifications,
-    Overview,
     Native(HWND, u32, &'static str, usize, u32, String, Vec<(i32, String)>),
     Raise(HWND, u32),
     Child(i32, String),
@@ -2023,29 +1937,6 @@ pub fn draw_wifi_slashed(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
-fn draw_activity(pm:&mut Pixmap,x:f32,mid:f32,dpi:f32,pct:Option<f64>,live:bool) {
-    // A fixed silhouette keeps the AI item legible when status colours change.
-    let white_ink=white(255);
-    let mut ink=white(255);
-    if let Some(v)=pct.filter(|p|*p>=70.) {
-        let (r,g,b)=crate::fly_ai::level(v);
-        ink.set_color_rgba8(b,g,r,255);
-    } else if live {ink.set_color_rgba8(210,248,135,255);}
-    for (dx,dy,r) in [(7.5,1.,7.9),(15.6,-5.1,3.7),(15.9,5.3,2.5)] {
-        let (a,b,t)=(x+dx*dpi,mid+dy*dpi,r*dpi);
-        let mut p=PathBuilder::new();
-        p.move_to(a,b-t);
-        for (u,v) in [(1.,-1.),(1.,1.),(-1.,1.),(-1.,-1.)] {
-            let end=if u==v {(a,b+t*v)}else{(a+t*u,b)};
-            p.quad_to(a+u*t*0.19,b+v*t*0.19,end.0,end.1);
-        }
-        p.close();
-        if let Some(shape)=p.finish(){
-            pm.fill_path(&shape,if dx<10.{&white_ink}else{&ink},FillRule::Winding,Transform::identity(),None);
-        }
-    }
-}
-
 fn draw_wired(pm:&mut Pixmap,x:f32,mid:f32,dpi:f32) {
     let mut p=PathBuilder::new();
     for (base,dir) in [(1.,1.),(16.,-1.)] {
@@ -2115,30 +2006,5 @@ pub fn draw_battery(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, pct: u8, pl
             pm.stroke_path(&p, &rim, &s, Transform::identity(), None);
             pm.fill_path(&p, &white(255), FillRule::Winding, Transform::identity(), None);
         }
-    }
-}
-
-#[cfg(test)]
-mod net_icon_tests {
-    use super::*;
-
-    /// The network icon states side by side on a dark strip, to target/net_icons.png
-    /// (cargo test net_icons_snapshot -- --ignored).
-    #[test]
-    #[ignore]
-    fn net_icons_snapshot() {
-        let s = 4.0f32; // big, to judge the shapes
-        let (w, h) = ((5.0 * 30.0 * s) as u32, (24.0 * s) as u32);
-        let mut pm = Pixmap::new(w, h).unwrap();
-        pm.fill(Color::from_rgba8(40, 44, 52, 255));
-        let (y, ih) = (6.0 * s, 12.5 * s);
-        draw_wifi(&mut pm, 6.0 * s, y, 17.0 * s, ih, 3, false);
-        draw_wifi(&mut pm, 36.0 * s, y, 17.0 * s, ih, 0, true);
-        draw_bang(&mut pm, (36.0 + 17.0 + NET_BANG as f32 * 0.55) * s, y, ih);
-        draw_wifi_slashed(&mut pm, 66.0 * s, y, 17.0 * s, ih);
-        draw_wifi(&mut pm, 96.0 * s, y, 17.0 * s, ih, 1, false);
-        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
-        let path = format!(r"{}/target/net_icons.png", env!("CARGO_MANIFEST_DIR"));
-        assert!(crate::gfx::save_png(&path, w, h, pm.data()));
     }
 }

@@ -605,11 +605,7 @@ impl Shell {
 
     /// Top-level windows that would get a taskbar button, in z-order (front first).
     pub fn app_windows(&mut self) -> Vec<AppWindow> {
-        self.collect_windows(true,false)
-    }
-
-    pub fn overview_windows(all_spaces:bool) -> Vec<AppWindow> {
-        Self::default().collect_windows(false,all_spaces)
+        self.collect_windows(true, false)
     }
 
     fn collect_windows(&mut self, identity: bool, all_spaces:bool) -> Vec<AppWindow> {
@@ -1140,14 +1136,6 @@ pub fn show_in_explorer(path: &str) {
     }
 }
 
-/// Run a program with arguments, no window (shutdown /r and the like).
-pub fn run_hidden(exe: &str, args: &str) {
-    unsafe {
-        let (open, e, a) = (wide("open"), wide(exe), wide(args));
-        ShellExecuteW(HWND::default(), PCWSTR(open.as_ptr()), PCWSTR(e.as_ptr()), PCWSTR(a.as_ptr()), PCWSTR::null(), SW_HIDE);
-    }
-}
-
 /// File name of a process's exe ("SnippingTool.exe"), uncached.
 pub fn exe_name(pid: u32) -> Option<String> {
     unsafe {
@@ -1173,32 +1161,6 @@ pub fn window_pid(h: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     pid
-}
-
-/// "Change Icon…": an Open dialog for an image (PNG, ICO, JPG) or an exe / dll / shortcut to take the icon from.
-pub fn pick_icon_file(owner: HWND) -> Option<String> {
-    use windows::core::w;
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH};
-    unsafe {
-        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        let images = wide(crate::i18n::t("Icons and images"));
-        let all = wide(crate::i18n::t("All files"));
-        let title = wide(crate::i18n::t("Choose an icon"));
-        let types = [
-            COMDLG_FILTERSPEC { pszName: PCWSTR(images.as_ptr()), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.exe;*.dll;*.lnk") },
-            COMDLG_FILTERSPEC { pszName: PCWSTR(all.as_ptr()), pszSpec: w!("*.*") },
-        ];
-        d.SetFileTypes(&types).ok()?;
-        d.SetTitle(PCWSTR(title.as_ptr())).ok()?;
-        d.Show(owner).ok()?;
-        let item = d.GetResult().ok()?;
-        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
-        let s = p.to_string().ok();
-        CoTaskMemFree(Some(p.0 as *const c_void));
-        s
-    }
 }
 
 #[cfg(test)]

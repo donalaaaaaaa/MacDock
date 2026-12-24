@@ -21,13 +21,42 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::fan::Request;
 use crate::gfx::{self, Font, Surface};
 
-/// Posted to the dock when the picker closed a window: look at the app's windows again now.
+/// What the dock asks the picker to show.
+pub struct Request {
+    pub key: String,
+    pub wins: Vec<(isize, String)>,
+    pub icon: Option<Pixmap>,
+    pub anchor: RECT,
+    pub monitor: RECT,
+    pub scale: f32,
+    pub motion: bool,
+    pub dock: isize,
+    pub side: i8,
+}
+
+/// Posted to the dock when a preview cell is clicked; wparam is the window HWND.
+pub const WM_PICKER_PICK: u32 = WM_APP + 40;
+/// Posted to the dock when the picker closed a window.
 pub const WM_DOCK_REFRESH: u32 = WM_APP + 41;
 const WM_PICK_SHOW: u32 = WM_APP + 1;
 const WM_PICK_HIDE: u32 = WM_APP + 2;
+
+fn fit(title: &str, font: Font, room: f32) -> String {
+    if gfx::measure(title, font).0 as f32 <= room {
+        return title.to_string();
+    }
+    let mut chars: Vec<char> = title.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let s: String = chars.iter().collect::<String>().trim_end().to_string() + "…";
+        if gfx::measure(&s, font).0 as f32 <= room {
+            return s;
+        }
+    }
+    String::new()
+}
 
 // DWM_THUMBNAIL_PROPERTIES.dwFlags
 const TNP_RECTDESTINATION: u32 = 0x1;
@@ -673,7 +702,7 @@ impl Picker {
             if c.text.as_ref().is_some_and(|t| t.0 == key) {
                 continue;
             }
-            c.text = gfx::smooth_text(&crate::fan::fit(c.title.trim(), Font { px: font.px * 2, ..font }, room * 2.0), font).map(|p| (key, p));
+            c.text = gfx::smooth_text(&fit(c.title.trim(), Font { px: font.px * 2, ..font }, room * 2.0), font).map(|p| (key, p));
         }
     }
 
@@ -764,7 +793,7 @@ impl Picker {
             }
             (Some(Hit::Cell(i)), false) => {
                 unsafe {
-                    let _ = PostMessageW(hwnd_of(self.dock), crate::fan::WM_FAN_PICK, WPARAM(self.cells[i].hwnd as usize), LPARAM(0));
+                    let _ = PostMessageW(hwnd_of(self.dock), WM_PICKER_PICK, WPARAM(self.cells[i].hwnd as usize), LPARAM(0));
                 }
                 self.close();
             }
@@ -1062,36 +1091,5 @@ mod tests {
         // off to the side at the dock's height, or far above the panel: away
         assert!(!p.pointer_near(POINT { x: 300, y: 1050 }));
         assert!(!p.pointer_near(POINT { x: 948, y: p.pos.1 - 60 }));
-    }
-
-    /// Render a picker of three made-up windows over a plain backdrop to target/picker.png, the second hovered on
-    /// its close button and the third a minimized window's snapshot (cargo test picker_snapshot -- --ignored).
-    /// The live pictures are DWM's and are not in the file: their boxes show where they go.
-    #[test]
-    #[ignore]
-    fn picker_snapshot() {
-        let s: f32 = std::env::var("PICKER_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5);
-        let mut p = picker(3, s);
-        let mut back = Pixmap::new(p.size.0, p.size.1).unwrap();
-        back.fill(Color::from_rgba8(0x90, 0x50, 0x40, 255));
-        gfx::blur(&mut back, 30.0 * s);
-        p.under = Some(back.clone());
-        p.glass = build_glass(p.under.as_ref(), p.size, s, p.lay.panel);
-        let (_, _, bw, bh) = p.lay.thumb;
-        let mut pic = Pixmap::new(1600, 1000).unwrap();
-        pic.fill(Color::from_rgba8(0xF2, 0xF2, 0xF2, 255));
-        p.cells[2].still = still_for(pic, bw as u32, bh as u32, 5.0 * s);
-        p.cells[0].src = (1600, 1000);
-        p.cells[0].thumb = Some(0);
-        p.hover = Some(Hit::Close(1));
-        p.titles();
-        let mut layer = Pixmap::new(p.size.0, p.size.1).unwrap();
-        p.paint(&mut layer.as_mut());
-        let mut out = Pixmap::new(p.size.0, p.size.1).unwrap();
-        out.fill(Color::from_rgba8(0x90, 0x50, 0x40, 255));
-        out.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        p.cells[0].thumb = None; // not a real handle: nothing to unregister
-        let path = format!(r"{}/target/picker.png", env!("CARGO_MANIFEST_DIR"));
-        assert!(gfx::save_png(&path, out.width(), out.height(), out.data()));
     }
 }

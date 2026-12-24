@@ -1118,41 +1118,4 @@ mod tests {
         let (_, y) = a.cell_xy(a.sel, a.width - 2.0 * PAD.0);
         assert!(y + CELL_H <= a.target + (a.height - GRID_Y) + 8.5 && y >= a.target - 0.5, "y {y} target {}", a.target);
     }
-
-    /// The Apps window with the real app list on a dark backdrop: target/apps.png
-    /// (cargo test apps_snapshot -- --ignored).
-    #[test]
-    #[ignore]
-    fn tahoe_sample() {
-        unsafe{let _=windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_APARTMENTTHREADED);}
-        crate::i18n::set("zh-CN");
-        crate::gfx::load_fonts();
-        crate::launchpad::load_now();
-        let mut a=Apps::empty(Vec::new(),vec![],false);
-        a.fit_work_area(windows::Win32::Foundation::RECT{left:0,top:0,right:1920,bottom:1080},1.);
-        a.pick_up();
-        let (w,h,px)=crate::flyout::snapshot_glass(&mut a,1.);
-        assert!(crate::gfx::save_png("target/tahoe_apps.png",w,h,&px));
-    }
-
-    #[test]
-    #[ignore]
-    fn apps_snapshot() {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
-        let cfg = crate::config::Config::load();
-        crate::i18n::set(&cfg.language);
-        crate::gfx::set_interface_font(&cfg.interface_font);
-        crate::launchpad::load_now();
-        let mut a = Apps::empty(Vec::new(), load_recents(), false);
-        let (area, dpi) = crate::display::cursor_work_area();
-        a.fit_work_area(area, dpi);
-        a.pick_up();
-        assert!(a.apps.len() > 10, "only {} apps", a.apps.len());
-        let (w, h, px) = crate::flyout::snapshot_glass(&mut a, dpi as f32);
-        let path = format!(r"{}\target\apps.png", env!("CARGO_MANIFEST_DIR"));
-        assert!(crate::gfx::save_png(&path, w, h, &px));
-    }
 }

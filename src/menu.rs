@@ -30,14 +30,6 @@ impl Entry {
         let text = text.into();
         Entry::Item { text, gesture: String::new(), enabled: true, checked: false, symbol: None, danger: false }
     }
-    pub fn symbol(mut self, glyph:&'static str)->Self {
-        if let Self::Item{symbol,..}=&mut self {*symbol=Some(glyph);}
-        self
-    }
-    pub fn delete_button(mut self)->Self {
-        if let Self::Item{danger,..}=&mut self {*danger=true;}
-        self.symbol("\u{E74D}")
-    }
     pub fn gesture(mut self, g: &str) -> Entry {
         if let Entry::Item { gesture, .. } = &mut self {
             *gesture = g.into();
@@ -463,19 +455,6 @@ fn layout(entries:&[Entry],dpi:f64,from_bar:bool)->(Labels,Vec<(f64,f64,bool)>,f
     let content_w = (6.0 + 18.0 + text_w + gest_w + 12.0).max(if from_bar { 238. } else if entries.iter().any(|e|matches!(e,Entry::Item{symbol:Some(_),..})) {172.} else { MIN_W }).ceil();
     let (pw, ph) = (content_w + 2.0 * (PAD + MARGIN), y + 2.0 * (PAD + MARGIN));
     (texts,rows,content_w,pw,ph)
-}
-
-#[cfg(test)]
-pub fn preview_widget(entries:&[Entry]) {
-    let dpi=2.;
-    let (texts,_,cw,pw,ph)=layout(entries,dpi,false);
-    let (w,h)=((pw*dpi) as u32,(ph*dpi) as u32);
-    let mut sf=Surface::new(w,h).unwrap();
-    let mut bg=Pixmap::new(w,h).unwrap();
-    bg.fill(Color::from_rgba8(136,90,84,255));
-    paint_panel(&mut sf,dpi,Some(bg));
-    paint(&mut sf,entries,&texts,Some(0),cw,dpi,None);
-    assert!(gfx::save_png("target/widget-menu.png",w,h,sf.bytes()));
 }
 
 fn paint_panel(sf: &mut Surface, dpi: f64, under: Option<Pixmap>) {

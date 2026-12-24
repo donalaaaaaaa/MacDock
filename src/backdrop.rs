@@ -83,8 +83,7 @@ fn spawn_closer(shared: Arc<Shared>) -> Sender<Teardown> {
     let (tx, rx) = channel::<Teardown>();
     let _ = std::thread::Builder::new().name("capture-close".into()).spawn(move || {
         shared.closer.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
-        crate::hang::register("capture-close");
-        let _com = crate::fly_wifi::mta();
+        let _com = crate::sysctl::mta();
         for t in rx {
             let (session, pool, token) = &t.0;
             let _ = pool.RemoveFrameArrived(windows::Foundation::EventRegistrationToken { Value: *token });
@@ -172,8 +171,7 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
         .name("glass-capture".into())
         .spawn(move || {
             shared.worker.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
-            crate::hang::register("glass-capture");
-            let _com = crate::fly_wifi::mta();
+            let _com = crate::sysctl::mta();
             // A clear desktop needs neither a capture session nor a graphics device.
             let mut active: Option<(SharedDevice,Captures)> = None;
             let closer = spawn_closer(shared.clone());
@@ -695,8 +693,6 @@ impl Backdrop {
         changed
     }
 
-    pub fn has_pixels(&self) -> bool { !self.strips.is_empty() }
-
     fn send(&mut self, job: Job) {
         let Some(tx) = &self.jobs else { return };
         if let Err(e) = tx.send(job) {
@@ -714,11 +710,6 @@ impl Backdrop {
         if self.jobs.is_none() || since == 0 || now_ms().saturating_sub(since) < STUCK_MS {
             return false;
         }
-        let threads = [
-            ("glass-capture", self.shared.worker.load(Ordering::Relaxed)),
-            ("capture-close", self.shared.closer.load(Ordering::Relaxed)),
-        ];
-        crate::hang::report_threads("live glass capture stuck for 3 s, worker replaced", &threads);
         self.replace_worker("stuck");
         if let Some(tx) = &self.jobs {
             let _ = tx.send(Job::Update(self.region));
@@ -755,7 +746,7 @@ impl Backdrop {
 #[test]
 #[ignore]
 fn capture_switch_live() {
-    let _com=crate::fly_wifi::mta();
+    let _com = crate::sysctl::mta();
     let region=RECT{left:-32000,top:-32000,right:32000,bottom:32000};
     let list:Vec<_>=windows_under(&region).into_iter()
         .filter(|(_,r)|r.right-r.left>460 && r.bottom-r.top>360).take(2).collect();

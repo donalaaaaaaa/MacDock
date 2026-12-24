@@ -410,22 +410,6 @@ fn safe_text_only(){
 }
 #[test]
 #[ignore]
-fn center_layout(){
-    use crate::flyout::Content;
-    let mut c=Center::new();
-    for (i,(app,head,text)) in [("日历","项目例会","下午 2:00 – 2:30"),("天气","杭州 · 小雨","预计 15 分钟后降雨逐渐减弱。"),("邮件","设计评审","本周产品设计更新及测试反馈。"),("提醒事项","准备明天的演示","今天 18:00"),("音乐","已加入播放列表","轻音乐"),("文档","保存成功","草稿")].into_iter().enumerate(){
-        c.rows.push(Notice{group:i,app:app.into(),icon:None,at:now_filetime()-i as i64*600000000,lines:vec![head.into(),text.into()]});
-    }
-    unsafe{let _=windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_APARTMENTTHREADED);}
-    let (w,h,p)=crate::flyout::snapshot(&mut c,1.);
-    assert!(crate::gfx::save_png(concat!(env!("CARGO_MANIFEST_DIR"),"/target/center.png"),w,h,&p));
-    c.wheel(-120);assert_eq!(c.first,1);
-    c.click(11,0.);assert_eq!(c.expanded,Some(1));
-    assert!(crate::flyout::snapshot(&mut c,1.).1>h);
-    c.click(3,0.);assert!(c.rows.is_empty() && c.hidden);
-}
-#[test]
-#[ignore]
 fn notification_probe(){
     let rows=query(true);
     println!("{} entries, {} with text",rows.len(),rows.iter().filter(|n|!n.lines.is_empty()).count());

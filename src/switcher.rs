@@ -965,51 +965,6 @@ fn hook_thread() {
 mod tests {
     use super::*;
 
-    /// Writes target/switcher_glide.png (the square half way from the first app to the third) and
-    /// target/switcher.png (settled), over the real screen. One app has no icon: its faint tile shows.
-    #[test]
-    #[ignore]
-    fn switcher_snapshot() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
-        let mut sw = Switcher {
-            hwnd: HWND::default(), shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(),
-            sel: 0, shown: true, s: 1.0, pos: (0, 0), size: (1, 1), cell: 1.0, glass: None, glass_job: None, surface: None,
-            label: None, shown_at: None, slide: None, vdm: None, mon: target_monitor(), this_screen: true,
-            per_window: false, vis: 0, first: 0,
-        };
-        for (name, src) in [
-            ("File Explorer", r"C:\Windows\explorer.exe"),
-            ("Notepad", r"C:\Windows\System32\notepad.exe"),
-            ("Command Prompt", r"C:\Windows\System32\cmd.exe"),
-            ("Missing", r"C:\nowhere\missing.exe"),
-            ("Registry Editor", r"C:\Windows\regedit.exe"),
-        ] {
-            let key = format!("exe:{src}");
-            sw.icons.insert(key.clone(), Icon { name: name.into(), src: src.into(), exe: None, pm: None, px: 0, asked: 0 });
-            sw.apps.push(App { icon: key.clone(), key, name: name.into(), wins: Vec::new() });
-        }
-        sw.place();
-        let px = sw.icon_px;
-        for ic in sw.icons.values_mut() {
-            ic.pm = shell::icon(&ic.src, px).map(|p| crate::tile::native(p, px));
-            ic.px = px;
-        }
-        sw.glass = build_glass(sw.pos, sw.size, sw.s, sw.panel(), true);
-        let now = Instant::now();
-        sw.slide = Some((sw.cell_origin(0).0, now - Duration::from_millis(30)));
-        sw.sel = 2;
-        for (file, slide) in [("switcher_glide", sw.slide), ("switcher", None)] {
-            sw.slide = slide;
-            sw.ensure_label();
-            let mut pm = sw.glass.clone().unwrap();
-            sw.draw(&mut pm.as_mut(), now);
-            let path = format!(r"{}\target\{file}.png", env!("CARGO_MANIFEST_DIR"));
-            assert!(gfx::save_png(&path, pm.width(), pm.height(), pm.data()));
-        }
-    }
-
     #[test]
     fn listed_keeps_current_desktop_and_optionally_this_screen() {
         // this screen only: a window on the other monitor is out, even on the current desktop

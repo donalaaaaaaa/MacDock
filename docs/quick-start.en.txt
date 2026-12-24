@@ -1,119 +1,23 @@
-MacDock V49.7  |  Windows 11 x64  |  Yuniuy Public Fork
-https://github.com/Yuniuy/MacDock
-==================================================
+MacDock V50.0 · Quick Start (Windows 11 x64)
 
-FIRST RUN
-1. Save the ZIP on your PC, right-click it, choose "Extract All", and place it
-   in a folder you plan to keep.
-2. Open the extracted folder and double-click macdock.exe. Keep the fonts
-   folder in the same directory. No installer is needed — do not run it from
-   inside the ZIP archive. If another MacDock build is running, quit it first.
-3. The dock appears at the bottom and the menu bar at the top. While running,
-   the Windows taskbar is hidden by default. Settings are stored locally, so
-   icons and widgets will reflect your own PC.
-4. Try it out first. To launch at sign-in, open the top-left system menu and
-   check "Open Dock at Login".
+1. Launch
+   - Extract the entire ZIP to a normal folder (keep the `fonts` folder) and run `macdock.exe`.
+   - On first run, MacDock hides the Windows taskbar and auto-discovers pinned apps (up to 10).
 
-SOFTWARE UPDATES
-Go to Settings → General → Check for updates. Optional automatic checks are off by default. When enabled, MacDock checks GitHub for a stable release about a minute after startup and every six hours. Select View update to read the notes, then choose Download. After the SHA-256 check, select Install and restart.
-Keep the scripts and fonts folders. The updater uses Windows PowerShell.
+2. Everyday Controls
+   - Hover the Dock: real-time GPU Liquid Glass lens and refresh-rate-independent spring magnification.
+   - Drag icons: reorder pinned apps smoothly or drag away from the Dock to unpin.
+   - Drag & drop files: drop onto an app icon to open, or onto Recycle Bin to delete.
+   - Alt + Space: open Spotlight to search apps, math/unit conversions, and Windows Settings.
+   - Alt + Tab / Alt + `: macOS-style app and same-app window switcher.
+   - Right-click Dock gap or top-left menu: toggle auto-hide, edge position, motion speed, and settings.
 
-STAGE MANAGER (OFF BY DEFAULT)
-• Enable Stage Manager in Control Center or Settings > Desktop.
-  It immediately groups eligible windows by app on each display and minimizes
-  other groups.
-• In Settings > Desktop, enable "Show recent apps on the left" to keep
-  previews visible when there is room. If hidden, move to the middle of
-  the left edge. Full-screen apps hide the sidebar on their display.
-• Click a preview to switch. Scroll on landscape displays to expand into
-  an arc. Move away to fold it back. Portrait displays use compact pages.
-• Shift-click or drag a group onto the desktop to combine it with the active
-  group. Right-click a group to split off its front window.
-• Click empty wallpaper to put the active group away on that
-  display. Click again to restore it. Turn Stage Manager off to restore windows it
-  minimized. The switch is saved, but groups last only for this session.
-• Full-screen apps pause Stage on that display. Manually minimized windows,
-  topmost windows and dialogs are generally excluded. If perspective is
-  unavailable, the dock can show flat previews instead.
+3. Customizing Icons
+   - Run `IconTool.exe` to fine-tune individual icon sizes or assign custom PNG artwork.
 
-EVERYDAY USE
-• Settings: Open the top-left menu -> "Dock Settings…", or right-click the gap
-  between dock icons. Toggle auto-hide, window previews, and more.
-• Icons use your installed apps' native artwork with automatic visual-size
-  balancing (default size 38, magnification 1.55x, bottom margin 5). No extra
-  icon tiles, icon packs, or config files are required.
-• Top-left menu -> "Edit Widgets…" to add cards or set your Weather city. If
-  widgets were disabled, turn on "Desktop widgets" under Dock Settings ->
-  Desktop and restart the dock when prompted.
-• Top-left menu -> "Rain & Snow" -> choose Weather sync, Always rain, Always
-  snow, or Off. "Weather sync" shows no precipitation on clear days; pick
-  Always rain or Always snow to preview immediately.
-• Center area: Left-click an icon to launch or switch windows; right-click for
-  actions.
-• Launchers and main windows attempt to share one icon. "Recent Apps" filters
-  out documents, links, and common installers.
-• Right-click an app icon -> "Close Current Window…" requests
-  closing a single window; "Quit" requests closing the entire window group.
-  Apps may still show save/exit prompts. If a game hangs, exit from inside it.
-• Start music in a player that exposes Windows media controls. Right-click
-  the left media area to pick a player or choose "Choose Player Automatically".
-  Common web browsers are filtered out. This choice lasts until MacDock exits.
-  Hover briefly to expand the controls if space permits. Progress and buttons
-  depend on the player. Control Center and the music widget share the selection.
-• NetEase Cloud Music heart button (optional): In NetEase Cloud Music's global
-  shortcut settings, bind "Like" to Ctrl + Alt + L (resolve any shortcut
-  conflict first). Clicking toggles Like/Unlike on your logged-in account.
-• Right controls: Show Desktop (click again to restore) and Mission Control.
-  Hover to reveal Screenshot and Lock Screen. On narrow screens or crowded
-  docks, some controls may collapse.
-• Desktop widgets: Right-click any card to edit, adjust, or remove it. Weather
-  requires internet access; set your preferred city.
-• "Show AI Usage" is off by default on fresh configs (existing Preview configs
-  keep their saved toggle). When enabled, it reads local logs and session info
-  from AI tools; turning it off stops polling. Claude online quota lookup is a
-  separate opt-in switch (off by default).
-• Genie animations may store local minimized-window snapshots under
-  %LOCALAPPDATA%\MacDock-Preview-V2\snaps. Never upload this cache publicly.
-• Weather queries Open-Meteo for city lookup and forecasts. Different MacDock
-  versions may share the same Windows login startup entry.
+4. Quit & Restore Taskbar
+   - Click the top-left menu → "Quit Dock" (or right-click a gap on the Dock if Menu Bar is off).
+   - If the taskbar stays hidden after an unexpected crash, run: `.\macdock.exe --restore`
 
-ICON TOOL (OPTIONAL)
-• Open IconTool.exe. It follows the Windows display language and uses English
-  outside Simplified Chinese locales. Select a pinned app or use "Browse…".
-• Click "Choose PNG…" for a local PNG up to 4 MB and 2048 × 2048 pixels.
-  Uncheck "Auto balance" to set the icon size between 50% and 100%.
-• Click "Save" and restart MacDock. To undo, click "Reset" and restart.
-  These settings affect only the dock and leave app files unchanged.
-• Rules and PNG copies are stored in
-  %APPDATA%\MacDock-Preview-V2\icon-adjustments. Resetting keeps old local PNG
-  copies on disk. For batch setup, see scripts\Set-DockIcon.ps1 and the GitHub
-  README.
-
-CONTINUOUS BACKGROUND APP ACTIONS
-• Open the top-bar "Background apps" panel and right-click any icon. After
-  picking a menu item, the panel stays open so you can right-click other icons.
-• Left-click an app, click outside the panel, or press Esc to close it.
-
-WECHAT IN SYSTEM TRAY
-• Hovering WeChat in the top tray panel highlights only; left-click recalls
-  WeChat and right-click opens its menu.
-• Left-clicking the WeChat dock icon or choosing "Open" tries to recall an
-  existing background instance first (the first click may expand the tray). If
-  multiple instances exist or recall does not respond, select WeChat from the
-  tray panel manually. Shift + Click and middle-click open a new window.
-
-QUIT & RESTORE TASKBAR
-• Normal quit: Top-left menu -> "Quit Dock", then confirm to restore the
-  Windows taskbar. If the menu bar is turned off, right-click the empty space
-  between dock icons and choose "Quit Dock".
-• If the taskbar remains hidden after an unexpected crash, launch macdock.exe
-  again and quit normally. If it still does not return, right-click inside the
-  extracted folder, choose "Open in Terminal", and run in PowerShell:
-  .\macdock.exe --restore
-• Uninstall: Uncheck "Open Dock at Login" if enabled, quit MacDock normally,
-  and delete the extracted folder. Local settings and notes live in
-  %APPDATA%\MacDock-Preview-V2 — back up or remove as desired.
-
-Based on GodrezJr2/MacDock 0.8.4. V49.7 is this independent fork's release
-number. Code license: LICENSE (MIT). Licenses for Inter, Plate Display, Plate
-Text, and Source Han Sans are included in the fonts folder.
+5. Local Data
+   - Settings are stored locally in `%APPDATA%\MacDock-Preview-V2\config.json`.

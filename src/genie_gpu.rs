@@ -51,13 +51,6 @@ pub struct Look {
     pub drop: f32,
 }
 
-impl Look {
-    /// square corners, no shadow
-    pub fn flat(w: f64, h: f64) -> Look {
-        Look { w: w as f32, h: h as f32, margin: 0.0, radius: 0.0, sigma: 1.0, shadow: 0.0, drop: 0.0 }
-    }
-}
-
 pub struct Gpu {
     pub hwnd: HWND,
     dev: ID3D11Device,
@@ -249,13 +242,6 @@ impl Gpu {
             }
             Ok(srv)
         }
-    }
-
-    /// Draw the mesh; `rows` are (left, right, y) in screen pixels, `origin` is the window's top-left.
-    /// `alpha` fades the whole mesh (premultiplied), 1.0 while it moves.
-    #[cfg(test)]
-    pub fn draw(&mut self, img: &Arc<Pixmap>, rows: &[(f64, f64, f64)], origin: (f64, f64), alpha: f32) -> windows::core::Result<()> {
-        self.draw_many(&[(img, rows, Look::flat(1.0, 1.0))], origin, alpha, false)
     }
 
     /// Draw several meshes in one frame, the first at the back; each is (snapshot, rows, look) with rows as
