@@ -120,6 +120,8 @@ pub enum Act {
     Restore { front: HWND, minimized: Vec<HWND> },
     OpenSettings,
     OpenApps,
+    OpenClipboard,
+    OpenSysMon,
     RecallWeChat(crate::wechat::Session),
 }
 
@@ -550,10 +552,55 @@ fn apps_icon() -> Option<Pixmap> {
     Some(pm)
 }
 
-fn fallback_icon(name: &str, px: u32) -> Option<Pixmap> {
+/// Frameless Launchpad / Apps icon: 3x3 colorful rounded dots floating directly with no square box.
+fn apps_icon_frameless(px: u32) -> Option<Pixmap> {
+    let n = 256.0f32;
+    let mut pm = Pixmap::new(256, 256)?;
+    const COLOURS: [(u8, u8, u8); 9] = [
+        (0xFF, 0x45, 0x3A),
+        (0xFF, 0x9F, 0x0A),
+        (0xFF, 0xD6, 0x0A),
+        (0x30, 0xD1, 0x58),
+        (0x40, 0xC8, 0xE0),
+        (0x0A, 0x84, 0xFF),
+        (0x5E, 0x5C, 0xE6),
+        (0xBF, 0x5A, 0xF2),
+        (0xFF, 0x37, 0x5F),
+    ];
+    let (size, gap) = (60.0, 20.0);
+    let start = (n - (3.0 * size + 2.0 * gap)) * 0.5;
+    for (k, &(r, g, b)) in COLOURS.iter().enumerate() {
+        let (x, y) = (start + (k % 3) as f32 * (size + gap), start + (k / 3) as f32 * (size + gap));
+        if let Some(sh_path) = gfx::rrect(x, y + 4.0, size, size, 17.0) {
+            let mut sh = Paint::default();
+            sh.anti_alias = true;
+            sh.set_color_rgba8(0, 0, 0, 56);
+            pm.fill_path(&sh_path, &sh, FillRule::Winding, Transform::identity(), None);
+        }
+        let Some(path) = gfx::rrect(x, y, size, size, 17.0) else { continue };
+        let mut p = Paint::default();
+        p.anti_alias = true;
+        let lift = |c: u8| c.saturating_add(((255 - c) as f32 * 0.24) as u8);
+        p.shader = LinearGradient::new(
+            Point::from_xy(0.0, y),
+            Point::from_xy(0.0, y + size),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(lift(b), lift(g), lift(r), 255)),
+                GradientStop::new(1.0, Color::from_rgba8(b, g, r, 255)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        )?;
+        pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+    }
+    Some(tile::native(pm, px))
+}
+
+fn fallback_icon(name: &str, px: u32, icon_tiles: bool) -> Option<Pixmap> {
     let n = 128.0f32;
     let mut pm = Pixmap::new(128, 128)?;
     let mut bg = Paint::default();
+    bg.anti_alias = true;
     bg.shader = LinearGradient::new(
         Point::from_xy(0.0, 0.0),
         Point::from_xy(0.0, n),
@@ -564,14 +611,26 @@ fn fallback_icon(name: &str, px: u32) -> Option<Pixmap> {
         SpreadMode::Pad,
         Transform::identity(),
     )?;
-    pm.fill_rect(Rect::from_xywh(0.0, 0.0, n, n)?, &bg, Transform::identity(), None);
+    if icon_tiles {
+        pm.fill_rect(Rect::from_xywh(0.0, 0.0, n, n)?, &bg, Transform::identity(), None);
+    } else {
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.push_circle(n * 0.5, n * 0.5, n * 0.44);
+        if let Some(circle) = pb.finish() {
+            pm.fill_path(&circle, &bg, FillRule::Winding, Transform::identity(), None);
+        }
+    }
     let ch: String = name.trim().chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().collect();
     if let Some(glyph) = gfx::text_ex(&ch, Font { face: gfx::ui_face(), px: 62, weight: 600 }, (255, 255, 255)) {
         let tx = ((128 - glyph.width() as i32) / 2).max(0);
         let ty = ((128 - glyph.height() as i32) / 2).max(0);
         pm.draw_pixmap(tx, ty, glyph.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     }
-    tile::make(&pm, px)
+    if icon_tiles {
+        tile::make(&pm, px)
+    } else {
+        Some(tile::native(pm, px))
+    }
 }
 
 fn best_pinned_match(items: &[Item], w: &AppWindow) -> Option<usize> {
@@ -1042,7 +1101,7 @@ impl Dock {
             let _ = RegisterShellHookWindow(self.hwnd);
         }
         self.load_frost();
-        if self.cfg.live_glass {
+        if !self.cfg.dock_transparent && self.cfg.live_glass {
             self.backdrop = crate::backdrop::Backdrop::new(self.hwnd, self.main_dock());
         }
         self.refresh(true);
@@ -1206,10 +1265,19 @@ impl Dock {
             }
             self.sync_edge_timer();
         }
-        if old.live_glass != self.cfg.live_glass {
-            self.backdrop = self.cfg.live_glass.then(|| crate::backdrop::Backdrop::new(self.hwnd, self.main_dock())).flatten();
+        if old.live_glass != self.cfg.live_glass || old.dock_transparent != self.cfg.dock_transparent {
+            let need_backdrop = !self.cfg.dock_transparent && self.cfg.live_glass;
+            self.backdrop = need_backdrop.then(|| crate::backdrop::Backdrop::new(self.hwnd, self.main_dock())).flatten();
+            if self.cfg.dock_transparent {
+                self.glass = None;
+                self.wall_strip = None;
+                self.behind = None;
+            } else if old.dock_transparent {
+                self.load_frost();
+            }
             self.behind = None;
             self.backdrop_gen += 1;
+            self.drawn_hash = 0;
         }
         if old.badges != self.cfg.badges {
             unsafe {
@@ -1311,6 +1379,13 @@ impl Dock {
     }
 
     fn load_frost(&mut self) {
+        if self.cfg.dock_transparent {
+            self.glass = None;
+            self.wall_strip = None;
+            self.behind = None;
+            self.drawn_hash = 0;
+            return;
+        }
         let sig = gfx::wallpaper_sig();
         self.wall_sig = (sig, 0);
         if let Some((pm, map)) = gfx::wallpaper_band(self.display.rect, self.edge()) {
@@ -1323,6 +1398,9 @@ impl Dock {
     }
 
     pub fn check_wallpaper(&mut self, sig: u64) {
+        if self.cfg.dock_transparent {
+            return;
+        }
         if sig != self.wall_sig.0 {
             self.load_frost();
             self.wake();
@@ -1436,7 +1514,11 @@ impl Dock {
             }
         }
         if spec == APPS_ITEM && !self.cfg.icon_overrides.contains_key(key) {
-            return apps_icon().and_then(|raw| tile::make(&raw, px)).map(Rc::new);
+            return if self.cfg.icon_tiles {
+                apps_icon().and_then(|raw| tile::make(&raw, px)).map(Rc::new)
+            } else {
+                apps_icon_frameless(px).map(Rc::new)
+            };
         }
         if let Some(path) = self.cfg.icon_overrides.get(key).and_then(|v| v.as_str()) {
             let lower = path.to_lowercase();
@@ -1452,7 +1534,7 @@ impl Dock {
         if exe.is_none() && !spec.to_lowercase().starts_with("shell:") && std::path::Path::new(spec).is_dir() {
             return shell::icon(spec, px).map(Rc::new);
         }
-        let ask = if self.cfg.icon_tiles { px.max(256) } else { px };
+        let ask = if self.cfg.icon_tiles { px.max(256) } else { px.max(128) };
         let raw = shell::icon(spec, ask).or_else(|| exe.and_then(|e| shell::icon(e, ask)))?;
         if self.cfg.icon_tiles {
             if let Some(t) = tile::make(&raw, px) {
@@ -1568,7 +1650,7 @@ impl Dock {
                     self.icons.remove(&key);
                     continue;
                 }
-                if let Some(fb) = fallback_icon(&it.name, self.icon_px()).map(Rc::new) {
+                if let Some(fb) = fallback_icon(&it.name, self.icon_px(), self.cfg.icon_tiles).map(Rc::new) {
                     it.icon = Some(fb.clone());
                     if let Some(e) = self.icons.get_mut(&key) {
                         e.1 = Some(fb);
@@ -2204,6 +2286,9 @@ impl Dock {
             ForgetRecent,
             ToggleRecents,
             ToggleStack,
+            ToggleTransparent,
+            OpenClipboard,
+            OpenSysMon,
         }
         let mut entries: Vec<Entry> = Vec::new();
         let mut acts: Vec<Option<Do>> = Vec::new();
@@ -2215,11 +2300,14 @@ impl Dock {
         match idx {
             None => {
                 add(Entry::item(if self.cfg.auto_hide { "Turn Hiding Off" } else { "Turn Hiding On" }), Some(Do::Hide));
+                add(Entry::item("Transparent Dock").checked(self.cfg.dock_transparent), Some(Do::ToggleTransparent));
                 add(Entry::Sep, None);
                 add(Entry::item("Show Recent Apps").checked(self.cfg.show_recents), Some(Do::ToggleRecents));
                 add(Entry::item("Show Downloads Stack").checked(self.cfg.downloads_stack), Some(Do::ToggleStack));
                 add(Entry::Sep, None);
                 add(Entry::item("Apps"), Some(Do::Apps));
+                add(Entry::item("Clipboard History…").gesture("Win+V"), Some(Do::OpenClipboard));
+                add(Entry::item("Activity & Memory Monitor…"), Some(Do::OpenSysMon));
                 add(Entry::item("Dock Settings…"), Some(Do::Settings));
                 if !self.cfg.menu_bar {
                     add(Entry::Sep, None);
@@ -2402,6 +2490,14 @@ impl Dock {
                 self.persist();
                 self.refresh(false);
             }
+            Do::ToggleTransparent => {
+                let old = self.cfg.clone();
+                self.cfg.dock_transparent = !self.cfg.dock_transparent;
+                self.persist();
+                self.settings_changed(&old, true);
+            }
+            Do::OpenClipboard => return Some(Act::OpenClipboard),
+            Do::OpenSysMon => return Some(Act::OpenSysMon),
             Do::HideStack => {
                 self.cfg.downloads_stack = false;
                 self.persist();
@@ -2421,7 +2517,7 @@ impl Dock {
     fn backdrop_tick(&mut self) {
         let (frames, layout) = std::mem::take(&mut self.bd_due);
         self.bd_last = self.clock.elapsed().as_secs_f64();
-        let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) else { return };
+        let Some(b) = self.backdrop.as_mut().filter(|_| !self.cfg.dock_transparent && self.cfg.live_glass) else { return };
         if frames {
             b.handled(false);
         }
@@ -2980,7 +3076,12 @@ impl Dock {
         mix(self.label_w.value.to_bits());
         mix(self.drag_x.to_bits());
         mix(self.drag_tilt.value.to_bits());
-        mix((self.dragging as u64) | ((self.drag_out as u64) << 1) | ((self.system_dark as u64) << 2));
+        mix(
+            (self.dragging as u64)
+                | ((self.drag_out as u64) << 1)
+                | ((self.system_dark as u64) << 2)
+                | ((self.cfg.dock_transparent as u64) << 3),
+        );
         mix(self.backdrop_gen);
         mix(self.label.as_ref().map_or(0, |l| l.1.data().as_ptr() as u64));
         for it in &self.items {
@@ -3070,73 +3171,78 @@ impl Dock {
             m.borrow_mut().insert(self.hwnd.0 as isize, hit_rect);
         });
 
-        // Prepare wallpaper + optional live backdrop texture (only recomputed when wallpaper or windows behind change!)
-        let (rl, rt, rr, rb) = match edge {
-            DockEdge::Bottom => (win_x, win_y + ply, win_x + self.win_w, win_y + ply + plh),
-            DockEdge::Left | DockEdge::Right => (win_x + plx, win_y + ply, win_x + plx + plw, win_y + ply + plh),
-        };
-        let region = RECT {
-            left: (rl * dpi).floor() as i32,
-            top: (rt * dpi).floor() as i32,
-            right: (rr * dpi).ceil() as i32,
-            bottom: (rb * dpi).ceil() as i32,
-        };
-        let glass_id = self.glass.as_ref().map_or(0, |g| g.data().as_ptr() as usize);
-        let bd_cached = self.behind.as_ref().is_some_and(|c| c.0 == region && c.1 == self.backdrop_gen && c.2 == glass_id)
-            && self.backdrop.as_ref().filter(|_| self.cfg.live_glass).is_none_or(|b| b.region() == region);
-        if !bd_cached {
+        let transparent = self.cfg.dock_transparent;
+        // Prepare wallpaper + optional live backdrop texture ONLY when glass plate is enabled
+        if transparent {
             self.behind = None;
-            if let Some(g) = &self.glass {
-                if self.wall_strip.as_ref().is_none_or(|w| w.0 != region || w.1 != glass_id) {
-                    if let Some(mut strip) = Pixmap::new((region.right - region.left).max(1) as u32, (region.bottom - region.top).max(1) as u32) {
-                        let (sx, sy, ox, oy) = self.glass_map;
-                        strip.draw_pixmap(
-                            0,
-                            0,
-                            g.as_ref(),
-                            &PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() },
-                            Transform::from_scale(sx, sy).post_translate(
-                                (self.display.rect.left - region.left) as f32 + ox,
-                                (self.display.rect.top - region.top) as f32 + oy,
-                            ),
-                            None,
-                        );
-                        self.wall_strip = Some((region, glass_id, strip));
-                    }
-                }
-                if let Some(mut comp) = self.wall_strip.as_ref().map(|w| w.2.clone()) {
-                    if let Some(bd) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
-                        if region != bd.region() {
-                            bd.update(region);
+        } else {
+            let (rl, rt, rr, rb) = match edge {
+                DockEdge::Bottom => (win_x, win_y + ply, win_x + self.win_w, win_y + ply + plh),
+                DockEdge::Left | DockEdge::Right => (win_x + plx, win_y + ply, win_x + plx + plw, win_y + ply + plh),
+            };
+            let region = RECT {
+                left: (rl * dpi).floor() as i32,
+                top: (rt * dpi).floor() as i32,
+                right: (rr * dpi).ceil() as i32,
+                bottom: (rb * dpi).ceil() as i32,
+            };
+            let glass_id = self.glass.as_ref().map_or(0, |g| g.data().as_ptr() as usize);
+            let bd_cached = self.behind.as_ref().is_some_and(|c| c.0 == region && c.1 == self.backdrop_gen && c.2 == glass_id)
+                && self.backdrop.as_ref().filter(|_| self.cfg.live_glass).is_none_or(|b| b.region() == region);
+            if !bd_cached {
+                self.behind = None;
+                if let Some(g) = &self.glass {
+                    if self.wall_strip.as_ref().is_none_or(|w| w.0 != region || w.1 != glass_id) {
+                        if let Some(mut strip) = Pixmap::new((region.right - region.left).max(1) as u32, (region.bottom - region.top).max(1) as u32) {
+                            let (sx, sy, ox, oy) = self.glass_map;
+                            strip.draw_pixmap(
+                                0,
+                                0,
+                                g.as_ref(),
+                                &PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() },
+                                Transform::from_scale(sx, sy).post_translate(
+                                    (self.display.rect.left - region.left) as f32 + ox,
+                                    (self.display.rect.top - region.top) as f32 + oy,
+                                ),
+                                None,
+                            );
+                            self.wall_strip = Some((region, glass_id, strip));
                         }
-                        bd.draw(region, &mut comp);
                     }
-                    gfx::blur(&mut comp, (5.5 * d).clamp(4.0, 10.0));
-                    self.behind = Some((region, self.backdrop_gen, glass_id, comp));
+                    if let Some(mut comp) = self.wall_strip.as_ref().map(|w| w.2.clone()) {
+                        if let Some(bd) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
+                            if region != bd.region() {
+                                bd.update(region);
+                            }
+                            bd.draw(region, &mut comp);
+                        }
+                        gfx::blur(&mut comp, (5.5 * d).clamp(4.0, 10.0));
+                        self.behind = Some((region, self.backdrop_gen, glass_id, comp));
+                    }
                 }
             }
-        }
 
-        // Update contrast-aware running dot brightness from the cached backdrop strip (O(1) array lookup)
-        if let Some((reg, _, _, comp)) = &self.behind {
-            let (bw, bh) = (comp.width() as i32, comp.height() as i32);
-            let data = comp.data();
-            for it in &mut self.items {
-                if it.size < 0.5 {
-                    continue;
-                }
-                let (dcx, dcy) = match edge {
-                    DockEdge::Bottom => (it.pos_x.value + it.size * 0.5, ply + plh - 5.0),
-                    DockEdge::Left => (plx + 3.5, it.pos_x.value + it.size * 0.5),
-                    DockEdge::Right => (plx + plw - 3.5, it.pos_x.value + it.size * 0.5),
-                };
-                let sx = ((win_x + dcx + sox) * dpi).round() as i32 - reg.left;
-                let sy = ((win_y + dcy + soy) * dpi).round() as i32 - reg.top;
-                if sx >= 0 && sx < bw && sy >= 0 && sy < bh {
-                    let off = ((sy * bw + sx) * 4) as usize;
-                    let lum = 0.0722 * data[off] as f32 + 0.7152 * data[off + 1] as f32 + 0.2126 * data[off + 2] as f32;
-                    let thresh = if it.dot_dark { 132.0 } else { 154.0 };
-                    it.dot_dark = lum > thresh;
+            // Update contrast-aware running dot brightness from the cached backdrop strip (O(1) array lookup)
+            if let Some((reg, _, _, comp)) = &self.behind {
+                let (bw, bh) = (comp.width() as i32, comp.height() as i32);
+                let data = comp.data();
+                for it in &mut self.items {
+                    if it.size < 0.5 {
+                        continue;
+                    }
+                    let (dcx, dcy) = match edge {
+                        DockEdge::Bottom => (it.pos_x.value + it.size * 0.5, ply + plh - 5.0),
+                        DockEdge::Left => (plx + 3.5, it.pos_x.value + it.size * 0.5),
+                        DockEdge::Right => (plx + plw - 3.5, it.pos_x.value + it.size * 0.5),
+                    };
+                    let sx = ((win_x + dcx + sox) * dpi).round() as i32 - reg.left;
+                    let sy = ((win_y + dcy + soy) * dpi).round() as i32 - reg.top;
+                    if sx >= 0 && sx < bw && sy >= 0 && sy < bh {
+                        let off = ((sy * bw + sx) * 4) as usize;
+                        let lum = 0.0722 * data[off] as f32 + 0.7152 * data[off + 1] as f32 + 0.2126 * data[off + 2] as f32;
+                        let thresh = if it.dot_dark { 132.0 } else { 154.0 };
+                        it.dot_dark = lum > thresh;
+                    }
                 }
             }
         }
@@ -3172,11 +3278,29 @@ impl Dock {
 
         gpu.begin_frame();
 
-        // 1. Separators (analytical SDF hairline)
-        let sep_rgba = if self.system_dark { [1.0, 1.0, 1.0, 0.34] } else { [0.12, 0.12, 0.14, 0.32] };
+        // 1. Separators (analytical SDF hairline; subtle dual-contrast when dock is transparent)
+        let sep_rgba = if transparent {
+            [1.0, 1.0, 1.0, 0.42]
+        } else if self.system_dark {
+            [1.0, 1.0, 1.0, 0.34]
+        } else {
+            [0.12, 0.12, 0.14, 0.32]
+        };
         for &sx in &self.seps {
-            let pad = if vertical { (plh.min(plw) * 0.24) as f32 } else { (plh * 0.18).round() as f32 };
+            let pad = if vertical { (plh.min(plw) * 0.24) as f32 } else { (plh * 0.20).round() as f32 };
             if vertical {
+                if transparent {
+                    gpu.push_rrect(
+                        ((plx + sox) as f32 + pad) * d,
+                        ((sx + soy) as f32) * d,
+                        (plw as f32 - 2.0 * pad) * d,
+                        1.5 * d,
+                        0.75 * d,
+                        [0.0, 0.0, 0.0, 0.24],
+                        0.0,
+                        0.0,
+                    );
+                }
                 gpu.push_rrect(
                     ((plx + sox) as f32 + pad) * d,
                     ((sx + soy - 0.5) as f32) * d,
@@ -3188,6 +3312,18 @@ impl Dock {
                     0.0,
                 );
             } else {
+                if transparent {
+                    gpu.push_rrect(
+                        ((sx + sox) as f32) * d,
+                        ((ply + soy) as f32 + pad) * d,
+                        1.5 * d,
+                        (plh as f32 - 2.0 * pad) * d,
+                        0.75 * d,
+                        [0.0, 0.0, 0.0, 0.24],
+                        0.0,
+                        0.0,
+                    );
+                }
                 gpu.push_rrect(
                     ((sx + sox - 0.5) as f32) * d,
                     ((ply + soy) as f32 + pad) * d,
@@ -3258,12 +3394,16 @@ impl Dock {
             let dim = (it.press.value * 0.24).clamp(0.0, 0.3) as f32;
             let tilt = if is_pressed && self.dragging { self.drag_tilt.value as f32 } else { 0.0 };
 
-            // Colored optical contact glow on glass under bottom dock icons
+            // Grounded ambient drop shadow (transparent dock) or colored optical glass reflection (glass plate)
             if !vertical && !(is_pressed && self.dragging) && it.size >= 8.0 {
-                if let Some((rgb, _)) = it.reflection {
-                    let lift_fade = (1.0 - (bounce / b * 1.4).clamp(0.0, 1.0)) as f32;
+                let lift_fade = (1.0 - (bounce / b * 1.4).clamp(0.0, 1.0)) as f32;
+                let fx = ((ix + draw_w * 0.5 + sox) * dpi) as f32;
+                if transparent {
+                    let fy = ((iy + draw_h + soy + 1.2) * dpi) as f32;
+                    let sh_a = opacity * (0.24 + 0.08 * (it.scale.value - 1.0).clamp(0.0, 1.0) as f32) * lift_fade;
+                    gpu.push_contact_glow(fx, fy, (draw_w * 0.42 * dpi) as f32, (draw_h * 0.11 * dpi) as f32, [0.0, 0.0, 0.0], sh_a);
+                } else if let Some((rgb, _)) = it.reflection {
                     let glow_a = opacity * (0.28 + 0.14 * (it.scale.value - 1.0).clamp(0.0, 1.0) as f32) * lift_fade;
-                    let fx = ((ix + draw_w * 0.5 + sox) * dpi) as f32;
                     let fy = ((ply + plh - icon_pad(edge) + soy + 1.5) * dpi) as f32;
                     gpu.push_contact_glow(fx, fy, (draw_w * 0.48 * dpi) as f32, (draw_h * 0.16 * dpi) as f32, rgb, glow_a);
                 }
@@ -3298,11 +3438,27 @@ impl Dock {
                         DockEdge::Left => (plx + 4.0, base_y + it.size * 0.5 + dx),
                         DockEdge::Right => (plx + plw - 4.0, base_y + it.size * 0.5 + dx),
                     };
-                    let rgba = if it.dot_dark {
+                    let rgba = if transparent {
+                        [0.98, 0.98, 1.0, 0.96 * ak]
+                    } else if it.dot_dark {
                         [0.12, 0.12, 0.14, 0.88 * ak]
                     } else {
                         [0.96, 0.96, 0.98, 0.90 * ak]
                     };
+                    if transparent {
+                        let hrad = rad + 1.05;
+                        let hdiam = hrad * 2.0 * d;
+                        gpu.push_rrect(
+                            ((dcx + sox) * dpi) as f32 - hrad * d,
+                            ((dcy + soy + 0.4) * dpi) as f32 - hrad * d,
+                            hdiam,
+                            hdiam,
+                            hrad * d,
+                            [0.0, 0.0, 0.0, 0.52 * ak],
+                            0.0,
+                            0.0,
+                        );
+                    }
                     let diam = rad * 2.0 * d;
                     gpu.push_rrect(
                         ((dcx + sox) * dpi) as f32 - rad * d,
@@ -3431,8 +3587,8 @@ impl Dock {
             } else {
                 [((self.lens_x.value + sox) * dpi) as f32, ((ply + plh * 0.44 + soy) * dpi) as f32]
             },
-            lens_power: self.lens_power.value as f32,
-            plate_alpha: (1.0 - self.hide.value * 0.35).clamp(0.0, 1.0) as f32,
+            lens_power: if transparent { 0.0 } else { self.lens_power.value as f32 },
+            plate_alpha: if transparent { 0.0 } else { (1.0 - self.hide.value * 0.35).clamp(0.0, 1.0) as f32 },
             bd_xform,
             has_backdrop: 0.0,
             dark_mode: if self.system_dark { 1.0 } else { 0.0 },
@@ -3585,7 +3741,7 @@ impl Dock {
                 }
             }
             DockEv::BackdropRecheck => {
-                if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
+                if let Some(b) = self.backdrop.as_mut().filter(|_| !self.cfg.dock_transparent && self.cfg.live_glass) {
                     if !self.hidden && b.update(b.region()) {
                         self.backdrop_gen += 1;
                         self.wake();
@@ -3599,7 +3755,7 @@ impl Dock {
                 }
             }
             DockEv::BackdropReady => {
-                if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
+                if let Some(b) = self.backdrop.as_mut().filter(|_| !self.cfg.dock_transparent && self.cfg.live_glass) {
                     if b.take() && !self.hidden {
                         self.backdrop_gen += 1;
                         self.wake();

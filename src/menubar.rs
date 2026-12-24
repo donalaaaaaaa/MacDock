@@ -83,11 +83,13 @@ pub enum Extra {
     Settings,
     Launchpad,
     Spotlight,
+    Clipboard,
+    SysMon,
 }
 
 impl Extra {
     pub fn centred(self) -> bool {
-        matches!(self, Extra::Settings | Extra::Launchpad | Extra::Spotlight)
+        matches!(self, Extra::Settings | Extra::Launchpad | Extra::Spotlight | Extra::Clipboard | Extra::SysMon)
     }
 
     pub fn is_window(self) -> bool {
@@ -1056,6 +1058,7 @@ impl MenuBar {
             Extra::Settings => Item::Logo,
             Extra::Launchpad => Item::Apps,
             Extra::Spotlight => Item::Search,
+            Extra::Clipboard | Extra::SysMon => Item::Logo,
         };
         self.slots.iter().find(|s| s.item == item).map(|s| (self.px(s.x), self.px(s.x + s.w)))
     }
@@ -1232,6 +1235,9 @@ impl MenuBar {
             (Entry::item("Microsoft Store…"), Do::Launch("ms-windows-store:")),
             (Entry::Sep, Do::None),
             (Entry::item("Force Quit…").gesture("Ctrl+Shift+Esc"), Do::Launch("taskmgr.exe")),
+            (Entry::item("Clipboard History…").gesture("Win+V"), Do::Clipboard),
+            (Entry::item("Activity & Memory Monitor…"), Do::SysMon),
+            (Entry::item("Reclaim Windows Memory"), Do::ReclaimMem),
             (Entry::Sep, Do::None),
             (Entry::item("Sleep"), Do::Sleep),
             (Entry::item("Restart…"), Do::Restart),
@@ -1281,6 +1287,11 @@ impl MenuBar {
             }
             Do::Raise(h, pid) => if pid != 0 && shell::window_pid(h) == pid { shell::activate(h); },
             Do::Notifications => return Some(BarAct::Flyout(Extra::Notifications, unsafe { GetSystemMetrics(SM_CXSCREEN) } - 10)),
+            Do::Clipboard => return Some(BarAct::Flyout(Extra::Clipboard, 0)),
+            Do::SysMon => return Some(BarAct::Flyout(Extra::SysMon, 0)),
+            Do::ReclaimMem => {
+                crate::win_takeover::reclaim_async();
+            }
             Do::KeysNow(k) => key(k),
             Do::Launch(t) => shell::launch(t),
             Do::HideApp | Do::QuitApp | Do::HideOthers => {
@@ -1742,6 +1753,9 @@ fn native_level(hwnd: HWND, name: &'static str, path: &[(i32, String)]) -> Optio
 
 enum Do {
     Notifications,
+    Clipboard,
+    SysMon,
+    ReclaimMem,
     Native(HWND, u32, &'static str, usize, u32, String, Vec<(i32, String)>),
     Raise(HWND, u32),
     Child(i32, String),

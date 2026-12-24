@@ -160,6 +160,8 @@ pub enum Cmd {
     Manage(String, usize),
     /// close and put this text on the clipboard (Spotlight's sums)
     Copy(String),
+    /// close, write text to clipboard, restore target window focus, and paste (Ctrl+V)
+    PasteClipboard(String, isize),
     /// close and open MacDock's Settings
     Settings,
 }

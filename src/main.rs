@@ -8,6 +8,7 @@ mod anim;
 mod apps;
 mod backdrop;
 mod badges;
+mod clipboard;
 mod config;
 mod display;
 mod dock;
@@ -15,6 +16,7 @@ mod dock_gpu;
 mod dropfiles;
 mod fly_cc;
 mod fly_settings;
+mod fly_sysmon;
 mod fly_tray;
 mod flyout;
 mod genie;
@@ -26,6 +28,7 @@ mod launchpad;
 mod menu;
 mod menubar;
 mod music;
+mod osd;
 mod picker;
 mod shell;
 mod spotlight;
@@ -35,6 +38,7 @@ mod taskbar;
 mod tile;
 mod tray;
 mod wechat;
+mod win_takeover;
 
 use std::cell::RefCell;
 
@@ -61,6 +65,11 @@ pub enum Ev {
     Settings(fly_settings::Change),
     Spotlight,
     Notices,
+    OpenApps,
+    OpenControlCenter,
+    Clipboard,
+    SysMon,
+    VolumeOsd,
 }
 
 thread_local! {
@@ -148,6 +157,8 @@ impl App {
             Act::Fullscreen => self.update_fullscreen(),
             Act::OpenSettings => self.open_settings(),
             Act::OpenApps => self.open_apps(),
+            Act::OpenClipboard => self.open_clipboard(),
+            Act::OpenSysMon => self.open_sysmon(),
             Act::RecallWeChat(session) => {
                 if !session.restore() {
                     if let Some(b) = self.bar.as_ref() {
@@ -251,6 +262,8 @@ impl App {
             menubar::Extra::Launchpad => Box::new(apps::Apps::new(motion)),
             menubar::Extra::Spotlight => Box::new(spotlight::Spotlight::new(motion)),
             menubar::Extra::Notifications => Box::new(badges::Center::new()),
+            menubar::Extra::Clipboard => Box::new(clipboard::ClipboardFlyout::new()),
+            menubar::Extra::SysMon => Box::new(fly_sysmon::SysMonFlyout::new()),
             menubar::Extra::Settings => return,
         };
         let f = flyout::Flyout::open(kind, content, right_px, top_px, dpi);
@@ -278,12 +291,49 @@ impl App {
         self.toggle_flyout(menubar::Extra::Spotlight, 0);
     }
 
+    fn open_clipboard(&mut self) {
+        self.toggle_flyout(menubar::Extra::Clipboard, 0);
+    }
+
+    fn open_sysmon(&mut self) {
+        self.toggle_flyout(menubar::Extra::SysMon, 0);
+    }
+
+    fn open_control_center(&mut self) {
+        let right = self
+            .bar
+            .as_ref()
+            .and_then(|b| b.extra_span(menubar::Extra::ControlCenter))
+            .map(|(_, r)| r)
+            .unwrap_or_else(|| unsafe { GetSystemMetrics(SM_CXSCREEN) } - 16);
+        self.toggle_flyout(menubar::Extra::ControlCenter, right);
+    }
+
+    fn sync_takeover(&self) {
+        let c = self.dock.config();
+        win_takeover::update_flags(win_takeover::TakeoverFlags {
+            shell_hotkeys: c.win_shell_takeover,
+            memory_guardian: c.win_memory_guardian,
+            rust_clipboard: c.rust_clipboard,
+            rust_osd: c.rust_osd,
+        });
+        clipboard::set_enabled(c.rust_clipboard);
+    }
+
     fn on_settings(&mut self, ch: fly_settings::Change) -> bool {
         use fly_settings::{Change, Key};
         let old = self.dock.config().clone();
         let mut done = true;
         match ch {
             Change::Restart => return !restart(),
+            Change::ReclaimMemory => {
+                win_takeover::reclaim_async();
+                return true;
+            }
+            Change::OpenSysMon => {
+                self.open_sysmon();
+                return true;
+            }
             Change::ResetAnimations => {
                 self.dock.update_config(fly_settings::reset_animations);
             }
@@ -363,6 +413,9 @@ impl App {
                         if let Some(b) = self.bar.as_mut() {
                             b.set_option(o, on);
                         }
+                    }
+                    Key::WinShellTakeover | Key::WinMemoryGuardian | Key::RustClipboard | Key::RustOsd => {
+                        self.sync_takeover();
                     }
                     _ => {}
                 }
@@ -488,6 +541,7 @@ impl App {
                     if self.fly.is_none() && self.win.is_none() {
                         flyout::release_closed_panels();
                     }
+                    win_takeover::periodic_tick();
                     if let Some(pid) = taskbar::explorer_pid() {
                         if self.explorer_pid != Some(pid) {
                             self.explorer_pid = Some(pid);
@@ -594,6 +648,9 @@ impl App {
                         flyout::Cmd::Copy(s) => {
                             let _ = shell::copy_text(&s);
                         }
+                        flyout::Cmd::PasteClipboard(s, target) => {
+                            clipboard::paste_into(s, target);
+                        }
                         flyout::Cmd::Settings => self.open_settings(),
                         flyout::Cmd::OpenWifi => shell::launch("ms-settings:network-wifi"),
                         _ => {}
@@ -602,6 +659,11 @@ impl App {
             }
             Ev::Settings(ch) => return self.on_settings(ch),
             Ev::Spotlight => self.open_spotlight(),
+            Ev::OpenApps => self.open_apps(),
+            Ev::OpenControlCenter => self.open_control_center(),
+            Ev::Clipboard => self.open_clipboard(),
+            Ev::SysMon => self.open_sysmon(),
+            Ev::VolumeOsd => osd::trigger_volume(),
             Ev::Notices => {
                 let right = unsafe { GetSystemMetrics(SM_CXSCREEN) } - 10;
                 if self.bar.is_some() {
@@ -703,10 +765,31 @@ fn set_spotlight_hotkey(on: bool) -> bool {
     }
 }
 
+fn handle_thread_msg(msg: &MSG, notices_key: bool) {
+    if msg.message == WM_HOTKEY {
+        if msg.wParam.0 == 1 {
+            push(Ev::Spotlight);
+        } else if notices_key && msg.wParam.0 == 3 {
+            push(Ev::Notices);
+        }
+    } else if msg.message == win_takeover::WM_TAKEOVER_ACT {
+        match msg.wParam.0 {
+            win_takeover::ACT_APPS => push(Ev::OpenApps),
+            win_takeover::ACT_SPOTLIGHT => push(Ev::Spotlight),
+            win_takeover::ACT_CONTROL_CENTER => push(Ev::OpenControlCenter),
+            win_takeover::ACT_NOTICES => push(Ev::Notices),
+            win_takeover::ACT_CLIPBOARD => push(Ev::Clipboard),
+            win_takeover::ACT_VOLUME_OSD => push(Ev::VolumeOsd),
+            _ => {}
+        }
+    }
+}
+
 fn main() {
     if std::env::args().any(|a| a == "--restore") {
         taskbar::restore(true);
         genie::restore_system_animation();
+        win_takeover::restore_policies();
         return;
     }
     std::panic::set_hook(Box::new(|info| {
@@ -715,6 +798,7 @@ fn main() {
         let _ = std::fs::write(format!("{}\\panic.log", config::dir()), format!("{info}\n{bt}"));
         taskbar::restore(true);
         genie::restore_system_animation();
+        win_takeover::restore_policies();
     }));
 
     let tries = if std::env::args().any(|a| a == "--restart") { 200 } else { 1 };
@@ -786,6 +870,16 @@ fn main() {
         switcher::set_backtick(app.dock.config().alt_backtick);
         switcher::start();
     }
+    {
+        let c = app.dock.config();
+        clipboard::start(c.rust_clipboard);
+        win_takeover::start(win_takeover::TakeoverFlags {
+            shell_hotkeys: c.win_shell_takeover,
+            memory_guardian: c.win_memory_guardian,
+            rust_clipboard: c.rust_clipboard,
+            rust_osd: c.rust_osd,
+        });
+    }
     picker::start();
     if std::env::args().any(|a| a == "--settings") {
         app.open_settings();
@@ -812,13 +906,7 @@ fn main() {
                 if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                     break;
                 }
-                if msg.message == WM_HOTKEY {
-                    if msg.wParam.0 == 1 {
-                        push(Ev::Spotlight);
-                    } else if notices_key && msg.wParam.0 == 3 {
-                        push(Ev::Notices);
-                    }
-                }
+                handle_thread_msg(&msg, notices_key);
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -826,13 +914,7 @@ fn main() {
                 if msg.message == WM_QUIT {
                     break 'run;
                 }
-                if msg.message == WM_HOTKEY {
-                    if msg.wParam.0 == 1 {
-                        push(Ev::Spotlight);
-                    } else if notices_key && msg.wParam.0 == 3 {
-                        push(Ev::Notices);
-                    }
-                }
+                handle_thread_msg(&msg, notices_key);
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -871,6 +953,9 @@ fn main() {
         for h in hooks {
             let _ = UnhookWinEvent(h);
         }
+        win_takeover::shutdown();
+        clipboard::shutdown();
+        osd::shutdown();
         if let Some(g) = app.genie.as_mut() {
             g.stop();
         }

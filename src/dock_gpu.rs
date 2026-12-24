@@ -579,21 +579,23 @@ impl DockGpu {
             self.ctx.OMSetBlendState(&self.blend, None, u32::MAX);
             self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
             self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-
-            // --- Pass 1: Liquid Glass Plate (1 draw call, 3 vertices) ---
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.ctx.Map(&self.plate_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-            *(mapped.pData as *mut PlateUniforms) = plate;
-            self.ctx.Unmap(&self.plate_cb, 0);
-
-            self.ctx.IASetInputLayout(None);
-            self.ctx.VSSetShader(&self.vs_plate, None);
-            self.ctx.PSSetShader(&self.ps_plate, None);
-            self.ctx.VSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
-            self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
             self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            self.ctx.PSSetShaderResources(0, Some(&[self.backdrop_srv.clone()]));
-            self.ctx.Draw(3, 0);
+
+            // --- Pass 1: Liquid Glass Plate (skipped completely when dock is fully transparent) ---
+            if plate.plate_alpha > 0.001 {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx.Map(&self.plate_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+                *(mapped.pData as *mut PlateUniforms) = plate;
+                self.ctx.Unmap(&self.plate_cb, 0);
+
+                self.ctx.IASetInputLayout(None);
+                self.ctx.VSSetShader(&self.vs_plate, None);
+                self.ctx.PSSetShader(&self.ps_plate, None);
+                self.ctx.VSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
+                self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
+                self.ctx.PSSetShaderResources(0, Some(&[self.backdrop_srv.clone()]));
+                self.ctx.Draw(3, 0);
+            }
 
             // --- Pass 2: Batched Icons, Contact Glows, Dots, Badges & Tooltip Pill ---
             if !self.verts.is_empty() {

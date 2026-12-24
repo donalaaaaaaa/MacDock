@@ -512,15 +512,19 @@ fn best_logo(png: &str, want: u32) -> Option<String> {
             quals[i..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
         };
         let size = num("targetsize-").or_else(|| num("scale-").map(|s| base * s / 100)).unwrap_or(base);
-        let unplated = quals.contains("unplated");
-        let cand = (size >= want, unplated, size, e.path().to_string_lossy().to_string());
+        let unplated = quals.contains("unplated") && size >= 32;
+        let cand = (unplated, size >= want, size, e.path().to_string_lossy().to_string());
         let better = match &best {
             None => true,
             Some(b) => match (cand.0, b.0) {
                 (true, false) => true,
                 (false, true) => false,
-                (true, true) => (cand.2, !cand.1) < (b.2, !b.1),
-                (false, false) => (cand.2, cand.1) > (b.2, b.1),
+                _ => match (cand.1, b.1) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    (true, true) => cand.2 < b.2,
+                    (false, false) => cand.2 > b.2,
+                },
             },
         };
         if better {
@@ -1175,5 +1179,20 @@ mod launch_fallback {
         let t = std::time::Instant::now();
         super::launch(p.to_str().unwrap());
         assert!(t.elapsed().as_secs() < 2, "launch took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn best_logo_prefers_unplated_transparent_over_plated_square() {
+        let dir = std::env::temp_dir().join(format!("macdock_logo_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let plated_88 = dir.join("Square44x44Logo.scale-200.png");
+        let unplated_256 = dir.join("Square44x44Logo.targetsize-256_altform-unplated.png");
+        std::fs::write(&plated_88, b"").unwrap();
+        std::fs::write(&unplated_256, b"").unwrap();
+        let stem = dir.join("Square44x44Logo.png");
+        let picked = super::best_logo(stem.to_str().unwrap(), 80).unwrap();
+        assert!(picked.ends_with("Square44x44Logo.targetsize-256_altform-unplated.png"), "picked {picked}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

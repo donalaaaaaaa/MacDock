@@ -54,6 +54,7 @@ pub struct Config {
     pub hide_taskbar: bool,
     pub menu_bar: bool,
     pub genie: bool,
+    pub dock_transparent: bool,
     pub icon_tiles: bool,
     pub auto_hide: bool,
     pub badges: bool,
@@ -89,6 +90,10 @@ pub struct Config {
     pub click_cycles: bool,
     pub menu_bar_fullscreen: bool,
     pub max_auto_pinned: usize,
+    pub win_shell_takeover: bool,
+    pub win_memory_guardian: bool,
+    pub rust_clipboard: bool,
+    pub rust_osd: bool,
     extra: Map<String, Value>,
 }
 
@@ -108,7 +113,8 @@ impl Default for Config {
             hide_taskbar: true,
             menu_bar: true,
             genie: true,
-            icon_tiles: true,
+            dock_transparent: true,
+            icon_tiles: false,
             auto_hide: false,
             badges: true,
             tray_icons: true,
@@ -143,6 +149,10 @@ impl Default for Config {
             click_cycles: false,
             menu_bar_fullscreen: false,
             max_auto_pinned: DEFAULT_MAX_AUTO_PINNED,
+            win_shell_takeover: true,
+            win_memory_guardian: true,
+            rust_clipboard: true,
+            rust_osd: true,
             extra: Map::new(),
         }
     }
@@ -218,6 +228,7 @@ impl Config {
         cfg.hide_taskbar = get_bool(&m, "HideTaskbar", cfg.hide_taskbar);
         cfg.menu_bar = get_bool(&m, "MenuBar", cfg.menu_bar);
         cfg.genie = get_bool(&m, "Genie", cfg.genie);
+        cfg.dock_transparent = get_bool(&m, "DockTransparent", cfg.dock_transparent);
         cfg.icon_tiles = get_bool(&m, "IconTiles", cfg.icon_tiles);
         cfg.auto_hide = get_bool(&m, "AutoHide", cfg.auto_hide);
         cfg.badges = get_bool(&m, "Badges", cfg.badges);
@@ -261,16 +272,20 @@ impl Config {
             .and_then(Value::as_u64)
             .map(|v| (v as usize).clamp(MAX_AUTO_PINNED.0, MAX_AUTO_PINNED.1))
             .unwrap_or(DEFAULT_MAX_AUTO_PINNED);
+        cfg.win_shell_takeover = get_bool(&m, "WinShellTakeover", cfg.win_shell_takeover);
+        cfg.win_memory_guardian = get_bool(&m, "WinMemoryGuardian", cfg.win_memory_guardian);
+        cfg.rust_clipboard = get_bool(&m, "RustClipboard", cfg.rust_clipboard);
+        cfg.rust_osd = get_bool(&m, "RustOsd", cfg.rust_osd);
 
         // Preserve any unknown keys cleanly
         for k in [
-            "IconSize", "Magnify", "DockGap", "DockPosition", "HideTaskbar", "MenuBar", "Genie", "IconTiles",
+            "IconSize", "Magnify", "DockGap", "DockPosition", "HideTaskbar", "MenuBar", "Genie", "DockTransparent", "IconTiles",
             "AutoHide", "Badges", "TrayIcons", "MenuBarSolid", "ShowRecents", "WindowFan", "SpotlightHotkey",
             "DownloadsStack", "BatteryPercent", "SecondaryDocks", "AppSwitcher", "SwitcherThisScreen",
             "SwitcherPerWindow", "AltBacktick", "GenieMs", "MagnifySpeed", "HideDelayMs", "HideSpeed",
             "ReduceMotion", "LiveGlass", "LaunchBounce", "AttentionRepeat", "DockTint", "DockTintColor",
             "DockTintStrength", "Language", "InterfaceFont", "FullscreenReveal", "WindowDots", "ClickCycles",
-            "MenuBarFullscreen", "MaxAutoPinned",
+            "MenuBarFullscreen", "MaxAutoPinned", "WinShellTakeover", "WinMemoryGuardian", "RustClipboard", "RustOsd",
         ] {
             m.remove(k);
         }
@@ -289,6 +304,7 @@ impl Config {
             "HideTaskbar": self.hide_taskbar,
             "MenuBar": self.menu_bar,
             "Genie": self.genie,
+            "DockTransparent": self.dock_transparent,
             "IconTiles": self.icon_tiles,
             "AutoHide": self.auto_hide,
             "Badges": self.badges,
@@ -324,6 +340,10 @@ impl Config {
             "ClickCycles": self.click_cycles,
             "MenuBarFullscreen": self.menu_bar_fullscreen,
             "MaxAutoPinned": self.max_auto_pinned,
+            "WinShellTakeover": self.win_shell_takeover,
+            "WinMemoryGuardian": self.win_memory_guardian,
+            "RustClipboard": self.rust_clipboard,
+            "RustOsd": self.rust_osd,
         });
         if let Value::Object(k) = known {
             for (key, val) in k {
@@ -382,6 +402,12 @@ mod tests {
     fn defaults_and_tint_clamp_cleanly() {
         let mut c = Config::default();
         assert_eq!(c.max_auto_pinned, DEFAULT_MAX_AUTO_PINNED);
+        assert!(c.dock_transparent);
+        assert!(!c.icon_tiles);
+        assert!(c.win_shell_takeover);
+        assert!(c.win_memory_guardian);
+        assert!(c.rust_clipboard);
+        assert!(c.rust_osd);
         assert!(c.dock_tint_rgba(true).is_none());
         c.dock_tint = "color".into();
         c.dock_tint_color = "#102030".into();

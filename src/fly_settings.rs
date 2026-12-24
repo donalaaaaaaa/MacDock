@@ -12,6 +12,7 @@ pub enum Key {
     DockGap,
     Position,
     AutoHide,
+    DockTransparent,
     LiveGlass,
     DockTint,
     DockTintColor,
@@ -42,6 +43,10 @@ pub enum Key {
     AppSwitcher,
     AltBacktick,
     SpotlightHotkey,
+    WinShellTakeover,
+    WinMemoryGuardian,
+    RustClipboard,
+    RustOsd,
     Language,
     InterfaceFont,
 }
@@ -51,6 +56,8 @@ pub enum Change {
     ResetAnimations,
     ResetAll,
     Restart,
+    ReclaimMemory,
+    OpenSysMon,
 }
 
 const LANGS: [&str; 4] = ["auto", "en", "zh-CN", "id"];
@@ -67,6 +74,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::DockGap => set_f(&mut c.dock_gap, v.clamp(DOCK_GAP.0, DOCK_GAP.1)),
         Key::Position => set_s(&mut c.dock_position, POSITIONS.get(i).copied().unwrap_or("bottom")),
         Key::AutoHide => set_b(&mut c.auto_hide, b),
+        Key::DockTransparent => set_b(&mut c.dock_transparent, b),
         Key::LiveGlass => set_b(&mut c.live_glass, b),
         Key::DockTint => set_s(&mut c.dock_tint, TINTS.get(i).copied().unwrap_or("none")),
         Key::DockTintColor => set_s(&mut c.dock_tint_color, TINT_COLORS.get(i).copied().unwrap_or("blue")),
@@ -97,6 +105,10 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::AppSwitcher => set_b(&mut c.app_switcher, b),
         Key::AltBacktick => set_b(&mut c.alt_backtick, b),
         Key::SpotlightHotkey => set_b(&mut c.spotlight_hotkey, b),
+        Key::WinShellTakeover => set_b(&mut c.win_shell_takeover, b),
+        Key::WinMemoryGuardian => set_b(&mut c.win_memory_guardian, b),
+        Key::RustClipboard => set_b(&mut c.rust_clipboard, b),
+        Key::RustOsd => set_b(&mut c.rust_osd, b),
         Key::Language => set_s(&mut c.language, LANGS.get(i).copied().unwrap_or("auto")),
         Key::InterfaceFont => {
             let fonts = crate::gfx::interface_fonts();
@@ -148,6 +160,7 @@ pub fn defaults_differing(c: &Config) -> Vec<(Key, f64)> {
     chk(Key::Magnify, c.magnify, d.magnify);
     chk(Key::DockGap, c.dock_gap, d.dock_gap);
     chk(Key::AutoHide, c.auto_hide as u8 as f64, d.auto_hide as u8 as f64);
+    chk(Key::DockTransparent, c.dock_transparent as u8 as f64, d.dock_transparent as u8 as f64);
     chk(Key::LiveGlass, c.live_glass as u8 as f64, d.live_glass as u8 as f64);
     chk(Key::IconTiles, c.icon_tiles as u8 as f64, d.icon_tiles as u8 as f64);
     chk(Key::ShowRecents, c.show_recents as u8 as f64, d.show_recents as u8 as f64);
@@ -168,6 +181,10 @@ pub fn defaults_differing(c: &Config) -> Vec<(Key, f64)> {
     chk(Key::HideTaskbar, c.hide_taskbar as u8 as f64, d.hide_taskbar as u8 as f64);
     chk(Key::AppSwitcher, c.app_switcher as u8 as f64, d.app_switcher as u8 as f64);
     chk(Key::SpotlightHotkey, c.spotlight_hotkey as u8 as f64, d.spotlight_hotkey as u8 as f64);
+    chk(Key::WinShellTakeover, c.win_shell_takeover as u8 as f64, d.win_shell_takeover as u8 as f64);
+    chk(Key::WinMemoryGuardian, c.win_memory_guardian as u8 as f64, d.win_memory_guardian as u8 as f64);
+    chk(Key::RustClipboard, c.rust_clipboard as u8 as f64, d.rust_clipboard as u8 as f64);
+    chk(Key::RustOsd, c.rust_osd as u8 as f64, d.rust_osd as u8 as f64);
     out
 }
 
@@ -184,13 +201,17 @@ const ID_ROW_BASE: u32 = 100;
 const ID_RESET_ANIM: u32 = 901;
 const ID_RESET_ALL: u32 = 902;
 const ID_RESTART: u32 = 903;
+const ID_RECLAIM_NOW: u32 = 904;
+const ID_OPEN_SYSMON: u32 = 905;
 
-const TABS: [&str; 4] = ["Dock", "Motion", "Menu Bar", "General"];
+const TABS: [&str; 5] = ["Dock", "Motion", "Menu Bar", "Takeover", "General"];
 
 fn rows_for(tab: usize) -> Vec<Row> {
     match tab {
         0 => vec![
             Row::Header("Layout & Glass"),
+            Row::Switch(Key::DockTransparent, "Fully transparent dock"),
+            Row::Switch(Key::IconTiles, "macOS icon tiles"),
             Row::Slider(Key::IconSize, "Icon size", ICON_SIZE.0, ICON_SIZE.1),
             Row::Slider(Key::Magnify, "Magnification", MAGNIFY.0, MAGNIFY.1),
             Row::Slider(Key::DockGap, "Edge gap", DOCK_GAP.0, DOCK_GAP.1),
@@ -198,7 +219,6 @@ fn rows_for(tab: usize) -> Vec<Row> {
             Row::Switch(Key::AutoHide, "Automatically hide and show"),
             Row::Switch(Key::LiveGlass, "Live glass backdrop"),
             Row::Cycle(Key::DockTint, "Glass tint", &TINT_NAMES),
-            Row::Switch(Key::IconTiles, "macOS icon tiles"),
             Row::Header("Items & Behavior"),
             Row::Switch(Key::ShowRecents, "Show recent apps"),
             Row::Switch(Key::DownloadsStack, "Show Downloads stack"),
@@ -229,6 +249,15 @@ fn rows_for(tab: usize) -> Vec<Row> {
             Row::Switch(Key::TrayIcons, "Show system tray chevron"),
             Row::Switch(Key::BatteryPct, "Show battery percentage"),
         ],
+        3 => vec![
+            Row::Header("Rust Windows Takeover"),
+            Row::Switch(Key::WinShellTakeover, "Take over Win / Win+S / Win+A / Win+N"),
+            Row::Switch(Key::WinMemoryGuardian, "Reclaim Windows Shell RAM"),
+            Row::Switch(Key::RustClipboard, "Native Rust Clipboard History (Win+V)"),
+            Row::Switch(Key::RustOsd, "Native Rust Volume HUD OSD"),
+            Row::Action(ID_RECLAIM_NOW, "Reclaim Windows Memory Now"),
+            Row::Action(ID_OPEN_SYSMON, "Open Activity & Memory Monitor"),
+        ],
         _ => vec![
             Row::Header("System & Shortcuts"),
             Row::Switch(Key::HideTaskbar, "Hide Windows taskbar"),
@@ -256,6 +285,7 @@ impl Settings {
     fn bool_of(&self, k: Key) -> bool {
         match k {
             Key::AutoHide => self.cfg.auto_hide,
+            Key::DockTransparent => self.cfg.dock_transparent,
             Key::LiveGlass => self.cfg.live_glass,
             Key::IconTiles => self.cfg.icon_tiles,
             Key::ShowRecents => self.cfg.show_recents,
@@ -279,6 +309,10 @@ impl Settings {
             Key::AppSwitcher => self.cfg.app_switcher,
             Key::AltBacktick => self.cfg.alt_backtick,
             Key::SpotlightHotkey => self.cfg.spotlight_hotkey,
+            Key::WinShellTakeover => self.cfg.win_shell_takeover,
+            Key::WinMemoryGuardian => self.cfg.win_memory_guardian,
+            Key::RustClipboard => self.cfg.rust_clipboard,
+            Key::RustOsd => self.cfg.rust_osd,
             _ => false,
         }
     }
@@ -426,6 +460,8 @@ impl Content for Settings {
             }
             ID_RESET_ALL => push(Ev::Settings(Change::ResetAll)),
             ID_RESTART => push(Ev::Settings(Change::Restart)),
+            ID_RECLAIM_NOW => push(Ev::Settings(Change::ReclaimMemory)),
+            ID_OPEN_SYSMON => push(Ev::Settings(Change::OpenSysMon)),
             _ if id >= ID_ROW_BASE => {
                 let idx = (id - ID_ROW_BASE) as usize;
                 match self.rows.get(idx) {
