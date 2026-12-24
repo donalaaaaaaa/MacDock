@@ -460,6 +460,7 @@ struct Item {
     wide: f64,
     sep_before: bool,  // a divider goes before this item
     icon: Option<Rc<Pixmap>>,
+    reflection: Option<([u8; 3], usize)>,
     sample: Option<IconSample>,
     wins: Vec<AppWindow>,
     /// the app's windows in the order they turned up, which stays put (wins is by z-order and reshuffles with
@@ -497,7 +498,7 @@ struct Item {
 impl Item {
     fn new(key: String, name: String, icon: Option<Rc<Pixmap>>, presence: f64) -> Item {
         Item {
-            key, name, launch: None, aumid: None, profile_directory: None, exe: None, trash: false, stack: false, batteries: false, folder: false, wide: 1.0, sep_before: false, icon, sample:None, wins: Vec::new(), ring: Vec::new(),
+            key, name, launch: None, aumid: None, profile_directory: None, exe: None, trash: false, stack: false, batteries: false, folder: false, wide: 1.0, sep_before: false, icon, reflection: None, sample:None, wins: Vec::new(), ring: Vec::new(),
             scale: 1.0, scale_velocity: 0., presence_velocity: 0., shift_velocity: 0., displaced: false, slot_x: 0., presence, leaving: false, x: 0.0, size: 0.0, bounce_t: 0.0,
             launching: false, launch_started: Instant::now(), wins_at_launch: 0,
             attention: false, attention_bounce: false, attention_started: Instant::now(), attention_last: None,
@@ -580,6 +581,31 @@ fn apps_icon() -> Option<Pixmap> {
         pm.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
     }
     Some(pm)
+}
+
+/// Fallback monogram squircle for an existing app whose shell icon could not be decoded.
+fn fallback_icon(name: &str, px: u32) -> Option<Pixmap> {
+    let n = 128.0f32;
+    let mut pm = Pixmap::new(128, 128)?;
+    let mut bg = Paint::default();
+    bg.shader = LinearGradient::new(
+        Point::from_xy(0.0, 0.0),
+        Point::from_xy(0.0, n),
+        vec![
+            GradientStop::new(0.0, Color::from_rgba8(0x9A, 0x8A, 0x7A, 255)),
+            GradientStop::new(1.0, Color::from_rgba8(0x5E, 0x52, 0x48, 255)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    )?;
+    pm.fill_rect(Rect::from_xywh(0.0, 0.0, n, n)?, &bg, Transform::identity(), None);
+    let ch: String = name.trim().chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_uppercase().collect();
+    if let Some(glyph) = gfx::text_ex(&ch, Font { face: gfx::ui_face(), px: 62, weight: 600 }, (255, 255, 255)) {
+        let tx = ((128 - glyph.width() as i32) / 2).max(0);
+        let ty = ((128 - glyph.height() as i32) / 2).max(0);
+        pm.draw_pixmap(tx, ty, glyph.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    }
+    tile::make(&pm, px)
 }
 
 /// Squirrel apps are pinned through …\App\Update.exe while their windows belong to …\App\app-1.2.3\App.exe:
@@ -950,13 +976,17 @@ pub struct Dock {
     bd_timer: bool,
     wall_strip: Option<(windows::Win32::Foundation::RECT, usize, Pixmap)>, // the wallpaper under the plate, scaled once
     over: Option<Pixmap>, // icons, rim, labels: everything drawn over the glass
+    shadow_layer: Option<([u32; 4], Pixmap, i32, i32)>, // cached 6-ring outer drop shadow for current plate dimensions
     glass_layer: Option<([u32; 6], Pixmap, i32, i32)>, // the finished glass, kept while the plate and what is behind stay put
     behind: Option<(windows::Win32::Foundation::RECT, u64, usize, Pixmap)>, // the composed backdrop, kept while nothing behind changes
+    frame_key_buf: Vec<u64>, // scratch key reused across frames to avoid per-frame Vec allocations
+    missing_pins: std::collections::HashSet<String>, // cached unavailable pinned keys hidden from layout
     label: Option<(String, Pixmap)>,
     label_alpha: f64,
     menu_up: bool, // a dock menu is open: no hover label over it
     drag_files: bool, // files are dragged over the dock: publish drop zones
     label_at: (f64, f64, f64, f64),
+    label_vel: (f64, f64),
     hovered: Option<usize>,
     plate_left: f64,
     focus_shift: f64,
@@ -983,12 +1013,13 @@ pub struct Dock {
     fullscreen: bool,
     /// since when the pointer has been resting on the bottom edge under a full-screen app
     fs_edge_since: Option<Instant>,
-    sig: String,
+    sig_hash: u64,
     refreshes: u32,
     appbar: bool,
     reserved: Option<windows::Win32::Foundation::RECT>,
     // auto-hide
     hide: f64,
+    hide_velocity: f64,
     peek_until: Instant,
     last_near: Instant,
     last_cross: Option<f64>,
@@ -1261,12 +1292,12 @@ impl Dock {
         let now = Instant::now();
         Dock {
             hwnd, cfg, display, profile:Profile::load(display), library_launch:None, config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
-            win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, glass_layer: None, over: None, wall_strip: None,
-            label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0, focus_shift: 0.0, focus_velocity: 0., sweep_from: None, tracking_time:0., label_hold:0., glint: None, glint_velocity:0., glint_power:0., corner: None,
+            win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, shadow_layer: None, glass_layer: None, over: None, wall_strip: None, frame_key_buf: Vec::with_capacity(160), missing_pins: std::collections::HashSet::new(),
+            label: None, label_alpha: 0.0, menu_up: false, drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), label_vel: (0.0, 0.0), hovered: None, plate_left: 0.0, focus_shift: 0.0, focus_velocity: 0., sweep_from: None, tracking_time:0., label_hold:0., glint: None, glint_velocity:0., glint_power:0., corner: None,
             plate_w: 0.0, seps: Vec::new(), groups: Default::default(), running_now: HashMap::new(), clock: now, last_t: 0.0, last_paint: now, awake: false, hidden: false,
             fullscreen: false, fs_edge_since: None,
-            sig: String::new(), refreshes: 0, appbar: false, reserved: None,
-            hide: 0.0, peek_until: now, last_near: now, last_cross: None,
+            sig_hash: 0, refreshes: 0, appbar: false, reserved: None,
+            hide: 0.0, hide_velocity: 0.0, peek_until: now, last_near: now, last_cross: None,
             control_press: None, control_hover: None, panels:Default::default(), pressed: None, press_pt: (0.0, 0.0), dragging: false, drag_out: false, drag_x: 0.0,
             last_app: unsafe { GetForegroundWindow() },
             seen: None, toasts: Arc::default(), look_pending: false, fan_hover: None, spring: None, snow: crate::dock_snow::Pile::new(), batt_drawn: (u64::MAX, 0, false), tiles_seen: 0, dl_dir: None, dl_icon: None, trash_icon: None,
@@ -1411,6 +1442,9 @@ impl Dock {
         let old = std::mem::replace(&mut self.cfg, cfg.clone());
         self.settings_changed(&old, relayout);
         if old.pinned != cfg.pinned || old.recent != cfg.recent || old.icon_overrides != cfg.icon_overrides {
+            if old.pinned != cfg.pinned {
+                self.missing_pins.clear();
+            }
             self.refresh(false);
             for i in 0..self.items.len() {
                 let key = &self.items[i].key;
@@ -1933,13 +1967,32 @@ impl Dock {
         let old_order: Vec<String> = self.items.iter().map(|i| i.key.clone()).collect();
         let mut old: HashMap<String, Item> = self.items.drain(..).map(|i| (i.key.clone(), i)).collect();
 
+        if initial || self.refreshes % 90 == 0 {
+            self.missing_pins.clear();
+        }
         let mut next: Vec<Item> = Vec::new();
         for spec in self.cfg.pinned.clone() {
             let key = format!("pin:{}", spec.to_lowercase());
             if next.iter().any(|i| i.key == key) {
                 continue;
             }
+            if spec != APPS_ITEM && self.missing_pins.contains(&key) {
+                continue;
+            }
             let mut it = old.remove(&key).unwrap_or_else(|| self.pinned_item(&spec));
+            if it.icon.is_none() && spec != APPS_ITEM {
+                if !shell::item_exists(&spec) {
+                    self.missing_pins.insert(key.clone());
+                    self.icons.remove(&key);
+                    continue;
+                }
+                if let Some(fb) = fallback_icon(&it.name, self.icon_px()).map(Rc::new) {
+                    it.icon = Some(fb.clone());
+                    if let Some(e) = self.icons.get_mut(&key) {
+                        e.1 = Some(fb);
+                    }
+                }
+            }
             it.wins.clear();
             next.push(it);
         }
@@ -2136,11 +2189,18 @@ impl Dock {
             self.icons.retain(|key, _| self.items.iter().any(|it| &it.key == key));
         }
 
-        let sig: String = self.items.iter().map(|i| {
-            format!("{}{}{}{}|", i.key, if i.running() { "*" } else { "" }, if i.leaving { "-" } else { "" }, if i.launching { "^" } else { "" })
-        }).collect();
-        if sig != self.sig {
-            self.sig = sig;
+        let mut sig_hash: u64 = 0xcbf29ce484222325;
+        for i in &self.items {
+            for &b in i.key.as_bytes() {
+                sig_hash ^= b as u64;
+                sig_hash = sig_hash.wrapping_mul(0x100000001b3);
+            }
+            let flags = (i.running() as u64) | ((i.leaving as u64) << 1) | ((i.launching as u64) << 2) | (0x7c << 4);
+            sig_hash ^= flags;
+            sig_hash = sig_hash.wrapping_mul(0x100000001b3);
+        }
+        if sig_hash != self.sig_hash {
+            self.sig_hash = sig_hash;
             self.fit_icons();
             self.fit_window();
             self.wake();
@@ -2312,7 +2372,7 @@ impl Dock {
         let free=(rest-reserve).min(self.plate_left)
             .min(self.win_w-self.plate_left-self.plate_w);
         let cy=self.win_h-self.bottom_gap()-self.plate_h()*0.5;
-        controls::Layout::new(self.win_w,cy,self.plate_h(),free).map(|l|l.expanded(self.panels.media.is_some()).extend(self.panels.wing()).lift(self.panels.lift()))
+        controls::Layout::new(self.win_w,cy,self.plate_h(),free).map(|l|l.expand_t(self.panels.expand()).extend(self.panels.wing()).lift(self.panels.lift()))
     }
 
     fn music_clock(&mut self, active:bool) {
@@ -3126,7 +3186,8 @@ impl Dock {
         let cross = match edge { DockEdge::Bottom=>my, DockEdge::Left=>-mx, DockEdge::Right=>mx };
         let toward = (cross-self.last_cross.replace(cross).unwrap_or(cross))/dt.max(0.004);
         let boost = if self.hide>0. && !self.fullscreen { (toward/900.).clamp(0.,1.) } else {0.};
-        let kh = self.cfg.ease(dt, 13.0+8.*boost, self.cfg.hide_speed);
+        let hide_omega = (20.0 + 10.0 * boost) * self.cfg.hide_speed.clamp(0.25, 4.0);
+        let hide_step = (dt, hide_omega, if self.cfg.reduce_motion { 0.0 } else { (-dt * hide_omega).exp() });
         // up over a full-screen app, the dock slides away again like an auto-hiding one, whatever the setting
         let slides = self.cfg.auto_hide || self.fullscreen;
         let mut show = true;
@@ -3136,9 +3197,20 @@ impl Dock {
             }
             // linger a moment after the pointer leaves, like macOS
             show = (now < self.peek_until && !self.fullscreen) || now_secs(now, self.last_near) < self.cfg.hide_delay_ms / 1000.0;
-            self.hide = approach(self.hide, if show { 0.0 } else { 1.0 }, kh);
+            let hide_goal = if show { 0.0 } else { 1.0 };
+            self.hide = if self.cfg.reduce_motion {
+                self.hide_velocity = 0.0;
+                hide_goal
+            } else {
+                glide(self.hide, hide_goal, &mut self.hide_velocity, hide_step).clamp(0.0, 1.0)
+            };
         } else {
-            self.hide = approach(self.hide, 0.0, kh);
+            self.hide = if self.cfg.reduce_motion {
+                self.hide_velocity = 0.0;
+                0.0
+            } else {
+                glide(self.hide, 0.0, &mut self.hide_velocity, hide_step).clamp(0.0, 1.0)
+            };
         }
 
         // magnification targets come from the resting layout so they don't feed back on themselves
@@ -3198,8 +3270,9 @@ impl Dock {
             // icon there are fewer neighbours to balance the extra width.
             shift += focus_offset(center - pointer, b, b + gap, target, it.presence);
             let scale=if it.wide<=1. && sync>=1. {
-                it.scale_velocity=0.;
-                1.+(mag-1.)*wave(focus-center,r)
+                let next = 1.+(mag-1.)*wave(focus-center,r);
+                it.scale_velocity = ((next - it.scale) / dt.max(0.004)).clamp(-8.0, 8.0);
+                next
             } else {
                 let entering=if sweep!=0. && it.wide<=1. {
                     follow_wave(it.scale,&mut it.scale_velocity,pointer-center,sweep,r,mag-1.,steps,substep)
@@ -3224,7 +3297,7 @@ impl Dock {
                 settled = false;
             }
         }
-        self.items.retain(|i| !(i.leaving && i.presence < 0.02));
+        self.items.retain(|i| !(i.leaving && i.presence < 0.008));
 
         let content_w = self.width(|i| i.scale);
         self.plate_w = content_w + self.along_pad() * 2.0;
@@ -3374,6 +3447,50 @@ impl Dock {
             }
         }
         let want = if self.hovered.is_some() && self.label_hold==0. && !self.menu_up && !previews_open() { 1.0 } else { 0.0 };
+        if let Some(i) = self.hovered.filter(|_| self.label_hold == 0.0) {
+            let item = &self.items[i];
+            let name = if item.key == "trash" || item.key == "downloads" || item.launch.as_deref() == Some(APPS_ITEM) {
+                crate::i18n::t(&item.name)
+            } else {
+                &item.name
+            };
+            if self.label.as_ref().map(|l| l.0.as_str()) != Some(name) {
+                let font = Font { face: gfx::ui_face(), px: (14.0 * self.dpi).round() as i32, weight: 400 };
+                self.label = gfx::smooth_text(name, font).map(|p| (name.to_string(), p));
+            }
+            if let Some((_, txt)) = &self.label {
+                let it = &self.items[i];
+                let (lw, lh) = (txt.width() as f64 / self.dpi + 22.0, txt.height() as f64 / self.dpi + 10.0);
+                let (ix, iy) = self.icon_xy(it.x, it.size, 0.0);
+                let (tx, ty) = match edge {
+                    DockEdge::Bottom => (
+                        (it.x + it.size * it.wide / 2.0 - lw / 2.0).clamp(4.0, (self.win_w - lw - 4.0).max(4.0)),
+                        iy - lh - 10.0,
+                    ),
+                    DockEdge::Left => (
+                        (ix + it.size + 10.0).min((self.win_w - lw - 4.0).max(4.0)),
+                        (it.x + it.size / 2.0 - lh / 2.0).clamp(4.0, (self.win_h - lh - 4.0).max(4.0)),
+                    ),
+                    DockEdge::Right => (
+                        (ix - lw - 10.0).max(4.0),
+                        (it.x + it.size / 2.0 - lh / 2.0).clamp(4.0, (self.win_h - lh - 4.0).max(4.0)),
+                    ),
+                };
+                if self.label_alpha <= 0.05 || self.cfg.reduce_motion || self.label_at.2 == 0.0 {
+                    self.label_at = (tx, ty, lw, lh);
+                    self.label_vel = (0.0, 0.0);
+                } else {
+                    let lstep = (dt, 38.0, (-dt * 38.0).exp());
+                    self.label_at.0 = glide(self.label_at.0, tx, &mut self.label_vel.0, lstep);
+                    self.label_at.1 = glide(self.label_at.1, ty, &mut self.label_vel.1, lstep);
+                    self.label_at.2 = lw;
+                    self.label_at.3 = lh;
+                    if self.label_at.0 != tx || self.label_at.1 != ty {
+                        settled = false;
+                    }
+                }
+            }
+        }
         self.label_alpha = approach(self.label_alpha, want, 1.0 - (-dt * 22.0).exp());
         if self.label_alpha != want {
             settled = false;
@@ -3388,14 +3505,15 @@ impl Dock {
         }
         // nothing moving and the pointer is away: stop ticking until something wakes us
         let peeking = now < self.peek_until && !self.fullscreen;
-        let hide_target = if slides && !peeking && now_secs(now, self.last_near) >= 0.35 { 1.0 } else { 0.0 };
-        if settled && self.hide == hide_target && !hovering && self.items.iter().all(|i| !i.leaving) {
+        let hide_target = if slides && !peeking && now_secs(now, self.last_near) >= self.cfg.hide_delay_ms / 1000.0 { 1.0 } else { 0.0 };
+        if settled && self.hide == hide_target && self.hide_velocity == 0.0 && !hovering && self.items.iter().all(|i| !i.leaving) {
             self.awake = false; // sleep in GetMessage until the pointer, a timer or a launch wakes us
             // No live window below this dock: the compositor already owns the
             // result. Discard full-width planes, keeping the small optical layer.
             if !self.panels.beat_timer && (!self.cfg.live_glass || !self.backdrop.as_ref().is_some_and(|b| b.has_pixels())) {
                 self.surface = None;
                 self.over = None;
+                self.shadow_layer = None;
                 self.behind = None;
                 self.wall_strip = None;
             }
@@ -3497,16 +3615,18 @@ impl Dock {
         }
     }
 
-    fn frame_key(&self, plate_top: f64, plate_bottom: f64, win_x: f64, win_y: f64, slide: f64, px: (u32, u32)) -> Vec<u64> {
+    fn fill_frame_key(&mut self, plate_top: f64, plate_bottom: f64, win_x: f64, win_y: f64, slide: f64, px: (u32, u32)) {
         let f = |v: f64| v.to_bits();
-        let mut k = vec![
+        let k = &mut self.frame_key_buf;
+        k.clear();
+        k.extend([
             px.0 as u64, px.1 as u64, f(win_x), f(win_y), f(slide), f(plate_top), f(plate_bottom), f(self.plate_left),
             self.glint.map_or(u64::MAX,f), f(self.glint_power), f(self.plate_w), f(self.seps.iter().sum::<f64>() + self.seps.len() as f64 * 1e5), f(self.label_alpha), f(self.label_at.0), f(self.label_at.1),
             self.hovered.map_or(u64::MAX, |h| h as u64),
             self.label.as_ref().map_or(0, |l| l.1.data().as_ptr() as u64),
             self.frost.as_ref().map_or(0, |p| p.data().as_ptr() as u64),
             self.dragging as u64 | (self.drag_out as u64) << 1, f(self.drag_x),
-        ];
+        ]);
         for it in &self.items {
             let pressed = self.pressed.as_deref() == Some(it.key.as_str());
             k.extend([
@@ -3529,7 +3649,6 @@ impl Dock {
         k.push(self.panels.revision.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(self.panels.beat));
         k.push(self.snow.flight);
         k.push(self.backdrop_gen); // Last six values do not affect the cached icons.
-        k
     }
 
     fn width(&self, scale: impl Fn(&Item) -> f64) -> f64 {
@@ -3547,20 +3666,6 @@ impl Dock {
     fn render(&mut self, plate_top: f64, plate_bottom: f64) {
         let dpi = self.dpi;
         let (pw, ph) = ((self.win_w * dpi).round() as u32, (self.win_h * dpi).round() as u32);
-        // Allocate the staging surface only if a changed frame needs painting.
-        // Cache the filtered label while the same icon is hovered.
-        if let Some(i) = self.hovered.filter(|_|self.label_hold==0.) {
-            let item = &self.items[i];
-            let name = if item.key == "trash" || item.key == "downloads" || item.launch.as_deref() == Some(APPS_ITEM) {
-                crate::i18n::t(&item.name)
-            } else {
-                &item.name
-            };
-            if self.label.as_ref().map(|l| l.0.as_str()) != Some(name) {
-                let font = Font { face: gfx::ui_face(), px: (14.0 * dpi).round() as i32, weight: 400 };
-                self.label = gfx::smooth_text(name, font).map(|p| (name.to_string(), p));
-            }
-        }
         // badge numbers, rasterized at the largest size they get drawn at
         let b = self.b();
         let badge_h = b * 0.38;
@@ -3578,31 +3683,32 @@ impl Dock {
 
         // Re-rendering the plate costs ~10 ms of CPU on battery; when nothing it depends on has changed
         // (pointer resting on the dock, or the dock awake only because something else animates), skip it.
-        let key = self.frame_key(plate_top, plate_bottom, win_x, win_y, slide, (pw, ph));
-        if !self.drawn.is_empty() && key == self.drawn {
+        self.fill_frame_key(plate_top, plate_bottom, win_x, win_y, slide, (pw, ph));
+        if !self.drawn.is_empty() && self.frame_key_buf == self.drawn {
             return;
         }
         // only what is behind the plate changed: keep the icon layer, redraw just the glass under it
-        let mut only_backdrop = self.over.is_some() && key.len() == self.drawn.len() && key[..key.len() - 6] == self.drawn[..key.len() - 6];
+        let key_len = self.frame_key_buf.len();
+        let mut only_backdrop = self.over.is_some() && key_len == self.drawn.len() && self.frame_key_buf[..key_len - 6] == self.drawn[..key_len - 6];
         if self.surface.as_ref().map(|s| (s.w,s.h))!=Some((pw,ph)){
             self.surface=Surface::new(pw.max(1),ph.max(1));
             if self.surface.is_none(){self.drawn.clear();return;}
         }
-        let rev=key.len()-3;
-        if self.drawn.len()==key.len() && self.drawn[..rev]==key[..rev]
-            && self.drawn[rev+1..]==key[rev+1..] && !self.cfg.snowing() && !self.snow.melting
+        let rev=key_len-3;
+        if self.drawn.len()==key_len && self.drawn[..rev]==self.frame_key_buf[..rev]
+            && self.drawn[rev+1..]==self.frame_key_buf[rev+1..] && !self.cfg.snowing() && !self.snow.melting
             && self.hide==0. && self.hovered.is_none() && self.label_alpha==0. {
             if let (Some(layout),Some(sf))=(self.controls(),self.surface.as_mut()) {
                 let scene=self.behind.as_ref().map(|c|(&c.3,(win_x*dpi).round() as f32-c.0.left as f32,
                     (win_y*dpi).round() as f32-c.0.top as f32));
                 if self.panels.refresh_controls(layout,sf,self.hwnd,dpi as f32,scene,self.backdrop_gen,self.cfg.dock_tint_rgba(self.system_dark)) {
-                    self.drawn=key;
+                    std::mem::swap(&mut self.drawn, &mut self.frame_key_buf);
                     return;
                 }
             }
         }
         self.last_paint = Instant::now();
-        self.drawn = key;
+        std::mem::swap(&mut self.drawn, &mut self.frame_key_buf);
         let edge = self.edge();
         let vertical = edge.vertical();
         let (sox, soy) = self.slide_offset();
@@ -3632,22 +3738,42 @@ impl Dock {
         let white = |a: u8| Color::from_rgba8(255, 255, 255, a);
 
         if let Some(plate) = &plate {
-            // soft drop shadow: stacked, growing, faint pills (cheap stand-in for a blur, redrawn every frame).
-            // Only the ring outside the plate is filled: the glass covers the rest.
-            for i in 1..=6 {
-                let g = i as f32 * if vertical {0.95} else {1.18};
-                let ring = gfx::rrect(pl - g, pt - g + 1.5, pwid + g * 2.0, phgt + g * 2.0, radius + g).map(|outer| {
-                    let mut pb = PathBuilder::new();
-                    pb.push_path(&outer);
-                    pb.push_path(plate);
-                    pb.finish()
+            // Soft drop shadow: 6 stacked outer rings cached by plate dimensions so sliding/backdrop frames skip path tessellation.
+            let d = dpi as f32;
+            let g_step = if vertical { 0.95f32 } else { 1.18f32 };
+            let pad = (6.0 * g_step + 3.0).ceil();
+            let skey = [
+                glass_key_px(pwid * d),
+                glass_key_px(phgt * d),
+                (radius * d * 4.0).round() as u32,
+                (((d * 100.0).round() as u32) << 1) | (vertical as u32),
+            ];
+            if self.shadow_layer.as_ref().is_none_or(|s| s.0 != skey) {
+                let sw = ((pwid + pad * 2.0) * d).ceil().max(1.0) as u32;
+                let sh = ((phgt + pad * 2.0) * d).ceil().max(1.0) as u32;
+                self.shadow_layer = Pixmap::new(sw, sh).and_then(|mut sp| {
+                    let local_plate = gfx::rrect(pad, pad, pwid, phgt, radius)?;
+                    let local_tf = Transform::from_scale(d, d);
+                    for i in 1..=6 {
+                        let g = i as f32 * g_step;
+                        let ring = gfx::rrect(pad - g, pad - g + 1.5, pwid + g * 2.0, phgt + g * 2.0, radius + g).map(|outer| {
+                            let mut pb = PathBuilder::new();
+                            pb.push_path(&outer);
+                            pb.push_path(&local_plate);
+                            pb.finish()
+                        });
+                        if let Some(p) = ring.flatten() {
+                            let mut paint = Paint::default();
+                            paint.anti_alias = true;
+                            paint.set_color(Color::from_rgba8(0, 0, 0, ((8 - i) as f32 * if vertical { 1. } else { 1.65 }).round() as u8));
+                            sp.fill_path(&p, &paint, FillRule::EvenOdd, local_tf, None);
+                        }
+                    }
+                    Some((skey, sp, (pad * d).round() as i32, (pad * d).round() as i32))
                 });
-                if let Some(p) = ring.flatten() {
-                    let mut paint = Paint::default();
-                    paint.anti_alias = true;
-                    paint.set_color(Color::from_rgba8(0, 0, 0, ((8-i) as f32 * if vertical{1.}else{1.65}).round() as u8));
-                    pm.fill_path(&p, &paint, FillRule::EvenOdd, base, None);
-                }
+            }
+            if let Some((_, sp, px_pad, py_pad)) = &self.shadow_layer {
+                gfx::blit_over(&mut pm, sp, ((pl + sox as f32) * d).round() as i32 - *px_pad, ((pt + soy as f32) * d).round() as i32 - *py_pad);
             }
             // what is behind the plate, in screen px: the wallpaper, then every app window there, live
             let (rl, rt, rr, rb) = match edge {
@@ -3923,7 +4049,15 @@ impl Dock {
                     ((it.size / dh) as f32, 0.0, 0.0)
                 };
                 if !vertical && it.wide<=1. && !(is_pressed && self.dragging) && it.size>=8. {
-                    let color=gfx::icon_reflection(ic);
+                    let ptr = Rc::as_ptr(ic) as usize;
+                    let color = match it.reflection {
+                        Some((rgb, p)) if p == ptr => rgb,
+                        _ => {
+                            let rgb = gfx::icon_reflection(ic);
+                            it.reflection = Some((rgb, ptr));
+                            rgb
+                        }
+                    };
                     let mut foot=Point::from_xy((ix+it.size*0.5) as f32,(ply+plh-icon_pad(edge)-it.size*0.045) as f32);
                     base.map_point(&mut foot);
                     gfx::icon_contact(&mut pm,(foot.x,foot.y),(it.size*dpi) as f32,color,
@@ -4004,30 +4138,17 @@ impl Dock {
             pm.draw_pixmap(0, 0, txt.as_ref(), &pp, tf, None);
         }
 
-        // tooltip label above the hovered icon; fades out where it was
-        if let (Some(i), Some((_, txt))) = (self.hovered.filter(|_|self.label_hold==0.), &self.label) {
-            let it = &self.items[i];
-            let (lw, lh) = (txt.width() as f64 / dpi + 22.0, txt.height() as f64 / dpi + 10.0);
-            let (ix, iy) = icon_at(it.x, it.size, 0.0);
-            self.label_at = match edge {
-                DockEdge::Bottom => {
-                    let lx = (it.x + it.size * it.wide / 2.0 - lw / 2.0).clamp(4.0, (self.win_w - lw - 4.0).max(4.0));
-                    (lx, iy - lh - 10.0, lw, lh)
-                }
-                DockEdge::Left => {
-                    let ly = (it.x + it.size / 2.0 - lh / 2.0).clamp(4.0, (self.win_h - lh - 4.0).max(4.0));
-                    ((ix + it.size + 10.0).min((self.win_w - lw - 4.0).max(4.0)), ly, lw, lh)
-                }
-                DockEdge::Right => {
-                    let ly = (it.x + it.size / 2.0 - lh / 2.0).clamp(4.0, (self.win_h - lh - 4.0).max(4.0));
-                    ((ix - lw - 10.0).max(4.0), ly, lw, lh)
-                }
-            };
-        }
+        // tooltip label above the hovered icon; glides smoothly between icons and lifts softly on reveal
         if self.label_alpha > 0.01 {
             if let Some((_, txt)) = &self.label {
-                let (lx, ly, lw, lh) = self.label_at;
+                let (mut lx, mut ly, lw, lh) = self.label_at;
                 let la = self.label_alpha;
+                let lift = if self.cfg.reduce_motion { 0.0 } else { (1.0 - la) * 3.5 };
+                match edge {
+                    DockEdge::Bottom => ly += lift,
+                    DockEdge::Left => lx -= lift,
+                    DockEdge::Right => lx += lift,
+                }
                 if let Some(bg) = gfx::rrect(lx as f32, ly as f32, lw as f32, lh as f32, 7.0) {
                     let mut paint = Paint::default();
                     paint.anti_alias = true;

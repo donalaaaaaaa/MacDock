@@ -1886,6 +1886,16 @@ pub fn finish_dock(pm:&mut Pixmap,top:f32,h:f32) {
     let (scene,lower)=tail.split_at_mut(w*4);
     let band=h.min(w as f32).max(1.);
     let offset=(band*0.32).round() as usize;
+    let inv=1./w as f32;
+    let u0=0.16;
+    let u1=0.81;
+    // Two broad grazing lobes depend only on horizontal coordinate; compute once per width.
+    let horiz: Vec<(f32, f32)> = (0..w).map(|i| {
+        let u=(i as f32+0.5)*inv;
+        let key=(1.-((u-u0)*3.8).powi(2)).max(0.).powi(2);
+        let fill=(1.-((u-u1)*4.5).powi(2)).max(0.).powi(2);
+        (key, fill)
+    }).collect();
     for (j,row) in upper.chunks_exact_mut(w*4).enumerate()
         .chain(lower.chunks_exact_mut(w*4).enumerate().map(|(j,r)|(j+mid+1,r))) {
         let v=((j as f32+0.5-top)/h.max(1.)).clamp(0.,1.);
@@ -1894,16 +1904,10 @@ pub fn finish_dock(pm:&mut Pixmap,top:f32,h:f32) {
         let floor=((v-0.76)/0.24).max(0.).powi(2);
         let grazing=sky+floor;
         let reach=(offset as f32*grazing).round() as usize;
-        let u0=0.16;
-        let u1=0.81;
-        let inv=1./w as f32;
         for (i,px) in row.chunks_exact_mut(4).enumerate() {
             let a=px[3] as i32;
             if a==0 {continue;}
-            let u=(i as f32+0.5)*inv;
-            // Two broad grazing lobes with opposite incidence on the lower lip.
-            let key=(1.-((u-u0)*3.8).powi(2)).max(0.).powi(2);
-            let fill=(1.-((u-u1)*4.5).powi(2)).max(0.).powi(2);
+            let (key, fill) = horiz[i];
             let near=if v<0.5 {i.saturating_sub(reach)} else {(i+reach).min(w-1)};
             let env=&scene[near*4..][..4];
             let luma=(env[0] as f32+2.*env[1] as f32+env[2] as f32)/1020.;

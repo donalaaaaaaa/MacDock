@@ -237,7 +237,7 @@ unsafe fn shell_name(it: &IShellItem, kind: windows::Win32::UI::Shell::SIGDN) ->
     s.filter(|s| !s.trim().is_empty())
 }
 
-fn enumerate() -> Vec<(String, String)> {
+pub(crate) fn enumerate() -> Vec<(String, String)> {
     let mut out = Vec::new();
     out.push(("Dock Settings".to_string(), "macdock:settings".to_string()));
     unsafe {

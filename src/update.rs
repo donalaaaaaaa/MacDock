@@ -14,7 +14,7 @@ use windows::Win32::{
 };
 
 // Public fork tags are independent of the upstream Cargo package version.
-pub const VERSION: &str = "v49.7";
+pub const VERSION: &str = "v49.8";
 const HELPER: &str = concat!(
     include_str!("update/package.ps1"), "\n",
     include_str!("update/window.ps1"), "\n",

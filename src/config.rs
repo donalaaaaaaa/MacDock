@@ -117,6 +117,8 @@ pub struct Config {
     /// away with the dock until that app leaves). Exclusive full screen, which nothing can be drawn over, still
     /// sends it away.
     pub menu_bar_fullscreen: bool,
+    /// Maximum number of apps auto-populated on first launch (adaptive discovery, default 10).
+    pub max_auto_pinned: usize,
     /// Keys we don't know (written by a newer build) survive a save.
     extra: Map<String, Value>,
 }
@@ -129,6 +131,9 @@ pub const HIDE_DELAY_MS: (f64, f64) = (0.0, 2000.0);
 pub const SPEED: (f64, f64) = (0.25, 4.0);
 /// Settings slider range for the gap under the dock, in DIPs
 pub const DOCK_GAP: (f64, f64) = (0.0, 24.0);
+/// Default and allowed range for adaptive first-run pinned app discovery.
+pub const DEFAULT_MAX_AUTO_PINNED: usize = 10;
+pub const MAX_AUTO_PINNED: (usize, usize) = (2, 20);
 
 /// `DockPosition` values, in the order Settings shows them.
 pub const POSITIONS: [&str; 3] = ["left", "bottom", "right"];
@@ -308,11 +313,6 @@ impl Default for Config {
             pinned: [
                 r"shell:AppsFolder\Microsoft.Windows.Explorer",
                 APPS_ITEM,
-                r"shell:AppsFolder\Chrome",
-                r"shell:AppsFolder\Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows",
-                r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
-                r"shell:AppsFolder\Microsoft.VisualStudioCode",
-                r"shell:AppsFolder\com.squirrel.Discord.Discord",
                 r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
             ]
             .iter()
@@ -374,6 +374,7 @@ impl Default for Config {
             window_dots: false,
             click_cycles: false,
             menu_bar_fullscreen: false, // a full-screen video keeps the whole screen unless asked
+            max_auto_pinned: DEFAULT_MAX_AUTO_PINNED,
             extra: Map::new(),
         }
     }
@@ -403,6 +404,10 @@ impl Config {
     pub fn load() -> Config {
         let Some(c) = Self::from_value(std::fs::read_to_string(path()).ok().and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok()).map(|mut v| { Self::clean_visuals(&mut v); v })) else {
             let mut c = Config::default();
+            let discovered = crate::shell::discover_default_pinned(c.max_auto_pinned);
+            if !discovered.is_empty() {
+                c.pinned = discovered;
+            }
             c.extra.insert("AppsInDock".into(), Value::Bool(true));
             c.save();
             return c;
@@ -525,6 +530,9 @@ impl Config {
         if let Some(x) = v.remove("DockGap").and_then(|x| x.as_f64()) {
             c.dock_gap = x.clamp(DOCK_GAP.0, DOCK_GAP.1);
         }
+        if let Some(n) = v.remove("MaxAutoPinned").and_then(|x| x.as_u64()) {
+            c.max_auto_pinned = (n as usize).clamp(MAX_AUTO_PINNED.0, MAX_AUTO_PINNED.1);
+        }
         c.extra = v;
         // docks set up before the Apps item existed get it once, after Finder (File Explorer) as on macOS;
         // removed later, it stays removed
@@ -607,6 +615,7 @@ impl Config {
         m.insert("DockGap".into(), json!(self.dock_gap));
         m.insert("DockPosition".into(), json!(self.dock_position));
         m.insert("MenuBarSolidWhenMaximized".into(), json!(self.menu_bar_solid));
+        m.insert("MaxAutoPinned".into(), json!(self.max_auto_pinned));
         Value::Object(m)
     }
 
@@ -864,4 +873,14 @@ fn clean_preset_preserves_features() {
     assert_eq!((c.icon_size,c.magnify,c.dock_gap),(38.,1.55,5.));
     assert!(c.auto_hide && !c.icon_tiles && c.icon_overrides.is_empty());
     assert_eq!(c.precipitation,"rain");
+}
+
+#[test]
+fn max_auto_pinned_defaults_clamps_and_round_trips() {
+    assert_eq!(Config::default().max_auto_pinned, DEFAULT_MAX_AUTO_PINNED);
+    assert_eq!(Config::from_value(Some(json!({"AppsInDock": true, "MaxAutoPinned": 1}))).unwrap().max_auto_pinned, MAX_AUTO_PINNED.0);
+    assert_eq!(Config::from_value(Some(json!({"AppsInDock": true, "MaxAutoPinned": 99}))).unwrap().max_auto_pinned, MAX_AUTO_PINNED.1);
+    let c = Config::from_value(Some(json!({"AppsInDock": true, "MaxAutoPinned": 10}))).unwrap();
+    assert_eq!(c.max_auto_pinned, 10);
+    assert_eq!(Config::from_value(Some(c.to_value())).unwrap().max_auto_pinned, 10);
 }

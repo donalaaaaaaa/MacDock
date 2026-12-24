@@ -150,6 +150,270 @@ pub fn display_name(parsing: &str) -> Option<String> {
     }
 }
 
+/// Check whether a pinned spec (`shell:AppsFolder\…`, `.lnk`, `.exe`, or folder) resolves on this machine.
+pub fn item_exists(parsing: &str) -> bool {
+    let trimmed = parsing.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case(crate::config::APPS_ITEM) {
+        return true;
+    }
+    if trimmed.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("shell:")) {
+        let w = wide(trimmed);
+        return unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None).is_ok() };
+    }
+    std::path::Path::new(trimmed).exists()
+}
+
+/// Read the user's pinned Windows taskbar shortcuts in deterministic order, resolving to AppsFolder specs when possible.
+pub fn taskbar_pinned_apps() -> Vec<String> {
+    let Ok(appdata) = std::env::var("APPDATA") else { return Vec::new() };
+    let dir = std::path::PathBuf::from(appdata)
+        .join("Microsoft")
+        .join("Internet Explorer")
+        .join("Quick Launch")
+        .join("User Pinned")
+        .join("TaskBar");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut files: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk")))
+        .collect();
+    files.sort_by(|a, b| a.file_name().map(|s| s.to_string_lossy().to_lowercase()).cmp(&b.file_name().map(|s| s.to_string_lossy().to_lowercase())));
+
+    let mut out = Vec::new();
+    for path in files {
+        let Some(path_str) = path.to_str() else { continue };
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let lower_stem = stem.to_ascii_lowercase();
+        if lower_stem.contains("macdock") || !crate::apps::non_transient(stem, path_str) {
+            continue;
+        }
+        let (sc_aumid, profile) = shortcut_identity(path_str);
+        let aumid = sc_aumid.or_else(|| item_aumid(path_str));
+        if profile.is_none() {
+            if let Some(id) = aumid {
+                let spec = format!(r"shell:AppsFolder\{id}");
+                if item_exists(&spec) {
+                    out.push(spec);
+                    continue;
+                }
+            }
+        }
+        if let Some(target) = link_target(path_str) {
+            if !crate::apps::non_transient(stem, &target) || target.to_ascii_lowercase().contains("macdock") {
+                continue;
+            }
+            if !std::path::Path::new(&target).exists() {
+                continue;
+            }
+        }
+        out.push(path_str.to_string());
+    }
+    out
+}
+
+fn adaptive_app_rank(name: &str, spec: &str) -> Option<u8> {
+    let n = name.to_lowercase();
+    let s = spec.to_lowercase();
+    if s == "macdock:settings" || n.contains("macdock") || !crate::apps::non_transient(name, spec) {
+        return None;
+    }
+    // Skip system utility clutter when auto-populating initial dock slots.
+    if [
+        "control panel", "控制面板", "registry", "注册表", "feedback hub", "反馈中心",
+        "get help", "获取帮助", "tips", "提示", "入门", "magnifier", "放大镜",
+        "narrator", "讲述人", "on-screen keyboard", "屏幕键盘", "character map", "字符映射",
+        "event viewer", "事件查看器", "services", "服务", "odbc", "iscsi", "recovery",
+        "步骤记录", "memory diagnostic", "内存诊断", "disk cleanup", "磁盘清理",
+        "remote desktop", "远程桌面", "quick assist", "快速助手", "run", "运行",
+    ]
+    .iter()
+    .any(|k| n == *k || n.contains(k))
+    {
+        return None;
+    }
+    if s.contains("immersivecontrolpanel") || n == "settings" || n == "设置" {
+        return Some(0);
+    }
+    if ["chrome", "edge", "firefox", "brave", "arc", "vivaldi", "opera", "zen browser", "浏览器"]
+        .iter()
+        .any(|k| n.contains(k) || s.contains(k))
+    {
+        return Some(1);
+    }
+    if s.contains("windowsterminal") || n == "terminal" || n == "windows terminal" || n == "终端" || n == "windows 终端" {
+        return Some(2);
+    }
+    if ["visual studio code", "vscode", "cursor", "windsurf", "trae", "zed", "intellij", "pycharm", "webstorm", "clion", "android studio"]
+        .iter()
+        .any(|k| n.contains(k) || s.contains(k))
+    {
+        return Some(3);
+    }
+    if [
+        "wechat", "微信", "weixin", "qq", "feishu", "飞书", "dingtalk", "钉钉", "slack", "discord", "telegram",
+        "chatgpt", "claude", "deepseek", "cherry studio", "doubao", "豆包", "kimi",
+        "cloudmusic", "网易云音乐", "qqmusic", "qq音乐", "spotify", "apple music", "汽水音乐",
+        "notion", "obsidian", "wps", "word", "excel", "powerpoint", "outlook", "onenote", "photos", "照片", "notepad", "记事本",
+    ]
+    .iter()
+    .any(|k| n.contains(k) || s.contains(k))
+    {
+        return Some(4);
+    }
+    Some(5)
+}
+
+fn normalized_pin_id(spec: &str) -> String {
+    let lower = spec.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix(r"shell:appsfolder\").unwrap_or(&lower);
+    stripped.rsplit(['\\', '/']).next().unwrap_or(stripped).trim_end_matches(".lnk").trim_end_matches(".exe").to_string()
+}
+
+/// Build an adaptive initial pinned list strictly capped at `limit`, containing only verified existing apps.
+pub(crate) fn select_adaptive_pinned(
+    limit: usize,
+    taskbar: &[String],
+    installed: &[(String, String)],
+    exists: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    const EXPLORER: &str = r"shell:AppsFolder\Microsoft.Windows.Explorer";
+    const SETTINGS: &str = r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel";
+
+    let cap = limit.clamp(crate::config::MAX_AUTO_PINNED.0, crate::config::MAX_AUTO_PINNED.1);
+    let mut out: Vec<String> = Vec::with_capacity(cap);
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_if_new = |spec: &str, out: &mut Vec<String>| -> bool {
+        if out.len() >= cap {
+            return false;
+        }
+        let key = spec.trim().to_ascii_lowercase();
+        let norm = normalized_pin_id(spec);
+        if key.is_empty() || seen.contains(&key) || (!norm.is_empty() && seen.contains(&norm)) {
+            return false;
+        }
+        if spec != crate::config::APPS_ITEM && !exists(spec) {
+            return false;
+        }
+        seen.insert(key);
+        if !norm.is_empty() {
+            seen.insert(norm);
+        }
+        out.push(spec.to_string());
+        true
+    };
+
+    // 1. Always-relevant core items.
+    push_if_new(EXPLORER, &mut out);
+    push_if_new(crate::config::APPS_ITEM, &mut out);
+
+    // 2. Respect what the user already pinned to the Windows taskbar.
+    for spec in taskbar {
+        if out.len() >= cap {
+            break;
+        }
+        push_if_new(spec, &mut out);
+    }
+
+    // 3. Fill remaining slots adaptively from actually installed AppsFolder apps, prioritized by category.
+    if out.len() < cap {
+        let mut ranked: Vec<(u8, usize, &str)> = installed
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (name, spec))| adaptive_app_rank(name, spec).map(|r| (r, idx, spec.as_str())))
+            .collect();
+        ranked.sort_by_key(|&(rank, idx, _)| (rank, idx));
+
+        let mut browsers_added = out.iter().filter(|s| adaptive_app_rank("", s) == Some(1)).count();
+        for (rank, _, spec) in ranked {
+            if out.len() >= cap {
+                break;
+            }
+            if rank == 1 && browsers_added >= 2 {
+                continue;
+            }
+            if push_if_new(spec, &mut out) && rank == 1 {
+                browsers_added += 1;
+            }
+        }
+    }
+
+    // Ensure Windows Settings is included if available and there is room.
+    if out.len() < cap {
+        push_if_new(SETTINGS, &mut out);
+    }
+
+    out.truncate(cap);
+    out
+}
+
+/// Discover an adaptive default pinned list from the current Windows machine, capped at `limit`.
+pub fn discover_default_pinned(limit: usize) -> Vec<String> {
+    let taskbar = taskbar_pinned_apps();
+    let installed = crate::launchpad::enumerate();
+    select_adaptive_pinned(limit, &taskbar, &installed, item_exists)
+}
+
+#[cfg(test)]
+mod adaptive_pinned_tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_pinned_respects_cap_skips_missing_and_deduplicates() {
+        let taskbar = vec![
+            r"shell:AppsFolder\Chrome".to_string(),
+            r"shell:AppsFolder\MissingApp".to_string(),
+            r"C:\Users\me\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\VSCode.lnk".to_string(),
+        ];
+        let mut installed: Vec<(String, String)> = vec![
+            ("Google Chrome".into(), r"shell:AppsFolder\Chrome".into()),
+            ("Microsoft Edge".into(), r"shell:AppsFolder\MSEdge".into()),
+            ("Firefox".into(), r"shell:AppsFolder\Firefox".into()),
+            ("Windows Terminal".into(), r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into()),
+            ("Visual Studio Code".into(), r"shell:AppsFolder\Microsoft.VisualStudioCode".into()),
+            ("Settings".into(), r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into()),
+            ("WeChat".into(), r"shell:AppsFolder\WeChat".into()),
+            ("NetEase Cloud Music".into(), r"shell:AppsFolder\CloudMusic".into()),
+            ("ChatGPT".into(), r"shell:AppsFolder\ChatGPT".into()),
+            ("Notion".into(), r"shell:AppsFolder\Notion".into()),
+            ("Control Panel".into(), r"shell:AppsFolder\ControlPanel".into()),
+        ];
+        for i in 0..15 {
+            installed.push((format!("App {i}"), format!(r"shell:AppsFolder\App{i}")));
+        }
+
+        let picked = select_adaptive_pinned(10, &taskbar, &installed, |spec| !spec.contains("MissingApp"));
+        assert_eq!(picked.len(), 10);
+        assert_eq!(picked[0], r"shell:AppsFolder\Microsoft.Windows.Explorer");
+        assert_eq!(picked[1], crate::config::APPS_ITEM);
+        assert_eq!(picked[2], r"shell:AppsFolder\Chrome");
+        assert!(!picked.iter().any(|s| s.contains("MissingApp")));
+        assert!(!picked.iter().any(|s| s.contains("ControlPanel")));
+        assert_eq!(picked.iter().filter(|s| s.eq_ignore_ascii_case(r"shell:AppsFolder\Chrome")).count(), 1);
+        // At most 2 browsers auto-filled (Chrome + Edge, skipping Firefox when plenty of other apps exist).
+        assert!(!picked.iter().any(|s| s.contains("Firefox")));
+        // Core Settings & Terminal prioritized over generic App 0..14.
+        assert!(picked.iter().any(|s| s.contains("immersivecontrolpanel")));
+        assert!(picked.iter().any(|s| s.contains("WindowsTerminal")));
+    }
+
+    #[test]
+    fn adaptive_pinned_honors_small_caps() {
+        let installed = vec![
+            ("Settings".into(), r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel".into()),
+            ("Chrome".into(), r"shell:AppsFolder\Chrome".into()),
+            ("Terminal".into(), r"shell:AppsFolder\Terminal".into()),
+        ];
+        let picked = select_adaptive_pinned(3, &[], &installed, |_| true);
+        assert_eq!(picked.len(), 3);
+        assert_eq!(picked[0], r"shell:AppsFolder\Microsoft.Windows.Explorer");
+        assert_eq!(picked[1], crate::config::APPS_ITEM);
+    }
+}
+
 // ------------------------------------------------------------------ icons
 
 /// The shell's own icon for anything parseable (shell:AppsFolder\…, .lnk, .exe), as premultiplied BGRA.

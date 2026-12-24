@@ -40,7 +40,7 @@ impl Button {
 
 #[derive(Clone,Copy)]
 pub(super) struct Layout {
-    left:f64, right:f64, cy:f64, pitch:f64, height:f64, free:f64, room:f64, extra:f64, wing:f64, rise:f64, compact:bool,
+    left:f64, right:f64, cy:f64, pitch:f64, height:f64, free:f64, room:f64, extra:f64, expand_frac:f64, wing:f64, rise:f64, compact:bool,
 }
 
 impl Layout {
@@ -50,7 +50,7 @@ impl Layout {
         let inset=((free-3.*pitch-12.)*0.32).clamp(12.,22.);
         if free<inset+3.*pitch+26. {return None;}
         let anchor=free-8.;
-        Some(Self {left:anchor-3.*pitch-12.,right:width-anchor,cy,pitch,height,free,room:free-3.*pitch-36.,extra:0.,wing:0.,rise:0.,compact:false})
+        Some(Self {left:anchor-3.*pitch-12.,right:width-anchor,cy,pitch,height,free,room:free-3.*pitch-36.,extra:0.,expand_frac:1.,wing:0.,rise:0.,compact:false})
     }
 
     pub fn wave_visible(self)->bool {self.extra>=118. && self.height>=43.}
@@ -60,12 +60,31 @@ impl Layout {
     pub(super) fn expanded(mut self,available:bool)->Self {
         if !available {
             self.compact=true;
+            self.expand_frac=0.;
             self.left+=self.pitch*0.54;
         }
         if available && self.can_expand() {
+            self.expand_frac=1.;
             self.extra=self.room.min(172.);
             self.left-=self.extra;
         }
+        self
+    }
+
+    /// Smoothly interpolate the left music capsule between compact (t=0) and full song card (t=1),
+    /// keeping its right edge anchored to the dock margin throughout the transition.
+    pub(super) fn expand_t(mut self,t:f32)->Self {
+        let t=t.clamp(0.,1.) as f64;
+        if !self.can_expand() || t<=0.001 {
+            return self.expanded(false);
+        }
+        if t>=0.999 {
+            return self.expanded(true);
+        }
+        self.compact=false;
+        self.expand_frac=t;
+        self.extra=self.room.min(172.)*t;
+        self.left+=self.pitch*0.54*(1.-t)-self.extra;
         self
     }
 
@@ -89,7 +108,10 @@ impl Layout {
     }
 
     fn width(self,idx:usize)->f64 {
-        12.+if idx==0 {(if self.extra>0. {self.pitch}else{self.spacing(0)})*3.+self.extra}else{self.pitch*(2.+2.*self.wing)}
+        12.+if idx==0 {
+            if self.compact {self.spacing(0)*3.}
+            else {self.pitch*3.*(0.82+0.18*self.expand_frac)+self.extra}
+        }else{self.pitch*(2.+2.*self.wing)}
     }
 
     pub fn over_heart(self,x:f64,y:f64)->bool {
@@ -174,7 +196,7 @@ pub(super) struct Panels {
 
 #[derive(Default)]
 struct Motion {
-    dwell:f32, lift:f32, speed:f32, direction:f32,
+    dwell:f32, lift:f32, speed:f32, direction:f32, expand:f32, expand_v:f32,
     hot:[f32;8], press:[f32;8], wing:f32, velocity:f32, hold:f32, love:f32, ambient:f32, tint:f32, play:f32, reveal:f32, controls:f32,
 }
 
@@ -213,12 +235,16 @@ fn palette(art:Option<&Pixmap>)->[u8;3] {
 // compositor transmit a fraction of the live scene through the middle.
 pub(super) fn transmit(p:&mut Pixmap) {
     let (w,h)=(p.width() as usize,p.height() as usize);
+    if w==0 || h==0 {return;}
+    let inv_h=6./h as f32;
+    let h_edge: Vec<f32>=(0..w).map(|i|(i.min(w-1-i) as f32*inv_h).min(1.)).collect();
     for (j,row) in p.data_mut().chunks_exact_mut(w*4).enumerate() {
-        let v=(j.min(h-1-j) as f32/h as f32*6.).min(1.);
+        let v=(j.min(h-1-j) as f32*inv_h).min(1.);
+        let v_gain=246-(36.*v*v*(3.-2.*v)) as u16;
         for (i,px) in row.chunks_exact_mut(4).enumerate() {
             if px[3]==0 {continue;}
-            let t=v.min((i.min(w-1-i) as f32/h as f32*6.).min(1.));
-            let gain=246-(36.*t*t*(3.-2.*t)) as u16;
+            let hx=h_edge[i];
+            let gain=if hx>=v {v_gain} else {246-(36.*hx*hx*(3.-2.*hx)) as u16};
             for c in px {*c=((*c as u16*gain+128)>>8) as u8;}
         }
     }
@@ -315,6 +341,7 @@ impl Panels {
         self.target_edge=next;
     }
     pub fn lift(&self)->f32 {self.motion.lift}
+    pub fn expand(&self)->f32 {self.motion.expand}
     pub fn skip(&mut self,b:Button) {
         if matches!(b,Previous|Next) {
             self.pending_skip=Some((std::time::Instant::now(),if b==Previous {-1.}else{1.}));
@@ -331,6 +358,19 @@ impl Panels {
         let playing=self.media.as_ref().is_some_and(|x|x.playing);
         let smooth=if reduce {0.} else {(-dt*18.).exp()};
         let mut changed=approach(&mut m.play,playing,smooth);
+        let expand_goal=if self.media.is_some() {1.}else{0.};
+        if m.expand!=expand_goal || m.expand_v!=0. {
+            let delta=m.expand-expand_goal;
+            let j=m.expand_v+22.*delta;
+            let decay=(-22.*dt).exp();
+            m.expand=(expand_goal+(delta+j*dt)*decay).clamp(0.,1.);
+            m.expand_v=(m.expand_v-22.*j*dt)*decay;
+            if reduce || ((m.expand-expand_goal).abs()<0.002 && m.expand_v.abs()<0.05) {
+                m.expand=expand_goal;
+                m.expand_v=0.;
+            }
+            changed=true;
+        }
         let art=self.media.as_ref().is_some_and(|s|s.art.is_some());
         changed|=approach(&mut m.ambient,art,if reduce {0.}else{(-dt*7.).exp()});
         if m.tint>0. {
@@ -528,7 +568,9 @@ impl Panels {
                             hwnd:windows::Win32::Foundation::HWND,dpi:f32,
                             scene:Option<(&Pixmap,f32,f32)>,generation:u64,tint:Tint)->bool {
         use windows::Win32::Foundation::RECT;
-        if self.layers[0].as_ref().is_none_or(|v|v.0.h!=((layout.height+layout.rise) as f32*dpi).round() as u32) {return false;}
+        let want_w0=(layout.width(0) as f32*dpi).round() as u32;
+        let want_h0=((layout.height+layout.rise) as f32*dpi).round() as u32;
+        if self.layers[0].as_ref().is_none_or(|v|v.0.h!=want_h0 || v.0.w!=want_w0) {return false;}
         let mut dirty=[RECT::default();2];
         // Resize just the right glass. Clear the union so retracting never leaves a tail.
         let Some((old,_,_,_))=&self.layers[1] else{return false;};
@@ -1338,4 +1380,24 @@ fn player_stages_snapshot() {
         p.draw(l,&mut out.as_mut(),Transform::from_scale(2.,2.).post_translate(0.,(cy-115.5)*2.),2.,Some((&bg,0.,0.)),1,None);
     }
     assert!(gfx::save_png("target/player-stages.png",690,640,out.data()));
+}
+
+#[test]
+fn music_capsule_expand_keeps_right_anchor_and_settles() {
+    let base=Layout::new(1920.,80.,61.,350.).unwrap();
+    let compact=base.expanded(false);
+    let full=base.expanded(true);
+    let anchor=350.-8.;
+    assert!((base.expand_t(0.).left-compact.left).abs()<1e-6);
+    assert!((base.expand_t(1.).left-full.left).abs()<1e-6);
+    for i in 0..=20 {
+        let l=base.expand_t(i as f32/20.);
+        assert!(((l.left+l.width(0))-anchor).abs()<1e-6, "right edge drifted at step {i}");
+    }
+    let mut p=preview_player();
+    for _ in 0..45 {p.advance(0.016,None,None,false);}
+    assert_eq!(p.expand(),1.);
+    p.media=None;
+    for _ in 0..45 {p.advance(0.016,None,None,false);}
+    assert_eq!(p.expand(),0.);
 }
