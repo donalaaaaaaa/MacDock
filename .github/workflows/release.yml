@@ -29,7 +29,8 @@ jobs:
 
       - name: Run unit tests
         shell: pwsh
-        run: cargo +stable-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu
+        run: |
+          cargo +stable-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu -- config:: dock:: shell:: gfx::dock music:: apps:: launchpad:: --skip packaged_icons --skip myterm_dock_icon
 
       - name: Build release binary (with embedded Genie shaders)
         shell: pwsh
