@@ -90,6 +90,114 @@ pub fn trigger_volume() {
     }
 }
 
+/// Show a brief Apple Clear Liquid Glass confirmation toast (e.g. after instant Rust screenshot),
+/// automatically fading out and dropping 100% of its pixel buffer (0 bytes idle).
+pub fn show_toast(msg: &str) {
+    let Some(hwnd) = ensure_hwnd() else { return };
+    let (work, scale) = crate::display::cursor_work_area();
+    let s = scale as f32;
+    let font = Font { face: gfx::ui_face(), px: (13.0 * s * 2.0).round() as i32, weight: 600 };
+    let tw = gfx::measure(msg, font).0 as f32 / (2.0 * s);
+    let icon_d = 21.0f32;
+    let gap = 9.0f32;
+    let content_w = icon_d + gap + tw;
+    let pill_w = (content_w + 34.0).clamp(168.0, 388.0);
+    let pill_h = 44.0f32;
+    let total_w = ((pill_w + PAD_DIP * 2.0) * s).ceil() as u32;
+    let total_h = ((pill_h + PAD_DIP * 2.0) * s).ceil() as u32;
+    let x = work.left + ((work.right - work.left) - total_w as i32) / 2;
+    let y = work.top + (((work.bottom - work.top) as f32) * 0.84) as i32 - total_h as i32;
+
+    let mut sf = match Surface::new(total_w, total_h) {
+        Some(sf) => sf,
+        None => return,
+    };
+
+    let (ox, oy, pw, ph, r) = (PAD_DIP * s, PAD_DIP * s, pill_w * s, pill_h * s, pill_h * s * 0.5);
+    let mut under = gfx::capture_screen(x, y, total_w, total_h).unwrap_or_else(|| {
+        let mut p = tiny_skia::Pixmap::new(total_w, total_h).unwrap();
+        p.fill(Color::from_rgba8(34, 34, 38, 255));
+        p
+    });
+    gfx::blur_clamped(&mut under, 6.0 * s);
+    let pad_px = (PAD_DIP * s).round() as i32;
+    let light = gfx::backdrop_luma(
+        &under,
+        pad_px,
+        pad_px,
+        (total_w as i32 - 2 * pad_px).max(1),
+        (total_h as i32 - 2 * pad_px).max(1),
+    ) > 0.55;
+
+    {
+        let mut pm = sf.pixmap();
+        pm.fill(Color::TRANSPARENT);
+        let sh_col = if light { (15, 23, 42, 46) } else { (0, 0, 0, 108) };
+        if let Some((sh, sx, sy)) = gfx::rrect_shadow(ox, oy + 4.0 * s, pw, ph, r, 10.0 * s, sh_col) {
+            gfx::blit_over(&mut pm, &sh, sx.round() as i32, sy.round() as i32);
+        }
+        if let Some((g, lx, ly)) = gfx::clear_glass(&under, ox, oy, pw, ph, r, 9.0 * s, s, light) {
+            gfx::blit_over(&mut pm, &g, lx, ly);
+        }
+        gfx::clear_glass_edge(&mut pm, Transform::from_scale(s, s), (PAD_DIP, PAD_DIP, pill_w, pill_h), pill_h * 0.5, s, light);
+
+        // Symmetrically centered green checkmark disc + text inside the Clear Liquid Glass pill
+        let start_x = ox + ((pill_w - content_w) * 0.5) * s;
+        let cx = start_x + icon_d * 0.5 * s;
+        let cy = oy + ph * 0.5;
+        let cr = icon_d * 0.5 * s;
+        if let Some(disc) = gfx::rrect(cx - cr, cy - cr, cr * 2.0, cr * 2.0, cr) {
+            let mut p = Paint::default();
+            p.anti_alias = true;
+            p.set_color_rgba8(102, 209, 52, 245); // BGRA for #34D166
+            pm.fill_path(&disc, &p, FillRule::Winding, Transform::identity(), None);
+        }
+        let mut chk = PathBuilder::new();
+        chk.move_to(cx - 4.2 * s, cy + 0.3 * s);
+        chk.line_to(cx - 1.1 * s, cy + 3.4 * s);
+        chk.line_to(cx + 4.8 * s, cy - 3.0 * s);
+        if let Some(path) = chk.finish() {
+            let mut p = Paint::default();
+            p.anti_alias = true;
+            p.set_color_rgba8(255, 255, 255, 255);
+            pm.stroke_path(
+                &path,
+                &p,
+                &Stroke { width: (2.0 * s).max(1.5), line_cap: LineCap::Round, ..Default::default() },
+                Transform::identity(),
+                None,
+            );
+        }
+
+        let ink_rgb = if light { (20, 25, 36) } else { (250, 252, 255) };
+        if let Some(txt) = gfx::panel_text(msg, font, ink_rgb) {
+            let tx = (start_x + (icon_d + gap) * s).round() as i32;
+            let ty = (oy + (ph - txt.height() as f32) * 0.5).round() as i32;
+            pm.draw_pixmap(tx, ty, txt.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+    }
+
+    OSD.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut() {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_SETTLE);
+            }
+            sf.present_alpha(st.hwnd, x, y, 255);
+            st.surface = Some(sf);
+            st.shown_at = Instant::now();
+            if !st.visible {
+                st.visible = true;
+                unsafe {
+                    let _ = ShowWindow(st.hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            unsafe {
+                let _ = SetTimer(st.hwnd, TIMER_FADE, 16, None);
+            }
+        }
+    });
+}
+
 pub fn shutdown() {
     OSD.with(|cell| {
         if let Some(mut st) = cell.borrow_mut().take() {

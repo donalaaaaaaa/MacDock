@@ -50,7 +50,7 @@ impl WingBtn {
             Self::PlayPause => crate::music::music_cmd_or_key(1, media),
             Self::Next => crate::music::music_cmd_or_key(2, media),
             Self::Desktop => toggle_desktop(),
-            Self::Snip => crate::shell::launch("ms-screenclip:"),
+            Self::Snip => crate::push(crate::Ev::StartSnip),
             Self::Lock => confirm_lock(),
         }
     }
@@ -67,25 +67,9 @@ pub fn toggle_desktop() {
     }
 }
 
-/// Prompt asynchronously before locking so a stray click never locks the screen unexpectedly.
+/// Show the pure-Rust Clear Liquid Glass lock confirmation modal before calling `LockWorkStation`.
 pub fn confirm_lock() {
-    let _ = std::thread::Builder::new().name("confirm-lock".into()).spawn(|| unsafe {
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::System::Shutdown::LockWorkStation;
-        use windows::Win32::UI::WindowsAndMessaging::*;
-        let msg = crate::shell::wide(crate::i18n::t("Lock this PC now?"));
-        let title = crate::shell::wide(crate::i18n::t("Dock"));
-        if MessageBoxW(
-            HWND::default(),
-            PCWSTR(msg.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_OKCANCEL | MB_DEFBUTTON2 | MB_TOPMOST,
-        ) == IDOK
-        {
-            let _ = LockWorkStation();
-        }
-    });
+    crate::alert::confirm_lock();
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -111,8 +95,26 @@ pub struct WingLayout {
     pub buttons: Vec<(WingBtn, f64, f64, f64, f64)>,
 }
 
+/// Shared concentric wing metrics so outer buttons align exactly with semicircle end caps (`cx0 == r`).
+fn wing_metrics(h: f64) -> (f64, f64) {
+    let btn_w = (h * 0.64).clamp(32.0, 40.0);
+    let pad_x = ((h - btn_w) * 0.5).clamp(10.0, 14.0);
+    (btn_w, pad_x)
+}
+
 impl WingLayout {
-    pub fn compute(win_w: f64, plx: f64, ply: f64, plw: f64, plh: f64, expand_t: f64) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute(
+        screen_w: f64,
+        win_w: f64,
+        rest_w: f64,
+        mag_exc: f64,
+        plx: f64,
+        ply: f64,
+        plw: f64,
+        plh: f64,
+        expand_t: f64,
+    ) -> Self {
         let mut out = Self::default();
         if plw <= 1.0 || plh <= 1.0 {
             return out;
@@ -120,23 +122,44 @@ impl WingLayout {
         let h = plh.clamp(40.0, 68.0);
         let y = ply + (plh - h) * 0.5;
         let r = h * 0.5;
-        let wing_gap = 12.0;
-        let edge_pad = 12.0;
-        let btn_w = (h * 0.64).clamp(30.0, 38.0);
-        let pad_x = 10.0;
+        let (btn_w, pad_x) = wing_metrics(h);
         let compact_w = 3.0 * btn_w + 2.0 * pad_x;
+        let edge_pad = 16.0;
+        let max_extra_cap = 168.0;
 
-        // Left capsule: Music playback [Prev, PlayPause, Next], expanding left when media is active
-        let left_space = plx - wing_gap - edge_pad;
+        // Adaptive symmetric breathing gap anchored to the resting Dock edges so wings stay rock-steady
+        // during icon magnification instead of jittering sideways every frame.
+        let rest_plx = (win_w - rest_w) * 0.5;
+        let rest_pr = rest_plx + rest_w;
+        let scr_margin = (screen_w - rest_w) * 0.5;
+        let t = ((scr_margin - 240.0) / 500.0).clamp(0.0, 1.0);
+        let clear_mag = 18.0 + 16.0 * t;
+        let rest_floor = 32.0 + 12.0 * t;
+        let mut wing_gap = (mag_exc + clear_mag).max(rest_floor);
+        wing_gap = wing_gap.min(64.0_f64.max(mag_exc + 18.0));
+
+        // On narrow displays, gracefully tighten the gap before hiding wings
+        let max_fit_gap = rest_plx - edge_pad - compact_w;
+        if max_fit_gap < wing_gap {
+            wing_gap = max_fit_gap.max(16.0);
+        }
+
+        // Static resting anchor + live collision safety floor
+        let live_floor = 16.0;
+        let left_anchor = (rest_plx - wing_gap).min(plx - live_floor);
+        let right_anchor = (rest_pr + wing_gap).max(plx + plw + live_floor);
+
+        // Left capsule: Music playback [Prev, PlayPause, Next], right edge anchored at `left_anchor`
+        let left_space = left_anchor - edge_pad;
         if left_space >= compact_w {
-            let max_extra = (left_space - compact_w).clamp(0.0, 158.0);
+            let max_extra = (left_space - compact_w).clamp(0.0, max_extra_cap);
             let extra = if max_extra >= 92.0 {
                 max_extra * expand_t.clamp(0.0, 1.0)
             } else {
                 0.0
             };
             let lw = compact_w + extra;
-            let lx = plx - wing_gap - lw;
+            let lx = left_anchor - lw;
             out.left = Some(WingRect { x: lx, y, w: lw, h, r });
             out.extra_w = extra;
             let tx0 = lx + lw - pad_x - 3.0 * btn_w;
@@ -145,10 +168,10 @@ impl WingLayout {
             }
         }
 
-        // Right capsule: Quick actions [Show Desktop, Screenshot, Lock Screen]
-        let right_space = win_w - (plx + plw) - wing_gap - edge_pad;
+        // Right capsule: Quick actions [Show Desktop, Screenshot, Lock Screen], left edge at `right_anchor`
+        let right_space = win_w - right_anchor - edge_pad;
         if right_space >= compact_w {
-            let rx = plx + plw + wing_gap;
+            let rx = right_anchor;
             out.right = Some(WingRect { x: rx, y, w: compact_w, h, r });
             for (i, btn) in [WingBtn::Desktop, WingBtn::Snip, WingBtn::Lock].into_iter().enumerate() {
                 out.buttons.push((btn, rx + pad_x + i as f64 * btn_w, y, btn_w, h));
@@ -323,8 +346,9 @@ fn render_left_fg(
     let mut pm = Pixmap::new(pw, ph)?;
     let (w, h) = (rect.w as f32, rect.h as f32);
     let cy = h * 0.5;
-    let btn_w = (h * 0.64).clamp(30.0, 38.0);
-    let pad_x = 10.0f32;
+    let (btn_w_f64, pad_x_f64) = wing_metrics(rect.h);
+    let btn_w = btn_w_f64 as f32;
+    let pad_x = pad_x_f64 as f32;
     let playing = media.is_some_and(|m| m.playing);
 
     // Optional expanded song info (album cover + title + artist) on the left side
@@ -332,9 +356,9 @@ fn render_left_fg(
     if extra >= 74.0 {
         if let Some(m) = media {
             let fade = ((extra - 74.0) / 28.0).clamp(0.0, 1.0);
-            let art_sz = (h - 14.0).clamp(26.0, 38.0);
-            let ax = 9.0f32;
+            let art_sz = (h - 18.0).clamp(28.0, 40.0);
             let ay = (h - art_sz) * 0.5;
+            let ax = ay.max(10.0);
             let art_r = (art_sz * 0.24).clamp(6.0, 10.0);
 
             if let Some(art) = &m.art {
@@ -379,7 +403,7 @@ fn render_left_fg(
             }
 
             let tx = ax + art_sz + 8.0;
-            let ctrl_left = w - pad_x - 3.0 * btn_w - 4.0;
+            let ctrl_left = w - pad_x - 3.0 * btn_w - 8.0;
             let max_tw = (ctrl_left - tx).max(0.0);
             if max_tw >= 24.0 {
                 let (title_rgb, artist_rgb) = if dark_ink {
@@ -446,8 +470,9 @@ fn render_right_fg(
     let mut pm = Pixmap::new(pw, ph)?;
     let h = rect.h as f32;
     let cy = h * 0.5;
-    let btn_w = (h * 0.64).clamp(30.0, 38.0);
-    let pad_x = 10.0f32;
+    let (btn_w_f64, pad_x_f64) = wing_metrics(rect.h);
+    let btn_w = btn_w_f64 as f32;
+    let pad_x = pad_x_f64 as f32;
     let disc_r = (btn_w * 0.44).min(h * 0.36);
 
     for (i, btn) in [WingBtn::Desktop, WingBtn::Snip, WingBtn::Lock].into_iter().enumerate() {
@@ -674,39 +699,45 @@ mod tests {
 
     #[test]
     fn wing_layout_places_and_hits_both_capsules_with_clear_gaps() {
-        let layout = WingLayout::compute(1600.0, 500.0, 20.0, 600.0, 56.0, 0.0);
+        let layout = WingLayout::compute(1707.0, 1552.0, 515.0, 22.5, 518.5, 20.0, 515.0, 63.0, 0.0);
         let left = layout.left.expect("left wing");
         let right = layout.right.expect("right wing");
-        assert!((500.0 - (left.x + left.w) - 12.0).abs() < 0.01);
-        assert!((right.x - 1100.0 - 12.0).abs() < 0.01);
+        let gap_l = 518.5 - (left.x + left.w);
+        let gap_r = right.x - (518.5 + 515.0);
+        assert!((gap_l - gap_r).abs() < 0.01);
+        assert!(gap_l >= 48.0 && gap_l <= 58.0, "expected generous adaptive gap, got {gap_l}");
         assert_eq!(layout.buttons.len(), 6);
         for &(btn, x, y, w, h) in &layout.buttons {
             assert_eq!(layout.hit(x + w * 0.5, y + h * 0.5), Some(btn));
         }
-        // Gap between left wing and main dock must NOT hit any wing button or capsule
-        assert_eq!(layout.hit(494.0, 48.0), None);
-        assert_eq!(layout.hit_capsule(494.0, 48.0), None);
-        assert_eq!(layout.hit_capsule(1106.0, 48.0), None);
+        // Wide gaps between wings and main dock must NOT hit any wing button or capsule
+        assert_eq!(layout.hit(left.x + left.w + 20.0, 50.0), None);
+        assert_eq!(layout.hit_capsule(left.x + left.w + 20.0, 50.0), None);
+        assert_eq!(layout.hit_capsule(right.x - 20.0, 50.0), None);
     }
 
     #[test]
-    fn wing_layout_expands_left_smoothly_and_hides_when_narrow() {
-        let expanded = WingLayout::compute(1600.0, 500.0, 20.0, 600.0, 56.0, 1.0);
-        let compact = WingLayout::compute(1600.0, 500.0, 20.0, 600.0, 56.0, 0.0);
-        assert!(expanded.left.unwrap().w > compact.left.unwrap().w + 100.0);
-        // Right edge of left wing stays anchored to main dock
+    fn wing_layout_stays_steady_on_magnify_and_hides_when_narrow() {
+        let rest = WingLayout::compute(1707.0, 1552.0, 515.0, 22.5, 518.5, 20.0, 515.0, 63.0, 0.0);
+        // Magnified main plate expands +/-22.5 DIP: wings must stay rock-steady (zero jitter)
+        let mag = WingLayout::compute(1707.0, 1552.0, 515.0, 22.5, 496.0, 20.0, 560.0, 63.0, 0.0);
+        assert!((rest.left.unwrap().x - mag.left.unwrap().x).abs() < 0.01);
+        assert!((rest.right.unwrap().x - mag.right.unwrap().x).abs() < 0.01);
+
+        let expanded = WingLayout::compute(1707.0, 1552.0, 515.0, 22.5, 518.5, 20.0, 515.0, 63.0, 1.0);
+        assert!(expanded.left.unwrap().w > rest.left.unwrap().w + 140.0);
         let r_exp = expanded.left.unwrap().x + expanded.left.unwrap().w;
-        let r_cmp = compact.left.unwrap().x + compact.left.unwrap().w;
+        let r_cmp = rest.left.unwrap().x + rest.left.unwrap().w;
         assert!((r_exp - r_cmp).abs() < 0.01);
 
         // Narrow screen hides wings cleanly instead of clipping
-        let narrow = WingLayout::compute(640.0, 40.0, 20.0, 560.0, 56.0, 1.0);
+        let narrow = WingLayout::compute(640.0, 640.0, 560.0, 20.0, 40.0, 20.0, 560.0, 56.0, 1.0);
         assert!(narrow.is_empty());
     }
 
     #[test]
     fn wing_foreground_renders_nonempty_for_light_and_dark_ink() {
-        let layout = WingLayout::compute(1600.0, 500.0, 20.0, 600.0, 56.0, 0.0);
+        let layout = WingLayout::compute(1707.0, 1552.0, 515.0, 22.5, 518.5, 20.0, 515.0, 63.0, 0.0);
         let mut cache = WingCache::default();
         for dark in [false, true] {
             let l = cache

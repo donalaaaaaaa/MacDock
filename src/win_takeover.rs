@@ -55,6 +55,7 @@ pub const ACT_CONTROL_CENTER: usize = 3;
 pub const ACT_NOTICES: usize = 4;
 pub const ACT_CLIPBOARD: usize = 5;
 pub const ACT_VOLUME_OSD: usize = 6;
+pub const ACT_SNIP: usize = 7;
 
 /// Harmless unassigned virtual key used to suppress Explorer's Start Menu on Win key release
 /// without sticking the Win modifier or triggering any application shortcut.
@@ -98,6 +99,7 @@ pub const SHELL_HOST_TARGETS: &[(&str, &str)] = &[
     ("Widgets.exe", "Widgets Board (WebView2)"),
     ("WidgetService.exe", "Widgets Service"),
     ("ShellExperienceHost.exe", "Quick Settings / Volume OSD"),
+    ("ScreenClippingHost.exe", "Snipping Overlay → Native Rust Snip"),
 ];
 
 #[derive(Clone, Debug)]
@@ -338,8 +340,14 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
     let win_held = LWIN_DOWN.load(Ordering::Relaxed) || RWIN_DOWN.load(Ordering::Relaxed);
     if win_held && is_down {
         WIN_CHORD.store(true, Ordering::Relaxed);
-        let no_extra_mods = !mod_down(VK_CONTROL) && !mod_down(VK_MENU) && !mod_down(VK_SHIFT);
-        if no_extra_mods {
+        let shift = mod_down(VK_SHIFT);
+        let no_ctrl_alt = !mod_down(VK_CONTROL) && !mod_down(VK_MENU);
+        if no_ctrl_alt && shift && vk == b'S' as u16 {
+            send_mask_key();
+            post_action(ACT_SNIP);
+            return LRESULT(1); // Handled by native zero-RAM Rust region capture (no ScreenClippingHost bloat)
+        }
+        if no_ctrl_alt && !shift {
             let act = match vk {
                 x if x == b'S' as u16 || x == b'Q' as u16 => Some(ACT_SPOTLIGHT),
                 x if x == b'A' as u16 => Some(ACT_CONTROL_CENTER),

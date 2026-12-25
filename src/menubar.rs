@@ -61,7 +61,6 @@ pub enum BarEv {
 
 /// What the bar asks the app to do.
 pub enum BarAct {
-    Quit,
     ToggleAutoHide,
     Fullscreen,
     Option(BarOpt, bool),
@@ -342,24 +341,32 @@ impl PowerAction {
         submit(match self { Self::ShutDown => EWX_POWEROFF, Self::Restart => EWX_REBOOT })
     }
 
-    fn run(self, owner: HWND) {
+    fn run(self, _owner: HWND) {
         use windows::Win32::System::Shutdown::{ExitWindowsEx, SHTDN_REASON_MAJOR_OTHER};
-        let (question, failure) = match self {
-            Self::ShutDown => ("Shut down now?", "Windows could not start shutdown."),
-            Self::Restart => ("Restart now?", "Windows could not start the restart."),
+        let (title, question, confirm_btn, failure) = match self {
+            Self::ShutDown => ("Shut Down", "Shut down now?", "Shut Down", "Windows could not start shutdown."),
+            Self::Restart => ("Restart", "Restart now?", "Restart", "Windows could not start the restart."),
         };
-        let accepted = confirm(owner, crate::i18n::t(question));
-        let result = self.request(accepted, |flags| {
-            with_power_privilege(|| unsafe { ExitWindowsEx(flags, SHTDN_REASON_MAJOR_OTHER) })
+        crate::alert::post(crate::alert::AlertReq {
+            icon: crate::alert::AlertIcon::Power,
+            title: crate::i18n::t(title).into(),
+            body: crate::i18n::t(question).into(),
+            confirm_label: crate::i18n::t(confirm_btn).into(),
+            cancel_label: Some(crate::i18n::t("Cancel").into()),
+            tone: crate::alert::AlertTone::Destructive,
+            default_confirm: false,
+            on_confirm: Some(Box::new(move || {
+                let result = self.request(true, |flags| {
+                    with_power_privilege(|| unsafe { ExitWindowsEx(flags, SHTDN_REASON_MAJOR_OTHER) })
+                });
+                if let Err(err) = result {
+                    crate::alert::warn(
+                        crate::i18n::t(title),
+                        format!("{}\n{} (0x{:08X})", crate::i18n::t(failure), err.message(), err.code().0 as u32),
+                    );
+                }
+            })),
         });
-        if let Err(err) = result {
-            let msg = shell::wide(&format!("{}\n{} (0x{:08X})", crate::i18n::t(failure),
-                err.message(), err.code().0 as u32));
-            unsafe {
-                MessageBoxW(owner, windows::core::PCWSTR(msg.as_ptr()), w!("Dock"),
-                    MB_OK | MB_ICONWARNING | MB_TOPMOST);
-            }
-        }
     }
 }
 
@@ -377,13 +384,6 @@ fn power_requests_require_confirmation_and_propagate_errors() {
         let mut calls=0;
         action.request(true, |_| {calls+=1; Ok(())}).unwrap();
         assert_eq!(calls,1);
-    }
-}
-
-fn confirm(owner: HWND, q: &str) -> bool {
-    let t = shell::wide(q);
-    unsafe {
-        MessageBoxW(owner, windows::core::PCWSTR(t.as_ptr()), w!("Dock"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2) == IDOK
     }
 }
 
@@ -1264,8 +1264,29 @@ impl MenuBar {
                 // Native File > Exit must have the same guard as the Dock.
                 let command = label.split('\t').next().unwrap_or("").replace('&', "").to_lowercase();
                 if ["exit", "quit", "退出", "結束", "关闭所有", "close all"].iter().any(|s| command.starts_with(s)) {
-                    let app = self.display_app_name();
-                    if !confirm(self.hwnd, &crate::i18n::fmt!("Run {command} for {app}?", "确定对 {app} 执行“{command}”吗？")) { return None; }
+                    let app = self.display_app_name().to_string();
+                    let body = crate::i18n::fmt!("Run {command} for {app}?", "确定对 {app} 执行“{command}”吗？");
+                    let h_raw = hwnd.0 as isize;
+                    crate::alert::post(crate::alert::AlertReq {
+                        icon: crate::alert::AlertIcon::Quit,
+                        title: app,
+                        body,
+                        confirm_label: crate::i18n::t("Quit").into(),
+                        cancel_label: Some(crate::i18n::t("Cancel").into()),
+                        tone: crate::alert::AlertTone::Destructive,
+                        default_confirm: false,
+                        on_confirm: Some(Box::new(move || {
+                            let h = HWND(h_raw as *mut _);
+                            if unsafe { IsWindow(h) }.as_bool() && pid != 0 && shell::window_pid(h) == pid {
+                                if let Some(rows) = native_level(h, name, &path) {
+                                    if matches!(rows.get(index), Some((_, Do::Native(_, _, _, _, now, text, _))) if *now == id && *text == label) {
+                                        unsafe { let _ = PostMessageW(h, WM_COMMAND, WPARAM(id as usize), LPARAM(0)); }
+                                    }
+                                }
+                            }
+                        })),
+                    });
+                    return None;
                 }
                 // Recheck identity, command and enabled state after the popup.
                 if hwnd == self.target && self.target_ok() && shell::window_pid(hwnd) == pid {
@@ -1299,9 +1320,8 @@ impl MenuBar {
                     let wins: Vec<_> = self.shell.app_windows().into_iter()
                         .filter(|w| (w.pid != pid) == others).map(|w| w.hwnd).collect();
                     if matches!(d, Do::QuitApp) {
-                        if crate::dock::confirm_close_all(self.hwnd, self.display_app_name(), wins.len()) {
-                            for h in wins { if shell::window_pid(h) == pid { shell::close(h); } }
-                        }
+                        let targets: Vec<(isize, u32)> = wins.into_iter().map(|h| (h.0 as isize, pid)).collect();
+                        crate::alert::confirm_close_all(self.display_app_name(), targets);
                     } else {
                         crate::genie::remember_hidden(&wins);
                         crate::genie::minimize_all(&wins);
@@ -1331,8 +1351,10 @@ impl MenuBar {
                     if SetSuspendState(false, false, false).as_bool() { Ok(()) }
                     else { Err(windows::core::Error::from_win32()) }
                 }) {
-                    let msg: Vec<u16> = format!("Windows 未能进入睡眠。\n{err}").encode_utf16().chain(Some(0)).collect();
-                    MessageBoxW(self.hwnd, windows::core::PCWSTR(msg.as_ptr()), w!("Dock"), MB_OK | MB_ICONWARNING | MB_TOPMOST);
+                    crate::alert::warn(
+                        crate::i18n::t("Sleep"),
+                        format!("{}\n{err}", crate::i18n::t("Windows could not enter sleep.")),
+                    );
                 }
             },
             Do::Restart => PowerAction::Restart.run(self.hwnd),
@@ -1354,7 +1376,7 @@ impl MenuBar {
             }
             Do::Login => toggle_login(),
             Do::Settings => return Some(BarAct::OpenSettings),
-            Do::Quit => if crate::dock::confirm_exit(self.hwnd) { return Some(BarAct::Quit); },
+            Do::Quit => crate::alert::confirm_quit_dock(),
         }
         None
     }

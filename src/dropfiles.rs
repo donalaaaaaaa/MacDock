@@ -17,7 +17,8 @@ use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     ApplicationActivationManager, DragQueryFileW, IApplicationActivationManager, SHCreateShellItemArrayFromIDLists,
-    SHFileOperationW, SHParseDisplayName, ShellExecuteW, FOF_ALLOWUNDO, FO_DELETE, HDROP, SHFILEOPSTRUCTW,
+    SHFileOperationW, SHParseDisplayName, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FO_DELETE, HDROP, SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -192,7 +193,7 @@ pub fn recycle(files: &[String]) {
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: FOF_ALLOWUNDO.0 as u16,
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
         ..Default::default()
     };
     unsafe {

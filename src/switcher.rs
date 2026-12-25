@@ -709,13 +709,9 @@ impl Switcher {
             return;
         }
         let a = self.apps.remove(self.sel);
-        let targets: Vec<_> = a.wins.iter().map(|&h| (h, shell::window_pid(h))).collect();
+        let targets: Vec<(isize, u32)> = a.wins.iter().map(|&h| (h.0 as isize, shell::window_pid(h))).collect();
         self.end();
-        if crate::dock::confirm_close_all(HWND::default(), &a.name, targets.len()) {
-            for (h, pid) in targets {
-                if pid != 0 && shell::window_pid(h) == pid { shell::close(h); }
-            }
-        }
+        crate::alert::confirm_close_all(&a.name, targets);
     }
 
     fn hide_selected(&mut self) {

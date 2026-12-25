@@ -4,6 +4,7 @@
 #![windows_subsystem = "windows"]
 #![recursion_limit = "256"]
 
+mod alert;
 mod anim;
 mod apps;
 mod backdrop;
@@ -32,6 +33,7 @@ mod music;
 mod osd;
 mod picker;
 mod shell;
+mod snip;
 mod spotlight;
 mod switcher;
 mod sysctl;
@@ -72,6 +74,11 @@ pub enum Ev {
     Clipboard,
     SysMon,
     VolumeOsd,
+    AlertWake,
+    Alert(alert::AlertEv),
+    StartSnip,
+    Snip(snip::SnipEv),
+    Quit,
 }
 
 thread_local! {
@@ -123,6 +130,8 @@ struct App {
     bar: Option<menubar::MenuBar>,
     fly: Option<flyout::Flyout>,
     win: Option<flyout::Flyout>,
+    alert: Option<alert::Alert>,
+    snip: Option<snip::SnipOverlay>,
     fullscreen: bool,
     fs_window: Option<isize>,
     bar_away: bool,
@@ -137,6 +146,7 @@ impl App {
             || self.genie.as_ref().is_some_and(|g| g.busy())
             || self.fly.as_ref().is_some_and(|f| f.animating())
             || self.win.as_ref().is_some_and(|f| f.animating())
+            || self.alert.as_ref().is_some_and(|a| a.animating())
     }
 
     fn icon_for(&mut self, h: HWND, source: Option<HWND>) -> (genie::R, genie::Pour) {
@@ -155,7 +165,6 @@ impl App {
 
     fn act(&mut self, a: Act, source: HWND) -> bool {
         match a {
-            Act::Quit => return false,
             Act::Fullscreen => self.update_fullscreen(),
             Act::OpenSettings => self.open_settings(),
             Act::OpenApps => self.open_apps(),
@@ -234,6 +243,35 @@ impl App {
             b.set_over_app(primary_fs && !bar_hide);
             b.poll_covered();
         }
+    }
+
+    fn open_next_alert(&mut self) {
+        if self.alert.is_some() {
+            return;
+        }
+        let Some(req) = alert::pop_pending() else { return };
+        self.close_flyout();
+        flyout::finish_exit(None);
+        unsafe {
+            let _ = DwmFlush();
+        }
+        let motion = !self.dock.config().reduce_motion;
+        self.alert = alert::Alert::open(req, motion);
+    }
+
+    fn start_snip(&mut self) {
+        if self.snip.is_some() {
+            return;
+        }
+        if let Some(a) = self.alert.take() {
+            a.close(false);
+        }
+        self.close_flyout();
+        flyout::finish_exit(None);
+        unsafe {
+            let _ = DwmFlush();
+        }
+        self.snip = snip::SnipOverlay::open();
     }
 
     fn close_flyout(&mut self) {
@@ -612,7 +650,6 @@ impl App {
                 let Some(b) = self.bar.as_mut() else { return true };
                 b.auto_hide_dock = self.dock.auto_hide();
                 match b.handle(be) {
-                    Some(menubar::BarAct::Quit) => return false,
                     Some(menubar::BarAct::ToggleAutoHide) => {
                         let on = !self.dock.auto_hide();
                         self.dock.set_auto_hide(on);
@@ -666,6 +703,38 @@ impl App {
             Ev::Clipboard => self.open_clipboard(),
             Ev::SysMon => self.open_sysmon(),
             Ev::VolumeOsd => osd::trigger_volume(),
+            Ev::Quit => return false,
+            Ev::AlertWake => self.open_next_alert(),
+            Ev::Alert(ae) => {
+                let outcome = self.alert.as_mut().map(|a| a.handle(ae));
+                match outcome {
+                    Some(alert::AlertOutcome::Cancel) => {
+                        if let Some(a) = self.alert.take() {
+                            a.close(false);
+                        }
+                        if alert::has_pending() {
+                            self.open_next_alert();
+                        }
+                    }
+                    Some(alert::AlertOutcome::Confirm) => {
+                        if let Some(a) = self.alert.take() {
+                            a.close(true);
+                        }
+                        if alert::has_pending() {
+                            self.open_next_alert();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ev::StartSnip => self.start_snip(),
+            Ev::Snip(se) => {
+                if let Some((snip::SnipOutcome::Finished, crop)) = self.snip.as_mut().map(|s| s.handle(se)) {
+                    if let Some(s) = self.snip.take() {
+                        s.close(crop);
+                    }
+                }
+            }
             Ev::BadgesChanged => {
                 self.dock.reload_badges();
                 for d in &mut self.secondary {
@@ -788,8 +857,11 @@ fn handle_thread_msg(msg: &MSG, notices_key: bool) {
             win_takeover::ACT_NOTICES => push(Ev::Notices),
             win_takeover::ACT_CLIPBOARD => push(Ev::Clipboard),
             win_takeover::ACT_VOLUME_OSD => push(Ev::VolumeOsd),
+            win_takeover::ACT_SNIP => push(Ev::StartSnip),
             _ => {}
         }
+    } else if msg.message == alert::WM_ALERT_WAKE {
+        push(Ev::AlertWake);
     }
 }
 
@@ -832,6 +904,7 @@ fn main() {
     }
 
     menubar::heal_login();
+    alert::init_main_thread();
     let cfg = Config::load();
     i18n::set(&cfg.language);
     gfx::load_fonts();
@@ -862,6 +935,8 @@ fn main() {
         bar,
         fly: None,
         win: None,
+        alert: None,
+        snip: None,
         fullscreen: false,
         fs_window: None,
         bar_away: false,
@@ -951,6 +1026,11 @@ fn main() {
                         f.anim_tick();
                     }
                 }
+                if let Some(a) = app.alert.as_mut() {
+                    if a.animating() {
+                        a.anim_tick();
+                    }
+                }
                 if let Some(g) = app.genie.as_mut() {
                     g.frame();
                 }
@@ -964,6 +1044,12 @@ fn main() {
         win_takeover::shutdown();
         clipboard::shutdown();
         osd::shutdown();
+        if let Some(s) = app.snip.take() {
+            s.close(None);
+        }
+        if let Some(a) = app.alert.take() {
+            a.close(false);
+        }
         if let Some(g) = app.genie.as_mut() {
             g.stop();
         }

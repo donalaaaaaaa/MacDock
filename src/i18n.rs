@@ -579,6 +579,18 @@ fn zh(s: &str) -> Option<&'static str> {
         "Lock this PC now?" => "现在锁定电脑吗？",
         "Clear All" => "清除全部",
         "No notifications" => "暂无通知",
+        "Cancel" => "取消",
+        "OK" => "好",
+        "Lock" => "锁定",
+        "Quit" => "退出",
+        "Close" => "关闭",
+        "Shut Down" => "关机",
+        "Restart" => "重新启动",
+        "Permanently erase all items in the Recycle Bin?" => "确定要永久清空回收站中的所有项目吗？此操作无法撤销。",
+        "Screenshot copied to clipboard" => "截图已复制到剪贴板",
+        "Drag to select · Enter full screen · Esc cancel" => "拖拽选择区域 · Enter 全屏 · Esc 取消",
+        "Windows could not enter sleep." => "Windows 未能进入睡眠。",
+        "Snipping Overlay → Native Rust Snip" => "系统截图层 → 原生 Rust 截图",
         _ => return None,
     })
 }

@@ -17,7 +17,7 @@ use tiny_skia::{
     Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, Pixmap, PixmapPaint, Point, Rect, SpreadMode,
     Transform,
 };
-use windows::core::{w, PCWSTR};
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_OR};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -25,8 +25,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, SHEmptyRecycleBinW, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
-    ABM_SETPOS, APPBARDATA,
+    SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -119,7 +118,6 @@ pub enum DockEv {
 }
 
 pub enum Act {
-    Quit,
     Fullscreen,
     DockClick { front: HWND, wins: Vec<HWND>, active: bool },
     Minimize { fg: HWND, wins: Vec<HWND> },
@@ -141,40 +139,22 @@ fn ev(h: HWND, e: DockEv) {
     push(Ev::Dock(h, e));
 }
 
-fn request_close(owner: HWND, wins: &[AppWindow]) {
+fn request_close(targets: &[(isize, u32)]) {
     let mut rejected = false;
-    for w in wins {
-        if w.pid == 0 || shell::window_pid(w.hwnd) != w.pid {
+    for &(h_raw, pid) in targets {
+        let hwnd = HWND(h_raw as *mut _);
+        if pid == 0 || shell::window_pid(hwnd) != pid {
             continue;
         }
-        if unsafe { PostMessageW(w.hwnd, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) }.is_err() {
+        if unsafe { PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) }.is_err() {
             rejected = true;
         }
     }
     if rejected {
-        let msg = shell::wide(crate::i18n::t("Windows could not deliver the close request. Quit from the app instead."));
-        unsafe {
-            MessageBoxW(owner, PCWSTR(msg.as_ptr()), w!("Dock"), MB_OK | MB_ICONWARNING | MB_TOPMOST);
-        }
-    }
-}
-
-pub fn confirm_exit(owner: HWND) -> bool {
-    let q = shell::wide(crate::i18n::t("Quit Dock and restore the Windows taskbar?"));
-    unsafe {
-        MessageBoxW(owner, PCWSTR(q.as_ptr()), w!("Dock"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2)
-            == IDOK
-    }
-}
-
-pub fn confirm_close_all(owner: HWND, app: &str, windows: usize) -> bool {
-    let q = crate::i18n::t("Close all {n} windows of {app}?")
-        .replace("{n}", &windows.to_string())
-        .replace("{app}", app);
-    let q = shell::wide(&q);
-    unsafe {
-        MessageBoxW(owner, PCWSTR(q.as_ptr()), w!("Dock"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2)
-            == IDOK
+        crate::alert::warn(
+            crate::i18n::t("Dock"),
+            crate::i18n::t("Windows could not deliver the close request. Quit from the app instead."),
+        );
     }
 }
 
@@ -1900,7 +1880,7 @@ impl Dock {
         let extra_along = if side {
             0.0
         } else if self.main_dock() {
-            680.0
+            820.0
         } else {
             180.0
         };
@@ -2531,18 +2511,13 @@ impl Dock {
         match d {
             Do::Hide => self.set_auto_hide(!self.cfg.auto_hide),
             Do::QuitDock => {
-                if confirm_exit(self.hwnd) {
-                    return Some(Act::Quit);
-                }
+                crate::alert::confirm_quit_dock();
             }
             Do::Settings => return Some(Act::OpenSettings),
             Do::Apps => return Some(Act::OpenApps),
             Do::OpenTrash => shell::launch(TRASH),
             Do::EmptyTrash => {
-                unsafe {
-                    let _ = SHEmptyRecycleBinW(HWND::default(), PCWSTR::null(), 0);
-                }
-                shell_tiles_stale();
+                crate::alert::confirm_empty_trash();
             }
             Do::Activate(h) if unsafe { IsIconic(h) }.as_bool() => {
                 return Some(Act::Restore { front: h, minimized: vec![h] });
@@ -2597,23 +2572,25 @@ impl Dock {
             Do::CloseTab(h, pid) => close_tab(h, pid),
             Do::CloseCurrent(h, pid) => {
                 if let Some(w) = self.items[i].wins.iter().find(|w| w.hwnd == h && w.pid == pid) {
-                    let q = shell::wide(&crate::i18n::fill(
-                        "Close the window “{}”?",
-                        &w.title.chars().take(70).collect::<String>(),
-                    ));
-                    if unsafe {
-                        MessageBoxW(self.hwnd, PCWSTR(q.as_ptr()), w!("Dock"), MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_DEFBUTTON2)
-                            == IDOK
-                    } {
-                        request_close(self.hwnd, std::slice::from_ref(w));
-                    }
+                    let title_clip: String = w.title.chars().take(70).collect();
+                    let body = crate::i18n::fill("Close the window “{}”?", &title_clip);
+                    let target = (w.hwnd.0 as isize, w.pid);
+                    crate::alert::post(crate::alert::AlertReq {
+                        icon: crate::alert::AlertIcon::Warning,
+                        title: crate::i18n::t("Close Current Window…").trim_end_matches('…').to_string(),
+                        body,
+                        confirm_label: crate::i18n::t("Close").into(),
+                        cancel_label: Some(crate::i18n::t("Cancel").into()),
+                        tone: crate::alert::AlertTone::Destructive,
+                        default_confirm: false,
+                        on_confirm: Some(Box::new(move || request_close(&[target]))),
+                    });
                 }
             }
             Do::QuitApp => {
                 let it = &self.items[i];
-                if confirm_close_all(self.hwnd, &it.name, it.wins.len()) {
-                    request_close(self.hwnd, &it.wins);
-                }
+                let targets: Vec<(isize, u32)> = it.wins.iter().map(|w| (w.hwnd.0 as isize, w.pid)).collect();
+                crate::alert::confirm_close_all(&it.name, targets);
             }
             Do::ToggleRecents => {
                 self.cfg.show_recents = !self.cfg.show_recents;
@@ -2943,8 +2920,12 @@ impl Dock {
         moving |= self.wing_expand.advance(want_expand, anim::FADE, dt, instant);
         self.wing_expand.value = self.wing_expand.value.clamp(0.0, 1.0);
         self.wing_layout = if self.main_dock() && edge == DockEdge::Bottom {
+            let mag_exc = 1.125 * b * (mag - 1.0).max(0.0);
             WingLayout::compute(
+                self.screen_w,
                 self.win_w,
+                rest_w,
+                mag_exc,
                 self.plate_left,
                 plate_top,
                 self.plate_w,
@@ -4333,7 +4314,7 @@ fn shell_tiles(configured: Option<String>, px: u32, max_age: Duration, seen: u64
     }
 }
 
-fn shell_tiles_stale() {
+pub(crate) fn shell_tiles_stale() {
     tiles().stale();
 }
 

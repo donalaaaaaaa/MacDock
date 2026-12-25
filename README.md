@@ -11,9 +11,15 @@ A lightweight, ultra-fast macOS-style Dock, Menu Bar, GPU Genie, Spotlight, Apps
 
 <p align="center"><img src="docs/cover.png" alt="MacDock for Windows 11" width="600"></p>
 
-## What's New in V51.3
+## What's New in V51.4
 
-- **Top-Right Apple macOS 26 Tahoe Clear Liquid Glass + Adaptive Ink**:
+- **Airy Adaptive Dock Wing Spacing & Zero-Jitter Static Anchors (`dock_wings.rs`)**:
+  - Anchors the left Music capsule and right Quick-Action capsule to the resting Dock edges with a generous adaptive gap (`~44–56 DIP` at rest, `~21–34 DIP` at peak magnification) and concentric button layout, keeping both wings rock-steady (`0 px` shift) during Dock magnification while preserving 100% click-through gaps.
+- **Pure-Rust Apple Clear Liquid Glass Alert Modal (`alert.rs`) — Zero Win32 `MessageBoxW`**:
+  - Replaces all 8 legacy Win32 `MessageBoxW` dialogs (Lock Screen, Quit Dock, Close Window / Quit App, Restart / Shut Down, Sleep error, Menu exit guard) and Windows Recycle Bin confirmation UI with a non-blocking, adaptive light/dark Clear Liquid Glass alert sheet that frees 100% of its graphics memory on close.
+- **Pure-Rust Zero-Idle-RAM Native Screenshot (`snip.rs`) + `Win+Shift+S` / `ScreenClippingHost.exe` Takeover**:
+  - Replaces heavy WinUI3 `ms-screenclip:` with an instant 144 Hz dirty-rect `BitBlt` capture overlay, synchronous 24bpp `CF_DIB` clipboard copy, background WIC lossless PNG save to `Pictures\Screenshots`, symmetric Clear Liquid Glass toast (`osd::show_toast`), and automatic `ScreenClippingHost.exe` memory reclamation.
+- **Top-Right Apple macOS 26 Tahoe Clear Liquid Glass + Adaptive Ink (V51.3)**:
   - Upgrades Control Center, Notification Center, and the Tray popup from dark frosted acrylic boxes to optical Clear Liquid Glass (`blur_clamped` + `clear_glass` + thin directional Fresnel rims). Control Center and Notification Center render as floating glass cards with transparent gaps, adaptive dark/light ink over bright white windows vs. wallpapers, crisp light-mode slider contrast, and automatic monochrome template tray icon inversion.
 - **Persistent One-Click Clear All & Per-Item Notification Dismiss**:
   - Replaces memory-only collapse with persistent **Clear All**, hover `×` dismiss buttons on cards & stacks, best-effort Windows `UserNotificationListener` clearing, and immediate Dock unread badge sync (`Ev::BadgesChanged`).
@@ -41,7 +47,7 @@ A lightweight, ultra-fast macOS-style Dock, Menu Bar, GPU Genie, Spotlight, Apps
 - Extract the portable ZIP (keep the `fonts` folder) and run **`macdock.exe`**. Use **`IconTool.exe`** to override or resize individual Dock icons.
 - Quit via top-left menu → **Quit Dock** (or right-click a gap on the Dock) to restore the Windows taskbar.
 - Emergency taskbar restore: `.\macdock.exe --restore`
-- Local settings: `%APPDATA%\MacDock-Preview-V2\config.json` ([Quick Start](docs/quick-start.en.txt) · [Release Notes](docs/release-v51.3.md)).
+- Local settings: `%APPDATA%\MacDock-Preview-V2\config.json` ([Quick Start](docs/quick-start.en.txt) · [Release Notes](docs/release-v51.4.md)).
 
 ## Build from Source (Windows 11 x64)
 

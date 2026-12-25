@@ -11,9 +11,15 @@
 
 <p align="center"><img src="docs/cover.png" alt="MacDock · Windows 桌面，从未如此优雅" width="600"></p>
 
-## 核心优化特性（V51.3）
+## 核心优化特性（V51.4）
 
-- **右上角 Apple macOS 26 Tahoe 清透液态玻璃（控制中心 / 通知中心 / 后台托盘）**：
+- **底部翼胶囊宽屏自适应留白与零晃动锚定（`dock_wings.rs`）**：
+  - 左侧音乐胶囊与右侧快捷操作胶囊改为锚定主 Dock 静息边缘并自适应放宽间距（主流屏静息约 `44–56 DIP`，悬停放大主 Dock 时两翼 0 像素晃动），内部按钮与胶囊半圆端帽严格同心，胶囊间隙保持 100% 点击穿透。
+- **纯 Rust 液态玻璃原生确认框（`alert.rs`），全仓零 `MessageBoxW`**：
+  - 全仓 8 处 Windows 原生 `MessageBoxW` 弹窗（锁屏、退出程序坞、关闭窗口、重启/关机等）与回收站清空确认框全部替换为自适应浅/深清透液态玻璃弹窗，支持 `Esc`/`Tab`/`Enter` 键盘操作并在关闭后立即归还工作集内存（闲置 0 字节显存）。
+- **纯 Rust 零常驻内存原生区域截屏（`snip.rs`）+ `Win+Shift+S` / `ScreenClippingHost.exe` 接管**：
+  - 右翼截图键与 `Win+Shift+S` 直接使用原生 144Hz 脏矩形 `BitBlt` 框选遮罩（支持 `Enter` 截当前整屏、`Esc` 取消），松手同步写入 24bpp `CF_DIB` 剪贴板并后台通过 WIC 无损保存 PNG 至 `Pictures\Screenshots`，弹出液态玻璃完成提示后立即归还内存；安全回收 `ScreenClippingHost.exe`。
+- **右上角 Apple macOS 26 Tahoe 清透液态玻璃（V51.3）**：
   - 控制中心主页与通知中心升级为无外层灰框的独立悬浮液态玻璃卡片，彻底消除旧版深灰磨砂遮挡；自动检测底层亮暗背景切换深色/亮白墨水，亮底滑块高对比描边，后台托盘自动对白色/黑色单色模板图标反色（扬声器、电池、OpenAI、点阵等在任意背景均锐利清晰）。
 - **通知中心真·一键清理与单条/分组删除**：
   - 「清除全部」持久化过滤、推进未读角标基准时间、后台同步 Windows `UserNotificationListener` 并即时消除 Dock 红点角标；单条与分组通知支持右上角悬浮 `×` 及左滑持久化清除。
@@ -42,7 +48,7 @@
 - 解压便携版 ZIP（保留 `fonts` 文件夹）双击 **`macdock.exe`** 即可运行；单应用图标尺寸与替换可使用 **`IconTool.exe`**。
 - 点击左上角菜单 → **退出程序坞**（关闭菜单栏时右键程序坞空白处）可正常恢复任务栏。
 - 异常恢复任务栏：`.\macdock.exe --restore`
-- 本地配置位于 `%APPDATA%\MacDock-Preview-V2\config.json`（[中文快速说明](docs/quick-start.zh-CN.txt) · [版本更新说明](docs/release-v51.3.md)）。
+- 本地配置位于 `%APPDATA%\MacDock-Preview-V2\config.json`（[中文快速说明](docs/quick-start.zh-CN.txt) · [版本更新说明](docs/release-v51.4.md)）。
 
 ## 从源码构建（Windows 11 x64）
 
