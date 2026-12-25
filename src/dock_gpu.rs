@@ -95,6 +95,8 @@ pub struct DockGpu {
     vis_hwnd: HWND,
     dev: ID3D11Device,
     swap: IDXGISwapChain1,
+    swap_flags: DXGI_SWAP_CHAIN_FLAG,
+    waitable: Option<crate::gpu_core::dcomp::WaitableHandle>,
     dcomp: IDCompositionDevice,
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
@@ -226,7 +228,14 @@ impl DockGpu {
     unsafe fn build(vis_hwnd: HWND) -> windows::core::Result<Self> {
         crate::gfx::with_d3d(|dev, _ctx| unsafe {
             let binding = crate::gpu_core::dcomp::create_composition_binding(dev, vis_hwnd, 16, 16, FMT, false, 1.0)?;
-            let (swap, dcomp, target, visual) = (binding.swap, binding.dcomp, binding.target, binding.visual);
+            let (swap, swap_flags, waitable, dcomp, target, visual) = (
+                binding.swap,
+                binding.swap_flags,
+                binding.waitable,
+                binding.dcomp,
+                binding.target,
+                binding.visual,
+            );
 
             #[cfg(dock_embedded)]
             let (vp_b, pp_b, vs_b, ps_b): (&[u8], &[u8], &[u8], &[u8]) = (
@@ -377,6 +386,8 @@ impl DockGpu {
                 vis_hwnd,
                 dev: dev.clone(),
                 swap,
+                swap_flags,
+                waitable,
                 dcomp,
                 _target: target,
                 _visual: visual,
@@ -448,7 +459,7 @@ impl DockGpu {
             }
             ctx.OMSetRenderTargets(None, None);
             self.rtv = None;
-            self.swap.ResizeBuffers(2, w, h, FMT, DXGI_SWAP_CHAIN_FLAG(0))?;
+            self.swap.ResizeBuffers(2, w, h, FMT, self.swap_flags)?;
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             let mut rtv = None;
             dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
@@ -815,6 +826,9 @@ impl DockGpu {
         let Some(rtv) = self.rtv.clone() else {
             return Ok(());
         };
+        if let Some(w) = &self.waitable {
+            w.wait(16);
+        }
         let win_size = [self.size.0 as f32, self.size.1 as f32];
         let has_backdrop = if self.backdrop_srv.is_some() { 1.0 } else { 0.0 };
 

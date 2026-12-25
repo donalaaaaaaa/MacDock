@@ -79,6 +79,12 @@ const TIMER_WING_MEDIA: usize = 9;
 const BACKDROP_FPS: f64 = 20.0;
 const ABN_POSCHANGED: usize = 1;
 const ABN_FULLSCREENAPP: usize = 2;
+const HSHELL_WINDOWCREATED: usize = 1;
+const HSHELL_WINDOWDESTROYED: usize = 2;
+const HSHELL_WINDOWACTIVATED: usize = 4;
+const HSHELL_REDRAW: usize = 6;
+const HSHELL_WINDOWREPLACED: usize = 13;
+const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const HSHELL_FLASH: usize = 0x8006;
 const SPI_SETDESKWALLPAPER: usize = 0x14;
 const TRASH: &str = "shell:RecycleBinFolder";
@@ -139,6 +145,7 @@ thread_local! {
     static TRACKING: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static PRIMARY_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static SHELLHOOK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SHELLHOOK_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn ev(h: HWND, e: DockEv) {
@@ -331,6 +338,16 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         m if m != 0 && m == SHELLHOOK.get() => {
             if w.0 == HSHELL_FLASH {
                 ev(h, DockEv::Flash(l.0));
+            } else if matches!(
+                w.0,
+                HSHELL_WINDOWCREATED
+                    | HSHELL_WINDOWDESTROYED
+                    | HSHELL_WINDOWACTIVATED
+                    | HSHELL_RUDEAPPACTIVATED
+                    | HSHELL_WINDOWREPLACED
+                    | HSHELL_REDRAW
+            ) {
+                ev(h, DockEv::Refresh);
             }
         }
         _ => {}
@@ -753,7 +770,9 @@ impl Dock {
             if SHELLHOOK.get() == 0 {
                 SHELLHOOK.set(RegisterWindowMessageW(w!("SHELLHOOK")));
             }
-            let _ = RegisterShellHookWindow(self.hwnd);
+            if RegisterShellHookWindow(self.hwnd).as_bool() {
+                SHELLHOOK_OK.set(true);
+            }
         }
         self.load_frost();
         if !self.cfg.dock_transparent && self.cfg.live_glass {
@@ -771,7 +790,8 @@ impl Dock {
         }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            SetTimer(self.hwnd, TIMER_REFRESH, 700, None);
+            let base_ms = if SHELLHOOK_OK.get() { 3000 } else { 700 };
+            SetTimer(self.hwnd, TIMER_REFRESH, base_ms, None);
             if self.cfg.badges {
                 SetTimer(self.hwnd, TIMER_TOASTS, 3000, None);
             }
@@ -1132,7 +1152,8 @@ impl Dock {
         self.hidden = false;
         self.drawn_hash = 0;
         unsafe {
-            SetTimer(self.hwnd, TIMER_REFRESH, 700, None);
+            let base_ms = if SHELLHOOK_OK.get() { 3000 } else { 700 };
+            SetTimer(self.hwnd, TIMER_REFRESH, base_ms, None);
         }
         self.refresh(false);
         self.wake();
@@ -1205,12 +1226,22 @@ impl Dock {
                             && windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(info.dwTime) > 12_000;
                         let deep = idle
                             && windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(info.dwTime) > 60_000;
-                        let ms = match (idle, deep, self.main_dock()) {
-                            (_, true, true) => 4600,
-                            (_, true, false) => 5300,
-                            (true, _, true) => 3300,
-                            (true, _, false) => 3850,
-                            _ => 900,
+                        let ms = if SHELLHOOK_OK.get() {
+                            match (idle, deep, self.main_dock()) {
+                                (_, true, true) => 5000,
+                                (_, true, false) => 5500,
+                                (true, _, true) => 4000,
+                                (true, _, false) => 4500,
+                                _ => 3000,
+                            }
+                        } else {
+                            match (idle, deep, self.main_dock()) {
+                                (_, true, true) => 4600,
+                                (_, true, false) => 5300,
+                                (true, _, true) => 3300,
+                                (true, _, false) => 3850,
+                                _ => 900,
+                            }
                         };
                         SetTimer(self.hwnd, TIMER_REFRESH, ms, None);
                     }

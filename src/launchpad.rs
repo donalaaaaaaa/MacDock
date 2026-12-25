@@ -312,6 +312,30 @@ pub(crate) fn enumerate() -> Vec<(String, String)> {
     out
 }
 
+fn catalog_dir_signature() -> u64 {
+    use std::hash::{Hash, Hasher};
+    use std::path::PathBuf;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let dirs = [
+        std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs")),
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs")),
+        std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Desktop")),
+    ];
+    for d in dirs.into_iter().flatten() {
+        if let Ok(m) = std::fs::metadata(&d) {
+            if let Ok(t) = m.modified() {
+                if let Ok(dur) = t.duration_since(std::time::UNIX_EPOCH) {
+                    dur.as_secs().hash(&mut h);
+                    dur.subsec_nanos().hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+static LAST_CATALOG_SIG: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
+
 pub(crate) fn refresh() {
     {
         let mut q = REQUESTS.lock().unwrap();
@@ -323,14 +347,28 @@ pub(crate) fn refresh() {
     }
     let ok = std::thread::Builder::new().name("catalog".into()).spawn(|| {
         let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-        let list = enumerate();
-        {
-            let mut cat = CATALOG.lock().unwrap();
-            let old: std::collections::HashMap<String, Option<Arc<Pixmap>>> = cat.drain(..).map(|a| (a.spec, a.icon)).collect();
-            *cat = list
-                .into_iter()
-                .map(|(name, spec)| App { icon: old.get(&spec).cloned().flatten(), name, spec })
-                .collect();
+        let sig = catalog_dir_signature();
+        let skip_enum = {
+            let has_items = CATALOG.lock().map(|c| c.len() > 1).unwrap_or(false);
+            let same = LAST_CATALOG_SIG
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some_and(|(s, at)| s == sig && at.elapsed().as_secs() < 120));
+            has_items && same
+        };
+        if !skip_enum {
+            let list = enumerate();
+            {
+                let mut cat = CATALOG.lock().unwrap();
+                let old: std::collections::HashMap<String, Option<Arc<Pixmap>>> = cat.drain(..).map(|a| (a.spec, a.icon)).collect();
+                *cat = list
+                    .into_iter()
+                    .map(|(name, spec)| App { icon: old.get(&spec).cloned().flatten(), name, spec })
+                    .collect();
+            }
+            if let Ok(mut g) = LAST_CATALOG_SIG.lock() {
+                *g = Some((sig, std::time::Instant::now()));
+            }
         }
         notify();
         let mut batch = 0;

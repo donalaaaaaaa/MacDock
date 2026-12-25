@@ -432,6 +432,9 @@ impl Dock {
             };
         }
         if let Some(path) = self.cfg.icon_overrides.get(key).and_then(|v| v.as_str()) {
+            if let Some(cached) = crate::icon_cache::load(spec, exe, Some(path), px, self.cfg.icon_tiles) {
+                return Some(Rc::new(cached));
+            }
             let lower = path.to_lowercase();
             let raw = if lower.ends_with(".exe") || lower.ends_with(".dll") || lower.ends_with(".lnk") {
                 shell::icon(path, 256)
@@ -439,20 +442,25 @@ impl Dock {
                 gfx::image_file(path, 256)
             };
             if let Some(t) = raw.and_then(|r| tile::fit(&r, px)) {
+                crate::icon_cache::save(spec, exe, Some(path), px, self.cfg.icon_tiles, &t);
                 return Some(Rc::new(t));
             }
         }
         if exe.is_none() && !spec.to_lowercase().starts_with("shell:") && std::path::Path::new(spec).is_dir() {
             return shell::icon(spec, px).map(Rc::new);
         }
+        if let Some(cached) = crate::icon_cache::load(spec, exe, None, px, self.cfg.icon_tiles) {
+            return Some(Rc::new(cached));
+        }
         let ask = px.max(256);
         let raw = shell::icon(spec, ask).or_else(|| exe.and_then(|e| shell::icon(e, ask)))?;
-        if self.cfg.icon_tiles {
-            if let Some(t) = tile::make(&raw, px) {
-                return Some(Rc::new(t));
-            }
-        }
-        Some(Rc::new(tile::native(raw, px)))
+        let final_pm = if self.cfg.icon_tiles {
+            tile::make(&raw, px).unwrap_or_else(|| tile::native(raw, px))
+        } else {
+            tile::native(raw, px)
+        };
+        crate::icon_cache::save(spec, exe, None, px, self.cfg.icon_tiles, &final_pm);
+        Some(Rc::new(final_pm))
     }
 
     fn pinned_item(&mut self, spec: &str) -> Item {

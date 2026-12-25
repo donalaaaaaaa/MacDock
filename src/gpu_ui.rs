@@ -1391,6 +1391,8 @@ impl RtTex {
 
 struct DcompChain {
     swap: IDXGISwapChain1,
+    swap_flags: DXGI_SWAP_CHAIN_FLAG,
+    waitable: Option<crate::gpu_core::dcomp::WaitableHandle>,
     dcomp: IDCompositionDevice,
     target: IDCompositionTarget,
     visual: IDCompositionVisual,
@@ -1415,6 +1417,8 @@ impl DcompChain {
         let binding = crate::gpu_core::dcomp::create_composition_binding(dev, hwnd, w, h, FMT, true, opacity)?;
         let mut out = Self {
             swap: binding.swap,
+            swap_flags: binding.swap_flags,
+            waitable: binding.waitable,
             dcomp: binding.dcomp,
             target: binding.target,
             visual: binding.visual,
@@ -1441,7 +1445,7 @@ impl DcompChain {
         }
         ctx.OMSetRenderTargets(None, None);
         self.rtv = None;
-        self.swap.ResizeBuffers(2, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+        self.swap.ResizeBuffers(2, w, h, DXGI_FORMAT_UNKNOWN, self.swap_flags)?;
         self.size = (w, h);
         self.bind_rtv(dev)?;
         // Defer DWM presentation until the next Present() draws real pixels (avoid blank flash).
@@ -1975,6 +1979,9 @@ impl GpuSurface {
         let (w, h) = self.size();
         let (w, h) = (w.max(1), h.max(1));
         self.ensure_ready(w, h)?;
+        if let Some(waitable) = self.chain.as_ref().and_then(|c| c.waitable.as_ref()) {
+            waitable.wait(16);
+        }
 
         let mut lost = false;
         let res = crate::gfx::with_d3d(|dev, ctx| -> windows::core::Result<()> {

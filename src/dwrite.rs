@@ -326,6 +326,30 @@ pub fn clear_caches() {
     DW_MASKS.with(|m| m.borrow_mut().clear());
 }
 
+/// Trim DirectWrite glyph/measure caches to an idle steady-state budget when panels stay closed.
+pub fn trim_idle_caches() {
+    DW_MEASURED.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 512 {
+            let drop_n = map.len() - 512;
+            let keys: Vec<_> = map.keys().take(drop_n).cloned().collect();
+            for k in keys {
+                map.remove(&k);
+            }
+        }
+    });
+    DW_MASKS.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 128 {
+            let drop_n = map.len() - 128;
+            let keys: Vec<_> = map.keys().take(drop_n).cloned().collect();
+            for k in keys {
+                map.remove(&k);
+            }
+        }
+    });
+}
+
 /// Measure text `(width_px, height_px)` using native DirectWrite layout metrics.
 pub fn measure_px(s: &str, f: Font) -> Option<(f32, f32)> {
     if s.is_empty() {
@@ -344,7 +368,11 @@ pub fn measure_px(s: &str, f: Font) -> Option<(f32, f32)> {
     DW_MEASURED.with(|m| {
         let mut map = m.borrow_mut();
         if map.len() >= MEAS_CAP {
-            map.clear();
+            let drop_n = map.len() / 2;
+            let keys: Vec<_> = map.keys().take(drop_n).cloned().collect();
+            for k in keys {
+                map.remove(&k);
+            }
         }
         map.insert(key, out);
     });
@@ -370,7 +398,11 @@ pub fn rasterize(s: &str, f: Font, grayscale_only: bool) -> Option<GlyphMask> {
         if bytes(&res) <= MASK_BYTES_CAP / 4 {
             let cur: usize = map.values().map(bytes).sum();
             if map.len() >= MASK_CAP || cur + bytes(&res) > MASK_BYTES_CAP {
-                map.clear();
+                let drop_n = (map.len() / 2).max(1);
+                let keys: Vec<_> = map.keys().take(drop_n).cloned().collect();
+                for k in keys {
+                    map.remove(&k);
+                }
             }
             map.insert(key, res.clone());
         }

@@ -133,12 +133,49 @@ fn local_search_excludes_transient_files(){
     for s in ["~$report.docx","file.pdf.exe","setup.msi","test.lnk","a.tmp",".hidden.txt"]{assert!(!local_document(s));}
     for s in ["安装说明.pdf","报告.DOCX","图像.png"]{assert!(local_document(s));}
 }
+static RECENT_DIR_SIG: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+fn recent_dirs_signature() -> u64 {
+    use std::hash::{Hash, Hasher};
+    use std::path::PathBuf;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut dirs = Vec::with_capacity(4);
+    if let Some(a) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(a).join(r"Microsoft\Windows\Recent"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let root = PathBuf::from(home);
+        for f in ["Desktop", "Documents", "Downloads"] {
+            dirs.push(root.join(f));
+        }
+    }
+    for d in dirs {
+        if let Ok(m) = std::fs::metadata(&d) {
+            if let Ok(t) = m.modified() {
+                if let Ok(dur) = t.duration_since(std::time::UNIX_EPOCH) {
+                    dur.as_secs().hash(&mut h);
+                    dur.subsec_nanos().hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
 /// Reads the Recent folder on a worker, newest first, and tells the open panel.
+/// Skips directory rescanning when none of Recent/Desktop/Documents/Downloads changed `mtime`.
 fn load_recent() {
     if RECENT_LOADING.swap(true, Ordering::AcqRel) {
         return;
     }
     let ok = std::thread::Builder::new().name("recent".into()).spawn(|| {
+        let sig = recent_dirs_signature();
+        let unchanged = RECENT_DIR_SIG.lock().ok().is_some_and(|g| *g == Some(sig))
+            && RECENT.lock().map(|r| !r.is_empty()).unwrap_or(false);
+        if unchanged {
+            RECENT_LOADING.store(false, Ordering::Release);
+            return;
+        }
         let dir = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join(r"Microsoft\Windows\Recent"));
         let mut list: Vec<(std::time::SystemTime, Recent)> = dir
             .and_then(|d| std::fs::read_dir(d).ok())
@@ -187,6 +224,9 @@ fn load_recent() {
             }
         }
         *RECENT.lock().unwrap_or_else(|e| e.into_inner()) = list.into_iter().map(|r| r.1).collect();
+        if let Ok(mut g) = RECENT_DIR_SIG.lock() {
+            *g = Some(sig);
+        }
         RECENT_LOADING.store(false, Ordering::Release);
         notify();
     });
@@ -201,7 +241,12 @@ fn want_icons(links: Vec<String>) {
     let todo: Vec<String> = {
         let mut m = FILE_ICONS.lock().unwrap_or_else(|e| e.into_inner());
         if m.len() > 200 {
-            m.clear();
+            // Partial eviction (~50%) instead of whole-table cache cliff
+            let drop_n = m.len() / 2;
+            let keys: Vec<String> = m.keys().take(drop_n).cloned().collect();
+            for k in keys {
+                m.remove(&k);
+            }
         }
         links.into_iter().filter(|l| !m.contains_key(l)).collect()
     };

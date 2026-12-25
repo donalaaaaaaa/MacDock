@@ -50,7 +50,11 @@ fn record_tex_size(key: u64, w: u32, h: u32) {
     TEX_SIZES.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() >= 1024 {
-            m.clear();
+            let drop_n = m.len() / 2;
+            let keys: Vec<u64> = m.keys().take(drop_n).copied().collect();
+            for k in keys {
+                m.remove(&k);
+            }
         }
         m.insert(key, (w, h));
     });
@@ -148,6 +152,7 @@ pub fn release_closed_panels() -> bool {
         if last.get().is_some_and(|t| t.elapsed().as_secs() >= 2) {
             last.set(None);
             gfx::release_idle_caches();
+            crate::dwrite::trim_idle_caches();
             crate::dock::release_unused_icons();
             LAST_COMPACT.with(|stamp| {
                 if stamp.get().is_none_or(|t| t.elapsed().as_secs() >= 30) {

@@ -598,6 +598,7 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
         if !owner.0.is_null() {
             crate::ensure_no_activate(owner);
         }
+        crate::coalesce_after_modal();
     }
     result
 }

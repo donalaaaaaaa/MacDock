@@ -120,7 +120,11 @@ pub fn measure(s: &str, f: Font) -> (i32, i32) {
     MEASURED.with(|m| {
         let mut m = m.borrow_mut();
         if m.len() > TEXT_CACHE_MAX {
-            m.clear();
+            let drop_n = m.len() / 2;
+            let keys: Vec<_> = m.keys().take(drop_n).cloned().collect();
+            for k in keys {
+                m.remove(&k);
+            }
         }
         m.insert(key, v);
     });
@@ -226,7 +230,11 @@ fn cached_text(s: &str, f: Font, rgb: (u8, u8, u8), smooth: u8) -> Option<Pixmap
         let bytes=|p:&Option<Pixmap>|p.as_ref().map_or(0,|p|p.data().len());
         if bytes(&v)>LIMIT/4 {return;}
         if m.len() >= TEXT_PIX_MAX || m.values().map(bytes).sum::<usize>()+bytes(&v)>LIMIT {
-            m.clear();
+            let drop_n = (m.len() / 2).max(1);
+            let keys: Vec<_> = m.keys().take(drop_n).cloned().collect();
+            for k in keys {
+                m.remove(&k);
+            }
         }
         m.insert(key, v.clone());
     });

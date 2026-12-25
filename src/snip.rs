@@ -227,6 +227,7 @@ unsafe extern "system" fn snip_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     let pt = || ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_DPICHANGED => return LRESULT(0),
         WM_PAINT => {
             let _ = ValidateRect(h, None);
             return LRESULT(0);
@@ -283,6 +284,7 @@ pub struct SnipOverlay {
     dl: GpuDrawList,
     tiles: Vec<(u64, f32, f32, f32, f32)>,
     hint_key: Option<(u64, f32, f32)>,
+    hint_scale: f32,
     show_hint: bool,
     anchor: Option<(i32, i32)>,
     current: (i32, i32),
@@ -423,7 +425,9 @@ impl SnipOverlay {
                 return None;
             }
 
-            let hint_key = Self::build_hint_key(&mut gpu);
+            let (_, init_scale) = crate::display::cursor_work_area();
+            let hint_scale = init_scale as f32;
+            let hint_key = Self::build_hint_key(&mut gpu, hint_scale);
             let last_gpu_gen = gpu.generation();
 
             let mut overlay = Self {
@@ -438,6 +442,7 @@ impl SnipOverlay {
                 dl: GpuDrawList::new(),
                 tiles,
                 hint_key,
+                hint_scale,
                 show_hint: true,
                 anchor: None,
                 current: (0, 0),
@@ -451,9 +456,7 @@ impl SnipOverlay {
         }
     }
 
-    fn build_hint_key(gpu: &mut GpuSurface) -> Option<(u64, f32, f32)> {
-        let (_, scale) = crate::display::cursor_work_area();
-        let s = scale as f32;
+    fn build_hint_key(gpu: &mut GpuSurface, s: f32) -> Option<(u64, f32, f32)> {
         let label = crate::i18n::t("Drag to select · Enter full screen · Esc cancel");
         let font = Font { face: gfx::ui_face(), px: (13.0 * s).round().max(9.0) as i32, weight: 500 };
         const SNIP_HINT_SLOT: u64 = 0x5A19_1000;
@@ -468,7 +471,7 @@ impl SnipOverlay {
         if gen != self.last_gpu_gen {
             let tile_max = self.gpu.max_texture_dim();
             self.tiles = self.gpu.upload_tiled_bgra(0x5A19_0001, self.vw, self.vh, self.raw.bytes(), tile_max);
-            self.hint_key = Self::build_hint_key(&mut self.gpu);
+            self.hint_key = Self::build_hint_key(&mut self.gpu, self.hint_scale);
             self.last_gpu_gen = gen;
         }
     }
@@ -541,9 +544,13 @@ impl SnipOverlay {
                 }
             }
         } else if self.show_hint {
+            let (work, scale) = crate::display::cursor_work_area();
+            let s = scale as f32;
+            if (s - self.hint_scale).abs() > 0.01 {
+                self.hint_scale = s;
+                self.hint_key = Self::build_hint_key(&mut self.gpu, s);
+            }
             if let Some((key, tw, th)) = self.hint_key {
-                let (work, scale) = crate::display::cursor_work_area();
-                let s = scale as f32;
                 let pill_w = (tw / s + 30.0).ceil() * s;
                 let pill_h = 34.0 * s;
                 let lx = ((work.left + work.right) / 2 - self.vx) as f32 - pill_w * 0.5;

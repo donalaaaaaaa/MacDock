@@ -614,7 +614,11 @@ impl Shell {
 
     fn collect_windows(&mut self, identity: bool, all_spaces:bool) -> Vec<AppWindow> {
         if self.procs.len() > 400 {
-            self.procs.clear();
+            let drop_n = self.procs.len() / 2;
+            let keys: Vec<u32> = self.procs.keys().take(drop_n).copied().collect();
+            for k in keys {
+                self.procs.remove(&k);
+            }
         }
         let now = std::time::Instant::now();
         let mut seen: Vec<isize> = Vec::new();

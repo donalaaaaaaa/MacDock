@@ -29,6 +29,7 @@ mod gpu_core;
 mod gpu_ui;
 mod i18n;
 mod icon_adjustments;
+mod icon_cache;
 mod launchpad;
 mod menu;
 mod menubar;
@@ -92,6 +93,26 @@ thread_local! {
 
 pub fn push(e: Ev) {
     EVENTS.with(|q| q.borrow_mut().push(e));
+}
+
+/// Coalesce redundant high-frequency ticks/wakes queued while a modal menu loop ran,
+/// preserving focus, quit, alert, hotkey, and user-action events intact.
+pub fn coalesce_after_modal() {
+    EVENTS.with(|q| {
+        let mut q = q.borrow_mut();
+        let mut seen_wake = false;
+        let mut seen_refresh = false;
+        q.retain(|ev| match ev {
+            Ev::Dock(_, DockEv::Wake) => {
+                if seen_wake { false } else { seen_wake = true; true }
+            }
+            Ev::Dock(_, DockEv::Refresh) => {
+                if seen_refresh { false } else { seen_refresh = true; true }
+            }
+            Ev::Fly(_, flyout::FlyEv::Tick) => false,
+            _ => true,
+        });
+    });
 }
 
 pub fn ensure_no_activate(h: HWND) {

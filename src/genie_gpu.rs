@@ -57,6 +57,8 @@ pub struct Gpu {
     pub hwnd: HWND,
     dev: ID3D11Device,
     swap: IDXGISwapChain1,
+    swap_flags: DXGI_SWAP_CHAIN_FLAG,
+    waitable: Option<crate::gpu_core::dcomp::WaitableHandle>,
     _dcomp: IDCompositionDevice,
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
@@ -110,7 +112,14 @@ impl Gpu {
         // the process-wide device the glass backdrop uses too: a second one cost ~50 MB and ~50 driver threads
         crate::gfx::with_d3d(|dev, _ctx| unsafe {
             let binding = crate::gpu_core::dcomp::create_composition_binding(dev, hwnd, 8, 8, FMT, false, 1.0)?;
-            let (swap, dcomp, target, visual) = (binding.swap, binding.dcomp, binding.target, binding.visual);
+            let (swap, swap_flags, waitable, dcomp, target, visual) = (
+                binding.swap,
+                binding.swap_flags,
+                binding.waitable,
+                binding.dcomp,
+                binding.target,
+                binding.visual,
+            );
 
             #[cfg(genie_embedded)]
             let (vsb,psb) = (include_bytes!(concat!(env!("OUT_DIR"),"/genie.vs")).as_slice(),
@@ -166,7 +175,7 @@ impl Gpu {
             let mut blend = None;
             dev.CreateBlendState(&bd, Some(&mut blend))?;
             Ok(Gpu {
-                hwnd, dev: dev.clone(), swap, _dcomp: dcomp, _target: target, _visual: visual, vs: vs.unwrap(), ps: ps.unwrap(),
+                hwnd, dev: dev.clone(), swap, swap_flags, waitable, _dcomp: dcomp, _target: target, _visual: visual, vs: vs.unwrap(), ps: ps.unwrap(),
                 layout: layout.unwrap(), vbuf: vbuf.unwrap(), cbuf: cbuf.unwrap(), sampler: sampler.unwrap(), raster: raster.unwrap(),
                 blend: blend.unwrap(),
                 size: (8, 8), msaa: None, tex: Vec::new(),
@@ -194,7 +203,7 @@ impl Gpu {
                 }
                 ctx.OMSetRenderTargets(None, None);
                 self.msaa = None;
-                self.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+                self.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, self.swap_flags)?;
                 let mut t = None;
                 dev.CreateTexture2D(
                     &D3D11_TEXTURE2D_DESC {
@@ -253,6 +262,9 @@ impl Gpu {
     pub fn draw_many(&mut self, meshes: &[(&Arc<Pixmap>, &[(f64, f64, f64)], Look)], origin: (f64, f64), alpha: f32, vertical: bool) -> windows::core::Result<()> {
         let t0 = Instant::now();
         let Some((msaa, rtv)) = self.msaa.clone() else { return Ok(()) };
+        if let Some(w) = &self.waitable {
+            w.wait(16);
+        }
         let mut lost = false;
         let res = crate::gfx::with_d3d(|dev, ctx| unsafe {
             if dev.as_raw() != self.dev.as_raw() {
@@ -355,7 +367,7 @@ impl Gpu {
             self.msaa = None;
             ctx.ClearState();
             ctx.Flush();
-            if self.swap.ResizeBuffers(0, 1, 1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).is_ok() {
+            if self.swap.ResizeBuffers(0, 1, 1, DXGI_FORMAT_UNKNOWN, self.swap_flags).is_ok() {
                 self.size = (1, 1);
             }
         });
