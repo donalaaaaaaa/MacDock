@@ -685,11 +685,11 @@ pub fn load_fonts() {
 
 fn text_face(s: &str, mut f: Font) -> Font {
     if INTERFACE_FACE.load(std::sync::atomic::Ordering::Relaxed) != 0 || f.face != ui_face() { return f; }
-    if let Some(&(latin, han)) = PRIVATE_FONTS.get() {
+    if let Some(&(latin, _)) = PRIVATE_FONTS.get() {
         if latin && s.is_ascii() { f.face = "Inter"; }
-        else if han && s.chars().any(|c| matches!(c, '。'..='ヿ' | '㐀'..='鿿' | '！'..='￯')) {
-            f.face = "Source Han Sans CN";
-        }
+        // Keep CJK text on Windows' natively hinted Microsoft YaHei UI (true Regular + Bold weights)
+        // instead of unhinted single-weight SourceHanSansCN-Regular.otf, which blurs at small sizes
+        // and clogs strokes under GDI synthetic bold.
     }
     f
 }
@@ -815,7 +815,7 @@ fn cached_text(s: &str, f: Font, rgb: (u8, u8, u8), smooth: u8) -> Option<Pixmap
         out.draw_pixmap(0, 0, mask.as_ref(), &paint, tiny_skia::Transform::from_scale(0.5, 0.5), None);
         // Restore contrast after 2x coverage filtering. Keep premultiplied
         // white edges neutral on transparent surfaces at fractional DPI.
-        if rgb == (255, 255, 255) && f.px <= 24 && matches!(f.face, "Inter" | "Source Han Sans CN") {
+        if rgb == (255, 255, 255) && f.px <= 24 && matches!(f.face, "Inter" | "Microsoft YaHei UI" | "Source Han Sans CN") {
             for p in out.data_mut().chunks_exact_mut(4) {
                 let a = p[3] as i32;
                 let sharpen = (a - 112) * a * (255 - a) / 65536;

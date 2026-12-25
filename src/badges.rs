@@ -660,7 +660,7 @@ impl crate::flyout::Content for Center {
                 crate::i18n::t("No notifications")
             };
             let lw = ui.text_w(label, 13.5, 400);
-            let muted = ui.muted(205);
+            let muted = ui.muted(232);
             ui.text_mid(((w - lw) * 0.5).max(14.0), empty_y + empty_h * 0.5, label, 13.5, 400, muted, w - 28.0);
             return empty_y + empty_h;
         }

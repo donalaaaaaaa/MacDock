@@ -421,6 +421,15 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
                               drawn_hover: &mut Option<usize>,
                               drawn_pointer: &mut Option<(i32, i32)>|
          -> Option<bool> {
+            // Allow PrtSc / Win+Shift+S to capture the screen while this popup menu is open!
+            if msg.hwnd.0.is_null() && msg.message == crate::win_takeover::WM_TAKEOVER_ACT {
+                if msg.wParam.0 == crate::win_takeover::ACT_SNIP {
+                    crate::snip::stage_capture();
+                    crate::push(crate::Ev::StartSnip);
+                    *result = MenuResult::Dismissed;
+                    return Some(true);
+                }
+            }
             // A synthetic move after a keyboard switch must not switch back.
             if from_bar && msg.hwnd == hwnd && msg.message == WM_MOUSEMOVE && msg.pt != last_pointer {
                 last_pointer = msg.pt;

@@ -1125,8 +1125,8 @@ fn wifi_row(ui: &mut Ui, id: u32, y: f32, w: f32, net: &sysctl::WifiNetwork) -> 
     let tx = 46.0;
     let lock_pad = if net.secured && !net.connected { 34.0 } else { 18.0 };
     let tw = w - tx - lock_pad;
-    let pri = ui.ink(0xF2);
-    let sec = ui.muted(0xCC);
+    let pri = ui.ink(0xF6);
+    let sec = ui.muted(0xE0);
     let (h1, h2) = (ui.line_h(13.0, 500), ui.line_h(11.5, 400));
     let ty = cy - (h1 + h2) / 2.0;
     ui.text(tx, ty, &net.ssid, 13.0, 500, pri, tw);
@@ -1162,13 +1162,13 @@ fn header(ui: &mut Ui, title: &str) -> f32 {
 }
 
 fn section(ui: &mut Ui, y: f32, label: &str) -> f32 {
-    let col = ui.muted(0xB8);
+    let col = ui.muted(0xE4);
     ui.text(10.0, y, label, 11.5, 600, col, 0.0);
     y + ui.line_h(11.5, 600) + 4.0
 }
 
 fn note(ui: &mut Ui, y: f32, w: f32, msg: &str) -> f32 {
-    let col = ui.muted(0xC2);
+    let col = ui.muted(0xDC);
     ui.text_wrap(10.0, y, msg, 11.5, 400, col, w - 20.0) + 6.0
 }
 
@@ -1183,8 +1183,8 @@ fn choice_row(ui: &mut Ui, id: u32, y: f32, w: f32, g: char, title: &str, sub: O
     ui.glyph(24.0, cy, g, 12.0, if on { white(0xFF) } else { ui.ink(235) });
     let tx = 46.0;
     let tw = w - tx - 30.0;
-    let pri = ui.ink(0xF2);
-    let sec = ui.muted(0xCC);
+    let pri = ui.ink(0xF6);
+    let sec = ui.muted(0xE0);
     match sub {
         Some(s) => {
             let (h1, h2) = (ui.line_h(13.0, 500), ui.line_h(11.5, 400));

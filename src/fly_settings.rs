@@ -38,6 +38,16 @@ pub enum Key {
     MenuBarSolid,
     MenuBarFullscreen,
     MenuBarHideMenus,
+    ShowMenuFile,
+    ShowMenuEdit,
+    ShowMenuView,
+    ShowMenuGo,
+    ShowMenuTerminal,
+    ShowMenuHistory,
+    ShowMenuBookmarks,
+    ShowMenuTabs,
+    ShowMenuWindow,
+    ShowMenuHelp,
     TrayIcons,
     BatteryPct,
     HideTaskbar,
@@ -102,6 +112,16 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::MenuBarSolid => set_b(&mut c.menu_bar_solid, b),
         Key::MenuBarFullscreen => set_b(&mut c.menu_bar_fullscreen, b),
         Key::MenuBarHideMenus => set_b(&mut c.menu_bar_hide_menus, b),
+        Key::ShowMenuFile => set_menu_visible(c, "File", b),
+        Key::ShowMenuEdit => set_menu_visible(c, "Edit", b),
+        Key::ShowMenuView => set_menu_visible(c, "View", b),
+        Key::ShowMenuGo => set_menu_visible(c, "Go", b),
+        Key::ShowMenuTerminal => set_menu_visible(c, "Terminal", b),
+        Key::ShowMenuHistory => set_menu_visible(c, "History", b),
+        Key::ShowMenuBookmarks => set_menu_visible(c, "Bookmarks", b),
+        Key::ShowMenuTabs => set_menu_visible(c, "Tabs", b),
+        Key::ShowMenuWindow => set_menu_visible(c, "Window", b),
+        Key::ShowMenuHelp => set_menu_visible(c, "Help", b),
         Key::TrayIcons => set_b(&mut c.tray_icons, b),
         Key::BatteryPct => set_b(&mut c.battery_percent, b),
         Key::HideTaskbar => set_b(&mut c.hide_taskbar, b),
@@ -119,6 +139,17 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             set_s(&mut c.interface_font, face)
         }
     }
+}
+
+fn set_menu_visible(c: &mut Config, name: &str, visible: bool) -> bool {
+    let was_hidden = c.menu_bar_hide_menus || c.hidden_menus.iter().any(|m| m.eq_ignore_ascii_case(name));
+    if visible {
+        c.menu_bar_hide_menus = false;
+        c.hidden_menus.retain(|m| !m.eq_ignore_ascii_case(name));
+    } else if !c.hidden_menus.iter().any(|m| m.eq_ignore_ascii_case(name)) {
+        c.hidden_menus.push(name.to_string());
+    }
+    was_hidden == visible
 }
 
 fn set_b(dst: &mut bool, v: bool) -> bool {
@@ -251,9 +282,19 @@ fn rows_for(tab: usize) -> Vec<Row> {
             Row::Switch(Key::MenuBar, "Show menu bar (restart)"),
             Row::Switch(Key::MenuBarSolid, "Solid bar over maximized windows"),
             Row::Switch(Key::MenuBarFullscreen, "Keep bar over full-screen apps"),
-            Row::Switch(Key::MenuBarHideMenus, "Hide app menus (File, Edit, View…)"),
             Row::Switch(Key::TrayIcons, "Show system tray chevron"),
             Row::Switch(Key::BatteryPct, "Show battery percentage"),
+            Row::Header("Customize Menu Items"),
+            Row::Switch(Key::ShowMenuFile, "Show \"File\" menu"),
+            Row::Switch(Key::ShowMenuEdit, "Show \"Edit\" menu"),
+            Row::Switch(Key::ShowMenuView, "Show \"View\" menu"),
+            Row::Switch(Key::ShowMenuGo, "Show \"Go\" menu"),
+            Row::Switch(Key::ShowMenuTerminal, "Show \"Terminal\" menu"),
+            Row::Switch(Key::ShowMenuHistory, "Show \"History\" menu"),
+            Row::Switch(Key::ShowMenuBookmarks, "Show \"Bookmarks\" menu"),
+            Row::Switch(Key::ShowMenuTabs, "Show \"Tabs\" menu"),
+            Row::Switch(Key::ShowMenuWindow, "Show \"Window\" menu"),
+            Row::Switch(Key::ShowMenuHelp, "Show \"Help\" menu"),
             Row::Action(ID_RESTORE_MENUS, "Restore hidden menu items"),
         ],
         3 => vec![
@@ -286,7 +327,16 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(cfg: Config, started: [bool; 2]) -> Self {
-        Self { cfg, started, tab: 0, rows: rows_for(0) }
+        Self::new_tab(cfg, started, 0)
+    }
+
+    pub fn new_tab(cfg: Config, started: [bool; 2], tab: usize) -> Self {
+        let tab = tab.min(TABS.len() - 1);
+        Self { cfg, started, tab, rows: rows_for(tab) }
+    }
+
+    fn menu_shown(&self, name: &str) -> bool {
+        !self.cfg.menu_bar_hide_menus && !self.cfg.hidden_menus.iter().any(|m| m.eq_ignore_ascii_case(name))
     }
 
     fn bool_of(&self, k: Key) -> bool {
@@ -311,6 +361,16 @@ impl Settings {
             Key::MenuBarSolid => self.cfg.menu_bar_solid,
             Key::MenuBarFullscreen => self.cfg.menu_bar_fullscreen,
             Key::MenuBarHideMenus => self.cfg.menu_bar_hide_menus,
+            Key::ShowMenuFile => self.menu_shown("File"),
+            Key::ShowMenuEdit => self.menu_shown("Edit"),
+            Key::ShowMenuView => self.menu_shown("View"),
+            Key::ShowMenuGo => self.menu_shown("Go"),
+            Key::ShowMenuTerminal => self.menu_shown("Terminal"),
+            Key::ShowMenuHistory => self.menu_shown("History"),
+            Key::ShowMenuBookmarks => self.menu_shown("Bookmarks"),
+            Key::ShowMenuTabs => self.menu_shown("Tabs"),
+            Key::ShowMenuWindow => self.menu_shown("Window"),
+            Key::ShowMenuHelp => self.menu_shown("Help"),
             Key::TrayIcons => self.cfg.tray_icons,
             Key::BatteryPct => self.cfg.battery_percent,
             Key::HideTaskbar => self.cfg.hide_taskbar,

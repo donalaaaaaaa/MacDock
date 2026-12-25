@@ -336,9 +336,9 @@ impl Ui<'_> {
     /// Adaptive secondary / muted ink matching Clear Liquid Glass polarity.
     pub fn muted(&self, alpha: u8) -> (u8, u8, u8, u8) {
         if self.light_glass {
-            (54, 64, 80, alpha)
+            (42, 50, 66, alpha)
         } else {
-            (226, 234, 248, alpha)
+            (234, 240, 250, alpha)
         }
     }
 
@@ -861,20 +861,14 @@ impl Ui<'_> {
     }
 
     pub fn text_w(&self, s: &str, size: f32, weight: i32) -> f32 {
-        gfx::measure(s, self.font(size, weight, false)).0 as f32 / self.fs
+        gfx::measure(s, self.font(size * 2.0, weight, false)).0 as f32 / (2.0 * self.fs)
     }
 
     /// Text with its line box's top at y; returns its width. `max_w` > 0 cuts it with an ellipsis.
+    /// Uses 2x supersampled `panel_text` rasterization for crisp CJK & Latin edges at every DPI.
     pub fn text(&mut self, x: f32, y: f32, s: &str, size: f32, weight: i32, c: (u8, u8, u8, u8), max_w: f32) -> f32 {
-        let f = self.font(size, weight, false);
-        let mut s = s.to_string();
-        if max_w > 0.0 && gfx::measure(&s, f).0 as f32 / self.fs > max_w {
-            while !s.is_empty() && gfx::measure(&format!("{s}…"), f).0 as f32 / self.fs > max_w {
-                s.pop();
-            }
-            s.push('…');
-        }
-        self.draw_text(x, y, &s, f, c)
+        let limit = (max_w > 0.0).then_some(max_w);
+        self.smooth_label(s, size, weight, c, limit, |_, _| (x, y))
     }
 
     /// Rasterize small app labels at double resolution, then average each 2x2 block.
@@ -958,8 +952,8 @@ impl Ui<'_> {
 
     /// Text vertically centred on cy.
     pub fn text_mid(&mut self, x: f32, cy: f32, s: &str, size: f32, weight: i32, c: (u8, u8, u8, u8), max_w: f32) -> f32 {
-        let h = gfx::measure("Ag", self.font(size, weight, false)).1 as f32 / self.fs;
-        self.text(x, cy - h / 2.0, s, size, weight, c, max_w)
+        let limit = (max_w > 0.0).then_some(max_w);
+        self.smooth_label(s, size, weight, c, limit, |_, h| (x, cy - h / 2.0))
     }
 
     /// Vector coordinates are in the same DIPs as the rest of the panel.
@@ -1717,6 +1711,28 @@ impl Flyout {
         }
     }
 
+    /// Close immediately with no exit-fade timer (used after Snip captures the live screen on top).
+    pub fn close_immediate(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_TRAY_MENU);
+            let _ = KillTimer(self.hwnd, TIMER_TICK);
+            let _ = KillTimer(self.hwnd, crate::backdrop::PANEL_TIMER);
+        }
+        self.content.closing();
+        PANEL_CLOSED.with(|t| t.set(Some(std::time::Instant::now())));
+        self.feed = Default::default();
+        self.anim_timer = false;
+        self.under = None;
+        self.under_blur_key = None;
+        if let Some(g) = self.gpu.as_mut() {
+            g.release_transient();
+        }
+        self.gpu = None;
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
     pub fn close(&mut self) {
         unsafe { let _ = KillTimer(self.hwnd, TIMER_TRAY_MENU); }
         self.content.closing();
@@ -2023,6 +2039,25 @@ impl Flyout {
         Some(pm)
     }
 
+    fn ensure_gpu_created(&mut self) -> Option<&mut GpuSurface> {
+        if self.gpu.is_none() {
+            let name = self.surface_name();
+            self.gpu = GpuSurface::new(self.hwnd, name).ok();
+            if let Some(g) = self.gpu.as_ref() {
+                self.last_gpu_gen = g.generation();
+            }
+        }
+        if let Some(g) = self.gpu.as_mut() {
+            let gen = g.generation();
+            if gen != self.last_gpu_gen {
+                self.last_gpu_gen = gen;
+                self.under_blur_key = None;
+            }
+            return Some(g);
+        }
+        None
+    }
+
     fn ensure_gpu(&mut self, pw: u32, ph: u32) -> Option<&mut GpuSurface> {
         if self.gpu.is_none() {
             let name = self.surface_name();
@@ -2256,8 +2291,7 @@ impl Flyout {
         }
 
         let first_gpu = self.gpu.is_none();
-        let seed_h_est = self.under.as_ref().map(|u| u.height()).unwrap_or(((room.clamp(160.0, 520.0) + 2.0 * MARGIN) * s).ceil() as u32);
-        if self.ensure_gpu(pw, seed_h_est).is_none() {
+        if self.ensure_gpu_created().is_none() {
             return;
         }
         let mut bd_xform = if control {

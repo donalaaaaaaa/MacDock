@@ -266,15 +266,27 @@ impl App {
         if self.snip.is_some() {
             return;
         }
-        if let Some(a) = self.alert.take() {
-            a.close(false);
+        // Capture BEFORE dismissing any open Flyout / Alert so Control Center, Wi-Fi,
+        // Notifications, Launchpad, and Apple/App menus can be screenshotted cleanly!
+        let cap = snip::take_staged_capture().or_else(snip::capture_virtual_screen);
+        let overlay = cap.and_then(snip::SnipOverlay::open_captured);
+        if overlay.is_some() {
+            if let Some(a) = self.alert.take() {
+                a.close(false);
+            }
+            self.close_flyout_immediate();
+            flyout::finish_exit(None);
+            self.snip = overlay;
         }
-        self.close_flyout();
-        flyout::finish_exit(None);
-        unsafe {
-            let _ = DwmFlush();
+    }
+
+    fn close_flyout_immediate(&mut self) {
+        if let Some(mut f) = self.fly.take() {
+            f.close_immediate();
         }
-        self.snip = snip::SnipOverlay::open();
+        if let Some(b) = self.bar.as_mut() {
+            b.set_open_extra(None);
+        }
     }
 
     fn close_flyout(&mut self) {
@@ -317,12 +329,16 @@ impl App {
     }
 
     fn open_settings(&mut self) {
-        if let Some(w) = self.win.as_mut() {
-            w.raise();
-            return;
+        self.open_settings_tab(0);
+    }
+
+    fn open_settings_tab(&mut self, tab: usize) {
+        if let Some(w) = self.win.take() {
+            let mut w = w;
+            w.close_immediate();
         }
         let (_, _, dpi) = display::Display::primary().dimensions();
-        let content = Box::new(fly_settings::Settings::new(self.dock.config().clone(), self.started));
+        let content = Box::new(fly_settings::Settings::new_tab(self.dock.config().clone(), self.started, tab));
         self.win = Some(flyout::Flyout::open(menubar::Extra::Settings, content, 0, 0, dpi));
     }
 
@@ -457,7 +473,17 @@ impl App {
                             b.set_solid_option(c.menu_bar_solid);
                         }
                     }
-                    Key::MenuBarHideMenus => {
+                    Key::MenuBarHideMenus
+                    | Key::ShowMenuFile
+                    | Key::ShowMenuEdit
+                    | Key::ShowMenuView
+                    | Key::ShowMenuGo
+                    | Key::ShowMenuTerminal
+                    | Key::ShowMenuHistory
+                    | Key::ShowMenuBookmarks
+                    | Key::ShowMenuTabs
+                    | Key::ShowMenuWindow
+                    | Key::ShowMenuHelp => {
                         if let Some(b) = self.bar.as_mut() {
                             b.set_menu_visibility(c.menu_bar_hide_menus, c.hidden_menus.clone());
                         }
@@ -689,7 +715,11 @@ impl App {
                             c.menu_bar_hide_menus = hide_all;
                             c.hidden_menus = hidden;
                         });
+                        if let Some(w) = self.win.as_mut() {
+                            w.sync_settings(self.dock.config());
+                        }
                     }
+                    Some(menubar::BarAct::OpenMenuSettings) => self.open_settings_tab(2),
                     Some(menubar::BarAct::Flyout(kind, r)) => self.toggle_flyout(kind, r),
                     Some(menubar::BarAct::OpenSettings) => self.open_settings(),
                     None => {}

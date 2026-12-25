@@ -583,7 +583,9 @@ pub struct Backdrop {
     region: RECT,
 }
 
-pub static PANEL_LIVE: AtomicBool = AtomicBool::new(true);
+// Transient flyouts & menus already capture a crisp instant 1-shot backdrop on open;
+// avoid attaching/detaching Windows.Graphics.Capture per popup which triggers MPO screen flashes on hybrid GPUs.
+pub static PANEL_LIVE: AtomicBool = AtomicBool::new(false);
 pub const PANEL_TIMER: usize = 0x55af;
 
 #[derive(Default)]

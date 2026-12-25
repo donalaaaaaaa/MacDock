@@ -1390,7 +1390,7 @@ impl DcompChain {
         self.swap.ResizeBuffers(2, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
         self.size = (w, h);
         self.bind_rtv(dev)?;
-        self.dcomp.Commit()?;
+        // Defer DWM presentation until the next Present() draws real pixels (avoid blank flash).
         Ok(())
     }
 

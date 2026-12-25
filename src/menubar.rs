@@ -63,6 +63,7 @@ pub enum BarAct {
     Fullscreen,
     Option(BarOpt, bool),
     MenuVisibility(bool, Vec<String>),
+    OpenMenuSettings,
     Flyout(Extra, i32),
     OpenSettings,
 }
@@ -1120,7 +1121,7 @@ impl MenuBar {
         enum CtxAct {
             HideOne(String),
             ShowOne(String),
-            ToggleHideAll,
+            Customize,
             RestoreAll,
         }
         let item = self.slots.get(i)?.item;
@@ -1132,20 +1133,24 @@ impl MenuBar {
             entries.push(Entry::named(crate::i18n::fmt!("Hide \"{cap}\"", "隐藏“{cap}”")));
             acts.push(CtxAct::HideOne(name.to_string()));
         }
-        entries.push(Entry::item("Hide app menus").checked(self.hide_menus));
-        acts.push(CtxAct::ToggleHideAll);
         if !self.hidden_menus.is_empty() {
-            entries.push(Entry::Sep);
-            acts.push(CtxAct::ToggleHideAll); // placeholder aligned with Sep (never selectable)
+            if !entries.is_empty() {
+                entries.push(Entry::Sep);
+                acts.push(CtxAct::Customize); // placeholder aligned with Sep (never selectable)
+            }
             for name in self.hidden_menus.clone() {
                 let cap = bar_caption_str(&name);
                 entries.push(Entry::named(crate::i18n::fmt!("Show \"{cap}\"", "显示“{cap}”")));
                 acts.push(CtxAct::ShowOne(name));
             }
         }
-        if self.hide_menus || !self.hidden_menus.is_empty() {
+        if !entries.is_empty() {
             entries.push(Entry::Sep);
-            acts.push(CtxAct::ToggleHideAll); // placeholder for Sep
+            acts.push(CtxAct::Customize); // placeholder for Sep
+        }
+        entries.push(Entry::item("Customize menu items…"));
+        acts.push(CtxAct::Customize);
+        if self.hide_menus || !self.hidden_menus.is_empty() {
             entries.push(Entry::item("Show all menus"));
             acts.push(CtxAct::RestoreAll);
         }
@@ -1166,20 +1171,26 @@ impl MenuBar {
                 if !self.is_menu_hidden(&name) {
                     self.hidden_menus.push(name);
                 }
+                self.render();
+                Some(BarAct::MenuVisibility(self.hide_menus, self.hidden_menus.clone()))
             }
             CtxAct::ShowOne(name) => {
+                self.hide_menus = false;
                 self.hidden_menus.retain(|m| !m.eq_ignore_ascii_case(&name));
+                self.render();
+                Some(BarAct::MenuVisibility(self.hide_menus, self.hidden_menus.clone()))
             }
-            CtxAct::ToggleHideAll => {
-                self.hide_menus = !self.hide_menus;
+            CtxAct::Customize => {
+                self.render();
+                Some(BarAct::OpenMenuSettings)
             }
             CtxAct::RestoreAll => {
                 self.hide_menus = false;
                 self.hidden_menus.clear();
+                self.render();
+                Some(BarAct::MenuVisibility(self.hide_menus, self.hidden_menus.clone()))
             }
         }
-        self.render();
-        Some(BarAct::MenuVisibility(self.hide_menus, self.hidden_menus.clone()))
     }
 
     pub fn set_open_extra(&mut self, e: Option<Extra>) {
@@ -1398,7 +1409,6 @@ impl MenuBar {
             (Entry::Sep, Do::None),
             (Entry::item("Show Battery Percentage").checked(self.battery_pct), Do::Opt(BarOpt::BatteryPercent)),
             (Entry::item("Background apps button").checked(self.tray), Do::Opt(BarOpt::TrayIcons)),
-            (Entry::item("Hide app menus").checked(self.hide_menus), Do::Opt(BarOpt::HideMenus)),
             (Entry::Sep, Do::None),
             (Entry::item("Automatically Hide Dock").checked(self.auto_hide_dock), Do::AutoHide),
             (Entry::item("Open Dock at Login").checked(at_login()), Do::Login),
@@ -1731,9 +1741,9 @@ impl MenuBar {
         for (i, s) in self.slots.iter().enumerate() {
             if self.open == Some(i) {
                 let col = if text_dark {
-                    gpu_ui::rgba8_f32((0, 0, 0, 0x29))
+                    gpu_ui::rgba8_f32((0, 0, 0, 0x26))
                 } else {
-                    gpu_ui::rgba8_f32((255, 255, 255, 0x52))
+                    gpu_ui::rgba8_f32((255, 255, 255, 0x34))
                 };
                 dl.push_rrect(s.x as f32 * dpi, 2.0 * dpi, s.w as f32 * dpi, (H as f32 - 4.0) * dpi, 13.0 * dpi, col);
             }

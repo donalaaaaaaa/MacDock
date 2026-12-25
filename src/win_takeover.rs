@@ -211,18 +211,60 @@ pub fn shutdown() {
 }
 
 /// Periodic non-blocking maintenance hook called from the main refresh loop.
-/// Only sweeps every 20 seconds when the Memory Guardian is active.
+/// Only checks headless Windows Snipping Tool background processes every 60 seconds so we never
+/// trigger a DWM/taskbar flicker by repeatedly killing auto-respawning shell hosts.
 pub fn periodic_tick() {
     if !ENABLE_GUARDIAN.load(Ordering::Relaxed) {
         return;
     }
     let due = {
         let g = LAST_SWEEP.lock().unwrap();
-        g.is_none_or(|t| t.elapsed() >= Duration::from_secs(20))
+        g.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
     };
     if due {
-        reclaim_async();
+        reclaim_snip_background_async();
     }
+}
+
+/// Spawn a gentle background sweep that only terminates headless Windows Snipping Tool processes.
+fn reclaim_snip_background_async() {
+    if SWEEP_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    *LAST_SWEEP.lock().unwrap() = Some(Instant::now());
+    std::thread::spawn(|| {
+        let _ = reclaim_snip_background_now();
+        SWEEP_RUNNING.store(false, Ordering::Release);
+    });
+}
+
+fn reclaim_snip_background_now() -> u64 {
+    let mut reclaimed = 0u64;
+    let procs = enum_processes();
+    let self_pid = std::process::id();
+    for (pid, name) in procs {
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let is_snip_host = name.eq_ignore_ascii_case("ScreenClippingHost.exe")
+            || (is_snipping_editor_proc(&name) && !pid_has_visible_window(pid));
+        if is_snip_host {
+            unsafe {
+                if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                    let ws = proc_working_set(h);
+                    if TerminateProcess(h, 0).is_ok() {
+                        reclaimed += ws;
+                        TOTAL_HOST_KILLS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+    if reclaimed > 0 {
+        TOTAL_RECLAIMED_BYTES.fetch_add(reclaimed, Ordering::Relaxed);
+    }
+    reclaimed
 }
 
 /// Spawn a non-blocking sweep (debounced so concurrent calls never pile up).

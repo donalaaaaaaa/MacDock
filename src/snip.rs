@@ -325,28 +325,64 @@ pub fn finish_capture(w: u32, h: u32, bgr: Vec<u8>) -> SnipResult {
     finish_capture_with(w, h, bgr, copy_dib_to_clipboard, true)
 }
 
+pub struct CapturedScreen {
+    vx: i32,
+    vy: i32,
+    vw: u32,
+    vh: u32,
+    prev_fg: HWND,
+    raw: Surface,
+}
+
+thread_local! {
+    static STAGED_CAPTURE: std::cell::RefCell<Option<CapturedScreen>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Capture the entire virtual desktop right now (including topmost popup menus and flyouts).
+pub fn capture_virtual_screen() -> Option<CapturedScreen> {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32;
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32;
+        let prev_fg = GetForegroundWindow();
+
+        let mut raw = Surface::new(vw, vh)?;
+        let sdc = GetDC(HWND::default());
+        if sdc.0.is_null() {
+            return None;
+        }
+        let ok = BitBlt(raw.dc(), 0, 0, vw as i32, vh as i32, sdc, vx, vy, SRCCOPY | CAPTUREBLT).is_ok();
+        let _ = ReleaseDC(HWND::default(), sdc);
+        if !ok {
+            return None;
+        }
+        for px in raw.bytes().chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Some(CapturedScreen { vx, vy, vw, vh, prev_fg, raw })
+    }
+}
+
+/// Snapshot the screen immediately (e.g. while a modal popup menu is still visible) for `SnipOverlay`.
+pub fn stage_capture() {
+    if let Some(cap) = capture_virtual_screen() {
+        STAGED_CAPTURE.with(|slot| *slot.borrow_mut() = Some(cap));
+    }
+}
+
+pub fn take_staged_capture() -> Option<CapturedScreen> {
+    STAGED_CAPTURE.with(|slot| slot.borrow_mut().take())
+}
+
 impl SnipOverlay {
     pub fn open() -> Option<Self> {
-        unsafe {
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32;
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32;
-            let prev_fg = GetForegroundWindow();
+        capture_virtual_screen().and_then(Self::open_captured)
+    }
 
-            let mut raw = Surface::new(vw, vh)?;
-            let sdc = GetDC(HWND::default());
-            if sdc.0.is_null() {
-                return None;
-            }
-            let ok = BitBlt(raw.dc(), 0, 0, vw as i32, vh as i32, sdc, vx, vy, SRCCOPY | CAPTUREBLT).is_ok();
-            let _ = ReleaseDC(HWND::default(), sdc);
-            if !ok {
-                return None;
-            }
-            for px in raw.bytes().chunks_exact_mut(4) {
-                px[3] = 255;
-            }
+    pub fn open_captured(cap: CapturedScreen) -> Option<Self> {
+        unsafe {
+            let CapturedScreen { vx, vy, vw, vh, prev_fg, mut raw } = cap;
 
             let hinst = GetModuleHandleW(None).ok()?;
             let class = w!("MacDockSnip");
