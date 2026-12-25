@@ -28,6 +28,25 @@ impl Media {
     pub fn can(&self, index: u8) -> bool {
         index < 3 && self.buttons & (1 << index) != 0
     }
+
+    pub fn key_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        mix(self.buttons as u64);
+        mix(self.playing as u64);
+        for b in self.title.as_bytes() {
+            mix(*b as u64);
+        }
+        mix(0xFF);
+        for b in self.artist.as_bytes() {
+            mix(*b as u64);
+        }
+        mix(self.art.as_ref().map_or(0, |a| Arc::as_ptr(a) as u64));
+        h.max(1)
+    }
 }
 
 #[derive(Default)]
@@ -221,6 +240,19 @@ pub fn control_song() -> Option<Media> {
         c.last = source.clone();
     }
     Some(Media { source, title, artist, playing, art, buttons })
+}
+
+pub fn music_cmd_or_key(which: u8, media: Option<&Media>) {
+    if let Some(m) = media.filter(|m| m.can(which)) {
+        music_cmd(which, Some(m));
+        return;
+    }
+    let vk = match which {
+        0 => 0xB1, // VK_MEDIA_PREV_TRACK
+        2 => 0xB0, // VK_MEDIA_NEXT_TRACK
+        _ => 0xB3, // VK_MEDIA_PLAY_PAUSE
+    };
+    crate::menubar::key(&[vk]);
 }
 
 pub fn music_cmd(which: u8, media: Option<&Media>) {

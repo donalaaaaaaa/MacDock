@@ -1073,6 +1073,128 @@ fn box_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
     }
 }
 
+/// Edge-clamped 3-pass separable box blur (zero dark border bleed on bright backdrops).
+pub fn blur_clamped(pm: &mut Pixmap, radius: f32) {
+    if radius <= 0.4 {
+        return;
+    }
+    let r = ((radius / 2.0) * 0.9).round().max(1.0) as usize;
+    let (w, h) = (pm.width() as usize, pm.height() as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let data = pm.data_mut();
+    let mut tmp = vec![0u8; data.len()];
+    for _ in 0..3 {
+        box_h_clamped(data, &mut tmp, w, h, r);
+        box_v_clamped(&tmp, data, w, h, r);
+    }
+}
+
+fn box_h_clamped(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let div = (2 * r + 1) as u32;
+    let inv = box_div(div);
+    let q = |a: u32| match inv {
+        Some(k) => ((a * k) >> 24) as u8,
+        None => (a / div) as u8,
+    };
+    let last = w - 1;
+    for (row, out) in src.chunks_exact(w * 4).zip(dst.chunks_exact_mut(w * 4)).take(h) {
+        let px = |i: usize| -> [u32; 4] {
+            let k = i.min(last) * 4;
+            [row[k] as u32, row[k + 1] as u32, row[k + 2] as u32, row[k + 3] as u32]
+        };
+        let first = px(0);
+        let mut acc = [first[0] * (r as u32 + 1), first[1] * (r as u32 + 1), first[2] * (r as u32 + 1), first[3] * (r as u32 + 1)];
+        for i in 1..=r {
+            let p = px(i);
+            for c in 0..4 {
+                acc[c] += p[c];
+            }
+        }
+        for i in 0..w {
+            for c in 0..4 {
+                out[i * 4 + c] = q(acc[c]);
+            }
+            let add_p = px(i + r + 1);
+            let sub_p = px(i.saturating_sub(r));
+            for c in 0..4 {
+                acc[c] = acc[c] + add_p[c] - sub_p[c];
+            }
+        }
+    }
+}
+
+fn box_v_clamped(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
+    let stride = w * 4;
+    let div = (2 * r + 1) as u32;
+    let inv = box_div(div);
+    let last = h - 1;
+    let mut acc = vec![0u32; stride];
+    for (a, &s) in acc.iter_mut().zip(&src[..stride]) {
+        *a = s as u32 * (r as u32 + 1);
+    }
+    for y in 1..=r {
+        let row = &src[y.min(last) * stride..][..stride];
+        for (a, &s) in acc.iter_mut().zip(row) {
+            *a += s as u32;
+        }
+    }
+    for y in 0..h {
+        let out = &mut dst[y * stride..][..stride];
+        match inv {
+            Some(k) => {
+                for (o, &a) in out.iter_mut().zip(&acc) {
+                    *o = ((a * k) >> 24) as u8;
+                }
+            }
+            None => {
+                for (o, &a) in out.iter_mut().zip(&acc) {
+                    *o = (a / div) as u8;
+                }
+            }
+        }
+        let add_row = &src[(y + r + 1).min(last) * stride..][..stride];
+        let sub_row = &src[y.saturating_sub(r) * stride..][..stride];
+        for i in 0..stride {
+            acc[i] = acc[i] + add_row[i] as u32 - sub_row[i] as u32;
+        }
+    }
+}
+
+/// Fast normalized backdrop luminance (0.0..=1.0) over `(x, y, w, h)` in BGRA `Pixmap`.
+pub fn backdrop_luma(pm: &Pixmap, x: i32, y: i32, w: i32, h: i32) -> f32 {
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    if pw <= 0 || ph <= 0 {
+        return 0.0;
+    }
+    let x0 = x.clamp(0, pw - 1);
+    let y0 = y.clamp(0, ph - 1);
+    let x1 = (x + w).clamp(x0 + 1, pw);
+    let y1 = (y + h).clamp(y0 + 1, ph);
+    let step_x = ((x1 - x0) / 16).max(1);
+    let step_y = ((y1 - y0) / 16).max(1);
+    let data = pm.data();
+    let (mut sum, mut count) = (0.0f32, 0u32);
+    let mut sy = y0;
+    while sy < y1 {
+        let mut sx = x0;
+        while sx < x1 {
+            let o = ((sy * pw + sx) * 4) as usize;
+            // BGRA byte order: B=0, G=1, R=2
+            sum += 0.0722 * data[o] as f32 + 0.7152 * data[o + 1] as f32 + 0.2126 * data[o + 2] as f32;
+            count += 1;
+            sx += step_x;
+        }
+        sy += step_y;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum / (count as f32 * 255.0)).clamp(0.0, 1.0)
+    }
+}
+
 /// Halve a picture with a box filter while it is at least 2w px wide, so it ends between w and 2w (a last
 /// bicubic step after it does not skip pixels and shimmer).
 pub fn shrink(mut img: Pixmap, w: u32) -> Pixmap {
@@ -1442,6 +1564,218 @@ pub fn panel_glass(src:&Pixmap,x:f32,y:f32,w:f32,h:f32,r:f32,band:f32)->Option<(
     Some((p,px,py))
 }
 
+/// Auto-adapt pure monochrome template tray icons (e.g. white Windows Speaker/Battery on light glass,
+/// or black monochrome glyphs on dark glass) while leaving colored and boxed icons untouched.
+pub fn adaptive_tray_icon(img: &Pixmap, light_glass: bool) -> Option<Pixmap> {
+    let data = img.data();
+    let (mut total, mut light_mono, mut dark_mono) = (0u32, 0u32, 0u32);
+    for c in data.chunks_exact(4) {
+        let a = c[3] as u32;
+        if a < 64 {
+            continue;
+        }
+        total += 1;
+        let b = (c[0] as u32 * 255 / a).min(255);
+        let g = (c[1] as u32 * 255 / a).min(255);
+        let r = (c[2] as u32 * 255 / a).min(255);
+        let hi = r.max(g).max(b);
+        let lo = r.min(g).min(b);
+        if hi - lo <= 26 {
+            let avg = (r + g + b) / 3;
+            if avg >= 195 {
+                light_mono += 1;
+            } else if avg <= 52 {
+                dark_mono += 1;
+            }
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let target_bgra: [u32; 3] = if light_glass && light_mono * 100 >= total * 88 {
+        [44, 30, 22] // crisp dark slate rgb(22, 30, 44) in BGRA
+    } else if !light_glass && dark_mono * 100 >= total * 88 {
+        [252, 248, 244] // crisp luminous white rgb(244, 248, 252) in BGRA
+    } else {
+        return None;
+    };
+    let mut out = Pixmap::new(img.width(), img.height())?;
+    for (dst, src) in out.data_mut().chunks_exact_mut(4).zip(data.chunks_exact(4)) {
+        let a = src[3] as u32;
+        dst[0] = ((target_bgra[0] * a + 127) / 255) as u8;
+        dst[1] = ((target_bgra[1] * a + 127) / 255) as u8;
+        dst[2] = ((target_bgra[2] * a + 127) / 255) as u8;
+        dst[3] = src[3];
+    }
+    Some(out)
+}
+
+#[test]
+fn adaptive_tray_icon_inverts_monochrome_templates_only() {
+    // Pure white template icon (Speaker / Battery) -> dark slate on light glass, untouched on dark glass
+    let mut white_ico = Pixmap::new(16, 16).unwrap();
+    white_ico.fill(tiny_skia::Color::from_rgba8(255, 255, 255, 255));
+    let dark_tint = adaptive_tray_icon(&white_ico, true).expect("white template tinted for light glass");
+    assert!(dark_tint.data()[2] < 50 && dark_tint.data()[3] == 255);
+    assert!(adaptive_tray_icon(&white_ico, false).is_none());
+
+    // Pure black template icon (3x3 grid / OpenAI) -> white on dark glass, untouched on light glass
+    let mut black_ico = Pixmap::new(16, 16).unwrap();
+    black_ico.fill(tiny_skia::Color::from_rgba8(18, 18, 18, 255));
+    let light_tint = adaptive_tray_icon(&black_ico, false).expect("black template tinted for dark glass");
+    assert!(light_tint.data()[2] > 220 && light_tint.data()[3] == 255);
+    assert!(adaptive_tray_icon(&black_ico, true).is_none());
+
+    // Colored icon (Red G) -> untouched in both modes
+    let mut red_ico = Pixmap::new(16, 16).unwrap();
+    red_ico.fill(tiny_skia::Color::from_rgba8(30, 40, 230, 255));
+    assert!(adaptive_tray_icon(&red_ico, true).is_none());
+    assert!(adaptive_tray_icon(&red_ico, false).is_none());
+}
+
+/// Apple macOS 26 Tahoe Clear Liquid Glass body: crisp curved lens refraction & RGB dispersion
+/// with adaptive light/dark optical glaze (no muddy grey luminance crushing or heavy embossed groove).
+#[allow(clippy::too_many_arguments)]
+pub fn clear_glass(
+    src: &Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    band: f32,
+    _dpi: f32,
+    light: bool,
+) -> Option<(Pixmap, i32, i32)> {
+    let (mut p, px, py) = lens_impl(src, x, y, w, h, r.min(w.min(h) * 0.5), band, (0.0, 0.0), (0.0, 0.0), Some(light))?;
+    let pw = p.width() as usize;
+    let ph = p.height().max(1) as usize;
+    let data = p.data_mut();
+    for (row_idx, row) in data.chunks_exact_mut(pw * 4).enumerate() {
+        let v = row_idx as f32 / ph as f32;
+        let top_kiss = (1.0 - v * 4.5).max(0.0).powi(2);
+        for c in row.chunks_exact_mut(4) {
+            let a = c[3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let (b0, g0, r0) = (c[0] as f32, c[1] as f32, c[2] as f32);
+            let lum = 0.0722 * b0 + 0.7152 * g0 + 0.2126 * r0;
+            let sat = if light { 1.08 } else { 1.12 };
+            let af = a as f32;
+            let mut b = (lum + (b0 - lum) * sat).clamp(0.0, af);
+            let mut g = (lum + (g0 - lum) * sat).clamp(0.0, af);
+            let mut r = (lum + (r0 - lum) * sat).clamp(0.0, af);
+            if light {
+                // Airy luminous light glass (~40% translucent crystal frost keeps dark underlying text from poking through)
+                let glaze = 0.40 + 0.06 * top_kiss;
+                let keep = 1.0 - glaze;
+                b = b * keep + af * glaze;
+                g = g * keep + af * glaze;
+                r = r * keep + af * glaze;
+            } else {
+                // Airy dark/photo glass: keeps ~80% optical clarity while giving crisp contrast for white text
+                let veil = 0.20;
+                let keep = 1.0 - veil;
+                let lift = top_kiss * 0.075 * af;
+                b = (b * keep + (30.0 / 255.0) * af * veil + lift).clamp(0.0, af);
+                g = (g * keep + (20.0 / 255.0) * af * veil + lift * 0.98).clamp(0.0, af);
+                r = (r * keep + (16.0 / 255.0) * af * veil + lift * 0.96).clamp(0.0, af);
+            }
+            c[0] = b.round().clamp(0.0, af) as u8;
+            c[1] = g.round().clamp(0.0, af) as u8;
+            c[2] = r.round().clamp(0.0, af) as u8;
+        }
+    }
+    Some((p, px, py))
+}
+
+/// Razor-thin 2D directional Schlick-Fresnel glass rim for Apple Clear Liquid Glass cards and panels.
+pub fn clear_glass_edge(
+    pm: &mut PixmapMut,
+    base: tiny_skia::Transform,
+    (x, y, w, h): (f32, f32, f32, f32),
+    radius: f32,
+    dpi: f32,
+    light: bool,
+) {
+    use tiny_skia::{Color, GradientStop, LinearGradient, Paint, Point, SpreadMode, Stroke, Transform};
+    let px = 1.0 / dpi.max(1.0);
+    let r = radius.min(w.min(h) * 0.5);
+
+    // 1. Ultra-fine outer hairline definition (keeps clear glass distinct on pure white without double-bevel chunkiness)
+    if let Some(outer) = rrect(x + 0.35 * px, y + 0.35 * px, w - 0.7 * px, h - 0.7 * px, (r - 0.35 * px).max(0.0)) {
+        let mut p = Paint { anti_alias: true, ..Default::default() };
+        p.set_color(if light {
+            Color::from_rgba8(42, 23, 15, 28)
+        } else {
+            Color::from_rgba8(0, 0, 0, 44)
+        });
+        pm.stroke_path(&outer, &p, &Stroke { width: 0.85 * px, ..Default::default() }, base, None);
+    }
+
+    // 2. Single crisp diagonal Schlick-Fresnel specular rim (no heavy inner tube or 3rd stroke)
+    let inset = 0.75 * px;
+    if let Some(inner) = rrect(x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset, (r - inset).max(0.0)) {
+        let stops = if light {
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 225)),
+                GradientStop::new(0.24, Color::from_rgba8(255, 254, 252, 115)),
+                GradientStop::new(0.55, Color::from_rgba8(248, 250, 255, 42)),
+                GradientStop::new(0.84, Color::from_rgba8(255, 253, 250, 96)),
+                GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 195)),
+            ]
+        } else {
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(255, 254, 252, 190)),
+                GradientStop::new(0.22, Color::from_rgba8(255, 246, 236, 98)),
+                GradientStop::new(0.56, Color::from_rgba8(255, 252, 248, 28)),
+                GradientStop::new(0.85, Color::from_rgba8(255, 240, 226, 78)),
+                GradientStop::new(1.0, Color::from_rgba8(255, 248, 240, 142)),
+            ]
+        };
+        if let Some(shader) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x + w * 0.72, y + h),
+            stops,
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let paint = Paint { anti_alias: true, shader, ..Default::default() };
+            pm.stroke_path(&inner, &paint, &Stroke { width: 1.0 * px, ..Default::default() }, base, None);
+        }
+    }
+}
+
+#[test]
+fn blur_clamped_preserves_uniform_white_edges() {
+    let mut pm = Pixmap::new(64, 48).unwrap();
+    pm.fill(tiny_skia::Color::WHITE);
+    blur_clamped(&mut pm, 8.0);
+    for px in pm.data().chunks_exact(4) {
+        assert_eq!(px, &[255, 255, 255, 255]);
+    }
+}
+
+#[test]
+fn clear_glass_preserves_light_and_dark_clarity() {
+    let mut white_bg = Pixmap::new(200, 150).unwrap();
+    white_bg.fill(tiny_skia::Color::WHITE);
+    assert!(backdrop_luma(&white_bg, 0, 0, 200, 150) > 0.99);
+    let (p_light, _, _) = clear_glass(&white_bg, 0.0, 0.0, 200.0, 150.0, 22.0, 12.0, 1.5, true).unwrap();
+    let k = 4 * (75 * 200 + 100);
+    // Light clear glass stays bright luminous crystal (never muddy grey < 90!)
+    assert!(p_light.data()[k + 1] > 230, "expected bright clear glass, got {}", p_light.data()[k + 1]);
+    assert!(p_light.data().chunks_exact(4).all(|v| v[..3].iter().all(|ch| *ch <= v[3])));
+
+    let mut photo_bg = Pixmap::new(200, 150).unwrap();
+    photo_bg.fill(tiny_skia::Color::from_rgba8(140, 160, 190, 255));
+    let (p_dark, _, _) = clear_glass(&photo_bg, 0.0, 0.0, 200.0, 150.0, 22.0, 12.0, 1.5, false).unwrap();
+    // Dark/photo clear glass keeps high optical transmission (~80%+) instead of crushing brightness
+    assert!(p_dark.data()[k + 1] > 120, "expected clear transmission, got {}", p_dark.data()[k + 1]);
+    assert!(p_dark.data().chunks_exact(4).all(|v| v[..3].iter().all(|ch| *ch <= v[3])));
+}
+
 #[test]
 fn panel_limits_bright_wallpaper_without_an_inset_seam() {
     let mut bg=Pixmap::new(200,150).unwrap();
@@ -1623,8 +1957,34 @@ mod dock_lens_tests {
     }
 }
 
+fn clear_rim_light(depth: f32, band: f32, lit: f32, light: bool) -> (f32, f32) {
+    let t = (depth / band).clamp(0.0, 1.0);
+    let crown = (1.0 - t * 4.5).max(0.0).powi(2);
+    let trough = (1.0 - ((t - 0.22) * 5.0).powi(2)).max(0.0).powi(2);
+    let lip = (1.0 - ((t - 0.12) * 7.2).powi(2)).max(0.0).powi(2);
+    let roll = (1.0 - ((t - 0.48) * 2.2).powi(2)).max(0.0).powi(2);
+    if light {
+        let shine = crown * (0.025 + 0.14 * lit);
+        let ret = lip * 0.05 * (1.0 - lit) + roll * (0.006 + 0.015 * lit);
+        let ext = trough * (0.028 - 0.012 * lit) + crown * 0.015 * (1.0 - lit);
+        ((1.0 - shine - ret - ext).clamp(0.0, 1.0), shine * 255.0 + ret * 248.0)
+    } else {
+        let shine = crown * (0.035 + 0.26 * lit);
+        let ret = lip * 0.09 * (1.0 - lit) + roll * (0.008 + 0.024 * lit);
+        let ext = trough * (0.068 - 0.024 * lit) + crown * 0.035 * (1.0 - lit);
+        ((1.0 - shine - ret - ext).clamp(0.0, 1.0), shine * 255.0 + ret * 242.0)
+    }
+}
+
 fn lens(
     src: &Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, band: f32, origin: (f32, f32), src_at: (f32, f32),
+) -> Option<(Pixmap, i32, i32)> {
+    lens_impl(src, x, y, w, h, r, band, origin, src_at, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lens_impl(
+    src: &Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, band: f32, origin: (f32, f32), src_at: (f32, f32), airy: Option<bool>,
 ) -> Option<(Pixmap, i32, i32)> {
     let (x0, y0) = (x.floor() as i32, y.floor() as i32);
     let (pw, ph) = ((x + w).ceil() as i32 - x0, (y + h).ceil() as i32 - y0);
@@ -1685,7 +2045,10 @@ fn lens(
                     (row(f as i32),row(f as i32+1),v-f)
                 });
                 let lit = (0.35 + 0.65 * (-ny * 0.85).max(0.0)).min(1.0);
-                let (gain, spec) = rim_light(depth, band, lit);
+                let (gain, spec) = match airy {
+                    Some(light) => clear_rim_light(depth, band, lit, light),
+                    None => rim_light(depth, band, lit),
+                };
 
                 for i in ix0..ix1 {
                     let sx = (offx + i).clamp(0, sw - 1) as usize * 4;
@@ -1693,7 +2056,12 @@ fn lens(
                     for k in 0..3 {
                         let (r0,r1,weight)=rows[k];
                         let (a, b) = (sd[r0 + sx + k] as f32, sd[r1 + sx + k] as f32);
-                        od[o + k] = bevel(a + (b - a) * weight, gain, spec, cov);
+                        let val = a + (b - a) * weight;
+                        od[o + k] = if airy == Some(true) {
+                            ((val * gain + spec).clamp(0.0, 255.0) * cov) as u8
+                        } else {
+                            bevel(val, gain, spec, cov)
+                        };
                     }
                     od[o + 3] = (255.0 * cov) as u8;
                 }
@@ -1743,11 +2111,18 @@ fn lens(
             let key=(-ny*0.85-nx*0.15).max(0.);
             let glint=(2.*nx*ny).max(0.).powi(4);
             let lit=(0.35+0.65*key+0.57*glint).min(1.);
-            let (gain, spec) = rim_light(depth, band, lit);
+            let (gain, spec) = match airy {
+                Some(light) => clear_rim_light(depth, band, lit, light),
+                None => rim_light(depth, band, lit),
+            };
             let cov = (0.5 - d).clamp(0.0, 1.0); // anti-aliased edge
             let o = ((j * pw + i) * 4) as usize;
             for k in 0..3 {
-                od[o + k] = bevel(col[k], gain, spec, cov);
+                od[o + k] = if airy == Some(true) {
+                    ((col[k] * gain + spec).clamp(0.0, 255.0) * cov) as u8
+                } else {
+                    bevel(col[k], gain, spec, cov)
+                };
             }
             od[o + 3] = (255.0 * cov) as u8;
         }

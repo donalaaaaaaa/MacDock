@@ -4,6 +4,8 @@
 //! The panels draw themselves immediate-mode: every redraw a `Content` paints into a `Ui` and names the
 //! clickable spots it drew, so hit-testing always matches what is on screen.
 
+use std::collections::HashMap;
+
 use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -206,6 +208,9 @@ fn scaled(img: &Pixmap, dw: u32, dh: u32) -> Option<std::rc::Rc<Pixmap>> {
     Some(small)
 }
 
+/// Cached per-card Clear Liquid Glass layers (shadow + refractive lens + Fresnel rim), keyed by device rect & mode.
+pub type CardCache = HashMap<(i32, i32, i32, i32, i32, bool), (Pixmap, i32, i32)>;
+
 /// Drawing context, in DIPs relative to the panel's content box.
 pub struct Ui<'a> {
     pm: &'a mut Pixmap,
@@ -220,6 +225,12 @@ pub struct Ui<'a> {
     fs: f32,
     /// nothing is moving: scaled images may be remembered and reused
     still: bool,
+    /// adaptive Clear Liquid Glass ink polarity (true on bright white/light windows, false on dark/photo backdrops)
+    pub light_glass: bool,
+    backdrop: Option<&'a Pixmap>,
+    bd_ox: f32,
+    bd_oy: f32,
+    card_cache: Option<&'a mut CardCache>,
 }
 
 #[derive(Clone, Copy)]
@@ -232,6 +243,89 @@ pub struct Spot {
 }
 
 impl Ui<'_> {
+    /// Adaptive primary ink matching Clear Liquid Glass polarity (crisp dark slate on light glass, pure white on dark glass).
+    pub fn ink(&self, alpha: u8) -> (u8, u8, u8, u8) {
+        if self.light_glass {
+            (18, 23, 33, alpha)
+        } else {
+            (250, 252, 255, alpha)
+        }
+    }
+
+    /// Adaptive secondary / muted ink matching Clear Liquid Glass polarity.
+    pub fn muted(&self, alpha: u8) -> (u8, u8, u8, u8) {
+        if self.light_glass {
+            (54, 64, 80, alpha)
+        } else {
+            (226, 234, 248, alpha)
+        }
+    }
+
+    /// Adaptive subtle surface tint (hover pill, divider, inactive track) matching Clear Liquid Glass polarity.
+    pub fn subtle_fill(&self, alpha: u8) -> (u8, u8, u8, u8) {
+        if self.light_glass {
+            (15, 23, 42, alpha)
+        } else {
+            (255, 255, 255, alpha)
+        }
+    }
+
+    /// Render a floating Apple macOS 26 Tahoe Clear Liquid Glass card (grounded ambient shadow + curved refractive
+    /// lens + 2D directional Fresnel rim + interactive cursor highlight), cached per backdrop generation.
+    pub fn glass_card(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, hot: bool) {
+        let r = r.min(w.min(h) * 0.5);
+        let s = self.s;
+        let light = self.light_glass;
+        if let Some(bg) = self.backdrop {
+            let gx = self.bd_ox + (self.ox + x) * s;
+            let gy = self.bd_oy + (self.oy + y) * s;
+            let gw = w * s;
+            let gh = h * s;
+            let gr = r * s;
+            let key = (
+                gx.round() as i32,
+                gy.round() as i32,
+                gw.round() as i32,
+                gh.round() as i32,
+                gr.round() as i32,
+                light,
+            );
+            let cached = if let Some(cache) = self.card_cache.as_deref_mut() {
+                if !cache.contains_key(&key) {
+                    if cache.len() >= 48 {
+                        cache.clear();
+                    }
+                    if let Some(built) = build_glass_card(bg, gx, gy, gw, gh, gr, s, light) {
+                        cache.insert(key, built);
+                    }
+                }
+                cache.get(&key)
+            } else {
+                None
+            };
+            let dst_ox = self.bd_ox.round() as i32;
+            let dst_oy = self.bd_oy.round() as i32;
+            if let Some((card_pm, cx, cy)) = cached {
+                gfx::blit_over(&mut self.pm.as_mut(), card_pm, *cx - dst_ox, *cy - dst_oy);
+            } else if let Some((card_pm, cx, cy)) = build_glass_card(bg, gx, gy, gw, gh, gr, s, light) {
+                gfx::blit_over(&mut self.pm.as_mut(), &card_pm, cx - dst_ox, cy - dst_oy);
+            }
+            if hot {
+                self.fill(x, y, w, h, r, self.subtle_fill(if light { 12 } else { 22 }));
+            }
+            if let Some(p) = self.mouse {
+                let (col, rim) = if light {
+                    ((255, 255, 255, if self.pressed.is_some() { 96 } else { 70 }), 126)
+                } else {
+                    ((226, 241, 255, if self.pressed.is_some() { 54 } else { 36 }), 164)
+                };
+                self.light((x, y, w, h), r, p, 92.0, col, rim);
+            }
+            return;
+        }
+        self.inset(x, y, w, h, light, hot);
+    }
+
     // One pointer in content coordinates lights adjacent surfaces, including across gaps.
     pub fn light(&mut self, rect:(f32,f32,f32,f32), r:f32, center:(f32,f32),
                  radius:f32, color:(u8,u8,u8,u8), rim:u8) {
@@ -241,8 +335,12 @@ impl Ui<'_> {
 
     fn panel_light(&mut self,px:f32,py:f32,h:f32) {
         if let Some(p)=self.mouse {
-            self.light((-px+1.,-py+1.,self.w+2.*px-2.,h+2.*py-2.),GLASS_R-1.,p,122.,
-                (188,219,255,if self.pressed.is_some(){39}else{25}),108);
+            let col = if self.light_glass {
+                (255, 255, 255, if self.pressed.is_some() { 52 } else { 36 })
+            } else {
+                (188, 219, 255, if self.pressed.is_some() { 39 } else { 25 })
+            };
+            self.light((-px+1.,-py+1.,self.w+2.*px-2.,h+2.*py-2.),GLASS_R-1.,p,122.,col,108);
         }
     }
 
@@ -252,6 +350,25 @@ impl Ui<'_> {
         use tiny_skia::{GradientStop,LinearGradient,Point,SpreadMode};
         let r=(h*0.5).min(19.);
         let Some(p)=gfx::rrect(x,y,w,h,r) else{return};
+        if self.light_glass && !light {
+            let (a, b) = if hot { (26, 16) } else { (14, 8) };
+            if let Some(shader) = LinearGradient::new(
+                Point::from_xy(x, y),
+                Point::from_xy(x + w * 0.11, y + h),
+                vec![
+                    GradientStop::new(0.0, rgba((15, 23, 42, a))),
+                    GradientStop::new(1.0, rgba((15, 23, 42, b))),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let tf = self.tf();
+                self.pm.fill_path(&p, &Paint { shader, anti_alias: true, ..Default::default() }, FillRule::Winding, tf, None);
+            }
+            let stroke = 1.0 / self.s.max(1.0);
+            self.outline(x, y, w, h, (r - stroke * 0.5).max(0.0), stroke, (15, 23, 42, if hot { 44 } else { 28 }));
+            return;
+        }
         let (a,b)=match (light,hot) {
             (true,true)=>(192,121), (true,false)=>(149,74),
             (false,true)=>(65,33), (false,false)=>(38,14),
@@ -272,16 +389,24 @@ impl Ui<'_> {
     pub fn symbol_button(&mut self,id:u32,cx:f32,cy:f32,glyph:char){
         let over=self.hit(id,cx-17.,cy-17.,34.,34.);
         self.inset(cx-16.,cy-16.,32.,32.,false,over);
-        self.glyph(cx,cy,glyph,if self.pressed==Some(id){13.}else{15.},white(245));
+        let ink = self.ink(242);
+        self.glyph(cx,cy,glyph,if self.pressed==Some(id){13.}else{15.},ink);
     }
     fn tf(&self) -> Transform {
         Transform::from_row(self.s, 0.0, 0.0, self.s, self.ox * self.s, self.oy * self.s)
     }
 
     // Only a card being swiped needs its own clipped layer.
-    pub fn swipe_card(&mut self,y:f32,h:f32,dx:f32,paint:impl FnOnce(&mut Ui)){
-        if dx<=0. {paint(self);return;}
-        self.layer(0.,y,self.w,h,1.,1.,[0.;4],|ui|{ui.ox-=dx;paint(ui);});
+    pub fn swipe_card_ret<R>(&mut self, y: f32, h: f32, dx: f32, paint: impl FnOnce(&mut Ui) -> R) -> R {
+        if dx <= 0.0 {
+            return paint(self);
+        }
+        let mut out = None;
+        self.layer(0.0, y, self.w, h, 1.0, 1.0, [0.0; 4], |ui| {
+            ui.ox -= dx;
+            out = Some(paint(ui));
+        });
+        out.expect("swipe_card_ret closure runs once")
     }
 
     /// Draw `f` into a layer clipped to (`x`, `y`, `w`, `h`), then put it down at `opacity`, scaled by `zoom`
@@ -299,6 +424,8 @@ impl Ui<'_> {
             let mut ui = Ui {
                 pm: &mut pm, s, ox: self.ox - dx0 / s, oy: self.oy - dy0 / s, mouse: self.mouse.filter(inside),
                 pressed: self.pressed, spots: &mut *self.spots, w: self.w, fs: self.fs, still: self.still,
+                light_glass: self.light_glass, backdrop: self.backdrop, bd_ox: self.bd_ox + dx0, bd_oy: self.bd_oy + dy0,
+                card_cache: self.card_cache.as_deref_mut(),
             };
             f(&mut ui);
         }
@@ -434,7 +561,8 @@ impl Ui<'_> {
     }
 
     pub fn heading(&mut self, x:f32, cy:f32, label:&str, size:f32, max_w:Option<f32>) -> f32 {
-        self.smooth_label(label,size,600,white(252),max_w,|_,h|(x,cy-h/2.))
+        let c = self.ink(250);
+        self.smooth_label(label,size,600,c,max_w,|_,h|(x,cy-h/2.))
     }
 
     fn smooth_label(&mut self, label: &str, size: f32, weight:i32, color: (u8, u8, u8, u8), max_w: Option<f32>, position: impl FnOnce(f32, f32) -> (f32, f32)) -> f32 {
@@ -528,6 +656,8 @@ impl Ui<'_> {
     /// with zero fractional upscaling, integer-scales tiny 16 px icons on 200%+ displays, and area-downsamples
     /// oversized icons cleanly.
     pub fn image_tray(&mut self, img: &Pixmap, cx: f32, cy: f32, slot_dip: f32) {
+        let adapted = gfx::adaptive_tray_icon(img, self.light_glass);
+        let img = adapted.as_ref().unwrap_or(img);
         let (iw, ih) = (img.width(), img.height());
         if iw == 0 || ih == 0 {
             return;
@@ -558,7 +688,8 @@ impl Ui<'_> {
     pub fn row(&mut self, id: u32, x: f32, y: f32, w: f32, h: f32) -> bool {
         let hov = self.hit(id, x, y, w, h);
         if hov {
-            self.fill(x, y, w, h, 8.0, white(0x1C));
+            let fill = self.subtle_fill(if self.light_glass { 0x16 } else { 0x1C });
+            self.fill(x, y, w, h, 8.0, fill);
         }
         hov
     }
@@ -580,7 +711,11 @@ impl Ui<'_> {
     /// macOS switch, 36x20 at (x, y).
     pub fn switch(&mut self, id: u32, x: f32, y: f32, on: bool) {
         self.hit(id, x, y, 36.0, 20.0);
-        let track = if on { (ACCENT.0, ACCENT.1, ACCENT.2, 255) } else { white(0x40) };
+        let track = if on {
+            (ACCENT.0, ACCENT.1, ACCENT.2, 255)
+        } else {
+            self.subtle_fill(if self.light_glass { 0x38 } else { 0x40 })
+        };
         self.fill(x, y, 36.0, 20.0, 10.0, track);
         let kx = if on { x + 36.0 - 18.0 } else { x + 2.0 };
         self.circle(kx + 8.0, y + 11.0, 8.0, (0, 0, 0, 0x30));
@@ -718,6 +853,18 @@ pub trait Content {
     fn glass_top(&self) -> Option<(f32, f32)> {
         None
     }
+    /// Opt into Apple macOS 26 Tahoe Clear Liquid Glass optics (clamped micro-blur + adaptive light/dark ink).
+    fn clear_glass(&self) -> bool {
+        false
+    }
+    /// Floating modular Clear Liquid Glass cards with transparent gaps (no outer container box).
+    fn floating_cards(&self) -> bool {
+        false
+    }
+    /// Clamped micro-blur radius in DIPs when `clear_glass()` is enabled.
+    fn blur_dip(&self) -> f32 {
+        3.8
+    }
     /// Esc: close, unless the panel has something to undo first (a search).
     fn escape(&mut self) -> Cmd {
         Cmd::Close
@@ -798,6 +945,49 @@ fn work_bottom_px() -> i32 {
     }
 }
 
+/// Build a cached per-card Clear Liquid Glass layer (ambient shadow + lens refraction + 2D Fresnel rim).
+#[allow(clippy::too_many_arguments)]
+fn build_glass_card(
+    bg: &Pixmap,
+    gx: f32,
+    gy: f32,
+    gw: f32,
+    gh: f32,
+    gr: f32,
+    s: f32,
+    light: bool,
+) -> Option<(Pixmap, i32, i32)> {
+    if gw <= 1.0 || gh <= 1.0 {
+        return None;
+    }
+    let pad = (11.0 * s).ceil() as i32;
+    let x0 = gx.floor() as i32 - pad;
+    let y0 = gy.floor() as i32 - pad;
+    let x1 = (gx + gw).ceil() as i32 + pad;
+    let y1 = (gy + gh).ceil() as i32 + pad + (5.0 * s).ceil() as i32;
+    let cw = (x1 - x0).max(1) as u32;
+    let ch = (y1 - y0).max(1) as u32;
+    let mut pm = Pixmap::new(cw, ch)?;
+    let lx = gx - x0 as f32;
+    let ly = gy - y0 as f32;
+    let sh_col = if light { (15, 23, 42, 42) } else { (0, 0, 0, 96) };
+    if let Some((sh, sx, sy)) = gfx::rrect_shadow(lx, ly + 3.2 * s, gw, gh, gr, 8.5 * s, sh_col) {
+        gfx::blit_over(&mut pm.as_mut(), &sh, sx.round() as i32, sy.round() as i32);
+    }
+    let band = (gw.min(gh) * 0.16).clamp(6.0 * s, 10.0 * s);
+    let (g, px, py) = gfx::clear_glass(bg, gx, gy, gw, gh, gr, band, s, light)?;
+    gfx::blit_over(&mut pm.as_mut(), &g, px - x0, py - y0);
+    gfx::clear_glass_edge(
+        &mut pm.as_mut(),
+        Transform::from_scale(s, s),
+        (lx / s, ly / s, gw / s, gh / s),
+        gr / s,
+        s,
+        light,
+    );
+    Some((pm, x0, y0))
+}
+
 // Blend straight into the layered window's DIB. The old path allocated
 // a full copy of the lens and another transformed frame on every tick.
 fn compose_panel(sf:&mut Surface,glass:&Pixmap,labels:&Pixmap,s:f32,t:f32) {
@@ -815,6 +1005,23 @@ fn compose_panel(sf:&mut Surface,glass:&Pixmap,labels:&Pixmap,s:f32,t:f32) {
     let paint=PixmapPaint{opacity:e,quality:tiny_skia::FilterQuality::Bilinear,..Default::default()};
     dst.draw_pixmap(0,0,glass.as_ref(),&paint,Transform::from_row(z,0.,0.,z,ax-ax*z,ay-ay*z),None);
     dst.draw_pixmap(0,0,labels.as_ref(),&PixmapPaint{opacity:e,..Default::default()},Transform::identity(),None);
+}
+
+/// Unified zoom-in composer for floating-card panels (cards + text scale together with zero desync).
+fn compose_unified(sf: &mut Surface, backing: &Pixmap, layer: &Pixmap, s: f32, t: f32) {
+    if t >= 1.0 {
+        sf.bytes().copy_from_slice(backing.data());
+        gfx::blit_over(&mut sf.pixmap(), layer, 0, 0);
+        return;
+    }
+    let e = gfx::reveal(t);
+    let z = 0.96 + 0.04 * e;
+    let ax = sf.w as f32 - MARGIN * s;
+    let ay = MARGIN * s;
+    let mut dst = sf.pixmap();
+    dst.fill(Color::TRANSPARENT);
+    let paint = PixmapPaint { opacity: e, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+    dst.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::from_row(z, 0.0, 0.0, z, ax - ax * z, ay - ay * z), None);
 }
 
 #[test]
@@ -870,6 +1077,11 @@ pub struct Flyout {
     glass: Option<Pixmap>,
     /// the blurred screen behind a growing glass window, and the panel height its glass was cut for
     under: Option<Pixmap>,
+    under_blur: Option<Pixmap>,
+    under_blur_dip: f32,
+    light_glass: bool,
+    card_cache: CardCache,
+    glass_floating: bool,
     glass_h: f32,
     feed: crate::backdrop::PanelFeed,
     tracking: bool,
@@ -919,7 +1131,7 @@ impl Flyout {
         let screen_w_px = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut f = Flyout {
             hwnd, kind, content, notice_area, origin, dpi: dpi as f32, right_px, top_px, screen_w_px, pos: (0, 0), mouse: None, hot: None,
-            press: None, spots: Vec::new(), surface: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, tray_menu: None, window, moved: None,
+            press: None, spots: Vec::new(), surface: None, opening_layer: None, glass: None, under: None, under_blur: None, under_blur_dip: -1.0, light_glass: false, card_cache: HashMap::new(), glass_floating: false, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, tray_menu: None, window, moved: None,
             view: (dpi as f32, 0.0, 0.0), resume_ms, born: std::time::Instant::now(), anim_timer: false, last_anim: std::time::Instant::now(),
             scroll: 0.0, overflow: 0.0,
         };
@@ -1106,8 +1318,24 @@ impl Flyout {
                 let sf = self.surface.as_ref()?;
                 let mut pm = self.feed.frame(self.hwnd,self.pos,sf.w,sf.h,self.under.as_ref())?;
                 // Keep the last complete glass until its replacement succeeds.
-                gfx::blur(&mut pm,17.*self.dpi);
-                self.glass = Some(Self::glass_body(&pm,sf.w,sf.h,self.content.width()-2.*MARGIN,self.glass_h,self.dpi)?);
+                if self.content.clear_glass() {
+                    let blur_dip = self.content.blur_dip();
+                    let (blurred, light) = Self::prepare_backdrop(&pm, sf.w, sf.h, blur_dip, self.dpi, self.light_glass)?;
+                    self.under_blur = Some(blurred);
+                    self.under_blur_dip = blur_dip;
+                    self.light_glass = light;
+                    self.card_cache.clear();
+                    let floating = self.content.floating_cards();
+                    self.glass_floating = floating;
+                    self.glass = if floating {
+                        Self::floating_hit_backing(sf.w, sf.h, self.content.width() - 2.0 * MARGIN, self.glass_h, self.dpi)
+                    } else {
+                        Self::clear_glass_body(self.under_blur.as_ref()?, sf.w, sf.h, self.content.width() - 2.0 * MARGIN, self.glass_h, self.dpi, light)
+                    };
+                } else {
+                    gfx::blur(&mut pm,17.*self.dpi);
+                    self.glass = Some(Self::glass_body(&pm,sf.w,sf.h,self.content.width()-2.*MARGIN,self.glass_h,self.dpi)?);
+                }
             }
             FlyEv::Tick => self.content.tick(),
             FlyEv::Data => self.content.data(),
@@ -1142,7 +1370,7 @@ impl Flyout {
     /// second on a 60 Hz screen and is under half the frames at 144 Hz.
     fn pointer_light(&self) -> bool {
         use crate::menubar::Extra;
-        matches!(self.kind, Extra::ControlCenter | Extra::Tray)
+        matches!(self.kind, Extra::ControlCenter | Extra::Notifications | Extra::Tray)
     }
 
     fn keep_ticking(&mut self) {
@@ -1166,7 +1394,11 @@ impl Flyout {
         // Their real WM_TIMER and data notifications still go through handle().
         if let (Some(layer),Some(glass),Some(sf))=(&self.opening_layer,&self.glass,&mut self.surface) {
             let t=(self.born.elapsed().as_secs_f32()*1000./PANEL_IN_MS).min(1.);
-            compose_panel(sf,glass,layer,self.dpi,t);
+            if self.glass_floating {
+                compose_unified(sf, glass, layer, self.dpi, t);
+            } else {
+                compose_panel(sf,glass,layer,self.dpi,t);
+            }
             sf.present(self.hwnd,self.pos.0,self.pos.1);
             if t>=1. {self.opening_layer=None; self.anim_timer=self.content.animating();}
             return;
@@ -1199,6 +1431,48 @@ impl Flyout {
             p.fill(Color::from_rgba8(0x30, 0x30, 0x34, 0xFF));
             Some(p)
         })
+    }
+
+    fn prepare_backdrop(raw: &Pixmap, pw: u32, ph: u32, blur_dip: f32, s: f32, prev_light: bool) -> Option<(Pixmap, bool)> {
+        let mut pm = Pixmap::new(pw, ph)?;
+        pm.fill(Color::from_rgba8(48, 48, 52, 255));
+        gfx::blit_over(&mut pm.as_mut(), raw, 0, 0);
+        gfx::blur_clamped(&mut pm, blur_dip * s);
+        let pad = (MARGIN * s).round() as i32;
+        let luma = gfx::backdrop_luma(
+            &pm,
+            pad,
+            pad,
+            (pw as i32 - 2 * pad).max(1),
+            (ph as i32 - 2 * pad).max(1),
+        );
+        let light = if prev_light { luma > 0.48 } else { luma > 0.58 };
+        Some((pm, light))
+    }
+
+    fn clear_glass_body(under: &Pixmap, pw: u32, ph: u32, w: f32, panel_h: f32, s: f32, light: bool) -> Option<Pixmap> {
+        let mut pm = Pixmap::new(pw, ph)?;
+        let (gx, gy, gw, gh, r) = (MARGIN * s, MARGIN * s, w * s, panel_h * s, GLASS_R * s);
+        let sh_col = if light { (15, 23, 42, 46) } else { (0, 0, 0, 108) };
+        if let Some((sh, sx, sy)) = gfx::rrect_shadow(gx, gy + 4.5 * s, gw, gh, r, 11.0 * s, sh_col) {
+            gfx::blit_over(&mut pm.as_mut(), &sh, sx.round() as i32, sy.round() as i32);
+        }
+        let (g, lx, ly) = gfx::clear_glass(under, gx, gy, gw, gh, r, 10.0 * s, s, light)?;
+        gfx::blit_over(&mut pm.as_mut(), &g, lx, ly);
+        gfx::clear_glass_edge(&mut pm.as_mut(), Transform::from_scale(s, s), (MARGIN, MARGIN, w, panel_h), GLASS_R, s, light);
+        Some(pm)
+    }
+
+    /// Invisible `alpha = 1/255` hit-test backing across the logical panel rect so transparent gaps between
+    /// floating glass cards never click-through or trigger `WM_MOUSELEAVE` flicker under `UpdateLayeredWindow`.
+    fn floating_hit_backing(pw: u32, ph: u32, w: f32, panel_h: f32, s: f32) -> Option<Pixmap> {
+        let mut pm = Pixmap::new(pw, ph)?;
+        if let Some(path) = gfx::rrect(MARGIN * s, MARGIN * s, w * s, panel_h * s, GLASS_R * s) {
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(0, 0, 0, 1));
+            pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+        Some(pm)
     }
 
     fn glass_body(under: &Pixmap, pw: u32, ph: u32, w: f32, panel_h: f32, s: f32) -> Option<Pixmap> {
@@ -1257,7 +1531,10 @@ impl Flyout {
         let t = if motion() && self.content.motion() { self.born.elapsed().as_secs_f32() } else { 1.0 };
         let opening = t * 1000.0 < GLASS_IN_MS;
         {
-            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
+            let mut ui = Ui {
+                pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true,
+                light_glass: false, backdrop: None, bd_ox: 0.0, bd_oy: 0.0, card_cache: None,
+            };
             self.content.draw(&mut ui);
         }
         self.spots = spots;
@@ -1299,21 +1576,69 @@ impl Flyout {
         self.opening_layer=None;
         use crate::menubar::Extra;
         let control=!self.kind.centred();
+        let clear = control && self.content.clear_glass();
+        let floating = clear && self.content.floating_cards();
+        let blur_dip = self.content.blur_dip();
+
+        // Precompute anchor position & capture raw backdrop BEFORE drawing so frame 1 of Clear Liquid Glass
+        // floating cards has the real blurred backdrop and exact adaptive light/dark ink immediately.
+        let top_y = self.moved.map_or(self.top_px - (7.0 * s) as i32, |m| m.1);
+        let room = (self.notice_area.map_or_else(work_bottom_px, |r| r.bottom) - top_y) as f32 / s - 2.0 * MARGIN;
+        let win_w = pw as i32;
+        let x = if self.kind.centred() {
+            (self.screen_w_px - win_w) / 2
+        } else {
+            self.right_px + (MARGIN * s) as i32 - win_w
+        };
+        let x = x.min(self.screen_w_px - win_w - (4.0 * s) as i32).max((8.0 * s) as i32);
+        let x = self.notice_area.map_or(x, |r| (r.right - win_w - (4. * s) as i32).max(r.left));
+        let y = self.top_px - (7.0 * s) as i32;
+        let (x, y) = self.moved.unwrap_or((x, y));
+
+        if control && self.under.is_none() && self.surface.is_none() {
+            let max_px = ((room.max(160.).min(if matches!(self.kind, Extra::Notifications) { 1000. } else { 680. }) + 2. * MARGIN) * s).ceil() as u32;
+            let seed_h = match self.kind {
+                Extra::Tray => max_px.min((340. * s).ceil() as u32).max((180. * s).ceil() as u32),
+                _ => max_px.max((490. * s).ceil() as u32),
+            };
+            self.under = Self::raw_under(x, y, pw, seed_h);
+        }
+        if clear && (self.under_blur.is_none() || (self.under_blur_dip - blur_dip).abs() > 0.05) {
+            if let Some(bg) = self.under.as_ref() {
+                if let Some((blurred, light)) = Self::prepare_backdrop(bg, bg.width(), bg.height(), blur_dip, s, self.light_glass) {
+                    self.under_blur = Some(blurred);
+                    self.under_blur_dip = blur_dip;
+                    self.light_glass = light;
+                    self.card_cache.clear();
+                    self.glass = None;
+                }
+            }
+        }
+
         // Start at the visible height. A longer device list or session history
         // falls back to the original bound, with fresh hit regions.
         let hint = match self.kind {
-            Extra::ControlCenter => 490.,
+            Extra::ControlCenter => 520.,
             _ => max_h + 2. * MARGIN,
         };
+        let ptr_light = self.pointer_light();
         let mut rows=self.surface.as_ref().filter(|_|control).map_or((hint*s).ceil() as u32,|sf|sf.h).min(ph_max);
         let (foreground,ch,mut spots)=if let Some(h)=self.content.fixed_height(){
             (None,h,Vec::new())
         }else{loop {
             let Some(mut scratch)=Pixmap::new(pw,rows) else {return};
             let mut hits=Vec::new();
-            let mut ui=Ui{pm:&mut scratch,s,ox,oy,mouse:self.mouse,pressed:self.press,spots:&mut hits,w:cw,fs:s,still:true};
+            let bd = if clear { self.under_blur.as_ref() } else { None };
+            let mut ui=Ui{
+                pm:&mut scratch,s,ox,oy,mouse:self.mouse,pressed:self.press,spots:&mut hits,w:cw,fs:s,still:true,
+                light_glass: clear && self.light_glass,
+                backdrop: bd,
+                bd_ox: 0.0,
+                bd_oy: 0.0,
+                card_cache: if floating { Some(&mut self.card_cache) } else { None },
+            };
             let ch=self.content.draw(&mut ui);
-            if self.pointer_light() {ui.panel_light(padx,pady,ch);}
+            if ptr_light && !floating {ui.panel_light(padx,pady,ch);}
             if rows<ph_max && ((ch+2.*oy)*s).ceil() as u32>rows {
                 rows=ph_max;
                 continue;
@@ -1322,43 +1647,29 @@ impl Flyout {
         }};
         // no taller than the room left between its top and the bottom of the work area (above the dock): at
         // 1080p and 150% the screen is 720 DIPs, so Settings is cut there and scrolls (issue #7)
-        let top_y = self.moved.map_or(self.top_px - (7.0 * s) as i32, |m| m.1);
-        let room = (self.notice_area.map_or_else(work_bottom_px,|r|r.bottom) - top_y) as f32 / s - 2.0 * MARGIN;
         let panel_h = (ch + 2.0 * pady).min(max_h).min(room.max(160.0));
         self.overflow = (ch + 2.0 * pady - panel_h).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.overflow);
         let total_h = ((panel_h + 2.0 * MARGIN) * s).ceil() as u32;
-        // right-align under the anchor, inside the screen
-        let win_w = pw as i32;
-        let x = if self.kind.centred() {
-            (self.screen_w_px - win_w) / 2 // a window of its own, not under a menu bar item
-        } else {
-            self.right_px + (MARGIN * s) as i32 - win_w
-        };
-        let x = x.min(self.screen_w_px - win_w - (4.0 * s) as i32).max((8.0 * s) as i32);
-        let x=self.notice_area.map_or(x,|r|(r.right-win_w-(4.*s) as i32).max(r.left));
-        let y = self.top_px - (7.0 * s) as i32;
-        let (x, y) = self.moved.unwrap_or((x, y));
-        // Capture once before showing the panel. Reuse this strip on subpages
-        // so resizing never feeds a copy of the visible panel into its own lens.
-        if control && self.under.is_none() && self.surface.is_none() {
-            let max_px = ((room.max(160.).min(if matches!(self.kind, Extra::Notifications) { 1000. } else { 680. }) + 2. * MARGIN) * s).ceil() as u32;
-            let seed_h = match self.kind {
-                Extra::Tray => total_h.max(max_px.min((340. * s).ceil() as u32)),
-                _ => total_h.max(max_px),
-            };
-            self.under = Self::raw_under(x, y, pw, seed_h);
-        }
-        if control && (self.glass.is_none() || self.glass_h != panel_h) {
+        if control && (self.glass.is_none() || self.glass_h != panel_h || self.glass_floating != floating) {
             self.glass=None;
-            self.glass=self.under.as_ref().and_then(|bg|{
-                let mut pm=Pixmap::new(pw,total_h)?;
-                pm.fill(Color::from_rgba8(48,48,52,255));
-                gfx::blit_over(&mut pm.as_mut(),bg,0,0);
-                gfx::blur(&mut pm,17.*s);
-                Self::glass_body(&pm,pw,total_h,w,panel_h,s)
-            });
+            if clear {
+                if floating {
+                    self.glass = Self::floating_hit_backing(pw, total_h, w, panel_h, s);
+                } else if let Some(ub) = self.under_blur.as_ref() {
+                    self.glass = Self::clear_glass_body(ub, pw, total_h, w, panel_h, s, self.light_glass);
+                }
+            } else {
+                self.glass=self.under.as_ref().and_then(|bg|{
+                    let mut pm=Pixmap::new(pw,total_h)?;
+                    pm.fill(Color::from_rgba8(48,48,52,255));
+                    gfx::blit_over(&mut pm.as_mut(),bg,0,0);
+                    gfx::blur(&mut pm,17.*s);
+                    Self::glass_body(&pm,pw,total_h,w,panel_h,s)
+                });
+            }
             self.glass_h = panel_h;
+            self.glass_floating = floating;
             if self.surface.is_none() { self.born = std::time::Instant::now()-std::time::Duration::from_secs_f32(self.resume_ms/1000.); }
         }
         if control && self.overflow==0. {
@@ -1373,7 +1684,11 @@ impl Flyout {
                     self.view=(s,ox,oy);
                     self.content.placed(&self.spots,(x+(ox*s) as i32,y+(oy*s) as i32),s);
                     let t=if motion() && self.moved.is_none() {(self.born.elapsed().as_secs_f32()*1000./PANEL_IN_MS).min(1.)} else {1.};
-                    compose_panel(sf,glass,layer,s,t);
+                    if floating {
+                        compose_unified(sf, glass, layer, s, t);
+                    } else {
+                        compose_panel(sf,glass,layer,s,t);
+                    }
                     sf.present(self.hwnd,x,y);
                     if t<1. && !self.content.animating() {self.opening_layer=foreground;}
                     return;
@@ -1409,7 +1724,15 @@ impl Flyout {
         let foreground=foreground.filter(|_|self.overflow==0.);
         if foreground.is_none() {
             spots.clear();
-            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
+            let bd = if clear { self.under_blur.as_ref() } else { None };
+            let mut ui = Ui {
+                pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true,
+                light_glass: clear && self.light_glass,
+                backdrop: bd,
+                bd_ox: 0.0,
+                bd_oy: 0.0,
+                card_cache: if floating { Some(&mut self.card_cache) } else { None },
+            };
             if self.overflow > 0.0 {
                 // clipped to the panel, its edges fading where more is to scroll to
                 let (sc, ov) = (self.scroll, self.overflow);
@@ -1471,7 +1794,10 @@ pub fn snapshot_glass(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) 
     let (x, y) = ((sw - pw as i32) / 2, (sh - ph as i32) / 2);
     let mut pm = Flyout::build_glass(x, y, pw, ph, w, panel_h, s).unwrap();
     let mut spots = Vec::new();
-    let mut ui = Ui { pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
+    let mut ui = Ui {
+        pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true,
+        light_glass: false, backdrop: None, bd_ox: 0.0, bd_oy: 0.0, card_cache: None,
+    };
     content.draw(&mut ui);
     // on a mid-grey so the shadow and the rim show
     let mut out = Pixmap::new(pw, ph).unwrap();
@@ -1486,7 +1812,10 @@ fn smooth_labels_measure_the_text_that_is_drawn() {
     for s in [1.0, 1.25, 1.5, 2.0] {
         let mut pm = Pixmap::new(500, 80).unwrap();
         let mut spots = Vec::new();
-        let mut ui = Ui { pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: 200.0, fs: s, still: true };
+        let mut ui = Ui {
+            pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: 200.0, fs: s, still: true,
+            light_glass: false, backdrop: None, bd_ox: 0.0, bd_oy: 0.0, card_cache: None,
+        };
         let chip = "开发工具";
         assert_eq!(ui.smooth_label_mid(8.0, 14.0, chip, 14.0, white(255), None), ui.smooth_label_width(chip, 14.0));
         let limit = ui.smooth_label_width("应用 A…", 17.0);

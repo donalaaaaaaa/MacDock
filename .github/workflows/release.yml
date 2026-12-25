@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v51.2)'
+        description: 'Release tag (e.g. v51.3)'
         required: true
-        default: 'v51.2'
+        default: 'v51.3'
 
 permissions:
   contents: write
@@ -30,7 +30,7 @@ jobs:
       - name: Run unit tests
         shell: pwsh
         run: |
-          cargo +stable-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu -- anim:: config:: dock:: genie:: shell:: music:: apps:: launchpad:: --skip packaged_icons --skip myterm_dock_icon
+          cargo +stable-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu -- anim:: config:: dock:: dock_wings:: badges:: genie:: shell:: music:: apps:: launchpad:: --skip packaged_icons --skip myterm_dock_icon --skip notification_probe
 
       - name: Build release binary (with embedded GPU shaders)
         shell: pwsh
@@ -49,7 +49,7 @@ jobs:
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
           $ver = $tag.TrimStart('v', 'V')
           $zipName = "MacDock-V$ver-Windows-x64.zip"
-          $notes = if (Test-Path "docs\release-$tag.md") { "docs\release-$tag.md" } else { "docs\release-v51.2.md" }
+          $notes = if (Test-Path "docs\release-$tag.md") { "docs\release-$tag.md" } else { "docs\release-v51.3.md" }
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $zipPath = Join-Path (Resolve-Path dist) $zipName

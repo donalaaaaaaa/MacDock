@@ -13,6 +13,7 @@ mod config;
 mod display;
 mod dock;
 mod dock_gpu;
+mod dock_wings;
 mod dropfiles;
 mod fly_cc;
 mod fly_settings;
@@ -65,6 +66,7 @@ pub enum Ev {
     Settings(fly_settings::Change),
     Spotlight,
     Notices,
+    BadgesChanged,
     OpenApps,
     OpenControlCenter,
     Clipboard,
@@ -664,6 +666,12 @@ impl App {
             Ev::Clipboard => self.open_clipboard(),
             Ev::SysMon => self.open_sysmon(),
             Ev::VolumeOsd => osd::trigger_volume(),
+            Ev::BadgesChanged => {
+                self.dock.reload_badges();
+                for d in &mut self.secondary {
+                    d.reload_badges();
+                }
+            }
             Ev::Notices => {
                 let right = unsafe { GetSystemMetrics(SM_CXSCREEN) } - 10;
                 if self.bar.is_some() {

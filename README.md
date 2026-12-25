@@ -11,9 +11,15 @@ A lightweight, ultra-fast macOS-style Dock, Menu Bar, GPU Genie, Spotlight, Apps
 
 <p align="center"><img src="docs/cover.png" alt="MacDock for Windows 11" width="600"></p>
 
-## What's New in V51.2
+## What's New in V51.3
 
-- **Apple-style Clear Liquid Glass Dock + frameless transparent icons (default)**:
+- **Top-Right Apple macOS 26 Tahoe Clear Liquid Glass + Adaptive Ink**:
+  - Upgrades Control Center, Notification Center, and the Tray popup from dark frosted acrylic boxes to optical Clear Liquid Glass (`blur_clamped` + `clear_glass` + thin directional Fresnel rims). Control Center and Notification Center render as floating glass cards with transparent gaps, adaptive dark/light ink over bright white windows vs. wallpapers, crisp light-mode slider contrast, and automatic monochrome template tray icon inversion.
+- **Persistent One-Click Clear All & Per-Item Notification Dismiss**:
+  - Replaces memory-only collapse with persistent **Clear All**, hover `×` dismiss buttons on cards & stacks, best-effort Windows `UserNotificationListener` clearing, and immediate Dock unread badge sync (`Ev::BadgesChanged`).
+- **Restored Bottom Dock Clear Liquid Glass Wing Capsules (`dock_wings.rs`)**:
+  - Brings back the Left Music playback capsule (Prev / Play-Pause / Next, expanding into a Now Playing card with album art and media-key fallback) and Right Quick Actions capsule (Show Desktop / Screenshot / Lock Screen confirmation) using the same D3D11 Clear Liquid Glass shader and exact `SetWindowRgn` multi-rect click-through, plus moves Control Center media polling back to an MTA background worker and adds Lock Screen to Control Center.
+- **Apple-style Clear Liquid Glass Dock + frameless transparent icons (V51.1–V51.2)**:
   - Replaces milky frosted acrylic pre-blur and misaligned 720×240 wallpaper downscaling with a crisp 1:1 native-pixel edge strip + unblurred live window capture, shaded in HLSL with a crystal-clear center, monotonic edge-bevel optical refraction, subtle RGB chromatic dispersion, directional Fresnel rim highlights, dual-contrast separators, and soft grounded shadows.
   - **Menu Bar deduplication**: removes the duplicate two-switch Control Center icon and keeps the Wi-Fi icon as the single Control Center trigger (with highlight and `Win+A` anchoring).
   - **Cross-process click-through fix**: splits the Direct3D 11 + DirectComposition visual surface onto a dedicated `WS_EX_LAYERED | WS_EX_TRANSPARENT` window while keeping the input window tightly fitted to the visible Dock plate, and guards `WH_KEYBOARD_LL` against stale Win modifier state.
@@ -35,7 +41,7 @@ A lightweight, ultra-fast macOS-style Dock, Menu Bar, GPU Genie, Spotlight, Apps
 - Extract the portable ZIP (keep the `fonts` folder) and run **`macdock.exe`**. Use **`IconTool.exe`** to override or resize individual Dock icons.
 - Quit via top-left menu → **Quit Dock** (or right-click a gap on the Dock) to restore the Windows taskbar.
 - Emergency taskbar restore: `.\macdock.exe --restore`
-- Local settings: `%APPDATA%\MacDock-Preview-V2\config.json` ([Quick Start](docs/quick-start.en.txt) · [Release Notes](docs/release-v51.2.md)).
+- Local settings: `%APPDATA%\MacDock-Preview-V2\config.json` ([Quick Start](docs/quick-start.en.txt) · [Release Notes](docs/release-v51.3.md)).
 
 ## Build from Source (Windows 11 x64)
 

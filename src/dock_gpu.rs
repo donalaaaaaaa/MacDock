@@ -650,13 +650,13 @@ impl DockGpu {
         self.push_quad_raw(corners, [1.0, 1.0, 1.0, opacity], [w, h, 0.0, 0.0], [2.0, 0.0, dim, 0.0], Some(key));
     }
 
-    /// Execute both GPU passes and flip the DirectComposition swap chain.
-    pub fn finish_and_present(&mut self, mut plate: PlateUniforms) -> windows::core::Result<()> {
+    /// Execute both GPU passes (supporting 1..N Clear Liquid Glass capsules in Pass 1) and flip DirectComposition.
+    pub fn finish_and_present(&mut self, plates: &[PlateUniforms]) -> windows::core::Result<()> {
         let Some(rtv) = self.rtv.clone() else {
             return Ok(());
         };
-        plate.win_size = [self.size.0 as f32, self.size.1 as f32];
-        plate.has_backdrop = if self.backdrop_srv.is_some() { 1.0 } else { 0.0 };
+        let win_size = [self.size.0 as f32, self.size.1 as f32];
+        let has_backdrop = if self.backdrop_srv.is_some() { 1.0 } else { 0.0 };
 
         unsafe {
             let vp = D3D11_VIEWPORT {
@@ -675,19 +675,29 @@ impl DockGpu {
             self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
 
-            // --- Pass 1: Liquid Glass Plate (skipped completely when dock is fully transparent) ---
-            if plate.plate_alpha > 0.001 {
+            // --- Pass 1: Liquid Glass Plate(s) (main Dock plate + optional left/right wing capsules) ---
+            let mut plate_bound = false;
+            for &raw in plates {
+                if raw.plate_alpha <= 0.001 || raw.plate_size[0] <= 1.0 || raw.plate_size[1] <= 1.0 {
+                    continue;
+                }
+                let mut plate = raw;
+                plate.win_size = win_size;
+                plate.has_backdrop = has_backdrop;
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.ctx.Map(&self.plate_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
                 *(mapped.pData as *mut PlateUniforms) = plate;
                 self.ctx.Unmap(&self.plate_cb, 0);
 
-                self.ctx.IASetInputLayout(None);
-                self.ctx.VSSetShader(&self.vs_plate, None);
-                self.ctx.PSSetShader(&self.ps_plate, None);
-                self.ctx.VSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
-                self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
-                self.ctx.PSSetShaderResources(0, Some(&[self.backdrop_srv.clone()]));
+                if !plate_bound {
+                    self.ctx.IASetInputLayout(None);
+                    self.ctx.VSSetShader(&self.vs_plate, None);
+                    self.ctx.PSSetShader(&self.ps_plate, None);
+                    self.ctx.VSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
+                    self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
+                    self.ctx.PSSetShaderResources(0, Some(&[self.backdrop_srv.clone()]));
+                    plate_bound = true;
+                }
                 self.ctx.Draw(3, 0);
             }
 
@@ -695,7 +705,7 @@ impl DockGpu {
             if !self.verts.is_empty() {
                 let mut sm = D3D11_MAPPED_SUBRESOURCE::default();
                 self.ctx.Map(&self.sprite_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut sm))?;
-                *(sm.pData as *mut SpriteCB) = SpriteCB { win_size: plate.win_size, pad: [0.0; 2] };
+                *(sm.pData as *mut SpriteCB) = SpriteCB { win_size, pad: [0.0; 2] };
                 self.ctx.Unmap(&self.sprite_cb, 0);
 
                 let mut vm = D3D11_MAPPED_SUBRESOURCE::default();

@@ -571,6 +571,14 @@ fn zh(s: &str) -> Option<&'static str> {
         "Takeover Active" => "全面接管中",
         "Partial Takeover" => "部分接管",
         "Takeover Off" => "已关闭",
+        "Previous Track" => "上一首",
+        "Play" => "播放",
+        "Pause" => "暂停",
+        "Next Track" => "下一首",
+        "Screenshot" => "截图",
+        "Lock this PC now?" => "现在锁定电脑吗？",
+        "Clear All" => "清除全部",
+        "No notifications" => "暂无通知",
         _ => return None,
     })
 }

@@ -19,6 +19,7 @@ use tiny_skia::{
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_OR};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -34,6 +35,7 @@ use crate::badges;
 use crate::config::{Config, DockEdge, APPS_ITEM};
 use crate::display::Display;
 use crate::dock_gpu::{DockGpu, PlateUniforms};
+use crate::dock_wings::{WingBtn, WingCache, WingLayout};
 use crate::gfx::{self, Font};
 use crate::menu::{self, Anchor, Entry};
 use crate::shell::{self, eq_ic, AppWindow, Shell};
@@ -58,6 +60,7 @@ fn thickness(edge: DockEdge, size: f64) -> f64 {
 }
 
 const CB_APPBAR: u32 = WM_APP + 1;
+const WM_WING_MEDIA: u32 = WM_APP + 12;
 const TIMER_REFRESH: usize = 1;
 const TIMER_DISPLAY: usize = 2;
 const TIMER_EDGE: usize = 3;
@@ -66,6 +69,7 @@ const TIMER_BACKDROP: usize = 5;
 const TIMER_BACKDROP_RECHECK: usize = 6;
 const TIMER_WALLPAPER: usize = 7;
 const TIMER_WALLPAPER_SETTLE: usize = 8;
+const TIMER_WING_MEDIA: usize = 9;
 
 const BACKDROP_FPS: f64 = 20.0;
 const ABN_POSCHANGED: usize = 1;
@@ -101,6 +105,8 @@ pub enum DockEv {
     WallpaperCheck,
     WallpaperSettle,
     Flash(isize),
+    WingMedia,
+    WingMediaReady,
     AppBar(usize, isize),
     Backdrop(bool),
     BackdropFirst,
@@ -293,8 +299,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 let _ = KillTimer(h, TIMER_BACKDROP);
                 ev(h, DockEv::BackdropTick);
             }
+            TIMER_WING_MEDIA => ev(h, DockEv::WingMedia),
             _ => {}
         },
+        WM_WING_MEDIA => ev(h, DockEv::WingMediaReady),
         WM_DISPLAYCHANGE => ev(h, DockEv::DisplayChanged),
         WM_POWERBROADCAST if matches!(w.0, 7 | 18) => {
             ev(h, DockEv::DisplayChanged);
@@ -751,11 +759,23 @@ pub struct Dock {
     win_h: f64,
     placed_rect: (i32, i32, i32, i32),
     placed_hit_rect: (i32, i32, i32, i32),
+    placed_hit_rects: Vec<RECT>,
 
     items: Vec<Item>,
     icons: HashMap<String, (String, Option<Rc<Pixmap>>)>,
     gpu: Option<DockGpu>,
     drawn_hash: u64,
+
+    // Bottom Dock Clear Liquid Glass wing capsules (Left: Music, Right: Desktop / Snip / Lock)
+    wing_layout: WingLayout,
+    wing_expand: Spring,
+    wing_hover: Option<WingBtn>,
+    wing_capsule_hover: Option<usize>,
+    wing_pressed: Option<WingBtn>,
+    wing_cache: WingCache,
+    wing_media: Option<crate::music::Media>,
+    wing_media_rx: Option<std::sync::mpsc::Receiver<Option<crate::music::Media>>>,
+    wing_dark_ink: [bool; 2],
 
     // Wallpaper & optional live window backdrop (blurred on change, uploaded once to GPU)
     glass: Option<Pixmap>,
@@ -822,7 +842,7 @@ pub struct Dock {
     // Badges & picker
     seen: Option<badges::Seen>,
     look_pending: bool,
-    toasts: Arc<Vec<(String, i64)>>,
+    toasts: Arc<Vec<(u32, String, i64)>>,
     picker_hover: Option<(String, Instant, bool)>,
     spring: Option<(String, Instant, bool)>,
 
@@ -1009,10 +1029,20 @@ impl Dock {
             win_h: 1.0,
             placed_rect: (0, 0, 0, 0),
             placed_hit_rect: (0, 0, 0, 0),
+            placed_hit_rects: Vec::new(),
             items: Vec::new(),
             icons: HashMap::new(),
             gpu,
             drawn_hash: 0,
+            wing_layout: WingLayout::default(),
+            wing_expand: Spring::new(0.0),
+            wing_hover: None,
+            wing_capsule_hover: None,
+            wing_pressed: None,
+            wing_cache: WingCache::default(),
+            wing_media: None,
+            wing_media_rx: None,
+            wing_dark_ink: [false; 2],
             glass: None,
             glass_map: (1.0, 1.0, 0.0, 0.0),
             system_dark: crate::sysctl::system_dark(),
@@ -1110,8 +1140,10 @@ impl Dock {
             }
             if self.main_dock() {
                 SetTimer(self.hwnd, TIMER_WALLPAPER, 4000, None);
+                SetTimer(self.hwnd, TIMER_WING_MEDIA, 2400, None);
             }
         }
+        self.poll_wing_media();
         self.sync_edge_timer();
     }
 
@@ -1362,6 +1394,8 @@ impl Dock {
         self.fit_b = f64::MAX;
         self.placed_rect = (0, 0, 0, 0);
         self.placed_hit_rect = (0, 0, 0, 0);
+        self.placed_hit_rects.clear();
+        self.wing_cache.clear();
         self.icons.clear();
         self.load_frost();
         self.refresh(true);
@@ -1863,9 +1897,16 @@ impl Dock {
         let (b, gap) = (self.b(), self.gap());
         let side = self.edge().vertical();
         let n = self.items.len() as f64;
-        let along = self.along_limit().min(
-            n * (b * self.cfg.magnify + gap) + self.along_pad() * 2.0 + 2.0 * gap + if side { 0.0 } else { 180.0 },
-        );
+        let extra_along = if side {
+            0.0
+        } else if self.main_dock() {
+            680.0
+        } else {
+            180.0
+        };
+        let along = self
+            .along_limit()
+            .min(n * (b * self.cfg.magnify + gap) + self.along_pad() * 2.0 + 2.0 * gap + extra_along);
         let across = self.bottom_gap() + self.plate_h() + b * (self.cfg.magnify - 1.0) + if side { 180.0 } else { 72.0 };
         let along = (along * self.dpi).round() / self.dpi;
         let across = (across * self.dpi).round() / self.dpi;
@@ -1878,14 +1919,71 @@ impl Dock {
         }
     }
 
+    // -------------------------------------------------------------- wing media background worker
+
+    fn poll_wing_media(&mut self) {
+        if !self.main_dock() || self.edge().vertical() || self.hidden || self.wing_media_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let hwnd = self.hwnd.0 as isize;
+        if std::thread::Builder::new()
+            .name("dock-wing-media".into())
+            .spawn(move || {
+                let _com = crate::sysctl::mta();
+                let media = crate::music::control_song();
+                if tx.send(media).is_ok() {
+                    unsafe {
+                        let _ = PostMessageW(HWND(hwnd as *mut _), WM_WING_MEDIA, WPARAM(0), LPARAM(0));
+                    }
+                }
+            })
+            .is_ok()
+        {
+            self.wing_media_rx = Some(rx);
+        }
+    }
+
+    fn take_wing_media(&mut self) {
+        let Some(rx) = self.wing_media_rx.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(next) => {
+                self.wing_media_rx = None;
+                let old_k = self.wing_media.as_ref().map_or(0, crate::music::Media::key_hash);
+                let new_k = next.as_ref().map_or(0, crate::music::Media::key_hash);
+                self.wing_media = next;
+                if old_k != new_k {
+                    self.drawn_hash = 0;
+                    self.wake();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.wing_media_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
     // -------------------------------------------------------------- badges & attention
+
+    pub fn reload_badges(&mut self) {
+        self.seen = self.cfg.badges.then(badges::Seen::load);
+        let filtered: Vec<(u32, String, i64)> = self
+            .toasts
+            .iter()
+            .filter(|(id, _, at)| !badges::is_dismissed_toast(*id, *at))
+            .cloned()
+            .collect();
+        self.toasts = Arc::new(filtered);
+        self.update_badges();
+    }
 
     fn poll_toasts(&mut self) {
         #[derive(Default)]
         struct Feed {
-            pending: Option<std::sync::mpsc::Receiver<Vec<(String, i64)>>>,
+            pending: Option<std::sync::mpsc::Receiver<Vec<(u32, String, i64)>>>,
             last: Option<Instant>,
-            rows: Arc<Vec<(String, i64)>>,
+            rows: Arc<Vec<(u32, String, i64)>>,
         }
         thread_local! { static FEED: RefCell<Feed> = Default::default(); }
         let rows = FEED.with(|cell| {
@@ -1907,7 +2005,7 @@ impl Dock {
                 if std::thread::Builder::new()
                     .name("toasts".into())
                     .spawn(move || {
-                        let _ = tx.send(badges::toasts());
+                        let _ = tx.send(badges::toasts_with_id());
                     })
                     .is_ok()
                 {
@@ -1935,7 +2033,11 @@ impl Dock {
             if let Some(a) = &it.aumid {
                 let front = it.wins.iter().any(|w| w.hwnd == fg);
                 let at = seen.at(a);
-                let mut fresh = self.toasts.iter().filter(|t| t.1 > at && eq_ic(&t.0, a)).count() as u32;
+                let mut fresh = self
+                    .toasts
+                    .iter()
+                    .filter(|(id, aumid, ts)| *ts > at && !badges::is_dismissed_toast(*id, *ts) && eq_ic(aumid, a))
+                    .count() as u32;
                 if front && fresh > 0 {
                     seen.mark(a);
                     fresh = 0;
@@ -1991,6 +2093,18 @@ impl Dock {
         crate::picker::hide();
         let p = self.cursor();
         self.press_pt = p;
+        if let Some(btn) = self.wing_layout.hit(p.0, p.1) {
+            self.wing_pressed = Some(btn);
+            self.pressed = None;
+            self.dragging = false;
+            self.drag_out = false;
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            self.wake();
+            return;
+        }
+        self.wing_pressed = None;
         self.pressed = self.item_at(self.along(p.0, p.1)).map(|i| self.items[i].key.clone());
         self.dragging = false;
         self.drag_out = false;
@@ -2061,6 +2175,19 @@ impl Dock {
     fn on_up(&mut self) -> Option<Act> {
         unsafe {
             let _ = ReleaseCapture();
+        }
+        if let Some(btn) = self.wing_pressed.take() {
+            self.wake();
+            let (mx, my) = self.cursor();
+            if self.wing_layout.hit(mx, my) == Some(btn) {
+                btn.run(self.wing_media.as_ref());
+                if btn.is_media() {
+                    unsafe {
+                        SetTimer(self.hwnd, TIMER_WING_MEDIA, 420, None);
+                    }
+                }
+            }
+            return None;
         }
         let key = self.pressed.take()?;
         self.wake();
@@ -2262,6 +2389,9 @@ impl Dock {
     fn context_menu(&mut self) -> Option<Act> {
         crate::picker::hide();
         let (mx, my) = self.cursor();
+        if self.wing_layout.hit_capsule(mx, my).is_some() {
+            return None;
+        }
         let idx = self.item_at(self.along(mx, my)).filter(|&i| self.hit_item(i, mx, my));
         let dpi = self.dpi;
         let mut p = POINT::default();
@@ -2707,8 +2837,20 @@ impl Dock {
         let slides = self.cfg.auto_hide || self.fullscreen;
         let mut show = true;
         let mut moving = false;
+        let prev_wing_cap = if self.hide.value < 0.5 && !self.dragging && !self.menu_up {
+            self.wing_layout.hit_capsule(mx, my)
+        } else {
+            None
+        };
         if slides {
-            if hovering || self.dragging || self.pressed.is_some() || self.at_bottom_edge() || crate::picker::is_open() {
+            if hovering
+                || prev_wing_cap.is_some()
+                || self.wing_pressed.is_some()
+                || self.dragging
+                || self.pressed.is_some()
+                || self.at_bottom_edge()
+                || crate::picker::is_open()
+            {
                 self.last_near = now;
             }
             show = (now < self.peek_until && !self.fullscreen)
@@ -2796,6 +2938,26 @@ impl Dock {
         self.focus_shift.value = self.focus_shift.value.clamp(-room, room);
         self.plate_left = margin + self.focus_shift.value;
 
+        // Compute bottom Dock Left (Music) & Right (Desktop / Snip / Lock) wing capsules
+        let want_expand = if self.wing_media.is_some() { 1.0 } else { 0.0 };
+        moving |= self.wing_expand.advance(want_expand, anim::FADE, dt, instant);
+        self.wing_expand.value = self.wing_expand.value.clamp(0.0, 1.0);
+        self.wing_layout = if self.main_dock() && edge == DockEdge::Bottom {
+            WingLayout::compute(
+                self.win_w,
+                self.plate_left,
+                plate_top,
+                self.plate_w,
+                plate_h,
+                self.wing_expand.value,
+            )
+        } else {
+            WingLayout::default()
+        };
+        let wing_active = self.hide.value < 0.5 && !self.dragging && !self.menu_up;
+        self.wing_hover = if wing_active { self.wing_layout.hit(mx, my) } else { None };
+        self.wing_capsule_hover = if wing_active { self.wing_layout.hit_capsule(mx, my) } else { None };
+
         // Place icons along the dock with smooth spring reorder
         self.hovered = None;
         self.seps.clear();
@@ -2857,7 +3019,16 @@ impl Dock {
         }
 
         // Morphing hover tooltip pill (spring-interpolated X / Y / Width + Opacity)
-        let want_label = if self.hovered.is_some() && !self.menu_up && !crate::picker::is_open() { 1.0 } else { 0.0 };
+        let wing_tip = if self.hovered.is_none() && !self.menu_up && !crate::picker::is_open() {
+            self.wing_hover
+        } else {
+            None
+        };
+        let want_label = if (self.hovered.is_some() || wing_tip.is_some()) && !self.menu_up && !crate::picker::is_open() {
+            1.0
+        } else {
+            0.0
+        };
         if let Some(i) = self.hovered {
             let item = &self.items[i];
             let name = if item.key == "trash" || item.key == "downloads" || item.launch.as_deref() == Some(APPS_ITEM) {
@@ -2899,6 +3070,29 @@ impl Dock {
                 }
                 self.label_h = lh;
             }
+        } else if let Some(btn) = wing_tip {
+            let playing = self.wing_media.as_ref().is_some_and(|m| m.playing);
+            let name = btn.label(playing);
+            if self.label.as_ref().map(|l| l.0.as_str()) != Some(name) {
+                let font = Font { face: gfx::ui_face(), px: (14.0 * self.dpi).round() as i32, weight: 500 };
+                self.label = gfx::smooth_text(name, font).map(|p| (name.to_string(), p));
+            }
+            if let (Some((_, txt)), Some((bx, by, bw, _))) = (&self.label, self.wing_layout.button_rect(btn)) {
+                let (lw, lh) = (txt.width() as f64 / self.dpi + 22.0, txt.height() as f64 / self.dpi + 10.0);
+                let tx = (bx + bw * 0.5 - lw * 0.5).clamp(4.0, (self.win_w - lw - 4.0).max(4.0));
+                let ty = by - lh - 10.0;
+                if self.label_alpha.value <= 0.05 || instant || self.label_w.value <= 1.0 {
+                    self.label_x.snap(tx);
+                    self.label_y.snap(ty);
+                    self.label_w.snap(lw);
+                } else {
+                    let lc = anim::LABEL_GLIDE.coeff(dt, false);
+                    moving |= self.label_x.step(tx, lc);
+                    moving |= self.label_y.step(ty, lc);
+                    moving |= self.label_w.step(lw, lc);
+                }
+                self.label_h = lh;
+            }
         }
         moving |= self.label_alpha.advance(want_label, anim::FADE, dt, instant);
         self.label_alpha.value = self.label_alpha.value.clamp(0.0, 1.0);
@@ -2918,6 +3112,8 @@ impl Dock {
         if !moving
             && !self.dragging
             && self.pressed.is_none()
+            && self.wing_pressed.is_none()
+            && self.wing_capsule_hover.is_none()
             && (self.hide.value - hide_target).abs() < 0.001
             && self.hide.velocity == 0.0
             && !hovering
@@ -3089,6 +3285,27 @@ impl Dock {
         );
         mix(self.backdrop_gen);
         mix(self.label.as_ref().map_or(0, |l| l.1.data().as_ptr() as u64));
+        mix(self.wing_expand.value.to_bits());
+        mix(self.wing_media.as_ref().map_or(0, crate::music::Media::key_hash));
+        mix(
+            self.wing_hover.map_or(0u64, |b| (b as u64) + 1)
+                | (self.wing_pressed.map_or(0u64, |b| (b as u64) + 1) << 8)
+                | (self.wing_capsule_hover.map_or(0u64, |c| (c as u64) + 1) << 16)
+                | ((self.wing_dark_ink[0] as u64) << 24)
+                | ((self.wing_dark_ink[1] as u64) << 25),
+        );
+        if let Some(wr) = self.wing_layout.left {
+            mix(wr.x.to_bits());
+            mix(wr.w.to_bits());
+        }
+        if let Some(wr) = self.wing_layout.right {
+            mix(wr.x.to_bits());
+            mix(wr.w.to_bits());
+        }
+        if self.wing_capsule_hover.is_some() {
+            let (mx, _) = self.cursor();
+            mix((mx.round() as i64) as u64);
+        }
         for it in &self.items {
             mix(it.pos_x.value.to_bits());
             mix(it.size.to_bits());
@@ -3130,13 +3347,22 @@ impl Dock {
 
         // Compute tight screen-pixel interactive hit bounds for the invisible input window (`self.hwnd`).
         // The DirectComposition visual window (`vis_hwnd`) is WS_EX_LAYERED | WS_EX_TRANSPARENT so all
-        // transparent headroom above/beside the dock passes clicks straight through to underlying apps.
+        // transparent headroom above/beside the dock and gaps between wing capsules pass clicks straight through.
         let tallest = self.items.iter().map(|i| i.size).fold(b, f64::max);
         let want_rect = (wx_px, wy_px, pw as i32, ph as i32);
-        let want_hit = if self.hide.value >= 0.98 || plw <= 1.0 || plh <= 1.0 {
-            (wx_px, wy_px + ph as i32, 0, 0)
-        } else {
-            let raw = match edge {
+        let dr = self.display.rect;
+        let clamp_rect = |raw: RECT| -> Option<RECT> {
+            let r = RECT {
+                left: raw.left.max(dr.left),
+                top: raw.top.max(dr.top),
+                right: raw.right.min(dr.right),
+                bottom: raw.bottom.min(dr.bottom),
+            };
+            (r.right > r.left && r.bottom > r.top).then_some(r)
+        };
+        let mut hit_rects: Vec<RECT> = Vec::with_capacity(3);
+        if self.hide.value < 0.98 && plw > 1.0 && plh > 1.0 {
+            let main_raw = match edge {
                 DockEdge::Bottom => {
                     let top_dip = (ply + soy - 2.0).min(ply + soy + plh - icon_pad(edge) - tallest - 2.0);
                     RECT {
@@ -3165,21 +3391,38 @@ impl Dock {
                     }
                 }
             };
-            let dr = self.display.rect;
-            let l = raw.left.max(dr.left);
-            let t = raw.top.max(dr.top);
-            let r = raw.right.min(dr.right);
-            let bt = raw.bottom.min(dr.bottom);
-            if r > l && bt > t {
-                (l, t, r - l, bt - t)
-            } else {
-                (wx_px, wy_px + ph as i32, 0, 0)
+            if let Some(r) = clamp_rect(main_raw) {
+                hit_rects.push(r);
             }
+            for wr in [self.wing_layout.left, self.wing_layout.right].into_iter().flatten() {
+                let raw = RECT {
+                    left: wx_px + ((wr.x + sox - 2.0) * dpi).floor() as i32,
+                    top: wy_px + ((wr.y + soy - 2.0) * dpi).floor() as i32,
+                    right: wx_px + ((wr.x + wr.w + sox + 2.0) * dpi).ceil() as i32,
+                    bottom: wy_px + ((wr.y + wr.h + soy + 2.0) * dpi).ceil() as i32,
+                };
+                if let Some(r) = clamp_rect(raw) {
+                    hit_rects.push(r);
+                }
+            }
+        }
+        let want_hit = if hit_rects.is_empty() {
+            (wx_px, wy_px + ph as i32, 0, 0)
+        } else {
+            let l = hit_rects.iter().map(|r| r.left).min().unwrap();
+            let t = hit_rects.iter().map(|r| r.top).min().unwrap();
+            let r = hit_rects.iter().map(|r| r.right).max().unwrap();
+            let bt = hit_rects.iter().map(|r| r.bottom).max().unwrap();
+            (l, t, r - l, bt - t)
         };
 
         // Skip redundant GPU present if nothing moved
         let frame_hash = self.compute_frame_hash(pw, ph, win_x, win_y);
-        if self.drawn_hash == frame_hash && self.placed_rect == want_rect && self.placed_hit_rect == want_hit {
+        if self.drawn_hash == frame_hash
+            && self.placed_rect == want_rect
+            && self.placed_hit_rect == want_hit
+            && self.placed_hit_rects == hit_rects
+        {
             return;
         }
         self.drawn_hash = frame_hash;
@@ -3203,12 +3446,37 @@ impl Dock {
             }
             self.placed_rect = want_rect;
         }
-        if self.placed_hit_rect != want_hit {
+        if self.placed_hit_rect != want_hit || self.placed_hit_rects != hit_rects {
             let flags = if self.menu_up { SWP_NOACTIVATE | SWP_NOZORDER } else { SWP_NOACTIVATE };
             unsafe {
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, want_hit.0, want_hit.1, want_hit.2, want_hit.3, flags);
+                if hit_rects.len() <= 1 {
+                    let _ = SetWindowRgn(self.hwnd, HRGN::default(), false);
+                } else {
+                    let mut acc = HRGN::default();
+                    for rc in &hit_rects {
+                        let part = CreateRectRgn(
+                            rc.left - want_hit.0,
+                            rc.top - want_hit.1,
+                            rc.right - want_hit.0,
+                            rc.bottom - want_hit.1,
+                        );
+                        if !part.is_invalid() {
+                            if acc.is_invalid() {
+                                acc = part;
+                            } else {
+                                let _ = CombineRgn(acc, acc, part, RGN_OR);
+                                let _ = DeleteObject(part);
+                            }
+                        }
+                    }
+                    if !acc.is_invalid() && SetWindowRgn(self.hwnd, acc, false) == 0 {
+                        let _ = DeleteObject(acc);
+                    }
+                }
             }
             self.placed_hit_rect = want_hit;
+            self.placed_hit_rects = hit_rects;
         }
 
         let transparent = self.cfg.dock_transparent;
@@ -3295,6 +3563,34 @@ impl Dock {
                         it.dot_dark = lum > thresh;
                     }
                 }
+
+                // Sample average backdrop luma under Left & Right wing capsules for adaptive glyph contrast
+                for (wi, wr) in [self.wing_layout.left, self.wing_layout.right].into_iter().enumerate() {
+                    let Some(wr) = wr else { continue };
+                    let x0 = (((win_x + wr.x + sox) * dpi).round() as i32 - reg.left).clamp(0, (bw - 1).max(0));
+                    let y0 = (((win_y + wr.y + soy) * dpi).round() as i32 - reg.top).clamp(0, (bh - 1).max(0));
+                    let x1 = (((win_x + wr.x + wr.w + sox) * dpi).round() as i32 - reg.left).clamp(x0 + 1, bw.max(1));
+                    let y1 = (((win_y + wr.y + wr.h + soy) * dpi).round() as i32 - reg.top).clamp(y0 + 1, bh.max(1));
+                    let step_x = ((x1 - x0) / 8).max(1);
+                    let step_y = ((y1 - y0) / 4).max(1);
+                    let (mut sum, mut cnt) = (0.0f32, 0u32);
+                    let mut sy = y0;
+                    while sy < y1 {
+                        let mut sx = x0;
+                        while sx < x1 {
+                            let off = ((sy * bw + sx) * 4) as usize;
+                            sum += 0.0722 * data[off] as f32 + 0.7152 * data[off + 1] as f32 + 0.2126 * data[off + 2] as f32;
+                            cnt += 1;
+                            sx += step_x;
+                        }
+                        sy += step_y;
+                    }
+                    if cnt > 0 {
+                        let avg = sum / cnt as f32;
+                        let thresh = if self.wing_dark_ink[wi] { 136.0 } else { 160.0 };
+                        self.wing_dark_ink[wi] = avg > thresh;
+                    }
+                }
             }
         }
 
@@ -3313,6 +3609,7 @@ impl Dock {
             [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0]
         });
 
+        let (cmx, _) = self.cursor();
         let Some(gpu) = self.gpu.as_mut() else { return };
         if gpu.ensure_size(pw, ph).is_err() {
             return;
@@ -3569,6 +3866,59 @@ impl Dock {
             }
         }
 
+        // 3b. Bottom Dock wing capsule foregrounds (Music controls + Desktop / Snip / Lock)
+        let wing_op = (1.0 - self.hide.value * 0.6).clamp(0.0, 1.0) as f32;
+        if wing_op > 0.01 {
+            if let Some(lr) = self.wing_layout.left {
+                if let Some(pm) = self.wing_cache.left_pixmap(
+                    lr,
+                    self.wing_layout.extra_w,
+                    dpi,
+                    self.wing_media.as_ref(),
+                    self.wing_hover,
+                    self.wing_pressed,
+                    self.wing_dark_ink[0],
+                ) {
+                    let key = Arc::as_ptr(&pm) as usize;
+                    if gpu.ensure_texture(key, &pm, false) {
+                        gpu.push_texture(
+                            key,
+                            ((lr.x + sox) * dpi).round() as f32,
+                            ((lr.y + soy) * dpi).round() as f32,
+                            pm.width() as f32,
+                            pm.height() as f32,
+                            wing_op,
+                            0.0,
+                            0.0,
+                        );
+                    }
+                }
+            }
+            if let Some(rr) = self.wing_layout.right {
+                if let Some(pm) = self.wing_cache.right_pixmap(
+                    rr,
+                    dpi,
+                    self.wing_hover,
+                    self.wing_pressed,
+                    self.wing_dark_ink[1],
+                ) {
+                    let key = Arc::as_ptr(&pm) as usize;
+                    if gpu.ensure_texture(key, &pm, false) {
+                        gpu.push_texture(
+                            key,
+                            ((rr.x + sox) * dpi).round() as f32,
+                            ((rr.y + soy) * dpi).round() as f32,
+                            pm.width() as f32,
+                            pm.height() as f32,
+                            wing_op,
+                            0.0,
+                            0.0,
+                        );
+                    }
+                }
+            }
+        }
+
         // 4. Morphing Hover Tooltip Pill (Dynamic-Island style spring glide + lift)
         let la = self.label_alpha.value as f32;
         if la > 0.01 {
@@ -3616,7 +3966,9 @@ impl Dock {
             }
         }
 
-        let plate_uniforms = PlateUniforms {
+        let plate_alpha = if transparent { 0.0 } else { (1.0 - self.hide.value * 0.35).clamp(0.0, 1.0) as f32 };
+        let mut plates = Vec::with_capacity(3);
+        plates.push(PlateUniforms {
             win_size: [pw as f32, ph as f32],
             plate_pos: [((plx + sox) * dpi) as f32, ((ply + soy) * dpi) as f32],
             plate_size: [(plw * dpi) as f32, (plh * dpi) as f32],
@@ -3629,15 +3981,35 @@ impl Dock {
                 [((self.lens_x.value + sox) * dpi) as f32, ((ply + plh * 0.44 + soy) * dpi) as f32]
             },
             lens_power: if transparent { 0.0 } else { self.lens_power.value as f32 },
-            plate_alpha: if transparent { 0.0 } else { (1.0 - self.hide.value * 0.35).clamp(0.0, 1.0) as f32 },
+            plate_alpha,
             bd_xform,
             has_backdrop: 0.0,
             dark_mode: if self.system_dark { 1.0 } else { 0.0 },
             vertical: if vertical { 1.0 } else { 0.0 },
             pad0: 0.0,
-        };
+        });
+        for (wi, wr) in [self.wing_layout.left, self.wing_layout.right].into_iter().enumerate() {
+            let Some(wr) = wr else { continue };
+            let cap_hot = self.wing_capsule_hover == Some(wi) && !self.cfg.reduce_motion && !transparent;
+            plates.push(PlateUniforms {
+                win_size: [pw as f32, ph as f32],
+                plate_pos: [((wr.x + sox) * dpi) as f32, ((wr.y + soy) * dpi) as f32],
+                plate_size: [(wr.w * dpi) as f32, (wr.h * dpi) as f32],
+                plate_radius: (wr.r * dpi) as f32,
+                dpi: d,
+                tint_rgba: tint,
+                lens_pos: [((cmx + sox) * dpi) as f32, ((wr.y + wr.h * 0.44 + soy) * dpi) as f32],
+                lens_power: if cap_hot { 0.85 } else { 0.0 },
+                plate_alpha,
+                bd_xform,
+                has_backdrop: 0.0,
+                dark_mode: if self.system_dark { 1.0 } else { 0.0 },
+                vertical: 0.0,
+                pad0: 0.0,
+            });
+        }
 
-        let _ = gpu.finish_and_present(plate_uniforms);
+        let _ = gpu.finish_and_present(&plates);
     }
 
     // -------------------------------------------------------------- events
@@ -3810,6 +4182,13 @@ impl Dock {
             DockEv::DisplaySettled => unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_DISPLAY);
             },
+            DockEv::WingMedia => {
+                unsafe {
+                    SetTimer(self.hwnd, TIMER_WING_MEDIA, 2400, None);
+                }
+                self.poll_wing_media();
+            }
+            DockEv::WingMediaReady => self.take_wing_media(),
             DockEv::AppBar(ABN_POSCHANGED, _) => {
                 if !self.cfg.auto_hide {
                     self.reserve();

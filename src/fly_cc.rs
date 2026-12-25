@@ -8,8 +8,6 @@ use crate::flyout::{white, Cmd, Content, Ui, ACCENT4};
 use crate::menubar::net;
 use crate::sysctl::{self, spawn};
 
-const OFF: (u8, u8, u8, u8) = (255, 255, 255, 0x30);
-
 const ID_WIFI_DOT: u32 = 1;
 const ID_WIFI_TEXT: u32 = 2;
 const ID_BT_DOT: u32 = 3;
@@ -30,6 +28,7 @@ const ID_MIXER: u32 = 17;
 const ID_NOTIFICATIONS: u32 = 18;
 const ID_OVERVIEW: u32 = 19;
 const ID_STAGE: u32 = 22;
+const ID_LOCK: u32 = 23;
 const ID_BACK: u32 = 20;
 const ID_FOOTER: u32 = 21;
 /// detail pages: power modes, output devices, monitor sliders, paired Bluetooth devices
@@ -70,6 +69,7 @@ fn dock_player_excludes_browser_sessions() {
 struct State {
     revisions: [u64;2],
     polling: [bool;2],
+    media_polling: bool,
     wifi_on: Option<bool>,
     wifi_sub: String,
     bt: Option<bool>, // None = no radio
@@ -120,11 +120,6 @@ fn wifi_sub(on: Option<bool>) -> String {
         None if net::wired() => crate::i18n::t("Not connected · Ethernet").into(),
         None => crate::i18n::t("Not connected").into(),
     }
-}
-
-fn read_media(st: &Mutex<State>) {
-    let current = crate::music::control_song();
-    st.lock().unwrap().media = current;
 }
 
 impl ControlCenter {
@@ -246,7 +241,24 @@ impl ControlCenter {
     fn refresh(&self) {
         self.sample_level(true);
         self.sample_level(false);
-        read_media(&self.st);
+        self.sample_media();
+    }
+
+    /// Poll SMTC media session strictly on a background MTA worker so the STA UI thread never blocks or mixes COM apartments.
+    fn sample_media(&self) {
+        {
+            let mut s = self.st.lock().unwrap();
+            if s.media_polling {
+                return;
+            }
+            s.media_polling = true;
+        }
+        self.work(|st| {
+            let current = crate::music::control_song();
+            let mut s = st.lock().unwrap();
+            s.media = current;
+            s.media_polling = false;
+        });
     }
 
     fn is_slider(id: u32) -> bool {
@@ -275,7 +287,7 @@ impl ControlCenter {
 
     fn media_cmd(&self, id: u32) {
         let state = self.st.lock().unwrap();
-        crate::music::music_cmd(match id { ID_PREV => 0, ID_NEXT => 2, _ => 1 }, state.media.as_ref());
+        crate::music::music_cmd_or_key(match id { ID_PREV => 0, ID_NEXT => 2, _ => 1 }, state.media.as_ref());
     }
 }
 
@@ -291,6 +303,15 @@ impl Content for ControlCenter {
     }
     fn padding(&self) -> (f32, f32) {
         (PAD, PAD)
+    }
+    fn clear_glass(&self) -> bool {
+        true
+    }
+    fn floating_cards(&self) -> bool {
+        self.page == Page::Main
+    }
+    fn blur_dip(&self) -> f32 {
+        if self.page == Page::Main { 4.4 } else { 4.6 }
     }
     fn period_ms(&self) -> u32 {
         2000
@@ -454,6 +475,10 @@ impl Content for ControlCenter {
             ID_STAGE => return Cmd::Stage,
             ID_MIXER => return Cmd::Launch("ms-settings:apps-volume".into()),
             ID_NOTIFICATIONS => return Cmd::Launch("ms-settings:notifications".into()),
+            ID_LOCK => {
+                crate::dock_wings::confirm_lock();
+                return Cmd::Close;
+            }
             ID_BACK => self.page = Page::Main,
             ID_FOOTER => {
                 return Cmd::Launch(
@@ -581,7 +606,8 @@ impl ControlCenter {
             };
             let percent=if ready {format!("{:.0}%",v*100.)} else {"–".to_string()};
             let tw=ui.smooth_label_width(&percent,12.);
-            ui.smooth_label_mid(w-31.-tw,y+10.+title_h/2.,&percent,12.,white(188),None);
+            let pct_col = ui.muted(205);
+            ui.smooth_label_mid(w-31.-tw,y+10.+title_h/2.,&percent,12.,pct_col,None);
             slider(ui, id, 10.0, sy, SLIDER_W, v, g, self.elevation(id));
             y += h+8.;
         }
@@ -589,32 +615,36 @@ impl ControlCenter {
 
         // now playing
         if let Some(m) = &st.media {
-            let h = 60.0;
+            let h = 62.0;
             tile(ui, 0.0, y, w, h);
-            let (ax, ay) = (10.0, y + 10.0);
-            ui.fill(ax, ay, 40.0, 40.0, 7.0, OFF);
+            let (ax, ay) = (10.0, y + 11.0);
+            ui.fill(ax, ay, 40.0, 40.0, 8.0, ui.subtle_fill(34));
             if let Some(a) = &m.art {
                 // square-crop the art into the rounded box
                 let side = a.width().min(a.height()) as f32;
                 let (sw, sh) = (40.0 * a.width() as f32 / side, 40.0 * a.height() as f32 / side);
-                ui.image_rounded(a, ax - (sw - 40.0) / 2.0, ay - (sh - 40.0) / 2.0, sw, sh, (ax, ay, 40.0, 40.0), 7.0);
+                ui.image_rounded(a, ax - (sw - 40.0) / 2.0, ay - (sh - 40.0) / 2.0, sw, sh, (ax, ay, 40.0, 40.0), 8.0);
             } else {
-                ui.fill(ax,ay,40.,40.,8.,(54,115,229,215));
+                ui.fill(ax,ay,40.,40.,8.,(54,115,229,225));
                 ui.glyph(ax+20.,ay+20.,'\u{E8D6}',20.,white(245));
             }
             let ctrl_w = 3.0 * 28.0;
             let tx = ax + 40.0 + 10.0;
             let tw = w - tx - ctrl_w - 10.0 - 6.0;
-            ui.heading(tx,y+21.,&m.title,13.5,Some(tw));
-            ui.smooth_label_mid(tx,y+40.,&m.artist,12.,white(194),Some(tw));
+            ui.heading(tx,y+22.,&m.title,13.5,Some(tw));
+            let art_col = ui.muted(205);
+            ui.smooth_label_mid(tx,y+41.,&m.artist,12.,art_col,Some(tw));
+            let ctrl_ink = ui.ink(248);
             let mut bx = w - 10.0 - ctrl_w;
             for (index,id) in [ID_PREV,ID_PLAY,ID_NEXT].into_iter().enumerate() {
                 if !m.can(index as u8) { bx+=28.;continue; }
                 let by = y + (h - 28.0) / 2.0;
-                ui.hit(id,bx,by,28.,28.);
+                if ui.hit(id,bx,by,28.,28.) {
+                    ui.circle(bx + 14.0, by + 14.0, 13.0, ui.subtle_fill(if ui.light_glass { 22 } else { 32 }));
+                }
                 let (x,y)=(bx+14.,by+14.);
                 if id==ID_PLAY && m.playing {
-                    for dx in [-6.,1.5] {ui.fill(x+dx,y-7.,4.5,14.,1.3,white(255));}
+                    for dx in [-6.,1.5] {ui.fill(x+dx,y-7.,4.5,14.,1.3,ctrl_ink);}
                 }else{
                     let dir=if id==ID_PREV {-1.}else{1.};
                     let size=if id==ID_PLAY {7.5}else{5.4};
@@ -623,36 +653,44 @@ impl ControlCenter {
                     p.line_to(x+dir*size*0.93,y);
                     p.line_to(x-dir*size*0.72,y+size);
                     p.close();
-                    ui.mark(p,white(249),0.);
-                    if id!=ID_PLAY {ui.line(x+dir*5.6,y-4.8,x+dir*5.6,y+4.8,2.,white(246));}
+                    ui.mark(p,ctrl_ink,0.);
+                    if id!=ID_PLAY {ui.line(x+dir*5.6,y-4.8,x+dir*5.6,y+4.8,2.,ctrl_ink);}
                 }
                 bx += 28.0;
             }
             y += h + 8.0;
         }
-        y+=1.;
-        let actions = [
+        // Bottom quick actions inside a sleek floating Clear Liquid Glass capsule so labels stay crisp on any backdrop
+        let bar_h = 74.0;
+        tile(ui, 0.0, y, w, bar_h);
+        let mut actions: Vec<(u32, char, &str)> = vec![
             (ID_NOTIFICATIONS, '\u{EA8F}', if zh { "通知设置" } else { "Notifications" }),
             (ID_MIXER, '\u{E9E9}', if zh { "混音器" } else { "Mixer" }),
-            (ID_SAVER_DOT, '\u{EC0A}', if zh { "节能模式" } else { "Saver" }),
         ];
-        let count = if st.saver_tile.is_some() { 3 } else { 2 };
+        if st.saver_tile.is_some() {
+            actions.push((ID_SAVER_DOT, '\u{EC0A}', if zh { "节能模式" } else { "Saver" }));
+        }
+        actions.push((ID_LOCK, '\u{E72E}', if zh { "锁屏" } else { "Lock" }));
+        let count = actions.len();
         let step = w / count as f32;
-        for (i, &(id, g, label)) in actions[..count].iter().enumerate() {
+        for (i, &(id, g, label)) in actions.iter().enumerate() {
             let x = (i as f32 + 0.5) * step;
-            let cy = y + 27.;
-            let hot = ui.hit(id, x - step / 2., y, step, 70.);
+            let cy = y + 29.0;
+            let hot = ui.hit(id, x - step / 2.0, y, step, bar_h);
             let on = id == ID_SAVER_DOT && st.saver_tile == Some(true);
             if on {
-                ui.circle(x, cy, 22., (50, 191, 107, 255));
+                ui.circle(x, cy, 19.0, (50, 191, 107, 255));
+                symbol(ui, id, x, cy, g, white(252));
             } else {
-                ui.inset(x - 22., cy - 22., 44., 44., false, hot);
+                ui.circle(x, cy, 19.0, ui.subtle_fill(if hot { 44 } else { 24 }));
+                ui.outline(x - 19.0, cy - 19.0, 38.0, 38.0, 19.0, 0.9, ui.subtle_fill(if hot { 74 } else { 42 }));
+                symbol(ui, id, x, cy, g, ui.ink(242));
             }
-            symbol(ui, id, x, cy, g);
-            let tw = ui.smooth_label_width(label, 11.5).min(step - 2.);
-            ui.smooth_label_mid(x - tw / 2., cy + 36., label, 11.5, white(226), Some(step - 2.));
+            let tw = ui.smooth_label_width(label, 11.5).min(step - 4.0);
+            let lbl_col = ui.ink(230);
+            ui.smooth_label_mid(x - tw / 2.0, cy + 30.0, label, 11.5, lbl_col, Some(step - 4.0));
         }
-        y + 73.
+        y + bar_h
     }
 
     fn draw_power(&mut self, ui: &mut Ui, st: &State) -> f32 {
@@ -664,7 +702,8 @@ impl ControlCenter {
         }
         if st.saver.unwrap_or(self.saver) {
             y += 6.0;
-            y += ui.text_wrap(10.0, y, crate::i18n::t("Energy Saver is on, so Windows runs at Efficiency until it turns off."), 11.5, 400, white(0x99), w - 20.0);
+            let col = ui.muted(200);
+            y += ui.text_wrap(10.0, y, crate::i18n::t("Energy Saver is on, so Windows runs at Efficiency until it turns off."), 11.5, 400, col, w - 20.0);
         }
         footer(ui, y, w, crate::i18n::t("Power Settings…"))
     }
@@ -695,9 +734,10 @@ impl ControlCenter {
         let mut y = header(ui, crate::i18n::t("Display"));
         let lh = ui.line_h(11.5, 600);
         let mut any = false;
+        let sub_col = ui.muted(205);
         if let Some(b) = st.brightness {
             any = true;
-            ui.text(10.0, y, crate::i18n::t("Built-in Display"), 11.5, 600, white(0x99), w - 20.0);
+            ui.text(10.0, y, crate::i18n::t("Built-in Display"), 11.5, 600, sub_col, w - 20.0);
             y += lh + 4.0;
             let v = self.drag.filter(|d| d.0 == ID_BRIGHT).map(|d| d.1).unwrap_or(b);
             slider(ui, ID_BRIGHT, 10.0, y, SLIDER_W, v, '\u{E706}', self.elevation(ID_BRIGHT));
@@ -706,7 +746,7 @@ impl ControlCenter {
         for (i, m) in st.monitors.iter().flatten().take(MAX_ROWS).enumerate() {
             any = true;
             let id = ID_MON + i as u32;
-            ui.text(10.0, y, &m.name, 11.5, 600, white(0x99), w - 20.0);
+            ui.text(10.0, y, &m.name, 11.5, 600, sub_col, w - 20.0);
             y += lh + 4.0;
             let v = self.drag.filter(|d| d.0 == id).map(|d| d.1).unwrap_or(m.level as f32 / 100.0);
             slider(ui, id, 10.0, y, SLIDER_W, v, '\u{E706}', self.elevation(id));
@@ -718,9 +758,10 @@ impl ControlCenter {
         }
         y += 2.0;
         let rh = 32.0;
+        let pri = ui.ink(242);
         ui.row(ID_DARK, 0.0, y, w, rh);
-        ui.glyph(22.0, y + rh / 2.0, '\u{E708}', 13.0, white(0xF2));
-        ui.text_mid(42.0, y + rh / 2.0, crate::i18n::t("Dark Mode"), 12.5, 500, white(0xF2), w - 42.0 - 52.0);
+        ui.glyph(22.0, y + rh / 2.0, '\u{E708}', 13.0, pri);
+        ui.text_mid(42.0, y + rh / 2.0, crate::i18n::t("Dark Mode"), 12.5, 500, pri, w - 42.0 - 52.0);
         ui.switch(ID_DARK, w - 10.0 - 36.0, y + (rh - 20.0) / 2.0, self.dark);
         y += rh;
         footer(ui, y, w, crate::i18n::t("Display Settings…"))
@@ -781,20 +822,23 @@ fn vol_glyph(v: f32) -> char {
 /// Back chevron and the page title; returns where the page's content starts.
 fn header(ui: &mut Ui, title: &str) -> f32 {
     if ui.hit(ID_BACK, 0.0, 0.0, 28.0, 28.0) {
-        ui.circle(14.0, 14.0, 14.0, white(0x1C));
+        ui.circle(14.0, 14.0, 14.0, ui.subtle_fill(0x1C));
     }
-    ui.glyph(14.0, 14.0, '\u{E76B}', 11.0, white(0xF2));
-    ui.text_mid(32.0, 14.0, title, 13.5, 600, white(0xF2), 0.0);
+    let pri = ui.ink(0xF2);
+    ui.glyph(14.0, 14.0, '\u{E76B}', 11.0, pri);
+    ui.text_mid(32.0, 14.0, title, 13.5, 600, pri, 0.0);
     36.0
 }
 
 fn section(ui: &mut Ui, y: f32, label: &str) -> f32 {
-    ui.text(10.0, y, label, 11.5, 600, white(0x80), 0.0);
+    let col = ui.muted(0xB8);
+    ui.text(10.0, y, label, 11.5, 600, col, 0.0);
     y + ui.line_h(11.5, 600) + 4.0
 }
 
 fn note(ui: &mut Ui, y: f32, w: f32, msg: &str) -> f32 {
-    ui.text_wrap(10.0, y, msg, 11.5, 400, white(0x99), w - 20.0) + 6.0
+    let col = ui.muted(0xC2);
+    ui.text_wrap(10.0, y, msg, 11.5, 400, col, w - 20.0) + 6.0
 }
 
 /// A row with a round icon (blue when chosen or connected), a name, an optional status line and a check.
@@ -803,131 +847,188 @@ fn choice_row(ui: &mut Ui, id: u32, y: f32, w: f32, g: char, title: &str, sub: O
     let h = if sub.is_some() { 42.0 } else { 36.0 };
     ui.row(id, 0.0, y, w, h);
     let cy = y + h / 2.0;
-    ui.circle(24.0, cy, 13.0, if on { ACCENT4 } else { OFF });
-    ui.glyph(24.0, cy, g, 12.0, white(0xFF));
+    let disc = if on { ACCENT4 } else { ui.subtle_fill(if ui.light_glass { 28 } else { 48 }) };
+    ui.circle(24.0, cy, 13.0, disc);
+    ui.glyph(24.0, cy, g, 12.0, if on { white(0xFF) } else { ui.ink(235) });
     let tx = 46.0;
     let tw = w - tx - 30.0;
+    let pri = ui.ink(0xF2);
+    let sec = ui.muted(0xCC);
     match sub {
         Some(s) => {
             let (h1, h2) = (ui.line_h(13.0, 500), ui.line_h(11.5, 400));
             let ty = cy - (h1 + h2) / 2.0;
-            ui.text(tx, ty, title, 13.0, 500, white(0xF2), tw);
-            ui.text(tx, ty + h1, s, 11.5, 400, white(0xBB), tw);
+            ui.text(tx, ty, title, 13.0, 500, pri, tw);
+            ui.text(tx, ty + h1, s, 11.5, 400, sec, tw);
         }
         None => {
-            ui.text_mid(tx, cy, title, 12.5, 500, white(0xF2), tw);
+            ui.text_mid(tx, cy, title, 12.5, 500, pri, tw);
         }
     }
     if on && sub.is_none() {
-        ui.glyph(w - 16.0, cy, '\u{E73E}', 11.0, white(0xF2));
+        ui.glyph(w - 16.0, cy, '\u{E73E}', 11.0, pri);
     }
     h
 }
 
 /// Divider and the "X Settings…" link at the bottom of a page; returns the content height.
 fn footer(ui: &mut Ui, y: f32, w: f32, label: &str) -> f32 {
-    ui.fill(6.0, y + 5.0, w - 12.0, 1.0, 0.0, white(0x1A));
+    ui.fill(6.0, y + 5.0, w - 12.0, 1.0, 0.0, ui.subtle_fill(0x22));
     let ry = y + 10.0;
     ui.row(ID_FOOTER, 0.0, ry, w, 28.0);
-    ui.text_mid(10.0, ry + 14.0, label, 12.5, 400, white(0xE6), w - 20.0);
+    let pri = ui.ink(0xE6);
+    ui.text_mid(10.0, ry + 14.0, label, 12.5, 400, pri, w - 20.0);
     ry + 28.0
 }
 
 fn tile(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
-    let r = (h*0.5).min(19.);
-    ui.fill(x,y,w,h,r,(7,16,37,48));
-    ui.inset(x,y,w,h,false,false);
+    let r = (h * 0.5).min(20.0);
+    ui.glass_card(x, y, w, h, r, false);
 }
 
-fn chevron(ui:&mut Ui,x:f32,y:f32) {
-    let mut p=tiny_skia::PathBuilder::new();
-    p.move_to(x-1.6,y-3.5);p.line_to(x+1.6,y);p.line_to(x-1.6,y+3.5);
-    ui.mark(p,white(169),1.45);
+fn chevron(ui: &mut Ui, x: f32, y: f32) {
+    let mut p = tiny_skia::PathBuilder::new();
+    p.move_to(x - 1.6, y - 3.5);
+    p.line_to(x + 1.6, y);
+    p.line_to(x - 1.6, y + 3.5);
+    ui.mark(p, ui.muted(182), 1.45);
 }
 
-fn symbol(ui:&mut Ui,id:u32,x:f32,y:f32,fallback:char){
-    let ink=white(252);
-    let mut p=tiny_skia::PathBuilder::new();
+fn symbol(ui: &mut Ui, id: u32, x: f32, y: f32, fallback: char, ink: (u8, u8, u8, u8)) {
+    let mut p = tiny_skia::PathBuilder::new();
     match id {
-        ID_WIFI_DOT=>ui.wifi(x-10.,y-7.,20.,15.,3,false),
-        ID_BT_DOT=>{
-            p.move_to(x-5.,y-5.);p.line_to(x+5.,y+4.);p.line_to(x,y+9.);
-            p.line_to(x,y-9.);p.line_to(x+5.,y-4.);p.line_to(x-5.,y+5.);
-            ui.mark(p,ink,1.85);
-        }
-        ID_DARK=>{
-            p.move_to(x+8.,y+2.);
-            p.cubic_to(x+5.,y+12.,x-9.,y+9.,x-8.,y-1.);
-            p.quad_to(x-7.,y-8.,x-1.,y-8.);
-            p.cubic_to(x-4.,y-1.,x+2.,y+4.,x+8.,y+2.);
-            p.close();ui.mark(p,ink,0.);
-        }
-        ID_POWER_DOT=>{
-            p.move_to(x+3.,y-10.);p.line_to(x-7.,y+1.);p.line_to(x-1.,y+1.);
-            p.line_to(x-3.,y+10.);p.line_to(x+7.,y-2.);p.line_to(x+1.,y-2.);
-            p.close();ui.mark(p,ink,0.);
-        }
-        ID_STAGE=>{
-            for dy in [-8.,-2.,4.] {ui.fill(x-10.,y+dy,4.,4.,1.,ink);}
-            ui.fill(x-4.,y-8.,14.,16.,2.5,ink);
-        }
-        ID_OVERVIEW=>{
-            for (a,b,w,h) in [(-10.,-8.,11.,9.),(3.,-8.,7.,9.),(-10.,3.,7.,5.),(-1.,3.,11.,5.)] {
-                ui.fill(x+a,y+b,w,h,1.6,ink);
+        ID_WIFI_DOT => {
+            if ink.0 > 180 {
+                ui.wifi(x - 10.0, y - 7.0, 20.0, 15.0, 3, false);
+            } else {
+                ui.glyph(x, y, '\u{E701}', 16.0, ink);
             }
         }
-        ID_NOTIFICATIONS=>{
-            p.move_to(x-8.,y+5.);p.cubic_to(x-4.,y+1.,x-8.,y-8.,x,y-8.);
-            p.cubic_to(x+8.,y-8.,x+4.,y+1.,x+8.,y+5.);p.close();
-            ui.mark(p,ink,0.);ui.line(x-1.,y+7.5,x+1.,y+7.5,2.4,ink);
+        ID_BT_DOT => {
+            p.move_to(x - 5.0, y - 5.0);
+            p.line_to(x + 5.0, y + 4.0);
+            p.line_to(x, y + 9.0);
+            p.line_to(x, y - 9.0);
+            p.line_to(x + 5.0, y - 4.0);
+            p.line_to(x - 5.0, y + 5.0);
+            ui.mark(p, ink, 1.85);
         }
-        ID_MIXER=>for (a,b) in [(-7.,2.),(0.,-4.),(7.,3.)] {
-            ui.line(x+a,y-8.,x+a,y+8.,1.6,ink);ui.circle(x+a,y+b,2.7,ink);
-        },
-        ID_SAVER_DOT=>{
-            p.move_to(x-6.,y+5.);p.quad_to(x-9.,y-5.,x+9.,y-9.);
-            p.quad_to(x+9.,y+10.,x-4.,y+6.);p.line_to(x+4.,y-4.);
-            p.close();ui.mark(p,ink,0.);ui.line(x-9.,y+9.,x-4.,y+3.,1.8,ink);
+        ID_DARK => {
+            p.move_to(x + 8.0, y + 2.0);
+            p.cubic_to(x + 5.0, y + 12.0, x - 9.0, y + 9.0, x - 8.0, y - 1.0);
+            p.quad_to(x - 7.0, y - 8.0, x - 1.0, y - 8.0);
+            p.cubic_to(x - 4.0, y - 1.0, x + 2.0, y + 4.0, x + 8.0, y + 2.0);
+            p.close();
+            ui.mark(p, ink, 0.0);
         }
-        _=>ui.glyph(x,y,fallback,18.,ink),
+        ID_POWER_DOT => {
+            p.move_to(x + 3.0, y - 10.0);
+            p.line_to(x - 7.0, y + 1.0);
+            p.line_to(x - 1.0, y + 1.0);
+            p.line_to(x - 3.0, y + 10.0);
+            p.line_to(x + 7.0, y - 2.0);
+            p.line_to(x + 1.0, y - 2.0);
+            p.close();
+            ui.mark(p, ink, 0.0);
+        }
+        ID_STAGE => {
+            for dy in [-8.0, -2.0, 4.0] {
+                ui.fill(x - 10.0, y + dy, 4.0, 4.0, 1.0, ink);
+            }
+            ui.fill(x - 4.0, y - 8.0, 14.0, 16.0, 2.5, ink);
+        }
+        ID_OVERVIEW => {
+            for (a, b, w, h) in [(-10.0, -8.0, 11.0, 9.0), (3.0, -8.0, 7.0, 9.0), (-10.0, 3.0, 7.0, 5.0), (-1.0, 3.0, 11.0, 5.0)] {
+                ui.fill(x + a, y + b, w, h, 1.6, ink);
+            }
+        }
+        ID_NOTIFICATIONS => {
+            p.move_to(x - 7.0, y + 4.5);
+            p.cubic_to(x - 3.5, y + 1.0, x - 7.0, y - 7.0, x, y - 7.0);
+            p.cubic_to(x + 7.0, y - 7.0, x + 3.5, y + 1.0, x + 7.0, y + 4.5);
+            p.close();
+            ui.mark(p, ink, 0.0);
+            ui.line(x - 1.0, y + 6.8, x + 1.0, y + 6.8, 2.2, ink);
+        }
+        ID_MIXER => {
+            for (a, b) in [(-6.0, 2.0), (0.0, -3.5), (6.0, 2.5)] {
+                ui.line(x + a, y - 7.0, x + a, y + 7.0, 1.55, ink);
+                ui.circle(x + a, y + b, 2.4, ink);
+            }
+        }
+        ID_SAVER_DOT => {
+            p.move_to(x - 5.5, y + 4.5);
+            p.quad_to(x - 8.0, y - 4.5, x + 8.0, y - 8.0);
+            p.quad_to(x + 8.0, y + 8.8, x - 3.5, y + 5.5);
+            p.line_to(x + 3.5, y - 3.5);
+            p.close();
+            ui.mark(p, ink, 0.0);
+            ui.line(x - 8.0, y + 8.0, x - 3.5, y + 2.8, 1.7, ink);
+        }
+        ID_LOCK => {
+            p.move_to(x - 3.6, y - 0.8);
+            p.line_to(x - 3.6, y - 3.6);
+            p.cubic_to(x - 3.6, y - 8.2, x + 3.6, y - 8.2, x + 3.6, y - 3.6);
+            p.line_to(x + 3.6, y - 0.8);
+            ui.mark(p, ink, 1.75);
+            ui.outline(x - 5.6, y - 1.0, 11.2, 8.6, 2.2, 1.7, ink);
+            ui.fill(x - 1.0, y + 1.5, 2.0, 3.4, 1.0, ink);
+        }
+        _ => ui.glyph(x, y, fallback, 17.0, ink),
     }
 }
 
 /// Round icon button (toggles) and title/subtitle beside it (opens more).
 #[allow(clippy::too_many_arguments)]
 fn toggle(ui: &mut Ui, x: f32, y: f32, w: f32, g: char, title: &str, sub: &str, on: bool, dot_id: u32, text_id: u32) {
-    let cy=y+28.5;
-    ui.hit(text_id,x,y,w,57.);
-    ui.hit(dot_id,x+4.,y+6.,44.,45.);
-    ui.inset(x,y,w,57.,false,false);
-    let cx=x+26.;
-    let active=match dot_id {ID_DARK=>(125,91,235,255),ID_POWER_DOT=>(48,177,105,255),_=>ACCENT4};
-    ui.circle(cx,cy,18.,if on {active}else{(14,26,47,90)});
-    // The icon is part of the card. Only the outer glass carries a rim.
-    symbol(ui,dot_id,cx,cy,g);
-    if text_id!=dot_id {chevron(ui,x+w-12.,cy);}
-    ui.heading(x+51.,cy-9.,title,13.5,Some(w-70.));
-    ui.smooth_label_mid(x+51.,cy+10.,sub,12.,white(204),Some(w-70.));
+    let cy = y + 28.5;
+    let over_text = ui.hit(text_id, x, y, w, 57.0);
+    let over_dot = ui.hit(dot_id, x + 4.0, y + 6.0, 44.0, 45.0);
+    ui.glass_card(x, y, w, 57.0, 20.0, over_text || over_dot);
+    let cx = x + 26.0;
+    let active = match dot_id {
+        ID_DARK => (125, 91, 235, 255),
+        ID_POWER_DOT => (48, 177, 105, 255),
+        _ => ACCENT4,
+    };
+    let off_disc = ui.subtle_fill(if ui.light_glass { 28 } else { 44 });
+    ui.circle(cx, cy, 18.0, if on { active } else { off_disc });
+    let sym_ink = if on { white(252) } else { ui.ink(236) };
+    symbol(ui, dot_id, cx, cy, g, sym_ink);
+    if text_id != dot_id {
+        chevron(ui, x + w - 12.0, cy);
+    }
+    ui.heading(x + 51.0, cy - 9.0, title, 13.5, Some(w - 70.0));
+    let sub_col = ui.muted(210);
+    ui.smooth_label_mid(x + 51.0, cy + 10.0, sub, 12.0, sub_col, Some(w - 70.0));
 }
 
 /// Keep the whole 26 DIP row interactive, including the glyph and the track ends.
-fn slider(ui: &mut Ui, id: u32, x: f32, y: f32, w: f32, v: f32, g: char, lift:f32) {
-    ui.hit(id,x,y-3.,w,32.);
-    let v=v.clamp(0.,1.);
-    let sun=g=='\u{E706}';
-    let cy=y+13.;
-    let left=x+TRACK_INSET;
-    let span=w-TRACK_INSET;
-    let cx=left+THUMB+(span-2.*THUMB)*v;
-    let r=THUMB+2.8*lift;
-    let track=(left+THUMB-r,cy-r,span+2.*(r-THUMB),2.*r);
-    let (tx,ty,tw,th)=track;
-    let width=cx+r-tx;
-    let (a,b,c)=if sun {(255,193,69)} else {(90,186,255)};
-    let energy=lift.max(0.);
-    ui.fill(tx,ty,tw,th,r,(3,8,20,119));
-    ui.outline(tx,ty,tw,th,r,0.9,white(52));
-    ui.fill(tx,ty,width,th,r,(247,249,255,243));
+fn slider(ui: &mut Ui, id: u32, x: f32, y: f32, w: f32, v: f32, g: char, lift: f32) {
+    ui.hit(id, x, y - 3.0, w, 32.0);
+    let v = v.clamp(0.0, 1.0);
+    let sun = g == '\u{E706}';
+    let cy = y + 13.0;
+    let left = x + TRACK_INSET;
+    let span = w - TRACK_INSET;
+    let cx = left + THUMB + (span - 2.0 * THUMB) * v;
+    let r = THUMB + 2.8 * lift;
+    let track = (left + THUMB - r, cy - r, span + 2.0 * (r - THUMB), 2.0 * r);
+    let (tx, ty, tw, th) = track;
+    let width = cx + r - tx;
+    let (a, b, c) = if sun { (255, 193, 69) } else { (90, 186, 255) };
+    let energy = lift.max(0.0);
+    let track_bg = if ui.light_glass { (15, 23, 42, 48) } else { (6, 12, 24, 92) };
+    let track_rim = if ui.light_glass { (15, 23, 42, 56) } else { white(58) };
+    ui.fill(tx, ty, tw, th, r, track_bg);
+    ui.outline(tx, ty, tw, th, r, 0.9, track_rim);
+    if ui.light_glass {
+        ui.fill(tx, ty + 0.9, width, th, r, (15, 23, 42, 34));
+    }
+    ui.fill(tx, ty, width, th, r, (254, 255, 255, 252));
+    if ui.light_glass {
+        ui.outline(tx, ty, width, th, r, 0.95, (15, 23, 42, 50));
+    }
     ui.light((tx,ty,width,th),r,(cx,cy),94.,(a,b,c,(19.+energy*100.) as u8),0);
     if energy>0. {
         ui.light(track,r,(cx,cy),58.,(a,b,c,(energy*76.) as u8),205);
@@ -938,7 +1039,7 @@ fn slider(ui: &mut Ui, id: u32, x: f32, y: f32, w: f32, v: f32, g: char, lift:f3
         ui.light((cx-lens,cy-lens,2.*lens,2.*lens),lens,(cx-3.,cy-lens),lens*1.5,
             white((187.*energy) as u8),0);
     }
-    let x=left+THUMB;
+    let x = left + THUMB + if sun { 0.0 } else { 1.0 };
     let ink=(38,49,67,255);
     if sun {
         let core=2.45+1.5*v+0.45*lift;

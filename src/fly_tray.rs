@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use crate::flyout::{white, Cmd, Content, Spot, Ui};
+use crate::flyout::{Cmd, Content, Spot, Ui};
 use crate::tray;
 
 const CELL: f32 = 44.0;
@@ -138,6 +138,15 @@ impl Content for TrayFly {
     fn width(&self) -> f32 {
         5.0 * CELL + 2.0 * 14.0 + 2.0 * 13.0 + 4.0
     }
+    fn padding(&self) -> (f32, f32) {
+        (14.0, 16.0)
+    }
+    fn clear_glass(&self) -> bool {
+        true
+    }
+    fn blur_dip(&self) -> f32 {
+        4.6
+    }
 
     fn opened(&mut self, hwnd: isize) {
         self.hosted = tray::start(hwnd);
@@ -173,10 +182,12 @@ impl Content for TrayFly {
             let hot_tip = self.hot.and_then(|id| visible.get(id.wrapping_sub(ID_ICON) as usize)).map(|i| match i.tip.lines().next().map(str::trim).filter(|t| !t.is_empty()) { Some(t) => t.to_string(), None => i.name.clone() }).filter(|t| !t.is_empty());
             if n > 0 {
                 let cw = ui.text_w(&n.to_string(), 11.5, 400);
-                ui.text_mid(w - 2.0 - cw, 9.0, &n.to_string(), 11.5, 400, white(0x80), cw + 2.0);
+                let cnt_col = ui.muted(0xA6);
+                ui.text_mid(w - 2.0 - cw, 9.0, &n.to_string(), 11.5, 400, cnt_col, cw + 2.0);
             }
             let title = hot_tip.unwrap_or_else(|| crate::i18n::t("Background apps").into());
-            ui.text_mid(2.0, 9.0, &title, 13.0, 600, white(0xF2), w - 34.0);
+            let title_col = ui.ink(0xF2);
+            ui.text_mid(2.0, 9.0, &title, 13.0, 600, title_col, w - 34.0);
             let mut y = 22.0;
             if n == 0 {
                 let msg = if !self.hosted {
@@ -187,15 +198,17 @@ impl Content for TrayFly {
                     crate::i18n::t("Nothing running in the background.")
                 };
                 y += 6.0;
-                let lh = ui.text_wrap(4.0, y, msg, 12.0, 400, white(0x80), w - 8.0);
+                let msg_col = ui.muted(0xB0);
+                let lh = ui.text_wrap(4.0, y, msg, 12.0, 400, msg_col, w - 8.0);
                 return y + lh + 2.0;
             }
             let ch = CELL - 6.0;
+            let hov_fill = ui.subtle_fill(if ui.light_glass { 0x1A } else { 0x28 });
             for (i, ic) in visible.iter().enumerate() {
                 let (cx, cy) = ((i % 5) as f32 * CELL, y + (i / 5) as f32 * ch);
                 let id = ID_ICON + i as u32;
                 if ui.hit(id, cx, cy, CELL, ch) {
-                    ui.fill(cx, cy, CELL, ch, 9.0, white(0x24));
+                    ui.fill(cx, cy, CELL, ch, 9.0, hov_fill);
                 }
                 if let Some(img) = &ic.image {
                     ui.image_tray(img, cx + CELL * 0.5, cy + ch * 0.5, 16.0);
