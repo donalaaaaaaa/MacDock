@@ -102,24 +102,27 @@ impl Drop for Cap {
     }
 }
 
-type Device = (ID3D11Device, ID3D11DeviceContext, IDirect3DDevice);
+type Device = (ID3D11Device, IDirect3DDevice, u64);
 
-/// The capture workers' D3D device, never the UI thread's (gfx::d3d, which the GPU genie uses): a stuck Close()
-/// holding its lock then stalls only capture. Dropped when a worker is replaced, so the next one starts on a fresh
-/// device instead of the one that may still be locked.
+/// Reuse the process-wide shared D3D11 device (`gfx::d3d`) instead of creating a second device
+/// (~45-60 MB private commit and ~40-50 driver threads saved). All immediate-context GPU copies
+/// serialize through `gfx::with_d3d_if_same`, while `Close()`/`StartCapture()`/`Recreate()` never
+/// hold `D3D_CTX_LOCK` so a slow WinRT capture teardown cannot stall UI rendering.
 type SharedDevice = Arc<Sendable<Device>>;
 static CAP_DEV: Mutex<Option<std::sync::Weak<Sendable<Device>>>> = Mutex::new(None);
 
 fn capture_device() -> Option<SharedDevice> {
     let mut slot = CAP_DEV.lock().ok()?;
+    let cur_epoch = crate::gfx::d3d_epoch();
     if let Some(d) = slot.as_ref().and_then(|w| w.upgrade()) {
-        if unsafe { d.get().0.GetDeviceRemovedReason() }.is_ok() {
+        if d.get().2 == cur_epoch && unsafe { d.get().0.GetDeviceRemovedReason() }.is_ok() {
             return Some(d);
         }
     }
-    let (dev, ctx) = crate::gfx::new_d3d()?;
+    let (dev, _) = crate::gfx::d3d()?;
+    let epoch = crate::gfx::d3d_epoch();
     let rt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dev.cast::<IDXGIDevice>().ok()?) }.ok()?.cast().ok()?;
-    let handle = Arc::new(Sendable((dev,ctx,rt)));
+    let handle = Arc::new(Sendable((dev, rt, epoch)));
     *slot = Some(Arc::downgrade(&handle));
     Some(handle)
 }
@@ -154,7 +157,6 @@ struct Captures {
     panel: bool,
     last_rebind: u64,
     dev: ID3D11Device,
-    ctx: ID3D11DeviceContext,
     rt: IDirect3DDevice,
     caps: HashMap<isize, Cap>,
     order: Vec<isize>, // top to bottom
@@ -210,6 +212,12 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                     job = j; // only the latest region matters
                 }
                 shared.busy_since.store(now_ms(), Ordering::Relaxed);
+                // Rebuild captures seamlessly if the shared D3D11 device reset or upgraded from WARP.
+                if active.as_ref().is_some_and(|(sd, _)| {
+                    sd.get().2 != crate::gfx::d3d_epoch() || unsafe { sd.get().0.GetDeviceRemovedReason() }.is_err()
+                }) {
+                    active = None;
+                }
                 if active.is_none() {
                     let needed = match &job {
                         Job::Update(r) => !windows_under(&visible_region(*r,panel)).is_empty(),
@@ -223,9 +231,9 @@ fn spawn_worker(panel: bool, notify: isize, pending: Arc<AtomicBool>, shared: Ar
                         shared.busy_since.store(0, Ordering::Relaxed);
                         return;
                     };
-                    let (dev,ctx,rt) = device.get().clone();
+                    let (dev, rt, _) = device.get().clone();
                     active = Some((device,Captures {
-                        panel,last_rebind:0,dev,ctx,rt,caps:HashMap::new(),order:Vec::new(),notify,
+                        panel,last_rebind:0,dev,rt,caps:HashMap::new(),order:Vec::new(),notify,
                         pending:pending.clone(),staging:None,region:RECT::default(),closer:closer.clone(),
                     }));
                     empty_since=std::time::Instant::now();
@@ -381,7 +389,7 @@ impl Captures {
             let count = 2; // keep a buffer available while the callback consumes a frame
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&self.rt, fmt, count, size).ok()?;
             let latest = Arc::new(Sendable(Mutex::new(Latest::default())));
-            let (l2, dev, ctx, rt) = (latest.clone(), Sendable(self.dev.clone()), Sendable(self.ctx.clone()), Sendable(self.rt.clone()));
+            let (l2, dev, rt) = (latest.clone(), Sendable(self.dev.clone()), Sendable(self.rt.clone()));
             let (pending, notify) = (self.pending.clone(), self.notify);
             let first=AtomicBool::new(!self.panel);
             let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
@@ -411,9 +419,14 @@ impl Captures {
                         }
                         if let Some(t) = &l.tex {
                             let bx = D3D11_BOX { left: x, top: y, front: 0, right: x+w, bottom: y+h, back: 1 };
-                            ctx.get().CopySubresourceRegion(t, 0, 0, 0, 0, &src, 0, Some(&bx));
+                            if crate::gfx::with_d3d_if_same(dev.get(), |ctx| {
+                                ctx.CopySubresourceRegion(t, 0, 0, 0, 0, &src, 0, Some(&bx));
+                            })
+                            .is_some()
+                            {
+                                l.fresh = true;
+                            }
                         }
-                        l.fresh = true;
                     }
                 }
                 drop(frame);
@@ -465,20 +478,23 @@ impl Captures {
             }
             let st = &self.staging.as_ref()?.0;
             let bx = D3D11_BOX { left: r.left as u32, top: r.top as u32, front: 0, right: r.right as u32, bottom: r.bottom as u32, back: 1 };
-            self.ctx.CopySubresourceRegion(st, 0, 0, 0, 0, tex, 0, Some(&bx));
-            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            self.ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
-            let src = std::slice::from_raw_parts(m.pData as *const u8, m.RowPitch as usize * h as usize);
             let row = w as usize * 4;
             let dst = pm.data_mut();
-            let (mut any_alpha, mut any_colour) = (false, false);
-            for y in 0..h as usize {
-                let s = &src[y * m.RowPitch as usize..][..row];
-                dst[y * row..][..row].copy_from_slice(s);
-                any_alpha |= s.chunks_exact(4).any(|p| p[3] != 0);
-                any_colour |= s.iter().any(|&b| b != 0);
-            }
-            self.ctx.Unmap(st, 0);
+            let (any_alpha, any_colour) = crate::gfx::with_d3d_if_same(&self.dev, |ctx| {
+                ctx.CopySubresourceRegion(st, 0, 0, 0, 0, tex, 0, Some(&bx));
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
+                let src = std::slice::from_raw_parts(m.pData as *const u8, m.RowPitch as usize * h as usize);
+                let (mut any_alpha, mut any_colour) = (false, false);
+                for y in 0..h as usize {
+                    let s = &src[y * m.RowPitch as usize..][..row];
+                    dst[y * row..][..row].copy_from_slice(s);
+                    any_alpha |= s.chunks_exact(4).any(|p| p[3] != 0);
+                    any_colour |= s.iter().any(|&b| b != 0);
+                }
+                ctx.Unmap(st, 0);
+                Some((any_alpha, any_colour))
+            })??;
             // A blank opaque capture can mask the whole plate. For an
             // exact black strip keep some wallpaper visible even if the
             // app is actually showing black. Leave dark colours unchanged.
@@ -754,8 +770,8 @@ fn capture_switch_live() {
         .filter(|(_,r)|r.right-r.left>460 && r.bottom-r.top>360).take(2).collect();
     assert_eq!(list.len(),2,"need two visible application windows");
     let device=capture_device().unwrap();
-    let (dev,ctx,rt)=device.get().clone();
-    let mut c=Captures{panel:true,last_rebind:0,dev,ctx,rt,caps:HashMap::new(),order:Vec::new(),notify:0,
+    let (dev,rt,_)=device.get().clone();
+    let mut c=Captures{panel:true,last_rebind:0,dev,rt,caps:HashMap::new(),order:Vec::new(),notify:0,
         pending:Arc::new(AtomicBool::new(false)),staging:None,region:RECT::default(),
         closer:spawn_closer(Arc::new(Shared::default()))};
     for i in 0..5 {

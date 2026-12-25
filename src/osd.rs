@@ -36,6 +36,7 @@ const TIMER_HOLD: usize = 2;
 struct OsdState {
     hwnd: HWND,
     gpu: Option<GpuSurface>,
+    last_gpu_gen: u64,
     dl: GpuDrawList,
     shown_at: Instant,
     visible: bool,
@@ -78,9 +79,11 @@ fn ensure_hwnd() -> Option<HWND> {
             )
             .ok()?;
             let gpu = GpuSurface::new(hwnd, "Osd").ok();
+            let last_gpu_gen = gpu.as_ref().map_or(0, |g| g.generation());
             *cell.borrow_mut() = Some(OsdState {
                 hwnd,
                 gpu,
+                last_gpu_gen,
                 dl: GpuDrawList::new(),
                 shown_at: Instant::now(),
                 visible: false,
@@ -339,6 +342,7 @@ pub fn show_toast(msg: &str) {
         st.tag_seq = st.tag_seq.wrapping_add(1);
         let _ = gpu.upload_backdrop(st.tag_seq, &under);
         let _ = gpu.blur_backdrop(6.0 * s, true);
+        st.last_gpu_gen = gpu.generation();
 
         let (ox, oy, pw, ph, r) = (PAD_DIP * s, PAD_DIP * s, pill_w * s, pill_h * s, pill_h * s * 0.5);
         st.dl.clear();
@@ -377,7 +381,21 @@ pub fn show_toast(msg: &str) {
             st.dl.push_textured_quad(txt_key, tx, ty, mw as f32 * 0.5, th, [1.0; 4], 0.0);
         }
 
-        if gpu.render(&mut st.dl, FrameOpts::default()).is_ok() {
+        let mut rendered = gpu.render(&mut st.dl, FrameOpts::default()).is_ok();
+        if gpu.generation() != st.last_gpu_gen {
+            st.last_gpu_gen = gpu.generation();
+            st.tag_seq = st.tag_seq.wrapping_add(1);
+            let _ = gpu.upload_backdrop(st.tag_seq, &under);
+            let _ = gpu.blur_backdrop(6.0 * s, true);
+            if !gpu.has_texture(txt_key) {
+                if let Some(txt) = gfx::panel_text(msg, font, ink_rgb) {
+                    gpu.ensure_texture(txt_key, &txt, false);
+                }
+            }
+            rendered = gpu.render(&mut st.dl, FrameOpts::default()).is_ok();
+            st.last_gpu_gen = gpu.generation();
+        }
+        if rendered {
             st.shown_at = Instant::now();
             st.fading = false;
             if !st.visible {
@@ -441,7 +459,16 @@ fn paint_and_show() {
         let _ = gpu.set_opacity(1.0);
         st.tag_seq = st.tag_seq.wrapping_add(1);
         populate_volume_draw_list(gpu, &mut st.dl, s, vol, st.tag_seq, &under);
-        if gpu.render(&mut st.dl, FrameOpts::default()).is_ok() {
+        st.last_gpu_gen = gpu.generation();
+        let mut rendered = gpu.render(&mut st.dl, FrameOpts::default()).is_ok();
+        if gpu.generation() != st.last_gpu_gen {
+            st.last_gpu_gen = gpu.generation();
+            st.tag_seq = st.tag_seq.wrapping_add(1);
+            populate_volume_draw_list(gpu, &mut st.dl, s, vol, st.tag_seq, &under);
+            rendered = gpu.render(&mut st.dl, FrameOpts::default()).is_ok();
+            st.last_gpu_gen = gpu.generation();
+        }
+        if rendered {
             st.shown_at = Instant::now();
             st.fading = false;
             if !st.visible {

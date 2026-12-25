@@ -605,8 +605,40 @@ impl PolicyStore for HkcuStore {
     }
 }
 
+static BACKUP_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
 fn backup_path() -> String {
     format!("{}\\win_policy_backup.json", crate::config::dir())
+}
+
+/// Atomically persist an integer system setting into `win_policy_backup.json` if not already recorded,
+/// so `--restore` and cross-thread panic hooks can restore the user's exact pre-MacDock value.
+pub fn backup_save_once_i64(key: &str, value: i64) {
+    let _g = BACKUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bp = backup_path();
+    let path = Path::new(&bp);
+    let mut map = load_backup_map(path);
+    if !map.contains_key(key) {
+        map.insert(key.to_string(), json!(value));
+        write_backup_atomic(path, &map);
+    }
+}
+
+/// Atomically read and remove a persisted integer setting from `win_policy_backup.json`.
+pub fn backup_take_i64(key: &str) -> Option<i64> {
+    let _g = BACKUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bp = backup_path();
+    let path = Path::new(&bp);
+    let mut map = load_backup_map(path);
+    let val = map.remove(key).and_then(|v| v.as_i64());
+    if val.is_some() {
+        if map.is_empty() {
+            let _ = std::fs::remove_file(path);
+        } else {
+            write_backup_atomic(path, &map);
+        }
+    }
+    val
 }
 
 fn wide_z(s: &str) -> Vec<u16> {
@@ -757,6 +789,7 @@ fn apply_policy_group(group: PolicyGroup) {
     if flag.swap(true, Ordering::AcqRel) {
         return;
     }
+    let _g = BACKUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bp = backup_path();
     let mut store = HkcuStore;
     apply_policies_with(&mut store, Path::new(&bp), &[group]);
@@ -767,6 +800,7 @@ fn restore_policy_group(group: PolicyGroup) {
         PolicyGroup::Takeover => TAKEOVER_POLICIES_APPLIED.store(false, Ordering::Release),
         PolicyGroup::Guardian => GUARDIAN_POLICIES_APPLIED.store(false, Ordering::Release),
     }
+    let _g = BACKUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bp = backup_path();
     let mut store = HkcuStore;
     restore_policies_with(&mut store, Path::new(&bp), &[group]);
@@ -787,6 +821,7 @@ pub fn apply_policies() {
 pub fn restore_policies() {
     TAKEOVER_POLICIES_APPLIED.store(false, Ordering::Release);
     GUARDIAN_POLICIES_APPLIED.store(false, Ordering::Release);
+    let _g = BACKUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bp = backup_path();
     let mut store = HkcuStore;
     restore_policies_with(&mut store, Path::new(&bp), &[PolicyGroup::Takeover, PolicyGroup::Guardian]);

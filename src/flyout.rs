@@ -183,6 +183,8 @@ pub enum FlyEv {
     TrayCheck,
     Tick,
     Data,
+    DpiChanged(u32, windows::Win32::Foundation::RECT),
+    DisplayChanged,
 }
 
 /// What a panel asks for after an input.
@@ -1197,6 +1199,17 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_TIMER if wp.0==TIMER_TICK => push(Ev::Fly(h.0 as isize, FlyEv::Tick)),
         // back from minimized (Alt+Tab, the taskbar): paint the DirectComposition surface again
         WM_SIZE if wp.0 as u32 == SIZE_RESTORED => push(Ev::Fly(h.0 as isize, FlyEv::Tick)),
+        WM_DPICHANGED => {
+            let new_dpi = (wp.0 & 0xFFFF) as u32;
+            let suggested = if lp.0 != 0 {
+                *(lp.0 as *const windows::Win32::Foundation::RECT)
+            } else {
+                windows::Win32::Foundation::RECT::default()
+            };
+            push(Ev::Fly(h.0 as isize, FlyEv::DpiChanged(new_dpi, suggested)));
+            return LRESULT(0);
+        }
+        WM_DISPLAYCHANGE => push(Ev::Fly(h.0 as isize, FlyEv::DisplayChanged)),
         WM_FLY_DATA => push(Ev::Fly(h.0 as isize, FlyEv::Data)),
         _ => {}
     }
@@ -1223,17 +1236,6 @@ fn create_window(window: bool) -> HWND {
         };
         CreateWindowExW(ex, w!("MacDockFlyout"), title, WS_POPUP | WS_MINIMIZEBOX, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None)
         .unwrap()
-    }
-}
-
-/// The bottom of the primary monitor's work area in px: above the dock when it reserves its strip.
-fn work_bottom_px() -> i32 {
-    let mut r = windows::Win32::Foundation::RECT::default();
-    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut r as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.is_ok();
-    if ok && r.bottom > r.top {
-        r.bottom
-    } else {
-        unsafe { GetSystemMetrics(SM_CYSCREEN) }
     }
 }
 
@@ -1282,7 +1284,7 @@ pub struct Flyout {
     dpi: f32,
     right_px: i32, // the anchor's right edge
     top_px: i32,
-    screen_w_px: i32,
+    work_area: windows::Win32::Foundation::RECT,
     notice_area:Option<windows::Win32::Foundation::RECT>,
     pos: (i32, i32),
     win_rect: Option<(i32, i32, u32, u32)>,
@@ -1336,18 +1338,29 @@ impl Flyout {
     }
     /// Open under the menu bar item whose right edge is `right_px`; `top_px` is the bar's bottom.
     pub fn open(kind: crate::menubar::Extra, content: Box<dyn Content>, right_px: i32, top_px: i32, dpi: f64) -> Flyout {
-        let notice=(kind==crate::menubar::Extra::Notifications).then(crate::display::cursor_work_area);
-        let notice_area=notice.map(|v|v.0);
-        let dpi=notice.map_or_else(||content.centered_work_area().map_or(dpi,|(_,scale)|scale),|v|v.1);
-        let top_px=notice_area.map_or(top_px,|r|r.top+(10.*dpi) as i32);
+        let notice = (kind == crate::menubar::Extra::Notifications).then(crate::display::cursor_work_area);
+        let notice_area = notice.map(|v| v.0);
+        let (work_area, resolved_dpi) = if let Some((r, scale)) = notice {
+            (r, scale)
+        } else if let Some((r, scale)) = content.centered_work_area() {
+            (r, scale)
+        } else if kind.centred() {
+            crate::display::cursor_work_area()
+        } else if right_px != 0 || top_px != 0 {
+            let (r, scale) = crate::display::work_at(windows::Win32::Foundation::POINT { x: right_px, y: top_px.max(0) });
+            (r, if dpi > 0.0 { dpi } else { scale })
+        } else {
+            crate::display::cursor_work_area()
+        };
+        let dpi = resolved_dpi;
+        let top_px = notice_area.map_or(top_px, |r| r.top + (10.0 * dpi) as i32);
         let window = kind.is_window();
-        let prior=unsafe { GetForegroundWindow() };
-        let origin=(!kind.centred() && !prior.0.is_null()).then(||(prior,crate::shell::window_pid(prior)));
-        let resume_ms=finish_exit(Some(kind));
+        let prior = unsafe { GetForegroundWindow() };
+        let origin = (!kind.centred() && !prior.0.is_null()).then(|| (prior, crate::shell::window_pid(prior)));
+        let resume_ms = finish_exit(Some(kind));
         let hwnd = create_window(window);
-        let screen_w_px = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut f = Flyout {
-            hwnd, kind, content, notice_area, origin, dpi: dpi as f32, right_px, top_px, screen_w_px,
+            hwnd, kind, content, notice_area, origin, dpi: dpi as f32, right_px, top_px, work_area,
             pos: (0, 0), win_rect: None, mouse: None, hot: None, press: None, spots: Vec::new(),
             gpu: None, last_gpu_gen: 0, draw_list: GpuDrawList::new(), under: None, under_gen: 0, under_size: (0, 0),
             under_blur_key: None, light_glass: false, last_ch: None, last_overflow: false,
@@ -1602,6 +1615,38 @@ impl Flyout {
                 }
             }
             FlyEv::Data => self.content.data(),
+            FlyEv::DpiChanged(dpi_u32, suggested) => {
+                let new_s = (dpi_u32 as f32 / 96.0).clamp(1.0, 4.0);
+                // Guard against recursive SetWindowPos DPI oscillation
+                if (new_s - self.dpi).abs() < 0.005 {
+                    return None;
+                }
+                self.dpi = new_s;
+                let pt = if suggested.right > suggested.left {
+                    windows::Win32::Foundation::POINT {
+                        x: (suggested.left + suggested.right) / 2,
+                        y: (suggested.top + suggested.bottom) / 2,
+                    }
+                } else {
+                    windows::Win32::Foundation::POINT { x: self.pos.0 + 16, y: self.pos.1 + 16 }
+                };
+                self.work_area = crate::display::work_at(pt).0;
+                if self.window && suggested.right > suggested.left {
+                    self.moved = Some((suggested.left, suggested.top));
+                }
+                self.under = None;
+                self.under_blur_key = None;
+                self.win_rect = None;
+            }
+            FlyEv::DisplayChanged => {
+                let pt = windows::Win32::Foundation::POINT { x: self.pos.0 + 16, y: self.pos.1 + 16 };
+                let (wa, mon_dpi) = crate::display::work_at(pt);
+                self.work_area = wa;
+                self.dpi = (mon_dpi as f32).clamp(1.0, 4.0);
+                self.under = None;
+                self.under_blur_key = None;
+                self.win_rect = None;
+            }
         }
         match cmd {
             Cmd::None => {}
@@ -1763,17 +1808,25 @@ impl Flyout {
         let top = self.content.glass_top();
         let full_h = top.map_or(panel_h, |t| t.1 + 2.0 * pady);
         let (pw, ph) = (((w + 2.0 * MARGIN) * s).ceil() as u32, ((full_h + 2.0 * MARGIN) * s).ceil() as u32);
-        let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-        let x = (self.screen_w_px - pw as i32) / 2;
-        let y = match top {
-            // a fixed top, growing down
-            Some((f, _)) => ((sh as f32 * f) as i32 - (MARGIN * s) as i32).max(self.top_px - (40.0 * s) as i32).max(0),
-            // centred, a little above the middle as macOS places it, and never under the menu bar
-            None => ((sh - ph as i32) / 2 - (24.0 * s) as i32).max(self.top_px - (40.0 * s) as i32).max(0),
+        let wa = self.content.centered_work_area().map_or(self.work_area, |(r, _)| r);
+        let mon_w = (wa.right - wa.left).max(1);
+        let mon_h = (wa.bottom - wa.top).max(1);
+        let x = wa.left + (mon_w - pw as i32) / 2;
+        let min_y = if self.top_px >= wa.top && self.top_px < wa.bottom {
+            (self.top_px - (40.0 * s) as i32).max(wa.top)
+        } else {
+            wa.top
         };
-        let (x, y) = self.content.centered_work_area().map_or((x, y), |(r, _)| {
-            (r.left + (r.right - r.left - pw as i32) / 2, r.top + (r.bottom - r.top - ph as i32) / 2)
-        });
+        let y = if self.content.centered_work_area().is_some() {
+            wa.top + (mon_h - ph as i32) / 2
+        } else {
+            match top {
+                // a fixed top, growing down
+                Some((f, _)) => (wa.top + (mon_h as f32 * f) as i32 - (MARGIN * s) as i32).max(min_y),
+                // centred, a little above the middle as macOS places it, and never under the menu bar
+                None => (wa.top + (mon_h - ph as i32) / 2 - (24.0 * s) as i32).max(min_y),
+            }
+        };
         self.pos = (x, y);
         let m_px = (MARGIN * s).round() as i32;
         let hit_rect = (m_px, m_px, m_px + (w * s).round() as i32, m_px + (panel_h * s).round() as i32);
@@ -1893,17 +1946,29 @@ impl Flyout {
         let blur_dip = self.content.blur_dip();
         let ptr_light = self.pointer_light();
 
-        let top_y = self.moved.map_or(self.top_px - (7.0 * s) as i32, |m| m.1);
-        let room = (self.notice_area.map_or_else(work_bottom_px, |r| r.bottom) - top_y) as f32 / s - 2.0 * MARGIN;
+        let wa = self.notice_area.unwrap_or(self.work_area);
+        let base_top = if self.kind.centred() {
+            if self.top_px >= wa.top && self.top_px < wa.bottom {
+                self.top_px - (7.0 * s) as i32
+            } else {
+                wa.top + (28.0 * s) as i32
+            }
+        } else {
+            self.top_px - (7.0 * s) as i32
+        };
+        let top_y = self.moved.map_or(base_top, |m| m.1);
+        let room = (wa.bottom - top_y) as f32 / s - 2.0 * MARGIN;
         let win_w = pw as i32;
         let x = if self.kind.centred() {
-            (self.screen_w_px - win_w) / 2
+            wa.left + (wa.right - wa.left - win_w) / 2
         } else {
             self.right_px + (MARGIN * s) as i32 - win_w
         };
-        let x = x.min(self.screen_w_px - win_w - (4.0 * s) as i32).max((8.0 * s) as i32);
-        let x = self.notice_area.map_or(x, |r| (r.right - win_w - (4. * s) as i32).max(r.left));
-        let y = self.top_px - (7.0 * s) as i32;
+        let min_x = wa.left + (8.0 * s) as i32;
+        let max_x = (wa.right - win_w - (4.0 * s) as i32).max(min_x);
+        let x = x.clamp(min_x, max_x);
+        let x = self.notice_area.map_or(x, |r| (r.right - win_w - (4.0 * s) as i32).max(r.left));
+        let y = base_top;
         let (x, y) = self.moved.unwrap_or((x, y));
 
         if control && self.under.is_none() && self.gpu.is_none() {
@@ -2429,7 +2494,7 @@ fn opening_anim_tick_renders_apps_and_spotlight_even_when_tick_dirty_is_false() 
             dpi: 1.0,
             right_px: 0,
             top_px: 0,
-            screen_w_px: 1280,
+            work_area: windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1280, bottom: 720 },
             pos: (0, 0),
             win_rect: None,
             mouse: None,

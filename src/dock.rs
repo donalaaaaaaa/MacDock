@@ -302,6 +302,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_ENDSESSION if w.0 != 0 => {
             taskbar::restore(false);
             crate::genie::restore_system_animation();
+            crate::win_takeover::restore_policies();
         }
         WM_DESTROY => {
             if PRIMARY_HWND.get() == h.0 as isize {
@@ -1180,7 +1181,9 @@ impl Dock {
         };
         unsafe {
             if !self.appbar {
-                SHAppBarMessage(ABM_NEW, &mut abd);
+                if SHAppBarMessage(ABM_NEW, &mut abd) == 0 {
+                    return;
+                }
                 self.appbar = true;
             }
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
@@ -3302,6 +3305,10 @@ impl Dock {
     }
 
     fn render_gpu(&mut self) {
+        self.render_gpu_inner(false);
+    }
+
+    fn render_gpu_inner(&mut self, retried: bool) {
         let dpi = self.dpi;
         let d = dpi as f32;
         let (pw, ph) = ((self.win_w * dpi).round().max(1.0) as u32, (self.win_h * dpi).round().max(1.0) as u32);
@@ -3602,6 +3609,18 @@ impl Dock {
         let (cmx, _) = self.cursor();
         let Some(gpu) = self.gpu.as_mut() else { return };
         if gpu.ensure_size(pw, ph).is_err() {
+            if !retried {
+                crate::gfx::reset_d3d();
+                self.gpu = DockGpu::new().ok();
+                self.placed_rect = (0, 0, 0, 0);
+                self.drawn_hash = 0;
+                if let Some(g) = &self.gpu {
+                    if !self.hidden {
+                        g.show();
+                    }
+                }
+                self.render_gpu_inner(true);
+            }
             return;
         }
         let bd_xform = if let Some((reg, gen, gid, comp)) = &self.behind {
@@ -3999,7 +4018,17 @@ impl Dock {
             });
         }
 
-        let _ = gpu.finish_and_present(&plates);
+        if gpu.finish_and_present(&plates).is_err() && !retried {
+            self.gpu = DockGpu::new().ok();
+            self.placed_rect = (0, 0, 0, 0);
+            self.drawn_hash = 0;
+            if let Some(g) = &self.gpu {
+                if !self.hidden {
+                    g.show();
+                }
+            }
+            self.render_gpu_inner(true);
+        }
     }
 
     // -------------------------------------------------------------- events
@@ -4169,8 +4198,11 @@ impl Dock {
             DockEv::DisplayChanged => unsafe {
                 SetTimer(self.hwnd, TIMER_DISPLAY, 400, None);
             },
-            DockEv::DisplaySettled => unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_DISPLAY);
+            DockEv::DisplaySettled => {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_DISPLAY);
+                }
+                crate::gfx::try_upgrade_warp();
             },
             DockEv::WingMedia => {
                 unsafe {

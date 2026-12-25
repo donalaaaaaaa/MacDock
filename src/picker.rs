@@ -210,6 +210,8 @@ struct Picker {
     checked: Instant,
     dock: isize,
     gpu: Option<GpuSurface>,
+    last_gpu_gen: u64,
+    last_under: Option<Pixmap>,
     dl: GpuDrawList,
     tag_seq: u64,
     last_dy: i32,
@@ -402,8 +404,9 @@ impl Picker {
             self.tag_seq = self.tag_seq.wrapping_add(1);
             let _ = gpu.upload_backdrop(self.tag_seq, &under);
             let _ = gpu.blur_backdrop(15.0 * s, true);
+            self.last_gpu_gen = gpu.generation();
         }
-        drop(under);
+        self.last_under = Some(under);
 
         self.open = if self.motion { 0.0 } else { 1.0 };
         (self.closing, self.hover, self.off_since, self.drawn) = (false, None, None, false);
@@ -508,6 +511,7 @@ impl Picker {
         self.drop_thumbs();
         self.cells.clear();
         self.icon = None;
+        self.last_under = None;
         self.dl.clear();
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.release_transient();
@@ -700,9 +704,27 @@ impl Picker {
         if !self.drawn {
             self.titles();
             self.populate_draw_list();
+            let mut recovered = false;
             if let Some(gpu) = self.gpu.as_mut() {
                 let _ = gpu.resize(self.size.0, self.size.1);
                 let _ = gpu.render(&mut self.dl, FrameOpts::default());
+                let gen = gpu.generation();
+                if gen != self.last_gpu_gen {
+                    self.last_gpu_gen = gen;
+                    recovered = true;
+                }
+            }
+            if recovered {
+                if let (Some(gpu), Some(under)) = (self.gpu.as_mut(), self.last_under.as_ref()) {
+                    self.tag_seq = self.tag_seq.wrapping_add(1);
+                    let _ = gpu.upload_backdrop(self.tag_seq, under);
+                    let _ = gpu.blur_backdrop(15.0 * self.s, true);
+                }
+                self.populate_draw_list();
+                if let Some(gpu) = self.gpu.as_mut() {
+                    let _ = gpu.render(&mut self.dl, FrameOpts::default());
+                    self.last_gpu_gen = gpu.generation();
+                }
             }
             self.drawn = true;
         }
@@ -950,6 +972,8 @@ pub fn start() {
                 checked: now,
                 dock: 0,
                 gpu: GpuSurface::new(hwnd, "Picker").ok(),
+                last_gpu_gen: 0,
+                last_under: None,
                 dl: GpuDrawList::new(),
                 tag_seq: 0,
                 last_dy: i32::MIN,
@@ -1028,6 +1052,8 @@ pub fn render_offscreen_sample(out_dir: &Path) -> Result<SurfaceTelemetry, Strin
         checked: now,
         dock: 0,
         gpu: Some(GpuSurface::new_offscreen("Picker", size.0, size.1).map_err(|e| format!("Picker offscreen init: {e}"))?),
+        last_gpu_gen: 0,
+        last_under: None,
         dl: GpuDrawList::new(),
         tag_seq: 1,
         last_dy: 0,
@@ -1164,7 +1190,7 @@ mod tests {
         Picker {
             hwnd: HWND::default(), cells, icon: None, s, pos, size, lay, anchor, monitor: MON, side,
             open: 1.0, closing: false, motion: true, hover: None, off_since: None, last: now, checked: now, dock: 0,
-            gpu: None, dl: GpuDrawList::new(), tag_seq: 0, last_dy: 0, drawn: false, thumbs_at: None, keep: None,
+            gpu: None, last_gpu_gen: 0, last_under: None, dl: GpuDrawList::new(), tag_seq: 0, last_dy: 0, drawn: false, thumbs_at: None, keep: None,
         }
     }
 

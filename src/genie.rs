@@ -121,6 +121,8 @@ pub fn restore_async(front: HWND, minimized: Vec<HWND>) {
     });
 }
 
+const SYSTEM_ANIM_BACKUP_KEY: &str = "SystemMinAnimate";
+
 pub fn set_min_animate(on: bool) {
     unsafe {
         let mut info = ANIMATIONINFO {
@@ -138,6 +140,7 @@ pub fn set_min_animate(on: bool) {
             if let Ok(mut saved) = SYSTEM_ANIM.lock() {
                 if saved.is_none() {
                     *saved = Some(info.iMinAnimate);
+                    crate::win_takeover::backup_save_once_i64(SYSTEM_ANIM_BACKUP_KEY, info.iMinAnimate as i64);
                 }
             }
             let want = if on { 1 } else { 0 };
@@ -155,20 +158,20 @@ pub fn set_min_animate(on: bool) {
 }
 
 pub fn restore_system_animation() {
-    if let Ok(mut saved) = SYSTEM_ANIM.lock() {
-        if let Some(orig) = saved.take() {
-            unsafe {
-                let mut info = ANIMATIONINFO {
-                    cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
-                    iMinAnimate: orig,
-                };
-                let _ = SystemParametersInfoW(
-                    SPI_SETANIMATION,
-                    info.cbSize,
-                    Some(&mut info as *mut _ as *mut _),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                );
-            }
+    let mem_orig = SYSTEM_ANIM.lock().ok().and_then(|mut s| s.take());
+    let disk_orig = crate::win_takeover::backup_take_i64(SYSTEM_ANIM_BACKUP_KEY).map(|v| v as i32);
+    if let Some(orig) = mem_orig.or(disk_orig) {
+        unsafe {
+            let mut info = ANIMATIONINFO {
+                cbSize: std::mem::size_of::<ANIMATIONINFO>() as u32,
+                iMinAnimate: orig,
+            };
+            let _ = SystemParametersInfoW(
+                SPI_SETANIMATION,
+                info.cbSize,
+                Some(&mut info as *mut _ as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
         }
     }
 }

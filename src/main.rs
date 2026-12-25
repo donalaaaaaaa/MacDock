@@ -310,7 +310,12 @@ impl App {
             return;
         }
         let top_px = self.bar.as_ref().map_or(0, |b| b.bottom_px());
-        let (_, _, dpi) = display::Display::primary().dimensions();
+        let (_, dpi) = if kind.centred() {
+            display::cursor_work_area()
+        } else {
+            let (_, _, d) = display::Display::primary().dimensions();
+            (windows::Win32::Foundation::RECT::default(), d)
+        };
         let motion = !self.dock.config().reduce_motion;
         let content: Box<dyn flyout::Content> = match kind {
             menubar::Extra::Tray => Box::new(fly_tray::TrayFly::new()),
@@ -338,7 +343,7 @@ impl App {
             let mut w = w;
             w.close_immediate();
         }
-        let (_, _, dpi) = display::Display::primary().dimensions();
+        let (_, dpi) = display::cursor_work_area();
         let content = Box::new(fly_settings::Settings::new_tab(self.dock.config().clone(), self.started, tab));
         self.win = Some(flyout::Flyout::open(menubar::Extra::Settings, content, 0, 0, dpi));
     }
@@ -365,7 +370,7 @@ impl App {
             .as_ref()
             .and_then(|b| b.extra_span(menubar::Extra::ControlCenter))
             .map(|(_, r)| r)
-            .unwrap_or_else(|| unsafe { GetSystemMetrics(SM_CXSCREEN) } - 16);
+            .unwrap_or_else(|| display::cursor_work_area().0.right - 16);
         self.toggle_flyout(menubar::Extra::ControlCenter, right);
     }
 
@@ -800,7 +805,8 @@ impl App {
                 }
             }
             Ev::Notices => {
-                let right = unsafe { GetSystemMetrics(SM_CXSCREEN) } - 10;
+                let (wa, mon_dpi) = display::cursor_work_area();
+                let right = wa.right - 10;
                 if self.bar.is_some() {
                     self.toggle_flyout(menubar::Extra::Notifications, right);
                 } else {
@@ -811,8 +817,8 @@ impl App {
                             menubar::Extra::Notifications,
                             Box::new(badges::Center::new()),
                             right,
-                            8,
-                            self.dock.dpi,
+                            wa.top + 8,
+                            mon_dpi,
                         ));
                     }
                 }
