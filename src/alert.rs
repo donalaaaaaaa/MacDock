@@ -15,7 +15,6 @@ use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapMut,
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::ValidateRect;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -336,16 +335,8 @@ unsafe extern "system" fn alert_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARA
 
 fn create_window() -> Option<HWND> {
     unsafe {
-        let hinst = GetModuleHandleW(None).ok()?;
         let class = w!("MacDockAlert");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(alert_wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: class,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
+        let hinst = crate::win_util::register_class(class, Some(alert_wndproc), Some(IDC_ARROW)).ok()?;
         CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class,
@@ -1059,7 +1050,7 @@ pub fn render_offscreen_sample(out_dir: &Path) -> Result<SurfaceTelemetry, Strin
     under.fill(Color::from_rgba8(52, 64, 88, 255));
     let _ = gpu.upload_backdrop(1, &under);
     let _ = gpu.blur_backdrop(8.5 * s, true);
-    let labels = build_labels(&mut gpu, &req, &[req.body.clone()], s, false);
+    let labels = build_labels(&mut gpu, &req, std::slice::from_ref(&req.body), s, false);
     let btn_y = MARGIN + card_h - 20.0 - BTN_H;
     let bw = (CARD_W - 40.0 - BTN_GAP) * 0.5;
     let btn_rects = [
@@ -1116,7 +1107,7 @@ pub fn bench_offscreen_frames(frames: usize) -> Result<(Vec<f64>, f64), String> 
     under.fill(Color::from_rgba8(52, 64, 88, 255));
     let _ = gpu.upload_backdrop(1, &under);
     let _ = gpu.blur_backdrop(8.5 * s, true);
-    let labels = build_labels(&mut gpu, &req, &[req.body.clone()], s, false);
+    let labels = build_labels(&mut gpu, &req, std::slice::from_ref(&req.body), s, false);
     let btn_y = MARGIN + card_h - 20.0 - BTN_H;
     let bw = (CARD_W - 40.0 - BTN_GAP) * 0.5;
     let btn_rects = [

@@ -200,3 +200,26 @@ pub fn recycle(files: &[String]) {
         let _ = SHFileOperationW(&mut op);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_zones_resolve_open_trash_and_gaps() {
+        let h = HWND(0x5555 as *mut _);
+        set_zones(
+            h,
+            vec![
+                (10, 20, 60, 70, Zone::Open),
+                (80, 20, 130, 70, Zone::Trash),
+            ],
+        );
+        assert_eq!(effect_at(h, &POINTL { x: 25, y: 40 }), DROPEFFECT_COPY);
+        assert_eq!(effect_at(h, &POINTL { x: 100, y: 40 }), DROPEFFECT_MOVE);
+        assert_eq!(effect_at(h, &POINTL { x: 70, y: 40 }), DROPEFFECT_NONE);
+        assert_eq!(quote(r"C:\My Docs\a.txt"), r#""C:\My Docs\a.txt""#);
+        set_zones(h, Vec::new());
+        assert_eq!(effect_at(h, &POINTL { x: 25, y: 40 }), DROPEFFECT_NONE);
+    }
+}

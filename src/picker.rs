@@ -23,7 +23,6 @@ use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES,
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::{self, Font};
@@ -946,15 +945,7 @@ pub fn start() {
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new().name("picker".into()).spawn(|| unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
-        let hinst = GetModuleHandleW(None).unwrap();
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: w!("MacDockPicker"),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
+        let hinst = crate::win_util::register_class(w!("MacDockPicker"), Some(wndproc), Some(IDC_ARROW)).unwrap();
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             w!("MacDockPicker"),

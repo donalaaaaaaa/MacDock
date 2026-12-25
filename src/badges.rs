@@ -218,75 +218,139 @@ fn query(details: bool) -> Vec<Notice> {
     if !std::path::Path::new(&db_path).exists() {
         return list;
     }
-    unsafe {
-        static DLL: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
-        let lib = windows::Win32::Foundation::HMODULE(
-            *DLL.get_or_init(|| LoadLibraryW(w!("winsqlite3.dll")).map_or(0, |m| m.0 as isize)) as _,
-        );
-        if lib.is_invalid() {
-            return list;
-        }
-        macro_rules! f {
-            ($name:expr, $t:ty) => {
-                match GetProcAddress(lib, $name) {
-                    Some(p) => std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(p),
-                    None => return list,
+    struct SqliteApi {
+        open: Open,
+        close: Close,
+        busy: Busy,
+        prepare: Prepare,
+        step: Step,
+        finalize: Finalize,
+        col_text: ColText,
+        col_i64: ColI64,
+    }
+    impl SqliteApi {
+        fn get() -> Option<&'static Self> {
+            static API: std::sync::OnceLock<Option<SqliteApi>> = std::sync::OnceLock::new();
+            API.get_or_init(|| unsafe {
+                let lib = LoadLibraryW(w!("winsqlite3.dll")).ok()?;
+                macro_rules! f {
+                    ($name:expr, $t:ty) => {
+                        match GetProcAddress(lib, $name) {
+                            Some(p) => std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(p),
+                            None => return None,
+                        }
+                    };
                 }
-            };
+                Some(Self {
+                    open: f!(s!("sqlite3_open_v2"), Open),
+                    close: f!(s!("sqlite3_close"), Close),
+                    busy: f!(s!("sqlite3_busy_timeout"), Busy),
+                    prepare: f!(s!("sqlite3_prepare_v2"), Prepare),
+                    step: f!(s!("sqlite3_step"), Step),
+                    finalize: f!(s!("sqlite3_finalize"), Finalize),
+                    col_text: f!(s!("sqlite3_column_text"), ColText),
+                    col_i64: f!(s!("sqlite3_column_int64"), ColI64),
+                })
+            })
+            .as_ref()
         }
-        let open: Open = f!(s!("sqlite3_open_v2"), Open);
-        let close: Close = f!(s!("sqlite3_close"), Close);
-        let busy: Busy = f!(s!("sqlite3_busy_timeout"), Busy);
-        let prepare: Prepare = f!(s!("sqlite3_prepare_v2"), Prepare);
-        let step: Step = f!(s!("sqlite3_step"), Step);
-        let finalize: Finalize = f!(s!("sqlite3_finalize"), Finalize);
-        let col_text: ColText = f!(s!("sqlite3_column_text"), ColText);
-        let col_i64: ColI64 = f!(s!("sqlite3_column_int64"), ColI64);
+    }
+    struct SqliteDb {
+        api: &'static SqliteApi,
+        raw: *mut c_void,
+    }
+    impl SqliteDb {
+        fn open_readonly(api: &'static SqliteApi, path: &str) -> Option<Self> {
+            let path = CString::new(path).ok()?;
+            let mut db = std::ptr::null_mut();
+            let rc = unsafe { (api.open)(path.as_ptr(), &mut db, 1 /* READONLY */, std::ptr::null()) };
+            if rc != 0 || db.is_null() {
+                if !db.is_null() {
+                    unsafe { (api.close)(db) };
+                }
+                return None;
+            }
+            unsafe { (api.busy)(db, 200) };
+            Some(Self { api, raw: db })
+        }
+        fn prepare(&self, sql: &str) -> Option<SqliteStmt<'_>> {
+            let sql = CString::new(sql).ok()?;
+            let mut st = std::ptr::null_mut();
+            let rc = unsafe { (self.api.prepare)(self.raw, sql.as_ptr(), -1, &mut st, std::ptr::null_mut()) };
+            if rc != 0 || st.is_null() {
+                return None;
+            }
+            Some(SqliteStmt { _db: self, api: self.api, raw: st })
+        }
+    }
+    impl Drop for SqliteDb {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { (self.api.close)(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+    struct SqliteStmt<'a> {
+        _db: &'a SqliteDb,
+        api: &'static SqliteApi,
+        raw: *mut c_void,
+    }
+    impl SqliteStmt<'_> {
+        fn step_row(&mut self) -> bool {
+            unsafe { (self.api.step)(self.raw) == 100 }
+        }
+        fn col_i64(&self, col: i32) -> i64 {
+            unsafe { (self.api.col_i64)(self.raw, col) }
+        }
+        fn col_str(&self, col: i32) -> Option<String> {
+            let ptr = unsafe { (self.api.col_text)(self.raw, col) };
+            if ptr.is_null() {
+                None
+            } else {
+                Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+            }
+        }
+    }
+    impl Drop for SqliteStmt<'_> {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { (self.api.finalize)(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
 
-        let Ok(path) = CString::new(db_path) else { return list };
-        let mut db = std::ptr::null_mut();
-        if open(path.as_ptr(), &mut db, 1 /* READONLY */, std::ptr::null()) != 0 {
-            if !db.is_null() {
-                close(db);
+    let Some(api) = SqliteApi::get() else { return list };
+    let Some(db) = SqliteDb::open_readonly(api, &db_path) else { return list };
+    let fields = if details { ", substr(cast(n.Payload as text),1,16384)" } else { "" };
+    let tail = if details { " order by n.ArrivalTime desc limit 60" } else { "" };
+    let sql = format!(
+        "select n.Id, h.PrimaryId, n.ArrivalTime{fields} from Notification n join NotificationHandler h on h.RecordId=n.HandlerId where n.Type='toast'{tail}"
+    );
+    if let Some(mut st) = db.prepare(&sql) {
+        while st.step_row() {
+            let id = st.col_i64(0).max(0) as u32;
+            let Some(aumid) = st.col_str(1) else { continue };
+            let at = st.col_i64(2);
+            if is_dismissed_toast(id, at) {
+                continue;
             }
-            return list;
+            let lines = if details {
+                st.col_str(3).map_or_else(Vec::new, |p| text_nodes(&p))
+            } else {
+                vec![]
+            };
+            list.push(Notice {
+                id,
+                group: 0,
+                aumid: aumid.clone(),
+                app: aumid,
+                at,
+                lines,
+                icon: None,
+            });
         }
-        busy(db, 200);
-        let fields = if details { ", substr(cast(n.Payload as text),1,16384)" } else { "" };
-        let tail = if details { " order by n.ArrivalTime desc limit 60" } else { "" };
-        let sql = CString::new(format!(
-            "select n.Id, h.PrimaryId, n.ArrivalTime{fields} from Notification n join NotificationHandler h on h.RecordId=n.HandlerId where n.Type='toast'{tail}"
-        ))
-        .unwrap();
-        let mut st = std::ptr::null_mut();
-        if prepare(db, sql.as_ptr(), -1, &mut st, std::ptr::null_mut()) == 0 {
-            while step(st) == 100 {
-                let id = col_i64(st, 0).max(0) as u32;
-                let t = col_text(st, 1);
-                let at = col_i64(st, 2);
-                if t.is_null() || is_dismissed_toast(id, at) {
-                    continue;
-                }
-                let aumid = CStr::from_ptr(t).to_string_lossy().into_owned();
-                let payload = if details { col_text(st, 3) } else { std::ptr::null() };
-                let lines = if payload.is_null() {
-                    vec![]
-                } else {
-                    text_nodes(&CStr::from_ptr(payload).to_string_lossy())
-                };
-                list.push(Notice {
-                    id,
-                    group: 0,
-                    aumid: aumid.clone(),
-                    app: aumid,
-                    at,
-                    lines,
-                    icon: None,
-                });
-            }
-            finalize(st);
-        }
-        close(db);
     }
     list
 }

@@ -20,7 +20,6 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const FMT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -89,9 +88,7 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
 impl Gpu {
     pub fn new() -> windows::core::Result<Gpu> {
         unsafe {
-            let hinst = GetModuleHandleW(None)?;
-            let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: hinst.into(), lpszClassName: w!("MacDockGenieGpu"), ..Default::default() };
-            RegisterClassW(&wc);
+            let hinst = crate::win_util::register_class(w!("MacDockGenieGpu"), Some(proc), None)?;
             // layered + transparent = click-through; with no redirection bitmap the layered part costs nothing
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,

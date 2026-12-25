@@ -47,6 +47,7 @@ mod tile;
 mod tray;
 mod wechat;
 mod win_takeover;
+mod win_util;
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1580,10 +1581,15 @@ fn main() {
             let _ = windows::Win32::Foundation::CloseHandle(m);
         }
     }
-    unsafe {
-        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-        let _ = TerminateProcess(GetCurrentProcess(), 0);
-    }
+    // Cooperative graceful exit: arm a 600ms watchdog fallback so normal Rust/COM/CRT teardown
+    // completes cleanly, while guaranteeing a wedged OS COM/WinRT background thread never hangs exit.
+    let _ = std::thread::Builder::new().name("exit-watchdog".into()).spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1592,6 +1598,24 @@ mod tests {
 
     fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn coalesce_after_modal_drops_redundant_ticks_but_preserves_actions() {
+        EVENTS.with(|q| q.borrow_mut().clear());
+        let h = HWND::default();
+        push(Ev::Dock(h, DockEv::Wake));
+        push(Ev::Dock(h, DockEv::Wake));
+        push(Ev::Dock(h, DockEv::Refresh));
+        push(Ev::Dock(h, DockEv::Refresh));
+        push(Ev::Fly(1, flyout::FlyEv::Tick));
+        push(Ev::Spotlight);
+        push(Ev::Quit);
+        coalesce_after_modal();
+        let count = EVENTS.with(|q| q.borrow().len());
+        // Keeps 1 Wake + 1 Refresh + Spotlight + Quit = 4 (drops duplicate Wake/Refresh + FlyEv::Tick)
+        assert_eq!(count, 4);
+        EVENTS.with(|q| q.borrow_mut().clear());
     }
 
     #[test]

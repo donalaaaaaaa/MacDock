@@ -24,7 +24,6 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const FMT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -167,15 +166,8 @@ unsafe extern "system" fn vis_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 
 fn create_visual_window() -> windows::core::Result<HWND> {
     unsafe {
-        let hinst = GetModuleHandleW(None)?;
         let class = w!("MacDockGpuVisual");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(vis_wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: class,
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
+        let hinst = crate::win_util::register_class(class, Some(vis_wndproc), None)?;
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP
                 | WS_EX_LAYERED
@@ -873,7 +865,7 @@ impl DockGpu {
                     ctx.PSSetShader(&self.ps_plate, None);
                     ctx.VSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
                     ctx.PSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
-                    ctx.PSSetShaderResources(0, Some(&[self.backdrop_srv.clone()]));
+                    ctx.PSSetShaderResources(0, Some(std::slice::from_ref(&self.backdrop_srv)));
                     plate_bound = true;
                 }
                 ctx.Draw(3, 0);

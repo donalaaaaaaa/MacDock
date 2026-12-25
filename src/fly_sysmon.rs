@@ -376,3 +376,27 @@ impl Content for SysMonFlyout {
         Cmd::None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_process_guard_and_nonblocking_init() {
+        assert!(is_protected_process("explorer.exe"));
+        assert!(is_protected_process("DWM.EXE"));
+        assert!(is_protected_process("macdock.exe"));
+        assert!(is_protected_process("csrss.exe"));
+        assert!(!is_protected_process("notepad.exe"));
+        assert!(!is_protected_process("chrome.exe"));
+
+        // Non-blocking constructor never blocks and starts clean
+        let fly = SysMonFlyout::new();
+        assert!(!fly.needs_redraw_on_tick());
+        assert_eq!(fly.period_ms(), 1500);
+
+        // Synchronous snapshot reports valid total RAM
+        let sync = SysMonFlyout::new_sync();
+        assert!(sync.snap.ram_total_gb > 0.5);
+    }
+}

@@ -14,7 +14,6 @@ use tiny_skia::Pixmap;
 use windows::core::{w, GUID};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub struct Icon {
@@ -131,9 +130,7 @@ pub fn start(notify: isize) -> bool {
     }
     unsafe {
         if crate::taskbar::explorer_taskbar().is_none() { return false; }
-        let hinst = GetModuleHandleW(None).unwrap();
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinst.into(), lpszClassName: w!("Shell_TrayWnd"), ..Default::default() };
-        RegisterClassW(&wc);
+        let hinst = crate::win_util::register_class(w!("Shell_TrayWnd"), Some(wndproc), None).unwrap();
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("Shell_TrayWnd"), w!(""), WS_POPUP, 0, 0, 0, 0, HWND::default(), HMENU::default(), hinst, None,
         ) else {
@@ -464,10 +461,8 @@ mod tests {
             DefWindowProcW(h, msg, wp, lp)
         }
         let hwnd = unsafe {
-            let instance = GetModuleHandleW(None).unwrap();
             let name = w!("MacDockTestTrayReceiver");
-            let class = WNDCLASSW { lpfnWndProc: Some(receive), hInstance: instance.into(), lpszClassName: name, ..Default::default() };
-            RegisterClassW(&class);
+            let instance = crate::win_util::register_class(name, Some(receive), None).unwrap();
             CreateWindowExW(WINDOW_EX_STYLE(0), name, w!(""), WINDOW_STYLE(0),
                 0, 0, 0, 0, HWND_MESSAGE, HMENU::default(), instance, None).unwrap()
         };

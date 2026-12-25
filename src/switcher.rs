@@ -927,15 +927,7 @@ pub fn set_backtick(on: bool) {
 pub fn start() {
     std::thread::spawn(|| unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let hinst = GetModuleHandleW(None).unwrap();
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: w!("MacDockSwitcher"),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
+        let hinst = crate::win_util::register_class(w!("MacDockSwitcher"), Some(wndproc), Some(IDC_ARROW)).unwrap();
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
             w!("MacDockSwitcher"),

@@ -21,7 +21,7 @@ jobs:
       - name: Clippy lint
         shell: pwsh
         run: |
-          cargo +stable-x86_64-pc-windows-gnu clippy --all-targets --locked --target x86_64-pc-windows-gnu -- -W clippy::all
+          cargo +stable-x86_64-pc-windows-gnu clippy --all-targets --locked --target x86_64-pc-windows-gnu -- -D clippy::correctness -D clippy::suspicious -D clippy::perf -W clippy::all
 
       - name: Run full unit tests
         shell: pwsh

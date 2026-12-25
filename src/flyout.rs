@@ -11,7 +11,6 @@ use tiny_skia::PixmapPaint;
 use tiny_skia::{Color, FillRule, LineCap, Paint, Pixmap, Stroke, Transform};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -1276,15 +1275,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 
 fn create_window(window: bool) -> HWND {
     unsafe {
-        let hinst = GetModuleHandleW(None).unwrap();
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: w!("MacDockFlyout"),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
+        let hinst = crate::win_util::register_class(w!("MacDockFlyout"), Some(wndproc), Some(IDC_ARROW)).unwrap();
         // a window panel (Settings) is a normal app window: in Alt+Tab, minimizable, not always on top
         let settings_title = crate::shell::wide(crate::i18n::t("Dock Settings"));
         let (ex, title) = if window {

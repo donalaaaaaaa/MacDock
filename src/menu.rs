@@ -188,14 +188,7 @@ fn register() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| unsafe {
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: GetModuleHandleW(None).unwrap().into(),
-            lpszClassName: w!("MacDockMenu"),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
+        let _ = crate::win_util::register_class(w!("MacDockMenu"), Some(wndproc), Some(IDC_ARROW));
     });
 }
 

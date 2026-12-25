@@ -27,11 +27,15 @@ thread_local! {
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const WINEVENT_OUTOFCONTEXT: u32 = 0;
 
+fn is_bar_class(name: &str) -> bool {
+    name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
+}
+
 fn is_bar(h: HWND) -> bool {
     let mut buf = [0u16; 32];
     let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
     let c = String::from_utf16_lossy(&buf[..n]);
-    c == "Shell_TrayWnd" || c == "Shell_SecondaryTrayWnd"
+    is_bar_class(&c)
 }
 
 /// Explorer shows the taskbar again on its own (leaving a fullscreen app, minimizing one, display changes):
@@ -191,5 +195,26 @@ pub fn restore(force: bool) {
         for b in bars() {
             let _ = ShowWindow(b, SW_SHOW);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taskbar_class_matching_and_appbar_data_initialization() {
+        assert!(is_bar_class("Shell_TrayWnd"));
+        assert!(is_bar_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_bar_class("Progman"));
+        assert!(!is_bar_class("MacDockGpuWnd"));
+
+        let d = data(HWND(0x1234 as *mut _), ABS_AUTOHIDE);
+        assert_eq!(d.cbSize as usize, std::mem::size_of::<APPBARDATA>());
+        assert_eq!(d.lParam.0, ABS_AUTOHIDE);
+        // Non-forced restore when not hidden is a safe no-op
+        assert!(!HIDDEN.load(Ordering::Acquire));
+        restore(false);
+        assert!(!HIDDEN.load(Ordering::Acquire));
     }
 }

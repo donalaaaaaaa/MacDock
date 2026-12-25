@@ -2358,7 +2358,7 @@ unsafe fn execute_draw(
                     ctx.PSSetShader(&pipe.ps_plate, None);
                     ctx.VSSetConstantBuffers(0, Some(&[Some(pipe.plate_cb.clone())]));
                     ctx.PSSetConstantBuffers(0, Some(&[Some(pipe.plate_cb.clone())]));
-                    ctx.PSSetShaderResources(0, Some(&[bd_srv.clone()]));
+                    ctx.PSSetShaderResources(0, Some(std::slice::from_ref(&bd_srv)));
                     bound = BoundPass::Plate;
                     bound_srv_key = None;
                 }

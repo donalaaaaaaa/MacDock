@@ -16,7 +16,6 @@ use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, GetClipboardData, OpenClipboard, RemoveClipboardFormatListener,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -24,8 +23,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow, GetMessageW, IsIconic,
-    IsWindow, IsWindowVisible, PostThreadMessageW, RegisterClassW, SetForegroundWindow, TranslateMessage, HMENU,
-    HWND_MESSAGE, MSG, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW,
+    IsWindow, IsWindowVisible, PostThreadMessageW, SetForegroundWindow, TranslateMessage, HMENU,
+    HWND_MESSAGE, MSG, WM_CLIPBOARDUPDATE, WM_QUIT,
 };
 
 use crate::flyout::{white, Cmd, Content, Ui, ACCENT4};
@@ -86,15 +85,8 @@ fn listener_thread() {
     unsafe {
         let tid = GetCurrentThreadId();
         LISTENER_TID.store(tid, Ordering::Release);
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
         let class = w!("MacDockClipSink");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(sink_wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: class,
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
+        let hinst = crate::win_util::register_class(class, Some(sink_wndproc), None).unwrap_or_default();
         let Ok(hwnd) = CreateWindowExW(
             Default::default(),
             class,

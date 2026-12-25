@@ -294,15 +294,31 @@ pub const POWER_MODES: [(&str, GUID); 3] = [
 type GetOverlay = unsafe extern "system" fn(*mut GUID) -> u32;
 type SetOverlay = unsafe extern "system" fn(*const GUID) -> u32;
 
-fn powrprof(name: &[u8]) -> Option<unsafe extern "system" fn() -> isize> {
-    unsafe {
-        let lib = LoadLibraryW(w!("powrprof.dll")).ok()?;
-        GetProcAddress(lib, PCSTR(name.as_ptr()))
+struct PowrprofApi {
+    get_actual: Option<GetOverlay>,
+    get_effective: Option<GetOverlay>,
+    set_active: Option<SetOverlay>,
+}
+
+impl PowrprofApi {
+    fn get() -> Option<&'static Self> {
+        static API: std::sync::OnceLock<Option<PowrprofApi>> = std::sync::OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let lib = LoadLibraryW(w!("powrprof.dll")).ok()?;
+            let get_actual = GetProcAddress(lib, PCSTR(b"PowerGetActualOverlayScheme\0".as_ptr()))
+                .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, GetOverlay>(p));
+            let get_effective = GetProcAddress(lib, PCSTR(b"PowerGetEffectiveOverlayScheme\0".as_ptr()))
+                .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, GetOverlay>(p));
+            let set_active = GetProcAddress(lib, PCSTR(b"PowerSetActiveOverlayScheme\0".as_ptr()))
+                .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, SetOverlay>(p));
+            Some(Self { get_actual, get_effective, set_active })
+        })
+        .as_ref()
     }
 }
 
-fn overlay(name: &[u8]) -> Option<usize> {
-    let f: GetOverlay = unsafe { std::mem::transmute(powrprof(name)?) };
+fn query_overlay(f: Option<GetOverlay>) -> Option<usize> {
+    let f = f?;
     let mut g = GUID::zeroed();
     if unsafe { f(&mut g) } != 0 {
         return None;
@@ -313,12 +329,14 @@ fn overlay(name: &[u8]) -> Option<usize> {
 /// The mode the user picked (Settings › Power mode). Not the effective one: Energy Saver forces the effective
 /// overlay to Efficiency, which made the tile show Efficiency and a click look like it did nothing.
 pub fn power_mode() -> usize {
-    overlay(b"PowerGetActualOverlayScheme\0").unwrap_or(1)
+    PowrprofApi::get()
+        .and_then(|api| query_overlay(api.get_actual))
+        .unwrap_or(1)
 }
 
 /// Energy Saver (or battery saver) is holding the system at Efficiency over the user's pick.
 pub fn power_saver() -> bool {
-    overlay(b"PowerGetEffectiveOverlayScheme\0") == Some(0) && power_mode() != 0
+    PowrprofApi::get().and_then(|api| query_overlay(api.get_effective)) == Some(0) && power_mode() != 0
 }
 
 /// Energy Saver as Windows reports it (WinRT PowerManager, read only): None where the machine has no battery, else
@@ -337,9 +355,7 @@ pub fn energy_saver_on() -> Option<bool> {
 }
 
 pub fn set_power_mode(i: usize) {
-    let Some(f) = powrprof(b"PowerSetActiveOverlayScheme\0") else { return };
-    // the GUID goes by value; on x64 a 16-byte struct is passed by pointer, same as *const GUID
-    let f: SetOverlay = unsafe { std::mem::transmute(f) };
+    let Some(f) = PowrprofApi::get().and_then(|api| api.set_active) else { return };
     let g = POWER_MODES[i.min(2)].1;
     unsafe {
         f(&g);

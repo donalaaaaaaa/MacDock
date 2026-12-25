@@ -577,3 +577,31 @@ impl Content for Settings {
         Cmd::Emit(Ev::Settings(Change::Set(k, val, false)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_apply_and_tab_rows_cover_switches_sliders_and_cycles() {
+        let mut cfg = Config::default();
+        assert!(apply(&mut cfg, Key::IconSize, 64.0));
+        assert_eq!(cfg.icon_size, 64.0);
+        assert!(apply(&mut cfg, Key::AutoHide, 1.0));
+        assert!(cfg.auto_hide);
+        assert!(apply(&mut cfg, Key::DockTransparent, 1.0));
+        assert!(cfg.dock_transparent);
+        assert!(apply(&mut cfg, Key::Position, 0.0));
+        assert_eq!(cfg.dock_position, POSITIONS[0]);
+
+        cfg.magnify_speed = 2.0;
+        cfg.hide_delay_ms = 900.0;
+        reset_animations(&mut cfg);
+        assert_eq!(cfg.magnify_speed, Config::default().magnify_speed);
+        assert_eq!(cfg.hide_delay_ms, Config::default().hide_delay_ms);
+
+        for tab in 0..TABS.len() {
+            assert!(!rows_for(tab).is_empty(), "settings tab {tab} must have rows");
+        }
+    }
+}

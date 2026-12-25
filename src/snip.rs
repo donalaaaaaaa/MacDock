@@ -26,7 +26,6 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_DIB;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -381,16 +380,8 @@ impl SnipOverlay {
         unsafe {
             let CapturedScreen { vx, vy, vw, vh, prev_fg, mut raw } = cap;
 
-            let hinst = GetModuleHandleW(None).ok()?;
             let class = w!("MacDockSnip");
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(snip_wndproc),
-                hInstance: hinst.into(),
-                lpszClassName: class,
-                hCursor: LoadCursorW(None, IDC_CROSS).unwrap_or_default(),
-                ..Default::default()
-            };
-            RegisterClassW(&wc);
+            let hinst = crate::win_util::register_class(class, Some(snip_wndproc), Some(IDC_CROSS)).ok()?;
             let hwnd = CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class,
