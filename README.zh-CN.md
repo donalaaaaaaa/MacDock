@@ -11,11 +11,12 @@
 
 <p align="center"><img src="docs/cover.png" alt="MacDock · Windows 桌面，从未如此优雅" width="600"></p>
 
-## 核心优化特性
+## 核心优化特性（V51.1）
 
-- **全透明无底板程序坞 & 无方框原生图标（默认启用）**：
-  - 默认启用全透明程序坞（`DockTransparent: true`）：Direct3D 11 渲染管线直接跳过 Pass 1 玻璃底板着色器，同时完全禁用 `Windows.Graphics.Capture` 实时桌面抓取与壁纸模糊缓存，大幅降低自身内存与显存占用；浮动图标配有柔和接地阴影，运行指示点自带深色对比光晕，在任意明暗壁纸上均清晰锐利。
-  - 彻底去除图标方框（`IconTiles: false`）：默认关闭圆角方框底板；内置 `Apps` 启动图标与回退图标改为无底板透明绘制；修复 `shell.rs` 的 UWP/商店应用图标匹配逻辑，优先选用透明无底板 `altform-unplated` 资源。
+- **液态玻璃半透明程序坞 + 无方框透明应用图标（默认启用）**：
+  - 默认保留原有的半透明液态玻璃程序坞底板（`DockTransparent: false`），并默认去除应用图标圆角方框底板（`IconTiles: false`），让应用图标如回收站一般通透呈现；内置 `Apps` 启动图标与回退图标采用透明无底板绘制，`shell.rs` 优先选用 `altform-unplated` 透明资源；旧版配置升级时自动迁移一次（仍可在设置中随时手动切换）。
+  - **跨进程点击穿透修复**：将 D3D11 + DirectComposition 视觉层拆分为独立 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 渲染窗口，输入命中窗口严格贴合可见程序坞底板区域，彻底修复程序坞上方透明预留区拦截其他应用输入框与按钮点击的问题；同时加固 `WH_KEYBOARD_LL` 钩子防止锁屏/UAC 后 Win 键状态残留。
+  - **高清系统托盘图标 & 全中文界面**：托盘图标按原生 `HICON` 尺寸提取并以 `SM_CXSMICON` 整数像素对齐绘制（消除 GDI 拉伸与二次重采样模糊）；顶部菜单栏、系统菜单、设置面板、剪贴板与内存监视器全面补齐简体中文文案。
 - **Rust 原生接管 Windows 高内存壳层功能（`win_takeover.rs` / `clipboard.rs` / `osd.rs` / `fly_sysmon.rs`）**：
   - **快捷键接管与壳层内存守护（`win_takeover.rs`）**：通过低延迟 `WH_KEYBOARD_LL` 线程接管 `Win` 单击（→ 应用抽屉）、`Win+S`/`Win+Q`（→ Spotlight）、`Win+A`（→ 控制中心）、`Win+N`（→ 通知中心）、`Win+V`（→ Rust 剪贴板），同时保留 `Win+E/D/L/方向键/Shift+S/Tab` 等原生组合键；自动回收并抑制冗余的 Windows 11 XAML/WebView2 壳层宿主（`StartMenuExperienceHost.exe`、`SearchHost.exe`、`Widgets.exe`、`ShellExperienceHost.exe`），定期整理 `explorer.exe` 与自身工作集内存，并完整备份/恢复所有每用户 HKCU 策略（退出或 `--restore` 100% 还原）。
   - **原生 Rust 剪贴板历史（`clipboard.rs`）**：接管 `Win+V` 替代重型 `TextInputHost.exe`，基于 `AddClipboardFormatListener` 零轮询被动监听（闲置 0% CPU、< 100 KB 内存），支持实时搜索、置顶、删除与一键自动粘贴，面板关闭后 0 MB 界面内存。
@@ -34,7 +35,7 @@
 - 解压便携版 ZIP（保留 `fonts` 文件夹）双击 **`macdock.exe`** 即可运行；单应用图标尺寸与替换可使用 **`IconTool.exe`**。
 - 点击左上角菜单 → **退出程序坞**（关闭菜单栏时右键程序坞空白处）可正常恢复任务栏。
 - 异常恢复任务栏：`.\macdock.exe --restore`
-- 本地配置位于 `%APPDATA%\MacDock-Preview-V2\config.json`（[中文快速说明](docs/quick-start.zh-CN.txt) · [版本更新说明](docs/release-v51.0.md)）。
+- 本地配置位于 `%APPDATA%\MacDock-Preview-V2\config.json`（[中文快速说明](docs/quick-start.zh-CN.txt) · [版本更新说明](docs/release-v51.1.md)）。
 
 ## 从源码构建（Windows 11 x64）
 

@@ -328,6 +328,13 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
     }
 
     // 3. Intercept targeted Win+<key> shell chords while letting Win+E/D/L/Arrows/Shift+S/Tab pass through
+    // Auto-clear stale Win flags if a key-up was missed across Lock Screen (Win+L) or UAC secure desktop.
+    if LWIN_DOWN.load(Ordering::Relaxed) && !mod_down(VK_LWIN) {
+        LWIN_DOWN.store(false, Ordering::Relaxed);
+    }
+    if RWIN_DOWN.load(Ordering::Relaxed) && !mod_down(VK_RWIN) {
+        RWIN_DOWN.store(false, Ordering::Relaxed);
+    }
     let win_held = LWIN_DOWN.load(Ordering::Relaxed) || RWIN_DOWN.load(Ordering::Relaxed);
     if win_held && is_down {
         WIN_CHORD.store(true, Ordering::Relaxed);

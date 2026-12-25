@@ -129,8 +129,6 @@ thread_local! {
     static TRACKING: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static PRIMARY_HWND: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static SHELLHOOK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    /// Interactive screen-pixel hit rectangle per dock window for click-through `WM_NCHITTEST`.
-    static HIT_RECTS: RefCell<HashMap<isize, RECT>> = RefCell::new(HashMap::new());
 }
 
 fn ev(h: HWND, e: DockEv) {
@@ -255,16 +253,7 @@ fn shift_down() -> bool {
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        WM_NCHITTEST => {
-            let x = (l.0 & 0xFFFF) as i16 as i32;
-            let y = ((l.0 >> 16) & 0xFFFF) as i16 as i32;
-            let hit = HIT_RECTS.with(|m| {
-                m.borrow()
-                    .get(&(h.0 as isize))
-                    .is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-            });
-            return LRESULT(if hit { HTCLIENT as isize } else { HTTRANSPARENT as isize });
-        }
+        WM_NCHITTEST => return LRESULT(HTCLIENT as isize),
         WM_MOUSEMOVE => {
             if TRACKING.get() != h.0 as isize {
                 let mut t = TRACKMOUSEEVENT {
@@ -327,9 +316,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             crate::genie::restore_system_animation();
         }
         WM_DESTROY => {
-            HIT_RECTS.with(|m| {
-                m.borrow_mut().remove(&(h.0 as isize));
-            });
             if PRIMARY_HWND.get() == h.0 as isize {
                 PostQuitMessage(0);
             }
@@ -764,6 +750,7 @@ pub struct Dock {
     win_w: f64,
     win_h: f64,
     placed_rect: (i32, i32, i32, i32),
+    placed_hit_rect: (i32, i32, i32, i32),
 
     items: Vec<Item>,
     icons: HashMap<String, (String, Option<Rc<Pixmap>>)>,
@@ -1007,7 +994,7 @@ impl Dock {
         let (screen_w, screen_h, dpi) = display.dimensions();
         let now = Instant::now();
         let seen = cfg.badges.then(badges::Seen::load);
-        let gpu = DockGpu::new(hwnd).ok();
+        let gpu = DockGpu::new().ok();
         Dock {
             hwnd,
             cfg,
@@ -1021,6 +1008,7 @@ impl Dock {
             win_w: 1.0,
             win_h: 1.0,
             placed_rect: (0, 0, 0, 0),
+            placed_hit_rect: (0, 0, 0, 0),
             items: Vec::new(),
             icons: HashMap::new(),
             gpu,
@@ -1111,6 +1099,9 @@ impl Dock {
             self.reserve();
         }
         self.frame();
+        if let Some(g) = &self.gpu {
+            g.show();
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             SetTimer(self.hwnd, TIMER_REFRESH, 700, None);
@@ -1366,6 +1357,7 @@ impl Dock {
         self.dpi = dpi;
         self.fit_b = f64::MAX;
         self.placed_rect = (0, 0, 0, 0);
+        self.placed_hit_rect = (0, 0, 0, 0);
         self.icons.clear();
         self.load_frost();
         self.refresh(true);
@@ -1447,6 +1439,9 @@ impl Dock {
         self.hidden = true;
         self.hide.snap(1.0);
         self.drawn_hash = 0;
+        if let Some(g) = &self.gpu {
+            g.hide();
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             SetTimer(self.hwnd, TIMER_REFRESH, 3000, None);
@@ -1465,6 +1460,9 @@ impl Dock {
         self.frame();
         if self.hidden {
             return;
+        }
+        if let Some(g) = &self.gpu {
+            g.show();
         }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -1534,7 +1532,7 @@ impl Dock {
         if exe.is_none() && !spec.to_lowercase().starts_with("shell:") && std::path::Path::new(spec).is_dir() {
             return shell::icon(spec, px).map(Rc::new);
         }
-        let ask = if self.cfg.icon_tiles { px.max(256) } else { px.max(128) };
+        let ask = px.max(256);
         let raw = shell::icon(spec, ask).or_else(|| exe.and_then(|e| shell::icon(e, ask)))?;
         if self.cfg.icon_tiles {
             if let Some(t) = tile::make(&raw, px) {
@@ -3117,59 +3115,94 @@ impl Dock {
             }
         }
 
-        // Skip redundant GPU present if nothing moved
-        let frame_hash = self.compute_frame_hash(pw, ph, win_x, win_y);
-        if self.drawn_hash == frame_hash && self.placed_rect == (wx_px, wy_px, pw as i32, ph as i32) {
-            return;
-        }
-        self.drawn_hash = frame_hash;
-
-        // Recover D3D11 device seamlessly if GPU reset occurred
-        if self.gpu.as_ref().is_none_or(|g| !g.is_healthy()) {
-            self.gpu = DockGpu::new(self.hwnd).ok();
-        }
-        let Some(_) = self.gpu.as_ref() else { return };
-
-        // Move/resize Win32 window ONLY when bounds actually change
-        let want_rect = (wx_px, wy_px, pw as i32, ph as i32);
-        if self.placed_rect != want_rect {
-            unsafe {
-                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, wx_px, wy_px, pw as i32, ph as i32, SWP_NOACTIVATE);
-            }
-            self.placed_rect = want_rect;
-        }
-
         let edge = self.edge();
         let vertical = edge.vertical();
         let (sox, soy) = self.slide_offset();
         let (plx, ply, plw, plh) = self.plate_box();
         let radius = plate_radius(edge) as f32;
 
-        // Update lock-free interactive hit rectangle for click-through WM_NCHITTEST
+        // Compute tight screen-pixel interactive hit bounds for the invisible input window (`self.hwnd`).
+        // The DirectComposition visual window (`vis_hwnd`) is WS_EX_LAYERED | WS_EX_TRANSPARENT so all
+        // transparent headroom above/beside the dock passes clicks straight through to underlying apps.
         let tallest = self.items.iter().map(|i| i.size).fold(b, f64::max);
-        let hit_rect = match edge {
-            DockEdge::Bottom => RECT {
-                left: wx_px + ((plx + sox - 4.0) * dpi).floor() as i32,
-                top: wy_px + ((ply + soy + plh - icon_pad(edge) - tallest - 8.0) * dpi).floor() as i32,
-                right: wx_px + ((plx + sox + plw + 4.0) * dpi).ceil() as i32,
-                bottom: wy_px + ph as i32,
-            },
-            DockEdge::Left => RECT {
-                left: wx_px,
-                top: wy_px + ((ply + soy - 4.0) * dpi).floor() as i32,
-                right: wx_px + ((plx + sox + plw + tallest + 8.0) * dpi).ceil() as i32,
-                bottom: wy_px + ((ply + soy + plh + 4.0) * dpi).ceil() as i32,
-            },
-            DockEdge::Right => RECT {
-                left: wx_px + ((plx + sox - tallest - 8.0) * dpi).floor() as i32,
-                top: wy_px + ((ply + soy - 4.0) * dpi).floor() as i32,
-                right: wx_px + pw as i32,
-                bottom: wy_px + ((ply + soy + plh + 4.0) * dpi).ceil() as i32,
-            },
+        let want_rect = (wx_px, wy_px, pw as i32, ph as i32);
+        let want_hit = if self.hide.value >= 0.98 || plw <= 1.0 || plh <= 1.0 {
+            (wx_px, wy_px + ph as i32, 0, 0)
+        } else {
+            let raw = match edge {
+                DockEdge::Bottom => {
+                    let top_dip = (ply + soy - 2.0).min(ply + soy + plh - icon_pad(edge) - tallest - 2.0);
+                    RECT {
+                        left: wx_px + ((plx + sox - 2.0) * dpi).floor() as i32,
+                        top: wy_px + (top_dip * dpi).floor() as i32,
+                        right: wx_px + ((plx + sox + plw + 2.0) * dpi).ceil() as i32,
+                        bottom: wy_px + ph as i32,
+                    }
+                }
+                DockEdge::Left => {
+                    let right_dip = (plx + sox + plw + 2.0).max(plx + sox + icon_pad(edge) + tallest + 2.0);
+                    RECT {
+                        left: wx_px,
+                        top: wy_px + ((ply + soy - 2.0) * dpi).floor() as i32,
+                        right: wx_px + (right_dip * dpi).ceil() as i32,
+                        bottom: wy_px + ((ply + soy + plh + 2.0) * dpi).ceil() as i32,
+                    }
+                }
+                DockEdge::Right => {
+                    let left_dip = (plx + sox - 2.0).min(plx + sox + plw - icon_pad(edge) - tallest - 2.0);
+                    RECT {
+                        left: wx_px + (left_dip * dpi).floor() as i32,
+                        top: wy_px + ((ply + soy - 2.0) * dpi).floor() as i32,
+                        right: wx_px + pw as i32,
+                        bottom: wy_px + ((ply + soy + plh + 2.0) * dpi).ceil() as i32,
+                    }
+                }
+            };
+            let dr = self.display.rect;
+            let l = raw.left.max(dr.left);
+            let t = raw.top.max(dr.top);
+            let r = raw.right.min(dr.right);
+            let bt = raw.bottom.min(dr.bottom);
+            if r > l && bt > t {
+                (l, t, r - l, bt - t)
+            } else {
+                (wx_px, wy_px + ph as i32, 0, 0)
+            }
         };
-        HIT_RECTS.with(|m| {
-            m.borrow_mut().insert(self.hwnd.0 as isize, hit_rect);
-        });
+
+        // Skip redundant GPU present if nothing moved
+        let frame_hash = self.compute_frame_hash(pw, ph, win_x, win_y);
+        if self.drawn_hash == frame_hash && self.placed_rect == want_rect && self.placed_hit_rect == want_hit {
+            return;
+        }
+        self.drawn_hash = frame_hash;
+
+        // Recover D3D11 device seamlessly if GPU reset occurred
+        if self.gpu.as_ref().is_none_or(|g| !g.is_healthy()) {
+            self.gpu = DockGpu::new().ok();
+            self.placed_rect = (0, 0, 0, 0);
+            if let Some(g) = &self.gpu {
+                if !self.hidden {
+                    g.show();
+                }
+            }
+        }
+        let Some(_) = self.gpu.as_ref() else { return };
+
+        // Move/resize click-through visual window and tight hit window ONLY when bounds actually change
+        if self.placed_rect != want_rect {
+            if let Some(g) = &self.gpu {
+                g.set_bounds(want_rect.0, want_rect.1, want_rect.2, want_rect.3, !self.menu_up);
+            }
+            self.placed_rect = want_rect;
+        }
+        if self.placed_hit_rect != want_hit {
+            let flags = if self.menu_up { SWP_NOACTIVATE | SWP_NOZORDER } else { SWP_NOACTIVATE };
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, want_hit.0, want_hit.1, want_hit.2, want_hit.3, flags);
+            }
+            self.placed_hit_rect = want_hit;
+        }
 
         let transparent = self.cfg.dock_transparent;
         // Prepare wallpaper + optional live backdrop texture ONLY when glass plate is enabled
@@ -3871,10 +3904,10 @@ fn shell_tiles(configured: Option<String>, px: u32, max_age: Duration, seen: u64
         let spawned = std::thread::Builder::new().name("shell-tiles".into()).spawn(move || {
             use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
             let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-            let trash = shell::icon(TRASH, px).map(|p| tile::native(p, px));
+            let trash = shell::icon(TRASH, px.max(256)).map(|p| tile::native(p, px));
             tiles().publish(&job, |l| replace_tile(&mut l.trash_icon, trash), false);
             let dir = job.0.clone().filter(|d| std::path::Path::new(d).is_dir()).or_else(downloads_dir);
-            let icon = dir.as_deref().and_then(|d| shell::icon(d, px)).map(|p| tile::native(p, px));
+            let icon = dir.as_deref().and_then(|d| shell::icon(d, px.max(256))).map(|p| tile::native(p, px));
             tiles().publish(
                 &job,
                 |l| {

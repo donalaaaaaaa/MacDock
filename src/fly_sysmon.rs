@@ -55,7 +55,7 @@ impl SysMonFlyout {
 
 impl Content for SysMonFlyout {
     fn width(&self) -> f32 {
-        460.0
+        500.0
     }
 
     fn redraw_on_move(&self) -> bool {
@@ -71,11 +71,11 @@ impl Content for SysMonFlyout {
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
-        let w = self.width();
-        let mut y = 14.0;
+        let w = ui.w;
+        let mut y = 2.0;
 
         // Title + live takeover status pill
-        ui.text(16.0, y, t("Activity & Memory Monitor"), 14.5, 600, white(245), w - 160.0);
+        ui.text(2.0, y, t("Activity & Memory Monitor"), 14.5, 600, white(245), w - 120.0);
         let status_txt = if self.snap.guardian_enabled && self.snap.hotkeys_enabled {
             t("Takeover Active")
         } else if self.snap.guardian_enabled || self.snap.hotkeys_enabled {
@@ -95,18 +95,18 @@ impl Content for SysMonFlyout {
         } else {
             white(180)
         };
-        ui.fill(w - 16.0 - pill_w, y - 1.0, pill_w, 20.0, 10.0, pill_col);
-        ui.text(w - 16.0 - pill_w + 8.0, y + 3.0, status_txt, 10.5, 600, txt_col, sw + 4.0);
+        ui.fill(w - pill_w, y - 1.0, pill_w, 20.0, 10.0, pill_col);
+        ui.text(w - pill_w + 8.0, y + 3.0, status_txt, 10.5, 600, txt_col, sw + 4.0);
         y += 28.0;
 
         // 2x2 live metric cards
         let gap = 8.0;
-        let card_w = (w - 32.0 - gap) * 0.5;
+        let card_w = (w - gap) * 0.5;
         let card_h = 56.0;
 
         // Card 1: CPU
-        let x0 = 16.0;
-        let x1 = 16.0 + card_w + gap;
+        let x0 = 0.0;
+        let x1 = card_w + gap;
         ui.fill(x0, y, card_w, card_h, 10.0, white(14));
         ui.text(x0 + 11.0, y + 8.0, t("CPU"), 11.0, 500, white(155), card_w - 60.0);
         let cpu_str = format!("{:.0}%", self.snap.cpu_percent);
@@ -136,7 +136,7 @@ impl Content for SysMonFlyout {
         ui.text(x0 + 11.0, y + 8.0, t("MacDock Footprint"), 11.0, 500, white(155), card_w - 22.0);
         let self_str = format!("{:.1} MB", self.snap.self_ram_mb);
         ui.text(x0 + 11.0, y + 25.0, &self_str, 15.0, 600, GREEN, card_w - 22.0);
-        let exp_str = format!("Explorer: {:.0} MB", self.snap.explorer_ram_mb);
+        let exp_str = crate::i18n::fmt!("Explorer: {:.0} MB", "资源管理器: {:.0} MB", self.snap.explorer_ram_mb);
         ui.text(x0 + 11.0, y + 42.0, &exp_str, 10.0, 400, white(135), card_w - 22.0);
 
         // Card 4: Reclaimed Windows Shell RAM
@@ -144,12 +144,17 @@ impl Content for SysMonFlyout {
         ui.text(x1 + 11.0, y + 8.0, t("Reclaimed from Win Shell"), 11.0, 500, white(185), card_w - 22.0);
         let rec_str = format!("+{:.1} MB", self.snap.reclaimed_mb);
         ui.text(x1 + 11.0, y + 25.0, &rec_str, 15.0, 600, GREEN, card_w - 22.0);
-        let stat_str = format!("{} hosts · {} trims", self.snap.host_kills, self.snap.ws_trims);
+        let stat_str = crate::i18n::fmt!(
+            "{} hosts · {} trims",
+            "已回收 {} 个宿主 · 整理 {} 次",
+            self.snap.host_kills,
+            self.snap.ws_trims
+        );
         ui.text(x1 + 11.0, y + 42.0, &stat_str, 10.0, 400, white(150), card_w - 22.0);
         y += card_h + 12.0;
 
         // Action Buttons
-        let btn_w = (w - 32.0 - gap) * 0.5;
+        let btn_w = (w - gap) * 0.5;
         let rec_hot = ui.hit(ID_RECLAIM, x0, y, btn_w, 30.0);
         ui.fill(
             x0,
@@ -171,42 +176,42 @@ impl Content for SysMonFlyout {
         y += 38.0;
 
         if let Some(msg) = &self.notice {
-            ui.text(16.0, y, msg, 11.0, 500, GREEN, w - 32.0);
+            ui.text(2.0, y, msg, 11.0, 500, GREEN, w - 4.0);
             y += 18.0;
         }
 
         // Section: Windows Shell Takeover Status
-        ui.text(16.0, y, t("Windows Shell Takeover"), 11.5, 600, white(155), w - 32.0);
+        ui.text(2.0, y, t("Windows Shell Takeover"), 11.5, 600, white(155), w - 4.0);
         y += 20.0;
         for h in &self.snap.hosts {
-            ui.fill(16.0, y, w - 32.0, 26.0, 7.0, white(10));
-            ui.text(24.0, y + 5.0, h.name, 11.5, 500, white(235), 175.0);
-            ui.text(200.0, y + 6.0, t(h.role), 10.5, 400, white(140), 145.0);
+            ui.fill(0.0, y, w, 26.0, 7.0, white(10));
+            ui.text(8.0, y + 5.0, h.name, 11.5, 500, white(235), 175.0);
+            ui.text(186.0, y + 6.0, t(h.role), 10.5, 400, white(140), 150.0);
             let (badge, col) = if h.running {
                 (format!("{:.0} MB", h.working_set_mb), AMBER)
             } else {
                 (t("0 MB").to_string(), GREEN)
             };
             let bw = ui.text_w(&badge, 11.0, 600);
-            ui.text(w - 24.0 - bw, y + 5.5, &badge, 11.0, 600, col, 80.0);
+            ui.text(w - 8.0 - bw, y + 5.5, &badge, 11.0, 600, col, 90.0);
             y += 30.0;
         }
         y += 6.0;
 
         // Section: Top Memory Processes
-        ui.text(16.0, y, t("Top Memory Processes"), 11.5, 600, white(155), w - 32.0);
+        ui.text(2.0, y, t("Top Memory Processes"), 11.5, 600, white(155), w - 4.0);
         y += 20.0;
 
         for (i, p) in self.snap.top_procs.iter().take(7).enumerate() {
-            ui.fill(16.0, y, w - 32.0, 28.0, 7.0, white(10));
-            ui.text(24.0, y + 6.0, &p.name, 12.0, 500, white(236), 195.0);
+            ui.fill(0.0, y, w, 28.0, 7.0, white(10));
+            ui.text(8.0, y + 6.0, &p.name, 12.0, 500, white(236), 195.0);
             let mb = format!("{:.0} MB", p.working_set_mb);
             let mbw = ui.text_w(&mb, 11.5, 500);
-            ui.text(w - 134.0 - mbw, y + 6.5, &mb, 11.5, 500, white(190), 70.0);
+            ui.text(w - 118.0 - mbw, y + 6.5, &mb, 11.5, 500, white(190), 70.0);
 
             // Inline Trim button
             let trim_id = ID_TRIM_BASE + i as u32;
-            let tx = w - 122.0;
+            let tx = w - 106.0;
             let thot = ui.hit(trim_id, tx, y + 4.0, 48.0, 20.0);
             ui.fill(tx, y + 4.0, 48.0, 20.0, 5.0, white(if thot { 36 } else { 18 }));
             let trl = t("Trim");
@@ -216,7 +221,7 @@ impl Content for SysMonFlyout {
             // Inline End button (disabled for critical OS processes)
             if !is_protected_process(&p.name) {
                 let end_id = ID_END_BASE + i as u32;
-                let ex = w - 68.0;
+                let ex = w - 52.0;
                 let ehot = ui.hit(end_id, ex, y + 4.0, 44.0, 20.0);
                 ui.fill(
                     ex,

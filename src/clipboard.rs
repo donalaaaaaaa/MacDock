@@ -288,9 +288,9 @@ fn format_age(ts: Instant) -> String {
     if s < 60 {
         t("Just now").to_string()
     } else if s < 3600 {
-        format!("{}m", s / 60)
+        crate::i18n::fmt!("{}m", "{} 分钟前", s / 60)
     } else {
-        format!("{}h", s / 3600)
+        crate::i18n::fmt!("{}h", "{} 小时前", s / 3600)
     }
 }
 
@@ -340,7 +340,7 @@ impl ClipboardFlyout {
 
 impl Content for ClipboardFlyout {
     fn width(&self) -> f32 {
-        430.0
+        460.0
     }
 
     fn redraw_on_move(&self) -> bool {
@@ -348,24 +348,24 @@ impl Content for ClipboardFlyout {
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
-        let w = self.width();
-        let mut y = 14.0;
+        let w = ui.w;
+        let mut y = 2.0;
 
         // Title bar + Clear unpinned button
-        ui.text(16.0, y, t("Clipboard History"), 14.5, 600, white(245), w - 120.0);
-        let clear_hot = ui.hit(ID_CLEAR, w - 82.0, y - 2.0, 66.0, 24.0);
-        ui.fill(w - 82.0, y - 2.0, 66.0, 24.0, 6.0, white(if clear_hot { 34 } else { 18 }));
+        ui.text(2.0, y, t("Clipboard History"), 14.5, 600, white(245), w - 80.0);
+        let clear_hot = ui.hit(ID_CLEAR, w - 66.0, y - 2.0, 66.0, 24.0);
+        ui.fill(w - 66.0, y - 2.0, 66.0, 24.0, 6.0, white(if clear_hot { 34 } else { 18 }));
         let cl = t("Clear");
         let cw = ui.text_w(cl, 11.5, 500);
-        ui.text(w - 82.0 + (66.0 - cw) * 0.5, y + 3.0, cl, 11.5, 500, white(220), 60.0);
+        ui.text(w - 66.0 + (66.0 - cw) * 0.5, y + 3.0, cl, 11.5, 500, white(220), 60.0);
         y += 30.0;
 
         // Compact live search box (type directly to filter)
-        ui.fill(16.0, y, w - 32.0, 30.0, 8.0, white(16));
+        ui.fill(0.0, y, w, 30.0, 8.0, white(16));
         if self.query.is_empty() {
-            ui.text(26.0, y + 7.0, t("Type to filter clips… (Enter to paste)"), 12.0, 400, white(115), w - 52.0);
+            ui.text(10.0, y + 7.0, t("Type to filter clips… (Enter to paste)"), 12.0, 400, white(115), w - 20.0);
         } else {
-            ui.text(26.0, y + 7.0, &self.query, 12.5, 500, white(245), w - 52.0);
+            ui.text(10.0, y + 7.0, &self.query, 12.5, 500, white(245), w - 20.0);
         }
         y += 38.0;
 
@@ -377,7 +377,7 @@ impl Content for ClipboardFlyout {
 
         if items.is_empty() {
             ui.text(
-                16.0,
+                2.0,
                 y + 12.0,
                 if self.query.is_empty() {
                     t("Clipboard is empty. Copy text anywhere to record it.")
@@ -387,7 +387,7 @@ impl Content for ClipboardFlyout {
                 12.5,
                 400,
                 white(135),
-                w - 32.0,
+                w - 4.0,
             );
             return y + 48.0;
         }
@@ -395,7 +395,7 @@ impl Content for ClipboardFlyout {
         for (i, item) in items.iter().enumerate() {
             let row_h = 44.0;
             let row_id = ID_ROW_BASE + i as u32;
-            let hot = ui.hit(row_id, 16.0, y, w - 32.0, row_h);
+            let hot = ui.hit(row_id, 0.0, y, w, row_h);
             let sel = i == self.selected;
             let bg = if sel {
                 (ACCENT4.0, ACCENT4.1, ACCENT4.2, 68)
@@ -404,24 +404,29 @@ impl Content for ClipboardFlyout {
             } else {
                 white(10)
             };
-            ui.fill(16.0, y, w - 32.0, row_h, 9.0, bg);
+            ui.fill(0.0, y, w, row_h, 9.0, bg);
 
             // Pinned accent bar
             if item.pinned {
-                ui.fill(19.0, y + 9.0, 3.0, row_h - 18.0, 1.5, ACCENT4);
+                ui.fill(3.0, y + 9.0, 3.0, row_h - 18.0, 1.5, ACCENT4);
             }
 
-            let text_x = if item.pinned { 28.0 } else { 24.0 };
-            let text_w = w - text_x - 84.0;
+            let text_x = if item.pinned { 12.0 } else { 8.0 };
+            let text_w = w - text_x - 68.0;
             ui.text(text_x, y + 7.0, &item.preview, 12.5, 500, white(242), text_w);
-            let meta = format!("{} · {} chars", format_age(item.captured), item.text.chars().count());
+            let meta = crate::i18n::fmt!(
+                "{} · {} chars",
+                "{} · {} 字",
+                format_age(item.captured),
+                item.text.chars().count()
+            );
             ui.text(text_x, y + 25.0, &meta, 10.5, 400, white(135), text_w);
 
             // Inline Pin & Delete buttons
             let pin_id = ID_PIN_BASE + i as u32;
             let del_id = ID_DEL_BASE + i as u32;
-            let pin_x = w - 72.0;
-            let del_x = w - 44.0;
+            let pin_x = w - 56.0;
+            let del_x = w - 28.0;
             let pin_hot = ui.hit(pin_id, pin_x, y + 10.0, 24.0, 24.0);
             let del_hot = ui.hit(del_id, del_x, y + 10.0, 24.0, 24.0);
             if pin_hot || item.pinned {

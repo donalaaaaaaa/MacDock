@@ -1093,10 +1093,58 @@ fn ico_selects_the_smallest_sufficient_frame_or_the_largest_available() {
     }
 }
 
+/// Native pixel dimensions of an `HICON`'s underlying bitmap (always frees temporary GDI bitmaps).
+pub fn icon_native_size(h: HICON) -> Option<(u32, u32)> {
+    if h.0.is_null() {
+        return None;
+    }
+    unsafe {
+        let mut ii = windows::Win32::UI::WindowsAndMessaging::ICONINFO::default();
+        windows::Win32::UI::WindowsAndMessaging::GetIconInfo(h, &mut ii).ok()?;
+        let mut res = None;
+        if !ii.hbmColor.is_invalid() {
+            let mut bm = BITMAP::default();
+            if GetObjectW(ii.hbmColor, size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) != 0
+                && bm.bmWidth > 0
+                && bm.bmHeight != 0
+            {
+                res = Some((bm.bmWidth as u32, bm.bmHeight.unsigned_abs()));
+            }
+        } else if !ii.hbmMask.is_invalid() {
+            let mut bm = BITMAP::default();
+            if GetObjectW(ii.hbmMask, size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) != 0
+                && bm.bmWidth > 0
+                && bm.bmHeight != 0
+            {
+                res = Some((bm.bmWidth as u32, (bm.bmHeight.unsigned_abs() / 2).max(1)));
+            }
+        }
+        if !ii.hbmColor.is_invalid() {
+            let _ = DeleteObject(ii.hbmColor);
+        }
+        if !ii.hbmMask.is_invalid() {
+            let _ = DeleteObject(ii.hbmMask);
+        }
+        res
+    }
+}
+
+/// Extract an `HICON` at its exact native pixel dimensions (never stretching small tray icons via GDI).
+pub fn icon_pixmap_native(h: HICON, fallback_px: u32) -> Option<Pixmap> {
+    let (w, ht) = icon_native_size(h)
+        .map(|(w, ht)| (w.clamp(1, 256), ht.clamp(1, 256)))
+        .unwrap_or((fallback_px.clamp(1, 256), fallback_px.clamp(1, 256)));
+    icon_pixmap_wh(h, w, ht)
+}
+
 /// An HICON as premultiplied BGRA: drawn on black and on white, alpha from the difference (works for 32-bit
 /// icons and for old masked ones alike).
 pub fn icon_pixmap(h: HICON, px: u32) -> Option<Pixmap> {
-    if h.0.is_null() || px == 0 {
+    icon_pixmap_wh(h, px, px)
+}
+
+fn icon_pixmap_wh(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {
+    if h.0.is_null() || w == 0 || ht == 0 {
         return None;
     }
     let draw = |bg: u8| -> Option<Vec<u8>> {
@@ -1104,7 +1152,7 @@ pub fn icon_pixmap(h: HICON, px: u32) -> Option<Pixmap> {
             let dc = CreateCompatibleDC(HDC::default());
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: px as i32, biHeight: -(px as i32), biPlanes: 1,
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: -(ht as i32), biPlanes: 1,
                     biBitCount: 32, biCompression: BI_RGB.0, ..Default::default()
                 },
                 ..Default::default()
@@ -1116,10 +1164,10 @@ pub fn icon_pixmap(h: HICON, px: u32) -> Option<Pixmap> {
                 return None;
             };
             let old = SelectObject(dc, bmp);
-            std::ptr::write_bytes(bits as *mut u8, bg, (px * px * 4) as usize);
-            let ok = DrawIconEx(dc, 0, 0, h, px as i32, px as i32, 0, HBRUSH::default(), DI_NORMAL).is_ok();
+            std::ptr::write_bytes(bits as *mut u8, bg, (w * ht * 4) as usize);
+            let ok = DrawIconEx(dc, 0, 0, h, w as i32, ht as i32, 0, HBRUSH::default(), DI_NORMAL).is_ok();
             let _ = GdiFlush();
-            let v = std::slice::from_raw_parts(bits as *const u8, (px * px * 4) as usize).to_vec();
+            let v = std::slice::from_raw_parts(bits as *const u8, (w * ht * 4) as usize).to_vec();
             SelectObject(dc, old);
             let _ = DeleteObject(bmp);
             let _ = DeleteDC(dc);
@@ -1137,7 +1185,7 @@ pub fn icon_pixmap(h: HICON, px: u32) -> Option<Pixmap> {
         }
         out[i + 3] = a;
     }
-    Pixmap::from_vec(out, IntSize::from_wh(px, px)?)
+    Pixmap::from_vec(out, IntSize::from_wh(w, ht)?)
 }
 
 #[cfg(test)]

@@ -235,7 +235,8 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             if flags & 2 != 0 {
                 let hicon = u32_at(n, 20);
                 if hicon != ic.hicon || ic.image.is_none() {
-                    if let Some(image) = crate::gfx::icon_pixmap(HICON(hicon as usize as *mut _), 32) {
+                    let sm = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as u32;
+                    if let Some(image) = crate::gfx::icon_pixmap_native(HICON(hicon as usize as *mut _), sm) {
                         ic.hicon = hicon;
                         ic.image = Some(image);
                     }

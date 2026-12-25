@@ -11,11 +11,12 @@ A lightweight, ultra-fast macOS-style Dock, Menu Bar, GPU Genie, Spotlight, Apps
 
 <p align="center"><img src="docs/cover.png" alt="MacDock for Windows 11" width="600"></p>
 
-## What's New in V51.0
+## What's New in V51.1
 
-- **Fully transparent frameless Dock (on by default)**:
-  - `DockTransparent: true` skips the D3D11 liquid-glass plate pass and never starts `Windows.Graphics.Capture` wallpaper capture / blur caches, cutting RAM and VRAM. Icons sit on a soft grounded drop shadow with dark contrast halos on running-app dots.
-  - `IconTiles: false` removes rounded icon plates. The Apps glyph is a frameless 3×3 color-dot grid; UWP / Store matching prefers unplated `altform-unplated` logos over boxed `scale-*` tiles.
+- **Translucent Liquid Glass Dock + frameless transparent app icons (default)**:
+  - Restores the translucent Liquid Glass Dock bar (`DockTransparent: false`) by default while keeping app icons frameless (`IconTiles: false`, like the Recycle Bin) with no opaque square/squircle backing plates; upgrades pre-v51.1 configs once automatically while respecting subsequent toggles in Settings.
+  - **Cross-process click-through fix**: splits the Direct3D 11 + DirectComposition visual surface onto a dedicated `WS_EX_LAYERED | WS_EX_TRANSPARENT` window while keeping the input window tightly fitted to the visible Dock plate, so transparent headroom above/beside the Dock never blocks clicks or typing in underlying apps. Also guards `WH_KEYBOARD_LL` against stale Win modifier state after Lock Screen / UAC.
+  - **Crisp system tray icons & full Simplified Chinese UI**: extracts tray `HICON`s at native bitmap dimensions and renders them pixel-aligned at `SM_CXSMICON` (eliminating GDI stretch + double-resample blur), and completes Simplified Chinese localization for the Menu Bar, Apple menu, Settings, Clipboard, and Activity Monitor.
 - **Native Rust takeover of heavy Windows shell hosts** (`win_takeover.rs` / `clipboard.rs` / `osd.rs` / `fly_sysmon.rs`):
   - Low-latency `WH_KEYBOARD_LL` maps Win tap → Apps drawer, `Win+S` / `Win+Q` → Spotlight, `Win+A` → Control Center, `Win+N` → Notification Center, `Win+V` → native clipboard history. System chords such as `Win+E/D/L/arrows/Shift+S/Tab` stay with Windows.
   - Recycles redundant XAML / WebView2 hosts (`StartMenuExperienceHost`, `SearchHost`, `Widgets`, `ShellExperienceHost`) without touching `explorer.exe`, trims working sets, and restores every per-user HKCU policy on quit or `--restore`.
@@ -33,7 +34,7 @@ A lightweight, ultra-fast macOS-style Dock, Menu Bar, GPU Genie, Spotlight, Apps
 - Extract the portable ZIP (keep the `fonts` folder) and run **`macdock.exe`**. Use **`IconTool.exe`** to override or resize individual Dock icons.
 - Quit via top-left menu → **Quit Dock** (or right-click a gap on the Dock) to restore the Windows taskbar.
 - Emergency taskbar restore: `.\macdock.exe --restore`
-- Local settings: `%APPDATA%\MacDock-Preview-V2\config.json` ([Quick Start](docs/quick-start.en.txt) · [Release Notes](docs/release-v51.0.md)).
+- Local settings: `%APPDATA%\MacDock-Preview-V2\config.json` ([Quick Start](docs/quick-start.en.txt) · [Release Notes](docs/release-v51.1.md)).
 
 ## Build from Source (Windows 11 x64)
 

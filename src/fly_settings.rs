@@ -355,14 +355,14 @@ impl Content for Settings {
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
-        let w = self.width();
-        let mut y = 14.0;
+        let w = ui.w;
+        let mut y = 2.0;
 
         // Top segmented tabs
-        let tab_w = (w - 32.0) / TABS.len() as f32;
-        ui.fill(16.0, y, w - 32.0, 30.0, 9.0, white(16));
+        let tab_w = w / TABS.len() as f32;
+        ui.fill(0.0, y, w, 30.0, 9.0, white(16));
         for (i, &name) in TABS.iter().enumerate() {
-            let tx = 16.0 + i as f32 * tab_w;
+            let tx = i as f32 * tab_w;
             let active = i == self.tab;
             let hot = ui.hit(ID_TAB_BASE + i as u32, tx, y, tab_w, 30.0);
             if active {
@@ -382,12 +382,12 @@ impl Content for Settings {
                 tab_w - 6.0,
             );
         }
-        y += 42.0;
+        y += 40.0;
 
         if self.needs_restart() {
-            let hot = ui.hit(ID_RESTART, 16.0, y, w - 32.0, 32.0);
-            ui.fill(16.0, y, w - 32.0, 32.0, 8.0, if hot { (10, 148, 255, 220) } else { (10, 132, 255, 175) });
-            ui.text(28.0, y + 8.0, t("Restart MacDock to apply changes"), 12.5, 600, white(255), w - 56.0);
+            let hot = ui.hit(ID_RESTART, 0.0, y, w, 32.0);
+            ui.fill(0.0, y, w, 32.0, 8.0, if hot { (10, 148, 255, 220) } else { (10, 132, 255, 175) });
+            ui.text(12.0, y + 8.0, t("Restart MacDock to apply changes"), 12.5, 600, white(255), w - 24.0);
             y += 40.0;
         }
 
@@ -398,53 +398,53 @@ impl Content for Settings {
                     if idx > 0 {
                         y += 8.0;
                     }
-                    ui.text(20.0, y, t(title), 12.0, 600, white(155), w - 40.0);
+                    ui.text(4.0, y, t(title), 12.0, 600, white(155), w - 8.0);
                     y += 22.0;
                 }
                 Row::Switch(k, label) => {
-                    let hot = ui.hit(id, 16.0, y, w - 32.0, 34.0);
-                    ui.fill(16.0, y, w - 32.0, 34.0, 8.0, white(if hot { 22 } else { 12 }));
-                    ui.text(28.0, y + 9.0, t(label), 13.0, 400, white(238), w - 104.0);
-                    ui.switch(id, w - 64.0, y + 7.0, self.bool_of(k));
+                    let hot = ui.hit(id, 0.0, y, w, 34.0);
+                    ui.fill(0.0, y, w, 34.0, 8.0, white(if hot { 22 } else { 12 }));
+                    ui.text(12.0, y + 9.0, t(label), 13.0, 400, white(238), w - 68.0);
+                    ui.switch(id, w - 48.0, y + 7.0, self.bool_of(k));
                     y += 38.0;
                 }
                 Row::Slider(k, label, lo, hi) => {
-                    ui.fill(16.0, y, w - 32.0, 38.0, 8.0, white(12));
-                    ui.text(28.0, y + 10.0, t(label), 13.0, 400, white(238), w - 240.0);
+                    ui.fill(0.0, y, w, 38.0, 8.0, white(12));
+                    ui.text(12.0, y + 10.0, t(label), 13.0, 400, white(238), w - 212.0);
                     let val = self.num_of(k);
                     let frac = ((val - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
-                    let (sx, sy, sw) = (w - 204.0, y + 16.0, 136.0);
+                    let (sx, sy, sw) = (w - 190.0, y + 16.0, 128.0);
                     let _ = ui.hit(id, sx - 6.0, y + 4.0, sw + 12.0, 30.0);
                     ui.fill(sx, sy, sw, 6.0, 3.0, white(44));
                     ui.fill(sx, sy, (sw * frac).max(6.0), 6.0, 3.0, ACCENT4);
                     ui.circle(sx + sw * frac, sy + 3.0, 7.5, white(255));
                     let txt = if hi <= 5.0 { format!("{val:.2}") } else { format!("{val:.0}") };
-                    ui.text(w - 58.0, y + 11.0, &txt, 12.0, 500, white(180), 42.0);
+                    ui.text(w - 50.0, y + 11.0, &txt, 12.0, 500, white(180), 40.0);
                     y += 42.0;
                 }
                 Row::Cycle(k, label, names) => {
-                    let hot = ui.hit(id, 16.0, y, w - 32.0, 34.0);
-                    ui.fill(16.0, y, w - 32.0, 34.0, 8.0, white(if hot { 22 } else { 12 }));
-                    ui.text(28.0, y + 9.0, t(label), 13.0, 400, white(238), w - 160.0);
+                    let hot = ui.hit(id, 0.0, y, w, 34.0);
+                    ui.fill(0.0, y, w, 34.0, 8.0, white(if hot { 22 } else { 12 }));
+                    ui.text(12.0, y + 9.0, t(label), 13.0, 400, white(238), w - 132.0);
                     let cur = names.get(self.idx_of(k)).copied().unwrap_or("");
-                    let cur = if k == Key::Language { cur } else { t(cur) };
+                    let cur = if k == Key::Language && cur != "System" { cur } else { t(cur) };
                     let tw = ui.text_w(cur, 12.5, 500);
-                    ui.fill(w - tw - 44.0, y + 5.0, tw + 20.0, 24.0, 6.0, white(24));
-                    ui.text(w - tw - 34.0, y + 9.0, cur, 12.5, 500, white(240), tw + 4.0);
+                    ui.fill(w - tw - 32.0, y + 5.0, tw + 20.0, 24.0, 6.0, white(24));
+                    ui.text(w - tw - 22.0, y + 9.0, cur, 12.5, 500, white(240), tw + 4.0);
                     y += 38.0;
                 }
                 Row::Action(aid, label) => {
                     y += 6.0;
-                    let hot = ui.hit(aid, 16.0, y, w - 32.0, 34.0);
-                    ui.fill(16.0, y, w - 32.0, 34.0, 8.0, white(if hot { 32 } else { 18 }));
+                    let hot = ui.hit(aid, 0.0, y, w, 34.0);
+                    ui.fill(0.0, y, w, 34.0, 8.0, white(if hot { 32 } else { 18 }));
                     let lbl = t(label);
                     let tw = ui.text_w(lbl, 13.0, 500);
-                    ui.text((w - tw) * 0.5, y + 9.0, lbl, 13.0, 500, white(235), w - 48.0);
+                    ui.text((w - tw) * 0.5, y + 9.0, lbl, 13.0, 500, white(235), w - 24.0);
                     y += 40.0;
                 }
             }
         }
-        y + 12.0
+        y + 4.0
     }
 
     fn click(&mut self, id: u32, fx: f32) -> Cmd {

@@ -11,10 +11,10 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use tiny_skia::Pixmap;
-use windows::core::{s, Interface};
+use windows::core::{s, w, Interface};
 #[cfg(not(dock_embedded))]
 use windows::core::PCSTR;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 #[cfg(not(dock_embedded))]
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -22,6 +22,8 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 const FMT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_QUADS: usize = 512;
@@ -81,7 +83,10 @@ struct CachedTex {
 }
 
 /// GPU-accelerated Direct3D 11 + DirectComposition presenter for a single Dock window.
+/// Owns a dedicated click-through visual window (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP`)
+/// so transparent headroom (shadows, tooltips, bounce) never intercepts cross-process mouse input.
 pub struct DockGpu {
+    vis_hwnd: HWND,
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
     swap: IDXGISwapChain1,
@@ -141,9 +146,76 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
     }
 }
 
+unsafe extern "system" fn vis_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => DefWindowProcW(h, msg, w, l),
+    }
+}
+
+fn create_visual_window() -> windows::core::Result<HWND> {
+    unsafe {
+        let hinst = GetModuleHandleW(None)?;
+        let class = w!("MacDockGpuVisual");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(vis_wndproc),
+            hInstance: hinst.into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP
+                | WS_EX_LAYERED
+                | WS_EX_TRANSPARENT
+                | WS_EX_TOOLWINDOW
+                | WS_EX_TOPMOST
+                | WS_EX_NOACTIVATE,
+            class,
+            w!("MacDock Visual"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            HWND::default(),
+            HMENU::default(),
+            hinst,
+            None,
+        )?;
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        Ok(hwnd)
+    }
+}
+
+impl Drop for DockGpu {
+    fn drop(&mut self) {
+        if !self.vis_hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.vis_hwnd);
+            }
+            self.vis_hwnd = HWND::default();
+        }
+    }
+}
+
 impl DockGpu {
-    pub fn new(hwnd: HWND) -> windows::core::Result<Self> {
-        unsafe {
+    pub fn new() -> windows::core::Result<Self> {
+        let vis_hwnd = create_visual_window()?;
+        match unsafe { Self::build(vis_hwnd) } {
+            Ok(g) => Ok(g),
+            Err(e) => {
+                unsafe {
+                    let _ = DestroyWindow(vis_hwnd);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    unsafe fn build(vis_hwnd: HWND) -> windows::core::Result<Self> {
+        {
             let (dev, ctx) = crate::gfx::d3d()
                 .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
             let dxgi: IDXGIDevice = dev.cast()?;
@@ -162,7 +234,7 @@ impl DockGpu {
             };
             let swap = factory.CreateSwapChainForComposition(&dev, &desc, None)?;
             let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let target = dcomp.CreateTargetForHwnd(vis_hwnd, true)?;
             let visual = dcomp.CreateVisual()?;
             visual.SetContent(&swap)?;
             target.SetRoot(&visual)?;
@@ -280,6 +352,7 @@ impl DockGpu {
                     AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
                     AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
                     AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    MipLODBias: -0.5,
                     MaxLOD: f32::MAX,
                     ..Default::default()
                 },
@@ -312,6 +385,7 @@ impl DockGpu {
             dev.CreateBlendState(&bd, Some(&mut blend))?;
 
             Ok(Self {
+                vis_hwnd,
                 dev,
                 ctx,
                 swap,
@@ -344,6 +418,26 @@ impl DockGpu {
 
     pub fn is_healthy(&self) -> bool {
         unsafe { self.dev.GetDeviceRemovedReason().is_ok() }
+    }
+
+    pub fn set_bounds(&self, x: i32, y: i32, w: i32, h: i32, topmost: bool) {
+        let flags = if topmost { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_NOZORDER };
+        unsafe {
+            let _ = SetWindowPos(self.vis_hwnd, HWND_TOPMOST, x, y, w, h, flags);
+        }
+    }
+
+    pub fn show(&self) {
+        unsafe {
+            let _ = ShowWindow(self.vis_hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(self.vis_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
+    pub fn hide(&self) {
+        unsafe {
+            let _ = ShowWindow(self.vis_hwnd, SW_HIDE);
+        }
     }
 
     /// Resize swap chain only when window pixel dimensions change.

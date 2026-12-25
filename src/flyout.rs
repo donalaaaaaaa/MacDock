@@ -184,10 +184,15 @@ fn scaled(img: &Pixmap, dw: u32, dh: u32) -> Option<std::rc::Rc<Pixmap>> {
     if let Some(p) = SCALED.with(|m| m.borrow().get(&key).cloned()) {
         return Some(p);
     }
-    let mut small = Pixmap::new(dw, dh)?;
-    let tf = Transform::from_scale(dw as f32 / img.width() as f32, dh as f32 / img.height() as f32);
-    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
-    small.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
+    let small = if dw <= img.width() && dh <= img.height() && img.width() <= 512 && img.height() <= 512 {
+        gfx::resize_area(img, dw, dh)?
+    } else {
+        let mut out = Pixmap::new(dw, dh)?;
+        let tf = Transform::from_scale(dw as f32 / img.width() as f32, dh as f32 / img.height() as f32);
+        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+        out.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
+        out
+    };
     let small = std::rc::Rc::new(small);
     SCALED.with(|m| {
         let mut m = m.borrow_mut();
@@ -497,6 +502,12 @@ impl Ui<'_> {
     /// An image (premultiplied BGRA) scaled into the box.
     pub fn image(&mut self, img: &Pixmap, x: f32, y: f32, w: f32, h: f32) {
         let (dw, dh) = ((w * self.s).round() as u32, (h * self.s).round() as u32);
+        if dw == img.width() && dh == img.height() {
+            let px = ((self.ox + x) * self.s).round() as i32;
+            let py = ((self.oy + y) * self.s).round() as i32;
+            self.pm.draw_pixmap(px, py, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            return;
+        }
         if self.still && dw > 0 && dh > 0 && dw <= 512 && dh <= 512 {
             if let Some(small) = scaled(img, dw, dh) {
                 let px = ((self.ox + x) * self.s).round() as i32;
@@ -511,6 +522,36 @@ impl Ui<'_> {
         let quality = if self.still { tiny_skia::FilterQuality::Bicubic } else { tiny_skia::FilterQuality::Bilinear };
         let paint = PixmapPaint { quality, ..Default::default() };
         self.pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
+    }
+
+    /// Crisp pixel-aligned tray icon centered at `(cx, cy)` DIP: blits native `SM_CXSMICON` bitmaps 1:1
+    /// with zero fractional upscaling, integer-scales tiny 16 px icons on 200%+ displays, and area-downsamples
+    /// oversized icons cleanly.
+    pub fn image_tray(&mut self, img: &Pixmap, cx: f32, cy: f32, slot_dip: f32) {
+        let (iw, ih) = (img.width(), img.height());
+        if iw == 0 || ih == 0 {
+            return;
+        }
+        let slot_px = (slot_dip * self.s).round().max(16.0) as u32;
+        let max_side = iw.max(ih);
+        let (tw, th, nearest) = if max_side <= slot_px {
+            let factor = (slot_px / max_side).max(1);
+            (iw * factor, ih * factor, factor > 1)
+        } else {
+            let scale = slot_px as f32 / max_side as f32;
+            (((iw as f32 * scale).round() as u32).max(1), ((ih as f32 * scale).round() as u32).max(1), false)
+        };
+        let px = ((self.ox + cx) * self.s - tw as f32 * 0.5).round() as i32;
+        let py = ((self.oy + cy) * self.s - th as f32 * 0.5).round() as i32;
+        if tw == iw && th == ih {
+            self.pm.draw_pixmap(px, py, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        } else if nearest {
+            let tf = Transform::from_row(tw as f32 / iw as f32, 0.0, 0.0, th as f32 / ih as f32, px as f32, py as f32);
+            let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Nearest, ..Default::default() };
+            self.pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
+        } else if let Some(small) = scaled(img, tw, th) {
+            self.pm.draw_pixmap(px, py, (*small).as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
     }
 
     /// A row that lights up under the mouse (macOS menu bar extra item); returns whether it is hovered.

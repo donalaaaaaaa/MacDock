@@ -44,6 +44,8 @@ pub fn icon_cross(edge: DockEdge, outer: f64, pad: f64, size: f64, bounce: f64) 
     }
 }
 
+pub const CONFIG_VERSION: u64 = 2;
+
 #[derive(Clone)]
 pub struct Config {
     pub pinned: Vec<String>,
@@ -113,7 +115,7 @@ impl Default for Config {
             hide_taskbar: true,
             menu_bar: true,
             genie: true,
-            dock_transparent: true,
+            dock_transparent: false,
             icon_tiles: false,
             auto_hide: false,
             badges: true,
@@ -277,9 +279,16 @@ impl Config {
         cfg.rust_clipboard = get_bool(&m, "RustClipboard", cfg.rust_clipboard);
         cfg.rust_osd = get_bool(&m, "RustOsd", cfg.rust_osd);
 
+        let version = m.get("ConfigVersion").and_then(Value::as_u64).unwrap_or(0);
+        if version < CONFIG_VERSION {
+            // Migrate pre-v51.1 configs: restore translucent Liquid Glass dock plate while keeping icons frameless.
+            cfg.dock_transparent = false;
+            cfg.icon_tiles = false;
+        }
+
         // Preserve any unknown keys cleanly
         for k in [
-            "IconSize", "Magnify", "DockGap", "DockPosition", "HideTaskbar", "MenuBar", "Genie", "DockTransparent", "IconTiles",
+            "ConfigVersion", "IconSize", "Magnify", "DockGap", "DockPosition", "HideTaskbar", "MenuBar", "Genie", "DockTransparent", "IconTiles",
             "AutoHide", "Badges", "TrayIcons", "MenuBarSolid", "ShowRecents", "WindowFan", "SpotlightHotkey",
             "DownloadsStack", "BatteryPercent", "SecondaryDocks", "AppSwitcher", "SwitcherThisScreen",
             "SwitcherPerWindow", "AltBacktick", "GenieMs", "MagnifySpeed", "HideDelayMs", "HideSpeed",
@@ -290,12 +299,16 @@ impl Config {
             m.remove(k);
         }
         cfg.extra = m;
+        if version < CONFIG_VERSION {
+            cfg.save();
+        }
         cfg
     }
 
     pub fn save(&self) {
         let mut obj = self.extra.clone();
         let known = json!({
+            "ConfigVersion": CONFIG_VERSION,
             "Pinned": self.pinned,
             "IconSize": self.icon_size,
             "Magnify": self.magnify,
@@ -402,7 +415,7 @@ mod tests {
     fn defaults_and_tint_clamp_cleanly() {
         let mut c = Config::default();
         assert_eq!(c.max_auto_pinned, DEFAULT_MAX_AUTO_PINNED);
-        assert!(c.dock_transparent);
+        assert!(!c.dock_transparent);
         assert!(!c.icon_tiles);
         assert!(c.win_shell_takeover);
         assert!(c.win_memory_guardian);
