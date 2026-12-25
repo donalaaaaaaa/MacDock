@@ -696,13 +696,19 @@ impl GpuDrawList {
     }
 
     /// Push DirectWrite ClearType RGB subpixel text (uses D3D11 Dual-Source Color Blending + `smp_point` when 1:1).
+    /// Automatically falls back to DirectWrite grayscale Mode 7 inside translucent/clip-faded regions so
+    /// premultiplied alpha invariance holds without subpixel color bleed.
     pub fn push_cleartype_text(&mut self, key: u64, x: f32, y: f32, w: f32, h: f32, color_rgba: [f32; 4]) {
         if w <= 0.1 || h <= 0.1 || color_rgba[3] <= 0.001 {
             return;
         }
+        let (clip_rect, clip_fade) = self.clip();
+        if color_rgba[3] < 0.999 || clip_fade.iter().any(|&f| f > 0.001) {
+            self.push_dwrite_gray_text(key, x, y, w, h, color_rgba);
+            return;
+        }
         let [ox, oy] = self.offset();
         let (x, y) = (x + ox, y + oy);
-        let (clip_rect, clip_fade) = self.clip();
         if x + w <= clip_rect[0] || x >= clip_rect[2] || y + h <= clip_rect[1] || y >= clip_rect[3] {
             return;
         }
@@ -836,12 +842,15 @@ pub struct CachedTex {
     pub h: u32,
     pub mipmap: bool,
     pub last_used: u64,
+    pinned_frame: u64,
 }
 
-/// Bounded LRU GPU texture cache (`MAX_UI_TEX = 384`).
+/// Bounded LRU GPU texture cache (`MAX_UI_TEX = 384`) with same-frame pinning so
+/// textures already enqueued in the current frame are never evicted before `execute_draw`.
 pub struct TexCache {
     map: HashMap<u64, CachedTex>,
     tick: u64,
+    frame_id: u64,
     cap: usize,
 }
 
@@ -856,6 +865,7 @@ impl TexCache {
         Self {
             map: HashMap::with_capacity(64),
             tick: 0,
+            frame_id: 1,
             cap: cap.max(1),
         }
     }
@@ -872,13 +882,32 @@ impl TexCache {
         self.map.contains_key(&key)
     }
 
-    pub fn trim(&mut self, keep_max: usize) {
+    /// Evict oldest entries down to `keep_max`, optionally skipping textures pinned to the active frame.
+    fn trim_inner(&mut self, keep_max: usize, respect_pin: bool) {
         while self.map.len() > keep_max {
-            if let Some(old_k) = self.map.iter().min_by_key(|(_, v)| v.last_used).map(|(&k, _)| k) {
+            let candidate = self
+                .map
+                .iter()
+                .filter(|(_, v)| !respect_pin || v.pinned_frame != self.frame_id)
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(&k, _)| k);
+            if let Some(old_k) = candidate {
                 self.map.remove(&old_k);
             } else {
                 break;
             }
+        }
+    }
+
+    pub fn trim(&mut self, keep_max: usize) {
+        self.trim_inner(keep_max, false);
+    }
+
+    /// Advance the frame pin epoch after rendering completes and reclaim any single-frame overflow.
+    pub fn end_frame(&mut self) {
+        self.frame_id = self.frame_id.wrapping_add(1).max(1);
+        if self.map.len() > self.cap {
+            self.trim_inner(self.cap, false);
         }
     }
 
@@ -899,10 +928,11 @@ impl TexCache {
         if let Some(entry) = self.map.get_mut(&key) {
             if entry.w == w && entry.h == h && entry.mipmap == mipmap {
                 entry.last_used = self.tick;
+                entry.pinned_frame = self.frame_id;
                 return true;
             }
         }
-        self.trim(self.cap.saturating_sub(1));
+        self.trim_inner(self.cap.saturating_sub(1), true);
 
         unsafe {
             let max_mips = (32 - w.max(h).leading_zeros()).max(1);
@@ -944,6 +974,7 @@ impl TexCache {
                     h,
                     mipmap,
                     last_used: self.tick,
+                    pinned_frame: self.frame_id,
                 },
             );
             true
@@ -963,6 +994,7 @@ impl TexCache {
             ctx.UpdateSubresource(&entry.tex, 0, None, bgra.as_ptr().cast(), w * 4, 0);
         }
         entry.last_used = self.tick;
+        entry.pinned_frame = self.frame_id;
         true
     }
 
@@ -970,6 +1002,7 @@ impl TexCache {
         self.tick = self.tick.saturating_add(1);
         let entry = self.map.get_mut(&key)?;
         entry.last_used = self.tick;
+        entry.pinned_frame = self.frame_id;
         Some(entry.srv.clone())
     }
 }
@@ -2077,6 +2110,7 @@ impl GpuSurface {
         }
 
         let cpu_us = t0.elapsed().as_micros() as u64;
+        self.tex_cache.end_frame();
         record_telemetry(&self.name, cpu_us, self.size(), self.tex_cache.len());
         Ok(())
     }
@@ -2179,6 +2213,7 @@ impl GpuSurface {
         }
         let pm = pix_res?;
         let cpu_us = t0.elapsed().as_micros() as u64;
+        self.tex_cache.end_frame();
         record_telemetry(&self.name, cpu_us, (w, h), self.tex_cache.len());
         Ok(pm)
     }
@@ -2427,9 +2462,17 @@ unsafe fn execute_draw(
                 let Some(srv) = tex_cache.get_srv(key) else {
                     continue;
                 };
-                if bound != BoundPass::ClearType {
+                // During panel open/close fade (opts.opacity < 1.0), fall back to Mode 7 grayscale
+                // blending (already encoded in vertex extra.x = 7.0) so subpixel blend never bleeds
+                // over translucent destination pixels.
+                let use_ct = opts.opacity >= 0.999;
+                let want = if use_ct { BoundPass::ClearType } else { BoundPass::Ui };
+                if bound != want {
                     let Some(vb) = active_vbuf.as_ref() else { continue };
-                    if bound != BoundPass::Ui {
+                    if bound == BoundPass::ClearType && want == BoundPass::Ui {
+                        ctx.OMSetBlendState(&pipe.blend, None, u32::MAX);
+                    }
+                    if bound != BoundPass::Ui && bound != BoundPass::ClearType {
                         let stride = size_of::<UiVertex>() as u32;
                         let offset = 0u32;
                         ctx.IASetInputLayout(&pipe.layout);
@@ -2438,9 +2481,13 @@ unsafe fn execute_draw(
                         ctx.VSSetConstantBuffers(1, Some(&[Some(pipe.ui_cb.clone())]));
                         ctx.PSSetConstantBuffers(1, Some(&[Some(pipe.ui_cb.clone())]));
                     }
-                    ctx.PSSetShader(&pipe.ps_ui_ct, None);
-                    ctx.OMSetBlendState(&pipe.cleartype_blend, None, u32::MAX);
-                    bound = BoundPass::ClearType;
+                    if use_ct {
+                        ctx.PSSetShader(&pipe.ps_ui_ct, None);
+                        ctx.OMSetBlendState(&pipe.cleartype_blend, None, u32::MAX);
+                    } else {
+                        ctx.PSSetShader(&pipe.ps_ui, None);
+                    }
+                    bound = want;
                 }
                 if bound_srv_key != Some(key) {
                     ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
@@ -2676,5 +2723,52 @@ mod tests {
         dl.pop_clip_fade();
 
         dl.pop_clip_fade();
+    }
+
+    #[test]
+    fn tex_cache_never_evicts_same_frame_textures_before_render() {
+        let mut surf = GpuSurface::new_offscreen("PinTest", 160, 160).expect("PinTest");
+        surf.tex_cache = TexCache::new(4);
+        let mut dl = GpuDrawList::new();
+        for i in 0..8u64 {
+            let mut pm = Pixmap::new(8, 8).unwrap();
+            pm.fill(tiny_skia::Color::from_rgba8(20 + i as u8 * 25, 180, 240, 255));
+            assert!(surf.ensure_texture(1000 + i, &pm, false));
+            dl.push_crisp_quad(1000 + i, (i as f32) * 16.0, 8.0, 8.0, 8.0, [1.0; 4]);
+        }
+        // All 8 textures stay resident until render_offscreen consumes them
+        assert_eq!(surf.cached_textures_len(), 8);
+        let pm = surf.render_offscreen(&mut dl, FrameOpts::default(), 160, 160).unwrap();
+        // Verify the very first texture (key 1000 at x=4, y=12) was NOT evicted mid-frame
+        let first_px = &pm.data()[((12 * 160 + 4) * 4) as usize..][..4];
+        assert!(first_px[3] > 240, "first texture in burst frame vanished: {:?}", first_px);
+        // After end_frame(), excess textures are reclaimed back down to cap (4)
+        assert_eq!(surf.cached_textures_len(), 4);
+    }
+
+    #[test]
+    fn cleartype_premultiplied_and_translucent_fallback_valid() {
+        let mut surf = GpuSurface::new_offscreen("CtPremulTest", 120, 48).expect("CtPremulTest");
+        // Synthetic subpixel mask with high R-vs-B separation
+        let mut mask = vec![0u8; 32 * 16 * 4];
+        for px in mask.chunks_exact_mut(4) {
+            px.copy_from_slice(&[20, 128, 250, 130]); // B=20, G=128, R=250, Gray=130
+        }
+        assert!(surf.ensure_texture_rgba(777, 32, 16, &mask, false));
+        let mut dl = GpuDrawList::new();
+        // Translucent destination (alpha = 0.5) + ClearType quad: must stay premultiplied (rgb <= a)
+        dl.push_rrect(0.0, 0.0, 120.0, 48.0, 0.0, [0.12, 0.12, 0.12, 0.5]);
+        dl.push_cleartype_text(777, 10.0, 10.0, 32.0, 16.0, [1.0, 1.0, 1.0, 1.0]);
+        // Clip-faded ClearType quad automatically routes to grayscale Mode 7
+        dl.push_clip_fade([50.0, 0.0, 60.0, 48.0], [0.0, 0.0, 12.0, 0.0]);
+        dl.push_cleartype_text(777, 52.0, 10.0, 32.0, 16.0, [1.0, 1.0, 1.0, 1.0]);
+        dl.pop_clip_fade();
+        for op in [1.0f32, 0.45] {
+            let pm = surf.render_offscreen(&mut dl, FrameOpts { opacity: op, ..Default::default() }, 120, 48).unwrap();
+            assert!(
+                pm.data().chunks_exact(4).all(|c| c[..3].iter().all(|&v| v <= c[3])),
+                "premultiplied alpha violation at opacity={op}"
+            );
+        }
     }
 }

@@ -1739,7 +1739,7 @@ impl MenuBar {
                 radius: 0.0,
                 dpi,
                 style: PlateStyle::SolidBar,
-                tint_rgba: gpu_ui::rgba8_f32((0x1E, 0x1C, 0x1C, 0xEB)),
+                tint_rgba: gpu_ui::rgba8_f32((0x1E, 0x1C, 0x1C, 0xFF)),
                 solid_mix: 1.0,
                 alpha: 1.0,
                 ..Default::default()

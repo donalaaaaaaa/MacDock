@@ -571,13 +571,18 @@ CtOut ps_ui_ct(UiVOut i) {
     float4 t = (abs(u_scale - 1.0) < 0.001)
         ? tex0.SampleLevel(smp_point, i.uv, 0.0)
         : tex0.Sample(smp_linear, i.uv);
-    float3 cov = saturate(t.rgb);
+    // Dampen subpixel RGB chroma spread toward grayscale coverage to eliminate red-orange/cyan
+    // color fringing on high-contrast neutral dark-gray bars while preserving horizontal alignment.
+    float3 cov_rgb = saturate(t.rgb);
+    float cov_gray = saturate(t.a);
+    float3 cov = lerp(cov_rgb, cov_gray.xxx, 0.42);
     float3 fg = i.color.rgb;
     float fg_luma = dot(fg, float3(0.2126, 0.7152, 0.0722));
     float3 cov_dark  = pow(cov, 1.40);
     float3 cov_light = 1.0 - pow(1.0 - cov, 1.55);
     float3 eff = lerp(cov_dark, cov_light, saturate(fg_luma)) * (i.color.a * cm);
-    float eff_a = dot(eff, float3(0.2126, 0.7152, 0.0722));
+    // Use max channel coverage for alpha so out_rgb <= out_a holds unconditionally for any dst_a <= 1.
+    float eff_a = max(eff.r, max(eff.g, eff.b));
     o.src0 = float4(fg * eff, eff_a);
     o.src1 = float4(eff, eff_a);
     return o;

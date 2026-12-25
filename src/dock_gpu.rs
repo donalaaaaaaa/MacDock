@@ -807,7 +807,7 @@ impl DockGpu {
 
 /// Render a representative Dock Clear Liquid Glass + icons frame via `dock.hlsl` offscreen readback.
 pub fn render_offscreen_sample(out_dir: &Path) -> Result<crate::gpu_ui::SurfaceTelemetry, String> {
-    let (w, h) = (760u32, 160u32);
+    let (w, h) = (760u32, 192u32);
     let (pm, _) = render_offscreen_dock(w, h, 1)?;
     if !crate::gpu_ui::GpuSurface::write_png(&pm, &out_dir.join("Dock.png")) {
         return Err("Dock write_png failed".into());
@@ -820,7 +820,7 @@ pub fn render_offscreen_sample(out_dir: &Path) -> Result<crate::gpu_ui::SurfaceT
 
 /// Render `frames` offscreen Dock hover frames via `dock.hlsl` for `--bench`.
 pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
-    let (w, h) = (760u32, 160u32);
+    let (w, h) = (760u32, 192u32);
     let (_, times) = render_offscreen_dock(w, h, frames)?;
     Ok(times)
 }
@@ -907,34 +907,49 @@ fn render_offscreen_dock(w: u32, h: u32, frames: usize) -> Result<(Pixmap, Vec<f
         let t0 = Instant::now();
         let lens_x = 200.0 + (f as f32 / frames.max(1) as f32) * 360.0;
         gpu.begin_frame();
-        for i in 0..colors.len() {
-            let ix = 160.0 + i as f32 * 76.0;
-            let dist = ((ix + 30.0) - lens_x).abs();
+        // Cumulative magnified slot layout (matches real Dock magnification physics with zero overlap)
+        let base_sz = 56.0f32;
+        let gap = 14.0f32;
+        let mut sizes = [base_sz; 6];
+        let mut total_w = gap * (colors.len().saturating_sub(1) as f32);
+        for (i, sz) in sizes.iter_mut().enumerate() {
+            let approx_cx = 160.0 + i as f32 * (base_sz + gap) + base_sz * 0.5;
+            let dist = (approx_cx - lens_x).abs();
             let boost = (1.0 - dist / 140.0).max(0.0);
-            let sz = 60.0 + 22.0 * boost;
-            let x = ix + (60.0 - sz) * 0.5;
-            let y = 112.0 - sz;
+            *sz = base_sz + 22.0 * boost;
+            total_w += *sz;
+        }
+        let plate_w = (total_w + 48.0).max(500.0);
+        let plate_x = (w as f32 - plate_w) * 0.5;
+        let plate_y = 56.0f32;
+        let plate_h = 86.0f32;
+        let base_y = plate_y + plate_h - 14.0;
+        let mut cur_x = (w as f32 - total_w) * 0.5;
+        for (i, (&col, &sz)) in colors.iter().zip(sizes.iter()).enumerate() {
+            let x = cur_x;
+            let y = base_y - sz;
             gpu.push_contact_glow(
                 x + sz * 0.5,
-                114.0,
+                base_y + 2.0,
                 sz * 0.45,
                 sz * 0.14,
-                [colors[i].0 as f32 / 255.0, colors[i].1 as f32 / 255.0, colors[i].2 as f32 / 255.0],
+                [col.0 as f32 / 255.0, col.1 as f32 / 255.0, col.2 as f32 / 255.0],
                 0.30,
             );
             gpu.push_texture(100 + i, x, y, sz, sz, 1.0, 0.0, 0.0);
             if i % 2 == 0 {
-                gpu.push_rrect(x + sz * 0.5 - 3.0, 121.0, 6.0, 6.0, 3.0, [0.96, 0.96, 0.98, 0.92], 0.0, 0.0);
+                gpu.push_rrect(x + sz * 0.5 - 3.0, base_y + 7.0, 6.0, 6.0, 3.0, [0.96, 0.96, 0.98, 0.92], 0.0, 0.0);
             }
+            cur_x += sz + gap;
         }
         let plate = PlateUniforms {
             win_size: [w as f32, h as f32],
-            plate_pos: [130.0, 46.0],
-            plate_size: [500.0, 86.0],
+            plate_pos: [plate_x, plate_y],
+            plate_size: [plate_w, plate_h],
             plate_radius: 26.0,
             dpi: 1.5,
             tint_rgba: [0.0; 4],
-            lens_pos: [lens_x, 86.0],
+            lens_pos: [lens_x, plate_y + plate_h * 0.5],
             lens_power: 0.9,
             plate_alpha: 1.0,
             bd_xform: [0.0, 0.0, 1.0 / w as f32, 1.0 / h as f32],

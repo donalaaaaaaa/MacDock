@@ -62,14 +62,15 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
     float r = min(plate_radius, min(half_sz.x, half_sz.y));
     float d = sd_rrect(p, half_sz, r);
 
-    // 1. Soft grounded ambient drop shadow outside the glass capsule
+    // 1. Soft grounded ambient drop shadow outside the glass capsule (smooth outer fade, zero hard step)
     float2 sp = p - float2(0.0, (vertical > 0.5 ? 2.2 : 4.2) * dpi);
     float ds = sd_rrect(sp, half_sz, r);
     float sh_far  = exp(-max(ds, 0.0) / (10.5 * dpi)) * (vertical > 0.5 ? 0.18 : 0.30);
     float sh_near = exp(-max(d,  0.0) / (2.8 * dpi)) * (vertical > 0.5 ? 0.14 : 0.22);
-    float shadow_a = saturate(sh_far + sh_near) * plate_alpha;
+    float sh_fade = smoothstep(34.0 * dpi, 16.0 * dpi, d);
+    float shadow_a = saturate(sh_far + sh_near) * sh_fade * plate_alpha;
 
-    if (d > 28.0 * dpi) {
+    if (d > 34.5 * dpi) {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
 
