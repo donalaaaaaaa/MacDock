@@ -204,11 +204,12 @@ fn dock_strip_rect_stays_aligned_to_each_edge() {
 /// If that fails, the wallpaper file is read as before.
 pub fn wallpaper_on(mon: Option<RECT>, fw: u32, fh: u32) -> Option<Pixmap> {
     let mon = mon.unwrap_or_else(|| crate::display::Display::primary().rect);
-    if let Some(p) = desktop_shot().and_then(|(src, at)| {
+    if let Some(p) = desktop_shot().and_then(|(src, at, full_res)| {
         let r = RECT { left: mon.left - at.left, top: mon.top - at.top, right: mon.right - at.left, bottom: mon.bottom - at.top };
+        let crop = if full_res { r } else { wall_crop(r, at) };
         // PrintWindow may succeed with a blank monitor. Check each crop
         // separately; the file/solid fallback can still supply real black.
-        fill_from(&src, Some(wall_crop(r,at)), fw, fh).filter(|p| has_rgb(p.data()))
+        fill_from(&src, Some(crop), fw, fh).filter(|p| has_rgb(p.data()))
     }) {
         return Some(p);
     }
@@ -255,11 +256,54 @@ pub fn wallpaper_sig() -> u64 {
 
 /// The last desktop render, reused for a moment: one wallpaper change sends several windows asking at once
 /// (dock, menu bar, widgets, each in two sizes), and a render of a big screen takes ~40 ms.
-static DESKTOP_SHOT: std::sync::Mutex<Option<(std::time::Instant, SendBitmap, RECT)>> = std::sync::Mutex::new(None);
+/// Stored as `(captured_at, bitmap, screen_rect, full_res)` so `render_desktop_strip` can crop 1:1 native
+/// pixels directly from the MenuBar's cold-start capture with zero second `PrintWindow`.
+static DESKTOP_SHOT: std::sync::Mutex<Option<(std::time::Instant, SendBitmap, RECT, bool)>> = std::sync::Mutex::new(None);
 
 struct SendBitmap(IWICBitmap);
 // WIC bitmaps are free-threaded
 unsafe impl Send for SendBitmap {}
+
+/// Single persistent lazy cleanup worker for `DESKTOP_SHOT` (zero per-capture OS thread churn).
+fn schedule_desktop_shot_expiry(at: std::time::Instant) {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<std::time::Instant>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<std::time::Instant>();
+        let _ = std::thread::Builder::new().name("desktop-shot-gc".into()).spawn(move || {
+            let initialized = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok()
+            };
+            while let Ok(mut target) = rx.recv() {
+                loop {
+                    let wait = std::time::Duration::from_millis(900).saturating_sub(target.elapsed());
+                    if wait.is_zero() {
+                        break;
+                    }
+                    match rx.recv_timeout(wait) {
+                        Ok(newer) => target = newer,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            if initialized {
+                                unsafe { windows::Win32::System::Com::CoUninitialize() };
+                            }
+                            return;
+                        }
+                    }
+                }
+                if let Ok(mut c) = DESKTOP_SHOT.lock() {
+                    if c.as_ref().is_some_and(|(t, ..)| *t == target) {
+                        *c = None;
+                    }
+                }
+            }
+            if initialized {
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
+            }
+        });
+        tx
+    });
+    let _ = tx.send(at);
+}
 
 /// Drop the shared render: the desktop is changing (a new wallpaper fades in over about a second).
 pub fn forget_desktop() {
@@ -291,32 +335,23 @@ pub fn wallpaper_probe(run: impl FnOnce()) {
 }
 
 /// The desktop window (the wallpaper and anything drawn on it) as WIC pixels, and where it sits on screen.
-fn desktop_shot() -> Option<(IWICBitmapSource, RECT)> {
+fn desktop_shot() -> Option<(IWICBitmapSource, RECT, bool)> {
     let mut cache = DESKTOP_SHOT.lock().ok()?;
-    if let Some((t, b, r)) = cache.as_ref() {
+    if let Some((t, b, r, full_res)) = cache.as_ref() {
         if t.elapsed() < std::time::Duration::from_millis(850) {
-            return Some((b.0.cast().ok()?, *r));
+            return Some((b.0.cast().ok()?, *r, *full_res));
         }
     }
-    let (bmp, r) = render_desktop()?;
+    let (bmp, r, full_res) = render_desktop()?;
     let at = std::time::Instant::now();
-    *cache = Some((at, SendBitmap(bmp.clone()), r));
+    *cache = Some((at, SendBitmap(bmp.clone()), r, full_res));
+    drop(cache);
     if PROBE_SHOT.get().is_some() {
         PROBE_SHOT.set(Some(at));
-        return Some((bmp.cast().ok()?, r));
+        return Some((bmp.cast().ok()?, r, full_res));
     }
-    // only the burst of asks after one wallpaper change shares it, so it need not stay (16-28 MB on a big screen)
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(900));
-        let initialized = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok() };
-        if let Ok(mut c) = DESKTOP_SHOT.lock() {
-            if c.as_ref().is_some_and(|(t, ..)| *t == at) {
-                *c = None;
-            }
-        }
-        if initialized { unsafe { windows::Win32::System::Com::CoUninitialize() }; }
-    });
-    Some((bmp.cast().ok()?, r))
+    schedule_desktop_shot_expiry(at);
+    Some((bmp.cast().ok()?, r, full_res))
 }
 
 /// The window the wallpaper is drawn in: Progman, or with an older live-wallpaper layout the bottom-most
@@ -363,7 +398,23 @@ fn wall_crop_preserves_bounds(){
     assert!(!half_wall(RECT{right:1919,..at}));
 }
 /// Render the desktop window and copy only `strip` (screen px) at full 1:1 native resolution.
+/// Reuses the shared `DESKTOP_SHOT` burst capture first so cold start runs `PrintWindow(Progman)` only once.
 fn render_desktop_strip(strip: RECT) -> Option<Pixmap> {
+    if let Some((src, r, true)) = desktop_shot() {
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let x0 = (strip.left - r.left).clamp(0, w);
+        let y0 = (strip.top - r.top).clamp(0, h);
+        let x1 = (strip.right - r.left).clamp(x0, w);
+        let y1 = (strip.bottom - r.top).clamp(y0, h);
+        let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        if cw > 0 && ch > 0 {
+            let mut v = vec![0u8; (cw * ch * 4) as usize];
+            let rc = WICRect { X: x0, Y: y0, Width: cw as i32, Height: ch as i32 };
+            if unsafe { src.CopyPixels(&rc, cw * 4, &mut v) }.is_ok() && has_rgb(&v) {
+                return Pixmap::from_vec(v, IntSize::from_wh(cw, ch)?);
+            }
+        }
+    }
     let (host, r) = desktop_host()?;
     if unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(host) }.as_bool() {
         return None;
@@ -449,7 +500,7 @@ fn fill_strip_from(src: &IWICBitmapSource, mw: u32, mh: u32, sx: i32, sy: i32, s
     }
 }
 
-fn render_desktop() -> Option<(IWICBitmap, RECT)> {
+fn render_desktop() -> Option<(IWICBitmap, RECT, bool)> {
     let (host, r) = desktop_host()?;
     // PrintWindow waits for Explorer to paint; when it is hung the callers fall back to the wallpaper file
     if unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(host) }.as_bool() {
@@ -471,28 +522,9 @@ fn render_desktop() -> Option<(IWICBitmap, RECT)> {
             let _ = GdiFlush();
             let px = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
             let res = ok.then(|| {
-                // the desktop is opaque; GDI leaves alpha at 0
-                let (w,h)=if half_wall(r) {
-                    // Compact in place before WIC copies the DIB. Each source
-                    // block is read in full before its first pixel is overwritten.
-                    let stride=w as usize*4;
-                    for y in 0..h as usize/2 {
-                        for x in 0..w as usize/2 {
-                            let src=2*y*stride+8*x;
-                            let dst=y*(stride/2)+4*x;
-                            for c in 0..3 {
-                                let i=src+c;
-                                px[dst+c]=((px[i] as u16+px[i+4] as u16+px[i+stride] as u16+px[i+stride+4] as u16+2)/4) as u8;
-                            }
-                            px[dst+3]=255;
-                        }
-                    }
-                    (w/2,h/2)
-                } else {
-                    px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
-                    (w,h)
-                };
-                let px=&px[..(w*h*4) as usize];
+                // Keep full 1:1 native resolution in the short-lived 850ms burst cache so both MenuBar
+                // (blurred shrink) and Dock (1:1 crisp strip) share a single PrintWindow(Progman) call.
+                px.chunks_exact_mut(4).for_each(|p| p[3] = 255);
                 let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
                 f.CreateBitmapFromMemory(w as u32, h as u32, &GUID_WICPixelFormat32bppBGRA, (w * 4) as u32, px).ok()
             }).flatten();
@@ -503,7 +535,7 @@ fn render_desktop() -> Option<(IWICBitmap, RECT)> {
         let _ = DeleteDC(dc);
         let _ = GdiFlush();
         ReleaseDC(None, sdc);
-        Some((out?, r))
+        Some((out?, r, true))
     }
 }
 

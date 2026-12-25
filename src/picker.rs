@@ -107,16 +107,24 @@ fn post(msg: u32) {
     }
 }
 
-/// The picker's thread is up and has its window. False before it starts and after it ends: the dock then shows
-/// the fan instead.
+/// The picker's thread is up and has its window.
+#[cfg(test)]
 pub fn running() -> bool {
     HWND_PICK.load(Ordering::Relaxed) != 0
+}
+
+static DEAD: AtomicBool = AtomicBool::new(false);
+
+/// True if the picker is either running or ready to start lazily on first hover.
+pub fn available() -> bool {
+    !DEAD.load(Ordering::Relaxed)
 }
 
 struct Running(isize);
 
 impl Running {
     fn new(hwnd: HWND) -> Self {
+        DEAD.store(false, Ordering::Relaxed);
         HWND_PICK.store(hwnd.0 as isize, Ordering::Relaxed);
         Running(hwnd.0 as isize)
     }
@@ -125,6 +133,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         if HWND_PICK.compare_exchange(self.0, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            DEAD.store(true, Ordering::Relaxed);
             OPEN.store(false, Ordering::Relaxed);
             KEY.lock().unwrap_or_else(|e| e.into_inner()).clear();
             *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -132,15 +141,16 @@ impl Drop for Running {
     }
 }
 
-/// Show this app's windows (replaces a picker already up).
+/// Show this app's windows (replaces a picker already up). Lazily spawns the picker thread on first use.
 pub fn show(r: Request) {
-    if HWND_PICK.load(Ordering::Relaxed) == 0 {
-        return;
-    }
     *KEY.lock().unwrap() = r.key.clone();
     *PENDING.lock().unwrap() = Some(r);
     OPEN.store(true, Ordering::Relaxed);
-    post(WM_PICK_SHOW);
+    if HWND_PICK.load(Ordering::Relaxed) == 0 {
+        start();
+    } else {
+        post(WM_PICK_SHOW);
+    }
 }
 
 /// Put the picker away, if it is up.
@@ -906,6 +916,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE => {
+            with(|p| p.tick());
+            return LRESULT(0);
+        }
         WM_LBUTTONUP => {
             let (x, y) = at();
             with(|p| p.click(x, y, false));
@@ -921,9 +935,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     DefWindowProcW(h, msg, wp, lp)
 }
 
-/// Start the picker's thread: its window and a message loop.
+/// Start the picker's thread once (lazy-called on first `show()`).
 pub fn start() {
-    let _ = std::thread::Builder::new().name("picker".into()).spawn(|| unsafe {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new().name("picker".into()).spawn(|| unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         let hinst = GetModuleHandleW(None).unwrap();
         let wc = WNDCLASSW {
@@ -971,7 +987,7 @@ pub fn start() {
                 last: now,
                 checked: now,
                 dock: 0,
-                gpu: GpuSurface::new(hwnd, "Picker").ok(),
+                gpu: None,
                 last_gpu_gen: 0,
                 last_under: None,
                 dl: GpuDrawList::new(),
@@ -983,6 +999,9 @@ pub fn start() {
             })
         });
         let _running = Running::new(hwnd);
+        if PENDING.lock().unwrap().is_some() {
+            post(WM_PICK_SHOW);
+        }
         let open = || with(|p| !p.cells.is_empty()).unwrap_or(false);
         let mut msg = MSG::default();
         loop {
@@ -1002,19 +1021,27 @@ pub fn start() {
             }
             if open() {
                 let t = Instant::now();
-                if with(|p| p.closing || p.open < 1.0 || t.duration_since(p.last).as_millis() >= 12).unwrap_or(false) {
+                let animating = with(|p| p.closing || p.open < 1.0).unwrap_or(false);
+                if animating || with(|p| t.duration_since(p.last).as_millis() >= 35).unwrap_or(false) {
                     with(|p| p.tick());
                 }
+                if !open() {
+                    continue;
+                }
                 if with(|p| p.open == 1.0 && !p.closing).unwrap_or(false) {
-                    let _ = MsgWaitForMultipleObjectsEx(None, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    // Settled open state: wake instantly on mouse/input via QS_ALLINPUT and only
+                    // check linger/window health at ~12 Hz (instead of 62.5 Hz busy waking).
+                    let wait_ms = with(|p| if p.off_since.is_some() { 40 } else { 80 }).unwrap_or(80);
+                    let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 } else {
                     let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-                }
-                if let Some(rest) = std::time::Duration::from_millis(4).checked_sub(t.elapsed()) {
-                    std::thread::sleep(rest);
+                    if let Some(rest) = std::time::Duration::from_millis(4).checked_sub(t.elapsed()) {
+                        std::thread::sleep(rest);
+                    }
                 }
             }
         }
+        });
     });
 }
 

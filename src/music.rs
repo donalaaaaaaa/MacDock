@@ -57,21 +57,50 @@ struct Choice {
 
 static CHOICE: std::sync::LazyLock<Mutex<Choice>> = std::sync::LazyLock::new(Default::default);
 static MANAGER: Mutex<Option<Manager>> = Mutex::new(None);
+type ArtCacheEntry = ((String, String, String), Option<Arc<Pixmap>>);
+static LAST_ART: std::sync::LazyLock<Mutex<Option<ArtCacheEntry>>> = std::sync::LazyLock::new(Default::default);
 
 pub(crate) fn wait<T: windows::core::RuntimeType + 'static>(
     op: windows::Foundation::IAsyncOperation<T>,
     ms: u64,
 ) -> Option<T> {
-    use windows::Foundation::AsyncStatus;
-    let start = Instant::now();
-    while op.Status().ok()? == AsyncStatus::Started {
-        if start.elapsed() >= Duration::from_millis(ms) {
-            let _ = op.Cancel();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(6));
+    use std::sync::Condvar;
+    use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus};
+    if op.Status().ok()? != AsyncStatus::Started {
+        return op.GetResults().ok();
     }
-    op.GetResults().ok()
+    let pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let p2 = pair.clone();
+    let handler = AsyncOperationCompletedHandler::<T>::new(move |_, _| {
+        if let Ok(mut done) = p2.0.lock() {
+            *done = true;
+            p2.1.notify_all();
+        }
+        Ok(())
+    });
+    if op.SetCompleted(&handler).is_ok() {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        let mut done = pair.0.lock().ok()?;
+        while !*done && op.Status().ok()? == AsyncStatus::Started {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                let _ = op.Cancel();
+                return None;
+            }
+            let (guard, res) = pair.1.wait_timeout(done, rem).ok()?;
+            done = guard;
+            if res.timed_out() && !*done && op.Status().ok()? == AsyncStatus::Started {
+                let _ = op.Cancel();
+                return None;
+            }
+        }
+        return op.GetResults().ok();
+    }
+    // Fallback if SetCompleted failed (already completed race)
+    if op.Status().ok()? == AsyncStatus::Completed {
+        return op.GetResults().ok();
+    }
+    None
 }
 
 fn manager() -> Option<Manager> {
@@ -221,25 +250,163 @@ pub fn control_song() -> Option<Media> {
             (prev as u8) | ((toggle as u8) << 1) | ((next as u8) << 2)
         })
         .unwrap_or(7);
-    let art = (|| -> Option<Arc<Pixmap>> {
-        let stream = wait(p.Thumbnail().ok()?.OpenReadAsync().ok()?, 350)?;
-        let size = u32::try_from(stream.Size().ok()?).ok()?;
-        if size == 0 || size > 8 << 20 {
-            return None;
+    let art_key = (source.clone(), title.clone(), artist.clone());
+    let cached_art = LAST_ART
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().filter(|(k, _)| *k == art_key).map(|(_, a)| a.clone()));
+    let art = match cached_art {
+        Some(a) => a,
+        None => {
+            let decoded = (|| -> Option<Arc<Pixmap>> {
+                let stream = wait(p.Thumbnail().ok()?.OpenReadAsync().ok()?, 350)?;
+                let size = u32::try_from(stream.Size().ok()?).ok()?;
+                if size == 0 || size > 8 << 20 {
+                    return None;
+                }
+                let r = DataReader::CreateDataReader(&stream).ok()?;
+                let op: windows::Foundation::IAsyncOperation<u32> =
+                    windows::core::Interface::cast(&r.LoadAsync(size).ok()?).ok()?;
+                if wait(op, 450)? != size {
+                    return None;
+                }
+                let mut buf = vec![0u8; size as usize];
+                r.ReadBytes(&mut buf).ok()?;
+                crate::gfx::image_bytes(&buf, 256).map(Arc::new)
+            })();
+            if let Ok(mut g) = LAST_ART.lock() {
+                *g = Some((art_key, decoded.clone()));
+            }
+            decoded
         }
-        let r = DataReader::CreateDataReader(&stream).ok()?;
-        let op: windows::Foundation::IAsyncOperation<u32> = windows::core::Interface::cast(&r.LoadAsync(size).ok()?).ok()?;
-        if wait(op, 450)? != size {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize];
-        r.ReadBytes(&mut buf).ok()?;
-        crate::gfx::image_bytes(&buf, 256).map(Arc::new)
-    })();
+    };
     if let Ok(mut c) = CHOICE.lock() {
         c.last = source.clone();
     }
     Some(Media { source, title, artist, playing, art, buttons })
+}
+
+// ---------- Persistent event-driven SMTC watcher (zero 2.4s thread churn)
+
+struct MediaWatch {
+    signal: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    latest: Mutex<Option<Option<Media>>>,
+    target: Mutex<(isize, u32)>,
+}
+
+static MEDIA_WATCH: std::sync::LazyLock<MediaWatch> = std::sync::LazyLock::new(|| MediaWatch {
+    signal: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+    latest: Mutex::new(None),
+    target: Mutex::new((0, 0)),
+});
+
+fn notify_media_worker() {
+    if let Ok(mut dirty) = MEDIA_WATCH.signal.0.lock() {
+        *dirty = true;
+        MEDIA_WATCH.signal.1.notify_all();
+    }
+}
+
+/// Start the single persistent SMTC media watcher thread (event-driven + 15s safety fallback).
+pub fn watch_media(notify_hwnd: isize, msg: u32) {
+    if let Ok(mut t) = MEDIA_WATCH.target.lock() {
+        *t = (notify_hwnd, msg);
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("dock-wing-media".into()).spawn(|| {
+            use windows::Foundation::TypedEventHandler;
+            use windows::Media::Control::{
+                MediaPropertiesChangedEventArgs, PlaybackInfoChangedEventArgs, SessionsChangedEventArgs,
+            };
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+            let _com = crate::sysctl::mta();
+            let mut mgr_hooked = false;
+            let mut hooked_session: Option<(String, Session, i64, i64)> = None;
+            let mut last_hash = u64::MAX;
+
+            loop {
+                if !mgr_hooked {
+                    if let Some(m) = manager() {
+                        let handler = TypedEventHandler::<Manager, SessionsChangedEventArgs>::new(|_, _| {
+                            notify_media_worker();
+                            Ok(())
+                        });
+                        if m.SessionsChanged(&handler).is_ok() {
+                            mgr_hooked = true;
+                        }
+                    }
+                }
+
+                // Hook property/playback events on the currently selected session
+                let cur_sess = select(None);
+                let cur_id = cur_sess
+                    .as_ref()
+                    .and_then(|s| s.SourceAppUserModelId().ok().map(|v| v.to_string()));
+                let need_rehook = match (&hooked_session, &cur_id) {
+                    (Some((old, ..)), Some(new_id)) => old != new_id,
+                    (None, Some(_)) | (Some(_), None) => true,
+                    (None, None) => false,
+                };
+                if need_rehook {
+                    if let Some((_, old_s, t1, t2)) = hooked_session.take() {
+                        let _ = old_s.RemoveMediaPropertiesChanged(windows::Foundation::EventRegistrationToken { Value: t1 });
+                        let _ = old_s.RemovePlaybackInfoChanged(windows::Foundation::EventRegistrationToken { Value: t2 });
+                    }
+                    if let (Some(s), Some(id)) = (cur_sess, cur_id) {
+                        let h1 = TypedEventHandler::<Session, MediaPropertiesChangedEventArgs>::new(|_, _| {
+                            notify_media_worker();
+                            Ok(())
+                        });
+                        let h2 = TypedEventHandler::<Session, PlaybackInfoChangedEventArgs>::new(|_, _| {
+                            notify_media_worker();
+                            Ok(())
+                        });
+                        if let (Ok(tok1), Ok(tok2)) = (s.MediaPropertiesChanged(&h1), s.PlaybackInfoChanged(&h2)) {
+                            hooked_session = Some((id, s, tok1.Value, tok2.Value));
+                        }
+                    }
+                }
+
+                let media = control_song();
+                let new_hash = media.as_ref().map_or(0, Media::key_hash);
+                if new_hash != last_hash {
+                    last_hash = new_hash;
+                    if let Ok(mut slot) = MEDIA_WATCH.latest.lock() {
+                        *slot = Some(media);
+                    }
+                    let (hwnd, msg_id) = MEDIA_WATCH.target.lock().map(|g| *g).unwrap_or((0, 0));
+                    if hwnd != 0 && msg_id != 0 {
+                        unsafe {
+                            let _ = PostMessageW(HWND(hwnd as *mut _), msg_id, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+
+                // Wait for SMTC event / button wake, with 15s fallback for players with delayed SMTC events
+                if let Ok(mut dirty) = MEDIA_WATCH.signal.0.lock() {
+                    if !*dirty {
+                        let (g, _) = MEDIA_WATCH.signal.1.wait_timeout(dirty, Duration::from_secs(15)).unwrap();
+                        dirty = g;
+                    }
+                    *dirty = false;
+                }
+            }
+        });
+    });
+    notify_media_worker();
+}
+
+/// Immediately poke the persistent SMTC media watcher (e.g. after clicking Play/Next on the Dock wing).
+pub fn wake_media() {
+    notify_media_worker();
+}
+
+/// Drain the latest media update published by `watch_media`.
+pub fn take_watched_media() -> Option<Option<Media>> {
+    MEDIA_WATCH.latest.lock().ok()?.take()
 }
 
 pub fn music_cmd_or_key(which: u8, media: Option<&Media>) {

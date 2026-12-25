@@ -1333,7 +1333,6 @@ fn main() {
             rust_osd: c.rust_osd,
         });
     }
-    picker::start();
     if std::env::args().any(|a| a == "--settings") {
         app.open_settings();
     }

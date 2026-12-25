@@ -336,9 +336,8 @@ impl Genie {
 
     pub fn start(&mut self) {
         set_min_animate(false);
-        if self.gpu.is_none() {
-            self.gpu = Gpu::new().ok();
-        }
+        // Lazy-create `self.gpu` on first minimize/restore animation via `ensure_gpu()` to save
+        // SwapChain + DComp allocation and shader startup cost when unused.
     }
 
     pub fn stop(&mut self) {

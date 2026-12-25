@@ -226,16 +226,25 @@ pub fn periodic_tick() {
     }
 }
 
-/// Spawn a gentle background sweep that only terminates headless Windows Snipping Tool processes.
+/// Dispatch a gentle background sweep onto a single persistent worker (no per-minute OS thread churn).
 fn reclaim_snip_background_async() {
+    static SWEEP_TX: LazyLock<std::sync::mpsc::SyncSender<()>> = LazyLock::new(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let _ = std::thread::Builder::new().name("takeover-sweep".into()).spawn(move || {
+            while rx.recv().is_ok() {
+                let _ = reclaim_snip_background_now();
+                SWEEP_RUNNING.store(false, Ordering::Release);
+            }
+        });
+        tx
+    });
     if SWEEP_RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
     *LAST_SWEEP.lock().unwrap() = Some(Instant::now());
-    std::thread::spawn(|| {
-        let _ = reclaim_snip_background_now();
+    if SWEEP_TX.try_send(()).is_err() {
         SWEEP_RUNNING.store(false, Ordering::Release);
-    });
+    }
 }
 
 fn reclaim_snip_background_now() -> u64 {
@@ -952,9 +961,6 @@ pub fn reclaim_now() -> u64 {
             }
         }
     }
-
-    // Trim MacDock's own idle working set too so our resident RAM stays ultra-lean.
-    reclaimed += trim_self_working_set();
 
     if reclaimed > 0 {
         TOTAL_RECLAIMED_BYTES.fetch_add(reclaimed, Ordering::Relaxed);

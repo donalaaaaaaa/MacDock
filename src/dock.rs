@@ -755,7 +755,6 @@ pub struct Dock {
     wing_pressed: Option<WingBtn>,
     wing_cache: WingCache,
     wing_media: Option<crate::music::Media>,
-    wing_media_rx: Option<std::sync::mpsc::Receiver<Option<crate::music::Media>>>,
     wing_dark_ink: [bool; 2],
 
     // Wallpaper & optional live window backdrop (blurred on change, uploaded once to GPU)
@@ -1022,7 +1021,6 @@ impl Dock {
             wing_pressed: None,
             wing_cache: WingCache::default(),
             wing_media: None,
-            wing_media_rx: None,
             wing_dark_ink: [false; 2],
             glass: None,
             glass_map: (1.0, 1.0, 0.0, 0.0),
@@ -1121,7 +1119,6 @@ impl Dock {
             }
             if self.main_dock() {
                 SetTimer(self.hwnd, TIMER_WALLPAPER, 4000, None);
-                SetTimer(self.hwnd, TIMER_WING_MEDIA, 2400, None);
             }
         }
         self.poll_wing_media();
@@ -1765,9 +1762,9 @@ impl Dock {
         let pos = |k: &str| old_order.iter().position(|o| o == k).unwrap_or(usize::MAX);
         next[pinned_n..].sort_by_key(|i| pos(&i.key));
 
-        // Trash & Downloads stack from background shell worker
+        // Trash & Downloads stack from persistent background STA shell worker (non-blocking at cold start)
         let configured = if self.cfg.downloads_stack { self.cfg.extra_str("DownloadsFolder") } else { None };
-        let fresh = shell_tiles(configured, self.icon_px(), Duration::from_secs(28), self.tiles_seen, initial);
+        let fresh = shell_tiles(configured, self.icon_px(), Duration::from_secs(28), self.tiles_seen, self.hwnd.0 as isize);
         let tiles_new = fresh.is_some();
         if let Some(t) = fresh {
             self.tiles_seen = t.gen;
@@ -1905,45 +1902,20 @@ impl Dock {
     // -------------------------------------------------------------- wing media background worker
 
     fn poll_wing_media(&mut self) {
-        if !self.main_dock() || self.edge().vertical() || self.hidden || self.wing_media_rx.is_some() {
+        if !self.main_dock() || self.edge().vertical() || self.hidden {
             return;
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let hwnd = self.hwnd.0 as isize;
-        if std::thread::Builder::new()
-            .name("dock-wing-media".into())
-            .spawn(move || {
-                let _com = crate::sysctl::mta();
-                let media = crate::music::control_song();
-                if tx.send(media).is_ok() {
-                    unsafe {
-                        let _ = PostMessageW(HWND(hwnd as *mut _), WM_WING_MEDIA, WPARAM(0), LPARAM(0));
-                    }
-                }
-            })
-            .is_ok()
-        {
-            self.wing_media_rx = Some(rx);
-        }
+        crate::music::watch_media(self.hwnd.0 as isize, WM_WING_MEDIA);
     }
 
     fn take_wing_media(&mut self) {
-        let Some(rx) = self.wing_media_rx.as_ref() else { return };
-        match rx.try_recv() {
-            Ok(next) => {
-                self.wing_media_rx = None;
-                let old_k = self.wing_media.as_ref().map_or(0, crate::music::Media::key_hash);
-                let new_k = next.as_ref().map_or(0, crate::music::Media::key_hash);
-                self.wing_media = next;
-                if old_k != new_k {
-                    self.drawn_hash = 0;
-                    self.wake();
-                }
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.wing_media_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        let Some(next) = crate::music::take_watched_media() else { return };
+        let old_k = self.wing_media.as_ref().map_or(0, crate::music::Media::key_hash);
+        let new_k = next.as_ref().map_or(0, crate::music::Media::key_hash);
+        self.wing_media = next;
+        if old_k != new_k {
+            self.drawn_hash = 0;
+            self.wake();
         }
     }
 
@@ -1962,42 +1934,51 @@ impl Dock {
     }
 
     fn poll_toasts(&mut self) {
-        #[derive(Default)]
-        struct Feed {
-            pending: Option<std::sync::mpsc::Receiver<Vec<(u32, String, i64)>>>,
-            last: Option<Instant>,
-            rows: Arc<Vec<(u32, String, i64)>>,
-        }
-        thread_local! { static FEED: RefCell<Feed> = Default::default(); }
-        let rows = FEED.with(|cell| {
-            let mut f = cell.borrow_mut();
-            if let Some(rx) = &f.pending {
-                match rx.try_recv() {
-                    Ok(rows) => {
-                        if *f.rows != rows {
-                            f.rows = Arc::new(rows);
+        // Persistent single background worker for toast DB polls (zero per-3s OS thread churn).
+        static TOAST_WORKER: std::sync::OnceLock<(
+            std::sync::mpsc::SyncSender<()>,
+            Mutex<Option<Vec<(u32, String, i64)>>>,
+        )> = std::sync::OnceLock::new();
+        static LAST_ASK: std::sync::LazyLock<Mutex<Option<Instant>>> = std::sync::LazyLock::new(Default::default);
+        static SHARED_ROWS: std::sync::LazyLock<Mutex<Arc<Vec<(u32, String, i64)>>>> =
+            std::sync::LazyLock::new(|| Mutex::new(Arc::new(Vec::new())));
+
+        let (tx, inbox) = TOAST_WORKER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let _ = std::thread::Builder::new().name("toasts".into()).spawn(move || {
+                while rx.recv().is_ok() {
+                    let rows = badges::toasts_with_id();
+                    if let Some((_, inbox)) = TOAST_WORKER.get() {
+                        if let Ok(mut slot) = inbox.lock() {
+                            *slot = Some(rows);
                         }
-                        f.pending = None;
                     }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => f.pending = None,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
-            }
-            if !self.hidden && f.pending.is_none() && f.last.is_none_or(|t| t.elapsed() >= Duration::from_millis(2700)) {
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                if std::thread::Builder::new()
-                    .name("toasts".into())
-                    .spawn(move || {
-                        let _ = tx.send(badges::toasts_with_id());
-                    })
-                    .is_ok()
-                {
-                    f.pending = Some(rx);
-                    f.last = Some(Instant::now());
-                }
-            }
-            f.rows.clone()
+            });
+            (tx, Mutex::new(None))
         });
+
+        if let Ok(mut slot) = inbox.lock() {
+            if let Some(rows) = slot.take() {
+                if let Ok(mut cur) = SHARED_ROWS.lock() {
+                    if **cur != rows {
+                        *cur = Arc::new(rows);
+                    }
+                }
+            }
+        }
+        if !self.hidden {
+            let due = LAST_ASK
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_none_or(|t| t.elapsed() >= Duration::from_millis(2700)));
+            if due && tx.try_send(()).is_ok() {
+                if let Ok(mut g) = LAST_ASK.lock() {
+                    *g = Some(Instant::now());
+                }
+            }
+        }
+        let rows = SHARED_ROWS.lock().map(|g| g.clone()).unwrap_or_else(|_| self.toasts.clone());
         if !Arc::ptr_eq(&self.toasts, &rows) {
             self.toasts = rows;
             self.update_badges();
@@ -3196,7 +3177,7 @@ impl Dock {
                 return;
             }
         }
-        if !crate::picker::running() || crate::picker::open_for(&self.items[i].key) {
+        if !crate::picker::available() || crate::picker::open_for(&self.items[i].key) {
             return;
         }
         let it = &self.items[i];
@@ -4206,9 +4187,9 @@ impl Dock {
             },
             DockEv::WingMedia => {
                 unsafe {
-                    SetTimer(self.hwnd, TIMER_WING_MEDIA, 2400, None);
+                    let _ = KillTimer(self.hwnd, TIMER_WING_MEDIA);
                 }
-                self.poll_wing_media();
+                crate::music::wake_media();
             }
             DockEv::WingMediaReady => self.take_wing_media(),
             DockEv::AppBar(ABN_POSCHANGED, _) => {
@@ -4306,53 +4287,61 @@ fn replace_tile(slot: &mut Option<Pixmap>, next: Option<Pixmap>) -> bool {
     true
 }
 
-fn shell_tiles(configured: Option<String>, px: u32, max_age: Duration, seen: u64, wait: bool) -> Option<ShellTiles> {
+fn shell_tiles(configured: Option<String>, px: u32, max_age: Duration, seen: u64, notify_hwnd: isize) -> Option<ShellTiles> {
+    static WORKER: std::sync::OnceLock<std::sync::mpsc::Sender<((Option<String>, u32), isize)>> = std::sync::OnceLock::new();
     let key = (configured, px);
     if tiles().begin(&key, max_age) {
-        let job = key.clone();
-        let spawned = std::thread::Builder::new().name("shell-tiles".into()).spawn(move || {
-            use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-            let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-            let trash = shell::icon(TRASH, px.max(256)).map(|p| tile::native(p, px));
-            tiles().publish(&job, |l| replace_tile(&mut l.trash_icon, trash), false);
-            let dir = job.0.clone().filter(|d| std::path::Path::new(d).is_dir()).or_else(downloads_dir);
-            let icon = dir.as_deref().and_then(|d| shell::icon(d, px.max(256))).map(|p| tile::native(p, px));
-            tiles().publish(
-                &job,
-                |l| {
-                    let changed = replace_tile(&mut l.downloads_icon, icon) || l.downloads != dir;
-                    l.downloads = dir;
-                    changed
-                },
-                true,
-            );
-            if initialized {
-                unsafe { CoUninitialize() };
-            }
+        let tx = WORKER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<((Option<String>, u32), isize)>();
+            let _ = std::thread::Builder::new().name("shell-tiles".into()).spawn(move || {
+                use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+                let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+                while let Ok((mut job, mut hwnd)) = rx.recv() {
+                    while let Ok((newer, nh)) = rx.try_recv() {
+                        job = newer;
+                        hwnd = nh;
+                    }
+                    let px = job.1;
+                    let trash = shell::icon(TRASH, px.max(256)).map(|p| tile::native(p, px));
+                    tiles().publish(&job, |l| replace_tile(&mut l.trash_icon, trash), false);
+                    let dir = job.0.clone().filter(|d| std::path::Path::new(d).is_dir()).or_else(downloads_dir);
+                    let icon = dir.as_deref().and_then(|d| shell::icon(d, px.max(256))).map(|p| tile::native(p, px));
+                    tiles().publish(
+                        &job,
+                        |l| {
+                            let changed = replace_tile(&mut l.downloads_icon, icon) || l.downloads != dir;
+                            l.downloads = dir;
+                            changed
+                        },
+                        true,
+                    );
+                    if hwnd != 0 {
+                        unsafe {
+                            let _ = PostMessageW(HWND(hwnd as *mut _), crate::picker::WM_DOCK_REFRESH, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+                if initialized {
+                    unsafe { CoUninitialize() };
+                }
+            });
+            tx
         });
-        if spawned.is_err() {
+        if tx.send((key.clone(), notify_hwnd)).is_err() {
             tiles().busy = None;
         }
     }
-    let end = Instant::now() + Duration::from_millis(if wait { 300 } else { 0 });
-    loop {
-        {
-            let t = tiles();
-            if t.busy.as_ref() != Some(&key) || Instant::now() >= end {
-                let l = &t.entries.iter().find(|v| v.0 == key)?.2;
-                if l.gen == 0 || l.gen == seen {
-                    return None;
-                }
-                return Some(ShellTiles {
-                    gen: l.gen,
-                    downloads: l.downloads.clone(),
-                    downloads_icon: l.downloads_icon.clone(),
-                    trash_icon: l.trash_icon.clone(),
-                });
-            }
-        }
-        std::thread::sleep(Duration::from_millis(5));
+    let t = tiles();
+    let l = &t.entries.iter().find(|v| v.0 == key)?.2;
+    if l.gen == 0 || l.gen == seen {
+        return None;
     }
+    Some(ShellTiles {
+        gen: l.gen,
+        downloads: l.downloads.clone(),
+        downloads_icon: l.downloads_icon.clone(),
+        trash_icon: l.trash_icon.clone(),
+    })
 }
 
 pub(crate) fn shell_tiles_stale() {

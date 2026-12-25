@@ -212,9 +212,21 @@ fn watch_net() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let _ = std::thread::Builder::new().name("net-watch".into()).spawn(|| {
+            use std::sync::{Arc, Condvar, Mutex};
+            use windows::Networking::Connectivity::{NetworkInformation, NetworkStatusChangedEventHandler};
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
+            let sig = Arc::new((Mutex::new(false), Condvar::new()));
+            let sig_cb = sig.clone();
+            let handler = NetworkStatusChangedEventHandler::new(move |_| {
+                if let Ok(mut dirty) = sig_cb.0.lock() {
+                    *dirty = true;
+                    sig_cb.1.notify_all();
+                }
+                Ok(())
+            });
+            let _token = NetworkInformation::NetworkStatusChanged(&handler).ok();
             loop {
                 let c = match read_net() {
                     Net::Wifi(b) => b.min(3),
@@ -224,7 +236,13 @@ fn watch_net() {
                     Net::WiredLimited => 7,
                 };
                 NET.store(c, std::sync::atomic::Ordering::Relaxed);
-                std::thread::sleep(Duration::from_secs(5));
+                if let Ok(mut dirty) = sig.0.lock() {
+                    if !*dirty {
+                        let (g, _) = sig.1.wait_timeout(dirty, Duration::from_secs(30)).unwrap();
+                        dirty = g;
+                    }
+                    *dirty = false;
+                }
             }
         });
     });

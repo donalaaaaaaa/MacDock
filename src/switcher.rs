@@ -971,7 +971,7 @@ pub fn start() {
             cell: 1.0,
             under_job: None,
             last_under: None,
-            gpu: GpuSurface::new(hwnd, "Switcher").ok(),
+            gpu: None,
             last_gpu_gen: 0,
             dl: GpuDrawList::new(),
             tag_seq: 0,
@@ -986,12 +986,6 @@ pub fn start() {
             first: 0,
         };
         STATE.with(|st| *st.borrow_mut() = Some(sw));
-        with(|s| {
-            s.collect();
-            s.place();
-            s.want_icons();
-            s.apps.clear();
-        });
         hook_thread();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
