@@ -62,6 +62,11 @@ struct Host {
     notify: isize, // the flyout to wake on changes
 }
 
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+static HOST_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
 }
@@ -136,6 +141,8 @@ pub fn start(notify: isize) -> bool {
         };
         LAST_RESTORE.with(|slot| slot.set(None));
         HOST.with(|h| *h.borrow_mut() = Some(Host { hwnd, icons: Vec::new(), notify }));
+        HOST_HWND.store(hwnd.0 as isize, Ordering::Release);
+        HOST_ACTIVE.store(true, Ordering::Release);
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         SetTimer(hwnd, TIMER_TOP, 500, None);
         broadcast();
@@ -144,6 +151,8 @@ pub fn start(notify: isize) -> bool {
 }
 
 pub fn stop() {
+    HOST_ACTIVE.store(false, Ordering::Release);
+    HOST_HWND.store(0, Ordering::Release);
     let host = HOST.with(|h| h.borrow_mut().take());
     if let Some(h) = host {
         unsafe {
@@ -151,6 +160,31 @@ pub fn stop() {
         }
         broadcast(); // everything goes back to Explorer
     }
+}
+
+/// Crash / panic / session-end safety net: if MacDock was hosting `Shell_TrayWnd` on any thread,
+/// tear down the proxy window (best-effort) and re-broadcast `TaskbarCreated` so Explorer recovers
+/// every tray icon immediately instead of stranding them on a dead process.
+pub fn restore_on_panic() {
+    if !HOST_ACTIVE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let raw = HOST_HWND.swap(0, Ordering::AcqRel);
+    let _ = HOST.try_with(|h| {
+        if let Ok(mut g) = h.try_borrow_mut() {
+            if let Some(host) = g.take() {
+                unsafe {
+                    let _ = DestroyWindow(host.hwnd);
+                }
+            }
+        }
+    });
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    broadcast();
 }
 
 /// Run `f` over the visible icons (with images).

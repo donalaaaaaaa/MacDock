@@ -299,7 +299,20 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         crate::backdrop::WM_BACKDROP => ev(h, DockEv::Backdrop(w.0 == 1)),
         crate::picker::WM_PICKER_PICK => ev(h, DockEv::PickerPick(w.0 as isize)),
         crate::picker::WM_DOCK_REFRESH => ev(h, DockEv::Refresh),
+        crate::win_takeover::WM_TAKEOVER_ACT => {
+            crate::handle_takeover_act(w.0);
+            return LRESULT(0);
+        }
+        crate::alert::WM_ALERT_WAKE => {
+            crate::push(crate::Ev::AlertWake);
+            return LRESULT(0);
+        }
+        WM_HOTKEY => {
+            crate::handle_hotkey(w.0);
+            return LRESULT(0);
+        }
         WM_ENDSESSION if w.0 != 0 => {
+            crate::tray::restore_on_panic();
             taskbar::restore(false);
             crate::genie::restore_system_animation();
             crate::win_takeover::restore_policies();

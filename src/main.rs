@@ -46,9 +46,10 @@ mod wechat;
 mod win_takeover;
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -135,7 +136,6 @@ struct App {
     alert: Option<alert::Alert>,
     snip: Option<snip::SnipOverlay>,
     fullscreen: bool,
-    fs_window: Option<isize>,
     bar_away: bool,
     explorer_pid: Option<u32>,
     started: [bool; 2],
@@ -178,7 +178,7 @@ impl App {
                 if !session.restore() {
                     if let Some(b) = self.bar.as_ref() {
                         if let Some((_, r)) = b.extra_span(menubar::Extra::Tray) {
-                            self.toggle_flyout(menubar::Extra::Tray, r);
+                            self.open_tray_recall(session, r);
                         }
                     }
                 }
@@ -228,15 +228,17 @@ impl App {
     }
 
     fn update_fullscreen(&mut self) {
-        let last = self.fs_window.map(|v| HWND(v as *mut _));
-        let fs = fullscreen_window(last);
-        self.fs_window = fs.map(|(h, _)| h.0 as isize);
-        let covers = |m: RECT| fs.is_some_and(|(_, r)| r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom);
-        let primary_fs = covers(self.dock.display.rect);
+        let mut monitors = Vec::with_capacity(1 + self.secondary.len());
+        monitors.push(self.dock.display.rect);
+        for d in &self.secondary {
+            monitors.push(d.display.rect);
+        }
+        let fs = fullscreen_monitors(&monitors);
+        let primary_fs = fs.first().copied().unwrap_or(false);
         self.fullscreen = primary_fs;
         self.dock.set_fullscreen(primary_fs);
-        for d in &mut self.secondary {
-            d.set_fullscreen(covers(d.display.rect));
+        for (i, d) in self.secondary.iter_mut().enumerate() {
+            d.set_fullscreen(fs.get(i + 1).copied().unwrap_or(false));
         }
         let bar_hide = primary_fs && !self.dock.config().menu_bar_fullscreen;
         if let Some(b) = self.bar.as_mut() {
@@ -296,6 +298,18 @@ impl App {
         }
         if let Some(b) = self.bar.as_mut() {
             b.set_open_extra(None);
+        }
+    }
+
+    fn open_tray_recall(&mut self, session: wechat::Session, right_px: i32) {
+        self.close_flyout();
+        let top_px = self.bar.as_ref().map_or(0, |b| b.bottom_px());
+        let (_, _, dpi) = display::Display::primary().dimensions();
+        let content: Box<dyn flyout::Content> = Box::new(fly_tray::TrayFly::new_recall(session));
+        let f = flyout::Flyout::open(menubar::Extra::Tray, content, right_px, top_px, dpi);
+        self.fly = Some(f);
+        if let Some(b) = self.bar.as_mut() {
+            b.set_open_extra(Some(menubar::Extra::Tray));
         }
     }
 
@@ -432,7 +446,9 @@ impl App {
                 let c = self.dock.config().clone();
                 match k {
                     Key::SpotlightHotkey => {
-                        if old.spotlight_hotkey != c.spotlight_hotkey && !set_spotlight_hotkey(c.spotlight_hotkey) {
+                        if old.spotlight_hotkey != c.spotlight_hotkey
+                            && !set_spotlight_hotkey(self.dock.hwnd, c.spotlight_hotkey)
+                        {
                             self.dock.update_config(|cfg| cfg.spotlight_hotkey = old.spotlight_hotkey);
                         }
                     }
@@ -621,6 +637,7 @@ impl App {
                 if primary && matches!(de, DockEv::DisplaySettled) {
                     self.dock.handle(de);
                     gfx::forget_desktop();
+                    sysctl::reset_brightness_probe();
                     picker::hide();
                     self.refresh_displays(true);
                     self.update_fullscreen();
@@ -850,85 +867,162 @@ fn restart() -> bool {
     std::process::Command::new(exe).arg("--restart").spawn().is_ok()
 }
 
-fn fullscreen_window(last: Option<HWND>) -> Option<(HWND, RECT)> {
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() || shell::window_pid(fg) == std::process::id() {
-            let h = last.filter(|&h| IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool())?;
-            let mut cloaked = 0u32;
-            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
-            if cloaked != 0 {
-                return None;
-            }
-            return fullscreen_rect(h).map(|r| (h, r));
-        }
-        fullscreen_rect(fg).map(|r| (fg, r))
-    }
+#[derive(Clone, Copy, Debug)]
+struct ZWindow {
+    rect: RECT,
+    borderless: bool,
+    topmost: bool,
 }
 
-fn fullscreen_rect(fg: HWND) -> Option<RECT> {
-    unsafe {
-        if GetWindowLongPtrW(fg, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0 {
-            return None;
+fn rect_intersection_area(a: RECT, b: RECT) -> i64 {
+    let w = (a.right.min(b.right) - a.left.max(b.left)).max(0) as i64;
+    let h = (a.bottom.min(b.bottom) - a.top.max(b.top)).max(0) as i64;
+    w * h
+}
+
+/// Pure per-monitor Z-order fullscreen resolver: walks top-level windows from front to back
+/// so a fullscreen app on monitor B hides monitor B's dock independently while monitor A stays
+/// visible, and clicking MacDock or another monitor never clears monitor B's fullscreen state.
+fn resolve_monitor_fullscreen(monitors: &[RECT], windows: &[ZWindow]) -> Vec<bool> {
+    let mut resolved: Vec<Option<bool>> = vec![None; monitors.len()];
+    let mut remaining = monitors.len();
+    for w in windows {
+        if remaining == 0 {
+            break;
         }
-        const OVERLAYS: [&str; 6] = [
-            "ScreenClippingHost.exe",
-            "SnippingTool.exe",
-            "ScreenSketch.exe",
-            "ShareX.exe",
-            "PowerToys.ScreenRuler.exe",
-            "PowerToys.ColorPickerUI.exe",
-        ];
-        if shell::exe_name(shell::window_pid(fg)).is_some_and(|n| OVERLAYS.iter().any(|o| shell::eq_ic(o, &n))) {
-            return None;
+        for (i, &m) in monitors.iter().enumerate() {
+            if resolved[i].is_some() {
+                continue;
+            }
+            let covers = w.rect.left <= m.left
+                && w.rect.top <= m.top
+                && w.rect.right >= m.right
+                && w.rect.bottom >= m.bottom;
+            if covers && w.borderless {
+                resolved[i] = Some(true);
+                remaining -= 1;
+            } else if !w.topmost {
+                let m_area = ((m.right - m.left).max(1) as i64) * ((m.bottom - m.top).max(1) as i64);
+                let inter = rect_intersection_area(w.rect, m);
+                if inter * 5 >= m_area {
+                    resolved[i] = Some(false);
+                    remaining -= 1;
+                }
+            }
+        }
+    }
+    resolved.into_iter().map(|v| v.unwrap_or(false)).collect()
+}
+
+fn enum_z_windows() -> Vec<ZWindow> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    struct State {
+        self_pid: u32,
+        out: Vec<ZWindow>,
+    }
+    const OVERLAYS: [&str; 6] = [
+        "ScreenClippingHost.exe",
+        "SnippingTool.exe",
+        "ScreenSketch.exe",
+        "ShareX.exe",
+        "PowerToys.ScreenRuler.exe",
+        "PowerToys.ColorPickerUI.exe",
+    ];
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        let st = &mut *(lp.0 as *mut State);
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return true.into();
+        }
+        let pid = shell::window_pid(h);
+        if pid == 0 || pid == st.self_pid {
+            return true.into();
+        }
+        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if ex & (WS_EX_TOOLWINDOW.0 as isize | WS_EX_TRANSPARENT.0 as isize) != 0 {
+            return true.into();
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+        if cloaked != 0 {
+            return true.into();
         }
         let mut cls = [0u16; 64];
-        let n = GetClassNameW(fg, &mut cls) as usize;
+        let n = GetClassNameW(h, &mut cls) as usize;
         let cls = String::from_utf16_lossy(&cls[..n]);
-        if ["Progman", "WorkerW", "Shell_TrayWnd"].contains(&cls.as_str()) {
-            return None;
+        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return true.into();
         }
-        if GetWindowLongPtrW(fg, GWL_STYLE) & WS_CAPTION.0 as isize == WS_CAPTION.0 as isize {
-            return None;
+        if shell::exe_name(pid).is_some_and(|n| OVERLAYS.iter().any(|o| shell::eq_ic(o, &n))) {
+            return true.into();
         }
-        let mut r = RECT::default();
-        GetWindowRect(fg, &mut r).ok()?;
-        Some(r)
+        let mut rect = RECT::default();
+        if GetWindowRect(h, &mut rect).is_err() || rect.right <= rect.left || rect.bottom <= rect.top {
+            return true.into();
+        }
+        let style = GetWindowLongPtrW(h, GWL_STYLE);
+        let borderless = (style & WS_CAPTION.0 as isize) != WS_CAPTION.0 as isize;
+        let topmost = (ex & WS_EX_TOPMOST.0 as isize) != 0;
+        st.out.push(ZWindow { rect, borderless, topmost });
+        true.into()
     }
+    let mut st = State { self_pid: std::process::id(), out: Vec::with_capacity(64) };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut st as *mut State as isize));
+    }
+    st.out
 }
 
-fn set_spotlight_hotkey(on: bool) -> bool {
+fn fullscreen_monitors(monitors: &[RECT]) -> Vec<bool> {
+    if monitors.is_empty() {
+        return Vec::new();
+    }
+    let windows = enum_z_windows();
+    resolve_monitor_fullscreen(monitors, &windows)
+}
+
+static NOTICES_HOTKEY_OK: AtomicBool = AtomicBool::new(false);
+
+fn set_spotlight_hotkey(hwnd: HWND, on: bool) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_SPACE};
     unsafe {
         if on {
-            RegisterHotKey(HWND::default(), 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32).is_ok()
+            RegisterHotKey(hwnd, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE.0 as u32).is_ok()
         } else {
-            UnregisterHotKey(HWND::default(), 1).is_ok()
+            UnregisterHotKey(hwnd, 1).is_ok()
         }
     }
 }
 
-fn handle_thread_msg(msg: &MSG, notices_key: bool) {
-    if msg.message == WM_HOTKEY {
-        if msg.wParam.0 == 1 {
-            push(Ev::Spotlight);
-        } else if notices_key && msg.wParam.0 == 3 {
-            push(Ev::Notices);
+pub(crate) fn handle_takeover_act(act: usize) {
+    match act {
+        win_takeover::ACT_APPS => push(Ev::OpenApps),
+        win_takeover::ACT_SPOTLIGHT => push(Ev::Spotlight),
+        win_takeover::ACT_CONTROL_CENTER => push(Ev::OpenControlCenter),
+        win_takeover::ACT_NOTICES => push(Ev::Notices),
+        win_takeover::ACT_CLIPBOARD => push(Ev::Clipboard),
+        win_takeover::ACT_VOLUME_OSD => push(Ev::VolumeOsd),
+        win_takeover::ACT_SNIP => push(Ev::StartSnip),
+        _ => {}
+    }
+}
+
+pub(crate) fn handle_hotkey(id: usize) {
+    if id == 1 {
+        push(Ev::Spotlight);
+    } else if id == 3 && NOTICES_HOTKEY_OK.load(Ordering::Relaxed) {
+        push(Ev::Notices);
+    }
+}
+
+fn handle_thread_msg(msg: &MSG) {
+    if msg.hwnd.0.is_null() {
+        if msg.message == WM_HOTKEY {
+            handle_hotkey(msg.wParam.0);
+        } else if msg.message == win_takeover::WM_TAKEOVER_ACT {
+            handle_takeover_act(msg.wParam.0);
+        } else if msg.message == alert::WM_ALERT_WAKE {
+            push(Ev::AlertWake);
         }
-    } else if msg.message == win_takeover::WM_TAKEOVER_ACT {
-        match msg.wParam.0 {
-            win_takeover::ACT_APPS => push(Ev::OpenApps),
-            win_takeover::ACT_SPOTLIGHT => push(Ev::Spotlight),
-            win_takeover::ACT_CONTROL_CENTER => push(Ev::OpenControlCenter),
-            win_takeover::ACT_NOTICES => push(Ev::Notices),
-            win_takeover::ACT_CLIPBOARD => push(Ev::Clipboard),
-            win_takeover::ACT_VOLUME_OSD => push(Ev::VolumeOsd),
-            win_takeover::ACT_SNIP => push(Ev::StartSnip),
-            _ => {}
-        }
-    } else if msg.message == alert::WM_ALERT_WAKE {
-        push(Ev::AlertWake);
     }
 }
 
@@ -1258,6 +1352,7 @@ fn main() {
         let _ = std::fs::create_dir_all(config::dir());
         let bt = std::backtrace::Backtrace::force_capture();
         let _ = std::fs::write(format!("{}\\panic.log", config::dir()), format!("{info}\n{bt}"));
+        tray::restore_on_panic();
         taskbar::restore(true);
         genie::restore_system_animation();
         win_takeover::restore_policies();
@@ -1300,6 +1395,8 @@ fn main() {
         taskbar::hide();
     }
     let hwnd = dock::create_window();
+    alert::init_main_hwnd(hwnd);
+    win_takeover::set_main_hwnd(hwnd);
     dropfiles::register(hwnd);
     let genie = cfg.genie.then(genie::Genie::new);
     let bar = cfg.menu_bar.then(|| {
@@ -1321,7 +1418,6 @@ fn main() {
         alert: None,
         snip: None,
         fullscreen: false,
-        fs_window: None,
         bar_away: false,
         explorer_pid: taskbar::explorer_pid(),
         started,
@@ -1359,11 +1455,12 @@ fn main() {
         .collect();
 
     unsafe {
-        if app.dock.cfg.spotlight_hotkey && !set_spotlight_hotkey(true) {
+        if app.dock.cfg.spotlight_hotkey && !set_spotlight_hotkey(hwnd, true) {
             app.dock.cfg.spotlight_hotkey = false;
         }
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
-        let notices_key = RegisterHotKey(HWND::default(), 3, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'N' as u32).is_ok();
+        let notices_key = RegisterHotKey(hwnd, 3, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'N' as u32).is_ok();
+        NOTICES_HOTKEY_OK.store(notices_key, Ordering::Relaxed);
         let mut msg = MSG::default();
 
         'run: loop {
@@ -1371,7 +1468,7 @@ fn main() {
                 if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                     break;
                 }
-                handle_thread_msg(&msg, notices_key);
+                handle_thread_msg(&msg);
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -1379,7 +1476,7 @@ fn main() {
                 if msg.message == WM_QUIT {
                     break 'run;
                 }
-                handle_thread_msg(&msg, notices_key);
+                handle_thread_msg(&msg);
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -1463,5 +1560,34 @@ fn main() {
     unsafe {
         use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
         let _ = TerminateProcess(GetCurrentProcess(), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
+        RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn per_monitor_z_order_fullscreen_handles_independent_monitors_and_pip() {
+        let m1 = rect(0, 0, 1920, 1080);
+        let m2 = rect(1920, 0, 3840, 1080);
+        // Active normal window on m1, tiny topmost PiP on m2, borderless fullscreen video on m2
+        let wins = vec![
+            ZWindow { rect: rect(100, 100, 1400, 900), borderless: false, topmost: false },
+            ZWindow { rect: rect(3400, 760, 3800, 1040), borderless: false, topmost: true },
+            ZWindow { rect: m2, borderless: true, topmost: false },
+        ];
+        assert_eq!(resolve_monitor_fullscreen(&[m1, m2], &wins), vec![false, true]);
+
+        // Putting a normal app window above the fullscreen video on m2 un-hides m2's dock
+        let occluded = vec![
+            ZWindow { rect: rect(2000, 80, 3400, 960), borderless: false, topmost: false },
+            ZWindow { rect: m2, borderless: true, topmost: false },
+        ];
+        assert_eq!(resolve_monitor_fullscreen(&[m1, m2], &occluded), vec![false, false]);
     }
 }

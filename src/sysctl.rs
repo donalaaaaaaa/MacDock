@@ -1,6 +1,9 @@
 //! System controls behind Control Center (port of SystemControls.cs): master volume, panel brightness,
 //! Bluetooth radio, dark mode and Windows' power mode. The slow ones (WMI, radios) are called from workers.
 
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use windows::core::{w, BSTR, GUID, PCSTR, PCWSTR, VARIANT};
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -43,7 +46,18 @@ pub fn set_volume(v: f32) {
 
 // ---- brightness (WMI root\wmi; the built-in panel only)
 
-fn wmi() -> Option<IWbemServices> {
+static WMI_BRIGHTNESS_ABSENT: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static WMI_SVC: RefCell<Option<IWbemServices>> = const { RefCell::new(None) };
+}
+
+/// Re-enable WMI panel brightness probing after display topology changes (e.g. dock/undock).
+pub fn reset_brightness_probe() {
+    WMI_BRIGHTNESS_ABSENT.store(false, Ordering::Relaxed);
+}
+
+fn connect_wmi() -> Option<IWbemServices> {
     unsafe {
         let loc: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).ok()?;
         let svc = loc.ConnectServer(&BSTR::from("root\\wmi"), &BSTR::new(), &BSTR::new(), &BSTR::new(), 0, &BSTR::new(), None).ok()?;
@@ -52,22 +66,107 @@ fn wmi() -> Option<IWbemServices> {
     }
 }
 
-fn first(svc: &IWbemServices, query: &str) -> Option<IWbemClassObject> {
+fn wmi() -> Option<IWbemServices> {
+    if let Some(cached) = WMI_SVC.with(|c| c.borrow().clone()) {
+        return Some(cached);
+    }
+    let svc = connect_wmi()?;
+    WMI_SVC.with(|c| *c.borrow_mut() = Some(svc.clone()));
+    Some(svc)
+}
+
+fn clear_wmi_cache() {
+    WMI_SVC.with(|c| *c.borrow_mut() = None);
+}
+
+enum WmiQuery {
+    Found(IWbemClassObject),
+    Unsupported,
+    TransientError,
+}
+
+fn query_first(svc: &IWbemServices, query: &str) -> WmiQuery {
+    const WBEM_E_NOT_SUPPORTED: i32 = 0x8004100Cu32 as i32;
+    const WBEM_E_INVALID_CLASS: i32 = 0x80041010u32 as i32;
     unsafe {
-        let en = svc
-            .ExecQuery(&BSTR::from("WQL"), &BSTR::from(query), WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, None)
-            .ok()?;
+        let en = match svc.ExecQuery(
+            &BSTR::from("WQL"),
+            &BSTR::from(query),
+            WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+            None,
+        ) {
+            Ok(e) => e,
+            Err(err) => {
+                let code = err.code().0;
+                return if code == WBEM_E_NOT_SUPPORTED || code == WBEM_E_INVALID_CLASS {
+                    WmiQuery::Unsupported
+                } else {
+                    WmiQuery::TransientError
+                };
+            }
+        };
         let mut objs = [None];
         let mut n = 0u32;
-        let _ = en.Next(WBEM_INFINITE, &mut objs, &mut n);
-        objs[0].take()
+        let hr = en.Next(WBEM_INFINITE, &mut objs, &mut n);
+        if hr.is_ok() {
+            if n > 0 {
+                objs[0].take().map_or(WmiQuery::Unsupported, WmiQuery::Found)
+            } else {
+                WmiQuery::Unsupported
+            }
+        } else {
+            let code = hr.0;
+            if code == WBEM_E_NOT_SUPPORTED || code == WBEM_E_INVALID_CLASS {
+                WmiQuery::Unsupported
+            } else {
+                WmiQuery::TransientError
+            }
+        }
+    }
+}
+
+fn first(svc: &IWbemServices, query: &str) -> Option<IWbemClassObject> {
+    match query_first(svc, query) {
+        WmiQuery::Found(o) => Some(o),
+        WmiQuery::Unsupported => None,
+        WmiQuery::TransientError => {
+            clear_wmi_cache();
+            let fresh = wmi()?;
+            match query_first(&fresh, query) {
+                WmiQuery::Found(o) => Some(o),
+                _ => None,
+            }
+        }
     }
 }
 
 /// 0-100, or None (no WMI brightness: desktop monitor).
+/// Caches `IWbemServices` per worker thread and short-circuits once a desktop confirms no
+/// `WmiMonitorBrightness` instance exists.
 pub fn brightness() -> Option<u8> {
+    if WMI_BRIGHTNESS_ABSENT.load(Ordering::Relaxed) {
+        return None;
+    }
     let svc = wmi()?;
-    let o = first(&svc, "SELECT CurrentBrightness FROM WmiMonitorBrightness")?;
+    let o = match query_first(&svc, "SELECT CurrentBrightness FROM WmiMonitorBrightness") {
+        WmiQuery::Found(o) => o,
+        WmiQuery::Unsupported => {
+            WMI_BRIGHTNESS_ABSENT.store(true, Ordering::Relaxed);
+            return None;
+        }
+        WmiQuery::TransientError => {
+            clear_wmi_cache();
+            let fresh = wmi()?;
+            match query_first(&fresh, "SELECT CurrentBrightness FROM WmiMonitorBrightness") {
+                WmiQuery::Found(o) => o,
+                WmiQuery::Unsupported => {
+                    WMI_BRIGHTNESS_ABSENT.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                WmiQuery::TransientError => return None,
+            }
+        }
+    };
     unsafe {
         let mut v = VARIANT::default();
         o.Get(w!("CurrentBrightness"), 0, &mut v, None, None).ok()?;

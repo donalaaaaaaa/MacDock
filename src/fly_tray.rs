@@ -116,6 +116,10 @@ impl TrayFly {
         TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), hot: None, recall: None }
     }
 
+    pub fn new_recall(session: crate::wechat::Session) -> TrayFly {
+        TrayFly { opened: Instant::now(), hosted: false, shown: Vec::new(), hot: None, recall: Some(session) }
+    }
+
     fn dispatch(&self, id: u32, event: Input) {
         self.with_icon(id, |ic| {
             for &msg in messages(event, crate::wechat::is_tray_receiver(ic.hwnd), ic.version) {

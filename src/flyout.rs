@@ -2336,7 +2336,7 @@ pub fn render_offscreen_samples(out_dir: &std::path::Path) -> Result<Vec<(String
     let mut clip = crate::clipboard::ClipboardFlyout::new();
     out.push(render_one("Clipboard", &mut clip, false)?);
 
-    let mut sysmon = crate::fly_sysmon::SysMonFlyout::new();
+    let mut sysmon = crate::fly_sysmon::SysMonFlyout::new_sync();
     out.push(render_one("SysMon", &mut sysmon, false)?);
 
     let mut tray = crate::fly_tray::TrayFly::new();

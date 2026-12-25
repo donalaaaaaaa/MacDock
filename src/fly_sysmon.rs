@@ -3,7 +3,12 @@
 //! Zero background memory when closed: samples live CPU, system RAM, MacDock footprint,
 //! Windows Shell Takeover status, and top processes strictly while open (every 1.5s).
 
-use crate::flyout::{white, Cmd, Content, Ui, ACCENT4};
+use std::sync::{mpsc, LazyLock, Mutex};
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+use crate::flyout::{white, Cmd, Content, Ui, ACCENT4, WM_FLY_DATA};
 use crate::i18n::t;
 use crate::win_takeover::{self, SystemSnapshot};
 
@@ -35,21 +40,89 @@ fn is_protected_process(name: &str) -> bool {
     )
 }
 
+static LAST_SNAP: LazyLock<Mutex<Option<SystemSnapshot>>> = LazyLock::new(|| Mutex::new(None));
+
+enum SysMonJob {
+    Refresh { hwnd: isize, reply: mpsc::Sender<(SystemSnapshot, Option<String>)> },
+    Reclaim { hwnd: isize, reply: mpsc::Sender<(SystemSnapshot, Option<String>)> },
+    Trim { pid: u32, name: String, hwnd: isize, reply: mpsc::Sender<(SystemSnapshot, Option<String>)> },
+    End { pid: u32, name: String, hwnd: isize, reply: mpsc::Sender<(SystemSnapshot, Option<String>)> },
+}
+
+fn sysmon_worker() -> &'static mpsc::SyncSender<SysMonJob> {
+    static TX: LazyLock<mpsc::SyncSender<SysMonJob>> = LazyLock::new(|| {
+        let (tx, rx) = mpsc::sync_channel::<SysMonJob>(4);
+        let _ = std::thread::Builder::new().name("sysmon-snap".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let (hwnd, reply, notice) = match job {
+                    SysMonJob::Refresh { hwnd, reply } => (hwnd, reply, None),
+                    SysMonJob::Reclaim { hwnd, reply } => {
+                        let saved = win_takeover::reclaim_now();
+                        let msg = format!("{}: +{:.1} MB", t("Reclaimed"), saved as f64 / (1024.0 * 1024.0));
+                        (hwnd, reply, Some(msg))
+                    }
+                    SysMonJob::Trim { pid, name, hwnd, reply } => {
+                        let msg = win_takeover::trim_pid(pid).then(|| format!("{} {}", t("Trimmed"), name));
+                        (hwnd, reply, msg)
+                    }
+                    SysMonJob::End { pid, name, hwnd, reply } => {
+                        let msg = (!is_protected_process(&name) && win_takeover::terminate_pid(pid))
+                            .then(|| format!("{} {}", t("Ended"), name));
+                        (hwnd, reply, msg)
+                    }
+                };
+                let snap = win_takeover::system_snapshot();
+                if let Ok(mut g) = LAST_SNAP.lock() {
+                    *g = Some(snap.clone());
+                }
+                let _ = reply.send((snap, notice));
+                if hwnd != 0 {
+                    unsafe {
+                        let _ = PostMessageW(HWND(hwnd as *mut _), WM_FLY_DATA, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        });
+        tx
+    });
+    &TX
+}
+
 pub struct SysMonFlyout {
     snap: SystemSnapshot,
     notice: Option<String>,
+    hwnd: isize,
+    tx: mpsc::Sender<(SystemSnapshot, Option<String>)>,
+    rx: mpsc::Receiver<(SystemSnapshot, Option<String>)>,
+    in_flight: bool,
 }
 
 impl SysMonFlyout {
+    /// Non-blocking constructor for live UI: renders the last cached snapshot immediately and
+    /// refreshes off the UI thread once `opened(hwnd)` fires.
     pub fn new() -> Self {
-        Self {
-            snap: win_takeover::system_snapshot(),
-            notice: None,
-        }
+        let (tx, rx) = mpsc::channel();
+        let snap = LAST_SNAP.lock().ok().and_then(|g| g.clone()).unwrap_or_default();
+        Self { snap, notice: None, hwnd: 0, tx, rx, in_flight: false }
     }
 
-    fn refresh(&mut self) {
-        self.snap = win_takeover::system_snapshot();
+    /// Synchronous snapshot constructor for headless `--verify-surfaces` sampling.
+    pub fn new_sync() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let snap = win_takeover::system_snapshot();
+        Self { snap, notice: None, hwnd: 0, tx, rx, in_flight: false }
+    }
+
+    fn request_refresh(&mut self) {
+        if self.in_flight || self.hwnd == 0 {
+            return;
+        }
+        if sysmon_worker()
+            .try_send(SysMonJob::Refresh { hwnd: self.hwnd, reply: self.tx.clone() })
+            .is_ok()
+        {
+            self.in_flight = true;
+        }
     }
 }
 
@@ -66,8 +139,27 @@ impl Content for SysMonFlyout {
         1500
     }
 
+    fn opened(&mut self, hwnd: isize) {
+        self.hwnd = hwnd;
+        self.request_refresh();
+    }
+
     fn tick(&mut self) {
-        self.refresh();
+        self.request_refresh();
+    }
+
+    fn needs_redraw_on_tick(&self) -> bool {
+        false
+    }
+
+    fn data(&mut self) {
+        while let Ok((snap, notice)) = self.rx.try_recv() {
+            self.snap = snap;
+            if let Some(msg) = notice {
+                self.notice = Some(msg);
+            }
+            self.in_flight = false;
+        }
     }
 
     fn draw(&mut self, ui: &mut Ui) -> f32 {
@@ -243,13 +335,11 @@ impl Content for SysMonFlyout {
 
     fn click(&mut self, id: u32, _fx: f32) -> Cmd {
         if id == ID_RECLAIM {
-            let saved = win_takeover::reclaim_now();
-            self.notice = Some(format!(
-                "{}: +{:.1} MB",
-                t("Reclaimed"),
-                saved as f64 / (1024.0 * 1024.0)
-            ));
-            self.refresh();
+            let _ = sysmon_worker().try_send(SysMonJob::Reclaim {
+                hwnd: self.hwnd,
+                reply: self.tx.clone(),
+            });
+            self.in_flight = true;
             return Cmd::None;
         }
         if id == ID_TASKMGR {
@@ -258,9 +348,14 @@ impl Content for SysMonFlyout {
         if id >= ID_END_BASE {
             let idx = (id - ID_END_BASE) as usize;
             if let Some(p) = self.snap.top_procs.get(idx) {
-                if !is_protected_process(&p.name) && win_takeover::terminate_pid(p.pid) {
-                    self.notice = Some(format!("{} {}", t("Ended"), p.name));
-                    self.refresh();
+                if !is_protected_process(&p.name) {
+                    let _ = sysmon_worker().try_send(SysMonJob::End {
+                        pid: p.pid,
+                        name: p.name.clone(),
+                        hwnd: self.hwnd,
+                        reply: self.tx.clone(),
+                    });
+                    self.in_flight = true;
                 }
             }
             return Cmd::None;
@@ -268,10 +363,13 @@ impl Content for SysMonFlyout {
         if id >= ID_TRIM_BASE {
             let idx = (id - ID_TRIM_BASE) as usize;
             if let Some(p) = self.snap.top_procs.get(idx) {
-                if win_takeover::trim_pid(p.pid) {
-                    self.notice = Some(format!("{} {}", t("Trimmed"), p.name));
-                    self.refresh();
-                }
+                let _ = sysmon_worker().try_send(SysMonJob::Trim {
+                    pid: p.pid,
+                    name: p.name.clone(),
+                    hwnd: self.hwnd,
+                    reply: self.tx.clone(),
+                });
+                self.in_flight = true;
             }
             return Cmd::None;
         }

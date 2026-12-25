@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,18 +34,25 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThreadId, GetSystemTimes, OpenProcess, TerminateProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetSystemTimes, OpenProcess, SetThreadPriority,
+    TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL,
     VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, EnumWindows, GetMessageW, GetWindowThreadProcessId, IsWindowVisible,
-    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, EnumChildWindows, EnumWindows, GetClassNameW, GetMessageW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_APP,
+    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
+}
 
 /// Thread message posted to the main UI thread when an intercepted Windows hotkey fires.
 pub const WM_TAKEOVER_ACT: u32 = WM_APP + 77;
@@ -71,7 +78,10 @@ pub struct TakeoverFlags {
 }
 
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_TID: AtomicU32 = AtomicU32::new(0);
+static HOOK_STARTING: AtomicBool = AtomicBool::new(false);
+static HOOK_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 static ENABLE_HOTKEYS: AtomicBool = AtomicBool::new(true);
 static ENABLE_GUARDIAN: AtomicBool = AtomicBool::new(true);
 static ENABLE_CLIPBOARD: AtomicBool = AtomicBool::new(true);
@@ -122,7 +132,7 @@ pub struct ProcInfo {
     pub working_set_mb: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SystemSnapshot {
     pub cpu_percent: f32,
     pub ram_used_gb: f64,
@@ -154,6 +164,32 @@ static LAST_SWEEP: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::ne
 
 // ------------------------------------------------------------------ lifecycle
 
+/// Bind the resident main UI HWND so intercepted hotkeys are delivered via `PostMessageW`
+/// instead of `PostThreadMessageW` (which modal menu/drag loops silently discard).
+pub fn set_main_hwnd(hwnd: HWND) {
+    MAIN_HWND.store(hwnd.0 as isize, Ordering::Release);
+}
+
+fn needs_keyboard_hook(flags: TakeoverFlags) -> bool {
+    flags.shell_hotkeys || flags.rust_clipboard || flags.rust_osd
+}
+
+fn ensure_hook_running(want: bool) {
+    let _g = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if want {
+        if HOOK_TID.load(Ordering::Acquire) == 0 && !HOOK_STARTING.swap(true, Ordering::AcqRel) {
+            let _ = std::thread::Builder::new().name("takeover-kb-hook".into()).spawn(hook_thread);
+        }
+    } else {
+        let tid = HOOK_TID.swap(0, Ordering::AcqRel);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 pub fn start(flags: TakeoverFlags) {
     MAIN_TID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
     ENABLE_HOTKEYS.store(flags.shell_hotkeys, Ordering::Relaxed);
@@ -161,10 +197,7 @@ pub fn start(flags: TakeoverFlags) {
     ENABLE_OSD.store(flags.rust_osd, Ordering::Relaxed);
     ENABLE_GUARDIAN.store(flags.memory_guardian, Ordering::Relaxed);
 
-    // Spawn dedicated ultra-low-latency keyboard hook thread once
-    if HOOK_TID.load(Ordering::Acquire) == 0 {
-        std::thread::spawn(hook_thread);
-    }
+    ensure_hook_running(needs_keyboard_hook(flags));
 
     if flags.shell_hotkeys {
         apply_policy_group(PolicyGroup::Takeover);
@@ -186,6 +219,8 @@ pub fn update_flags(flags: TakeoverFlags) {
     ENABLE_OSD.store(flags.rust_osd, Ordering::Relaxed);
     let prev_guard = ENABLE_GUARDIAN.swap(flags.memory_guardian, Ordering::Relaxed);
 
+    ensure_hook_running(needs_keyboard_hook(flags));
+
     if flags.shell_hotkeys && !prev_hotkeys {
         apply_policy_group(PolicyGroup::Takeover);
     } else if !flags.shell_hotkeys && prev_hotkeys {
@@ -201,12 +236,7 @@ pub fn update_flags(flags: TakeoverFlags) {
 }
 
 pub fn shutdown() {
-    let tid = HOOK_TID.swap(0, Ordering::AcqRel);
-    if tid != 0 {
-        unsafe {
-            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
-    }
+    ensure_hook_running(false);
     restore_policies();
 }
 
@@ -256,7 +286,7 @@ fn reclaim_snip_background_now() -> u64 {
             continue;
         }
         let is_snip_host = name.eq_ignore_ascii_case("ScreenClippingHost.exe")
-            || (is_snipping_editor_proc(&name) && !pid_has_visible_window(pid));
+            || (is_snipping_editor_proc(&name) && !pid_has_active_window(pid, &name));
         if is_snip_host {
             unsafe {
                 if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
@@ -293,29 +323,66 @@ pub fn reclaim_async() {
 fn hook_thread() {
     unsafe {
         let tid = GetCurrentThreadId();
-        HOOK_TID.store(tid, Ordering::Release);
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let Ok(hook): windows::core::Result<HHOOK> = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0) else {
+            HOOK_STARTING.store(false, Ordering::Release);
             HOOK_TID.store(0, Ordering::Release);
             return;
         };
+        HOOK_TID.store(tid, Ordering::Release);
+        HOOK_STARTING.store(false, Ordering::Release);
+        if !needs_keyboard_hook(TakeoverFlags {
+            shell_hotkeys: ENABLE_HOTKEYS.load(Ordering::Relaxed),
+            memory_guardian: ENABLE_GUARDIAN.load(Ordering::Relaxed),
+            rust_clipboard: ENABLE_CLIPBOARD.load(Ordering::Relaxed),
+            rust_osd: ENABLE_OSD.load(Ordering::Relaxed),
+        }) {
+            let _ = UnhookWindowsHookEx(hook);
+            HOOK_TID.store(0, Ordering::Release);
+            return;
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
         let _ = UnhookWindowsHookEx(hook);
-        HOOK_TID.store(0, Ordering::Release);
+        HOOK_TID.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Relaxed).ok();
     }
 }
 
 fn post_action(act: usize) {
+    let hwnd = MAIN_HWND.load(Ordering::Acquire);
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd as *mut _), WM_TAKEOVER_ACT, WPARAM(act), LPARAM(0));
+        }
+        return;
+    }
     let tid = MAIN_TID.load(Ordering::Relaxed);
     if tid != 0 {
         unsafe {
             let _ = PostThreadMessageW(tid, WM_TAKEOVER_ACT, WPARAM(act), LPARAM(0));
         }
     }
+}
+
+/// Dispatch `VK_MASK` synthesis onto a dedicated high-priority worker thread so `kb_proc`
+/// never executes blocking `SendInput` synchronously inside `WH_KEYBOARD_LL`.
+fn send_mask_key_async() {
+    static MASK_TX: LazyLock<std::sync::mpsc::SyncSender<()>> = LazyLock::new(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(2);
+        let _ = std::thread::Builder::new().name("takeover-mask".into()).spawn(move || {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            }
+            while rx.recv().is_ok() {
+                send_mask_key();
+            }
+        });
+        tx
+    });
+    let _ = MASK_TX.try_send(());
 }
 
 fn send_mask_key() {
@@ -517,7 +584,7 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
             CallNextHookEx(HHOOK::default(), code, wp, lp)
         }
         HotkeyDecision::MaskActionPassThrough(act) => {
-            send_mask_key();
+            send_mask_key_async();
             post_action(act);
             CallNextHookEx(HHOOK::default(), code, wp, lp)
         }
@@ -527,7 +594,7 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
             LRESULT(1)
         }
         HotkeyDecision::SwallowWithMaskAndAction(act) => {
-            send_mask_key();
+            send_mask_key_async();
             post_action(act);
             LRESULT(1)
         }
@@ -846,24 +913,54 @@ fn is_snipping_editor_proc(name: &str) -> bool {
     name.eq_ignore_ascii_case("SnippingTool.exe") || name.eq_ignore_ascii_case("ScreenSketch.exe")
 }
 
-fn pid_has_visible_window(target_pid: u32) -> bool {
+/// Returns true if `target_pid` currently owns a visible or minimized top-level window,
+/// or (for UWP apps like `ScreenSketch.exe` / `SnippingTool.exe`) a child `CoreWindow` hosted
+/// inside a visible or minimized `ApplicationFrameWindow`.
+fn pid_has_active_window(target_pid: u32, proc_name: &str) -> bool {
     struct Probe {
         target_pid: u32,
+        check_uwp_frame: bool,
         found: bool,
+    }
+    unsafe extern "system" fn each_child(child: HWND, lp: LPARAM) -> BOOL {
+        let probe = &mut *(lp.0 as *mut Probe);
+        let mut cpid = 0u32;
+        GetWindowThreadProcessId(child, Some(&mut cpid));
+        if cpid == probe.target_pid {
+            probe.found = true;
+            return false.into();
+        }
+        true.into()
     }
     unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
         let probe = &mut *(lp.0 as *mut Probe);
-        if IsWindowVisible(hwnd).as_bool() {
+        if IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid == probe.target_pid {
                 probe.found = true;
                 return false.into();
             }
+            if probe.check_uwp_frame {
+                let mut cls = [0u16; 32];
+                let n = GetClassNameW(hwnd, &mut cls) as usize;
+                if n == "ApplicationFrameWindow".len()
+                    && String::from_utf16_lossy(&cls[..n]) == "ApplicationFrameWindow"
+                {
+                    let _ = EnumChildWindows(hwnd, Some(each_child), lp);
+                    if probe.found {
+                        return false.into();
+                    }
+                }
+            }
         }
         true.into()
     }
-    let mut probe = Probe { target_pid, found: false };
+    let mut probe = Probe {
+        target_pid,
+        check_uwp_frame: is_snipping_editor_proc(proc_name),
+        found: false,
+    };
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut probe as *mut Probe as isize));
     }
@@ -905,9 +1002,12 @@ fn trim_handle(h: HANDLE) -> u64 {
     before.saturating_sub(after)
 }
 
-/// Enumerate all active processes via ToolHelp32 snapshot: `(pid, exe_name)`.
+/// Enumerate active processes in the current interactive user session via ToolHelp32 snapshot.
+/// Filters by `ProcessIdToSessionId` so other RDP/multi-user or Session 0 processes are never touched.
 fn enum_processes() -> Vec<(u32, String)> {
     let mut out = Vec::with_capacity(256);
+    let mut my_sid = 0u32;
+    let filter_sid = unsafe { ProcessIdToSessionId(std::process::id(), &mut my_sid) != 0 };
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
         let mut pe = PROCESSENTRY32W {
@@ -916,9 +1016,16 @@ fn enum_processes() -> Vec<(u32, String)> {
         };
         if Process32FirstW(snap, &mut pe).is_ok() {
             loop {
-                let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
-                let name = String::from_utf16_lossy(&pe.szExeFile[..len]);
-                out.push((pe.th32ProcessID, name));
+                let mut same_session = true;
+                if filter_sid {
+                    let mut sid = 0u32;
+                    same_session = ProcessIdToSessionId(pe.th32ProcessID, &mut sid) != 0 && sid == my_sid;
+                }
+                if same_session {
+                    let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(pe.szExeFile.len());
+                    let name = String::from_utf16_lossy(&pe.szExeFile[..len]);
+                    out.push((pe.th32ProcessID, name));
+                }
                 if Process32NextW(snap, &mut pe).is_err() {
                     break;
                 }
@@ -929,8 +1036,9 @@ fn enum_processes() -> Vec<(u32, String)> {
     out
 }
 
-/// Immediately reclaim redundant Windows shell UI hosts and trim idle working sets of
-/// `explorer.exe` and MacDock itself. Returns bytes reclaimed during this sweep.
+/// Immediately reclaim redundant Windows shell UI hosts in the current user session.
+/// Never kills or unconditionally empties `explorer.exe`'s working set (avoiding DWM/desktop
+/// hard page-fault spikes); manual trim remains available via `trim_pid`.
 pub fn reclaim_now() -> u64 {
     let mut reclaimed = 0u64;
     let procs = enum_processes();
@@ -940,7 +1048,7 @@ pub fn reclaim_now() -> u64 {
         if pid == 0 || pid == self_pid {
             continue;
         }
-        if should_terminate_host(&name, || pid_has_visible_window(pid)) {
+        if should_terminate_host(&name, || pid_has_active_window(pid, &name)) {
             unsafe {
                 if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                     let ws = proc_working_set(h);
@@ -948,14 +1056,6 @@ pub fn reclaim_now() -> u64 {
                         reclaimed += ws;
                         TOTAL_HOST_KILLS.fetch_add(1, Ordering::Relaxed);
                     }
-                    let _ = CloseHandle(h);
-                }
-            }
-        } else if name.eq_ignore_ascii_case("explorer.exe") {
-            // Never kill explorer.exe (needed for desktop & file dialogs) — gently trim its hidden taskbar RAM.
-            unsafe {
-                if let Ok(h) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                    reclaimed += trim_handle(h);
                     let _ = CloseHandle(h);
                 }
             }
@@ -1181,6 +1281,46 @@ mod tests {
             enable_hotkeys: true,
             enable_clipboard: true,
             enable_osd: true,
+        }
+    }
+
+    #[test]
+    fn keyboard_hook_only_needed_when_any_hotkey_feature_enabled() {
+        assert!(!needs_keyboard_hook(TakeoverFlags {
+            shell_hotkeys: false,
+            memory_guardian: true,
+            rust_clipboard: false,
+            rust_osd: false,
+        }));
+        assert!(needs_keyboard_hook(TakeoverFlags {
+            shell_hotkeys: true,
+            memory_guardian: false,
+            rust_clipboard: false,
+            rust_osd: false,
+        }));
+        assert!(needs_keyboard_hook(TakeoverFlags {
+            shell_hotkeys: false,
+            memory_guardian: false,
+            rust_clipboard: true,
+            rust_osd: false,
+        }));
+        assert!(needs_keyboard_hook(TakeoverFlags {
+            shell_hotkeys: false,
+            memory_guardian: false,
+            rust_clipboard: false,
+            rust_osd: true,
+        }));
+    }
+
+    #[test]
+    fn enum_processes_scopes_to_current_user_session() {
+        let procs = enum_processes();
+        let self_pid = std::process::id();
+        assert!(procs.iter().any(|(pid, _)| *pid == self_pid), "self process should appear");
+        // Session 0 System process (PID 4) must be excluded when running in an interactive session
+        let mut my_sid = 0u32;
+        if unsafe { ProcessIdToSessionId(self_pid, &mut my_sid) != 0 } && my_sid != 0 {
+            assert!(!procs.iter().any(|(pid, _)| *pid == 4), "Session 0 PID 4 should be filtered out");
         }
     }
 

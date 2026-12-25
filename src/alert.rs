@@ -7,7 +7,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -77,10 +77,17 @@ pub enum AlertEv {
 }
 
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static PENDING: LazyLock<Mutex<VecDeque<AlertReq>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
 
 pub fn init_main_thread() {
     MAIN_TID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+}
+
+/// Bind the resident main UI HWND so cross-thread alerts are delivered via `PostMessageW`
+/// (which survives modal menu/drag loops, unlike `PostThreadMessageW`).
+pub fn init_main_hwnd(hwnd: HWND) {
+    MAIN_HWND.store(hwnd.0 as isize, Ordering::Release);
 }
 
 /// Queue a Clear Liquid Glass alert from any thread (UI thread or switcher background thread).
@@ -93,8 +100,13 @@ pub fn post(req: AlertReq) {
     if main_tid == 0 || cur_tid == main_tid {
         crate::push(crate::Ev::AlertWake);
     } else {
+        let hwnd = MAIN_HWND.load(Ordering::Acquire);
         unsafe {
-            let _ = PostThreadMessageW(main_tid, WM_ALERT_WAKE, WPARAM(0), LPARAM(0));
+            if hwnd != 0 {
+                let _ = PostMessageW(HWND(hwnd as *mut _), WM_ALERT_WAKE, WPARAM(0), LPARAM(0));
+            } else {
+                let _ = PostThreadMessageW(main_tid, WM_ALERT_WAKE, WPARAM(0), LPARAM(0));
+            }
         }
     }
 }
