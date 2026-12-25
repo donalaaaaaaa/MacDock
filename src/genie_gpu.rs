@@ -385,7 +385,7 @@ impl Drop for Gpu {
 /// Render a representative Genie 48-row MSAA funnel frame via `genie.hlsl` offscreen readback.
 pub fn render_offscreen_sample(out_dir: &Path) -> Result<crate::gpu_ui::SurfaceTelemetry, String> {
     let (w, h) = (480u32, 360u32);
-    let (pm, _) = render_offscreen_genie(w, h, 1)?;
+    let (pm, _, _) = render_offscreen_genie(w, h, 1, 0)?;
     if !crate::gpu_ui::GpuSurface::write_png(&pm, &out_dir.join("Genie.png")) {
         return Err("Genie write_png failed".into());
     }
@@ -395,14 +395,14 @@ pub fn render_offscreen_sample(out_dir: &Path) -> Result<crate::gpu_ui::SurfaceT
         .ok_or_else(|| "Genie telemetry missing".into())
 }
 
-/// Render `frames` offscreen Genie animation frames via `genie.hlsl` for `--bench`.
-pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
+/// Render `frames` offscreen Genie animation frames via `genie.hlsl` for `--bench` (with 2 warmup frames).
+pub fn bench_offscreen_frames(frames: usize) -> Result<(Vec<f64>, f64), String> {
     let (w, h) = (480u32, 360u32);
-    let (_, times) = render_offscreen_genie(w, h, frames)?;
-    Ok(times)
+    let (_, times, rb_ms) = render_offscreen_genie(w, h, frames, 2)?;
+    Ok((times, rb_ms))
 }
 
-fn render_offscreen_genie(w: u32, h: u32, frames: usize) -> Result<(Pixmap, Vec<f64>), String> {
+fn render_offscreen_genie(w: u32, h: u32, frames: usize, warmup: usize) -> Result<(Pixmap, Vec<f64>, f64), String> {
     let mut gpu = Gpu::new().map_err(|e| format!("Genie Gpu init: {e}"))?;
     gpu.set_area(0, 0, w, h).map_err(|e| format!("Genie set_area: {e}"))?;
 
@@ -469,9 +469,10 @@ fn render_offscreen_genie(w: u32, h: u32, frames: usize) -> Result<(Pixmap, Vec<
         return Err("Genie MSAA missing".into());
     };
     let mut times = Vec::with_capacity(frames);
-    let mut last_pm = None;
+    let total_iters = warmup + frames.max(1);
 
-    for f in 0..frames.max(1) {
+    for iter in 0..total_iters {
+        let f = iter.saturating_sub(warmup);
         let t0 = Instant::now();
         let p = if frames == 1 {
             0.42
@@ -545,31 +546,44 @@ fn render_offscreen_genie(w: u32, h: u32, frames: usize) -> Result<(Pixmap, Vec<
             ctx.PSSetShaderResources(0, Some(&[None]));
             ctx.OMSetRenderTargets(None, None);
             ctx.ResolveSubresource(&resolve_tex, 0, &msaa, 0, FMT);
-            ctx.CopyResource(&staging, &resolve_tex);
-
-            if f + 1 == frames.max(1) {
+            if iter + 1 == warmup {
+                ctx.CopyResource(&staging, &resolve_tex);
                 let mut rm = D3D11_MAPPED_SUBRESOURCE::default();
-                ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut rm))
-                    .map_err(|e| format!("Genie staging map: {e}"))?;
-                let row_bytes = w as usize * 4;
-                let mut out = vec![0u8; row_bytes * h as usize];
-                let src_base = rm.pData as *const u8;
-                let pitch = rm.RowPitch as usize;
-                for y in 0..h as usize {
-                    std::ptr::copy_nonoverlapping(src_base.add(y * pitch), out.as_mut_ptr().add(y * row_bytes), row_bytes);
+                if ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut rm)).is_ok() {
+                    ctx.Unmap(&staging, 0);
                 }
-                ctx.Unmap(&staging, 0);
-                last_pm = IntSize::from_wh(w, h).and_then(|sz| Pixmap::from_vec(out, sz));
             }
             Ok::<(), String>(())
         })
         .ok_or_else(|| "Genie with_d3d unavailable".to_string())??;
         let elapsed_us = t0.elapsed().as_micros() as u64;
-        crate::gpu_ui::record_telemetry("Genie", elapsed_us, (w, h), 1);
-        times.push(elapsed_us as f64 / 1000.0);
+        if iter >= warmup {
+            crate::gpu_ui::record_telemetry("Genie", elapsed_us, (w, h), 1);
+            times.push(elapsed_us as f64 / 1000.0);
+        }
     }
-    let pm = last_pm.ok_or_else(|| "Genie readback pixmap failed".to_string())?;
-    Ok((pm, times))
+    let (pm, readback_ms) = crate::gfx::with_d3d(|_dev, ctx| unsafe {
+        let t_rb = Instant::now();
+        ctx.CopyResource(&staging, &resolve_tex);
+        let mut rm = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut rm))
+            .map_err(|e| format!("Genie staging map: {e}"))?;
+        let row_bytes = w as usize * 4;
+        let mut out = vec![0u8; row_bytes * h as usize];
+        let src_base = rm.pData as *const u8;
+        let pitch = rm.RowPitch as usize;
+        for y in 0..h as usize {
+            std::ptr::copy_nonoverlapping(src_base.add(y * pitch), out.as_mut_ptr().add(y * row_bytes), row_bytes);
+        }
+        ctx.Unmap(&staging, 0);
+        let rb_ms = t_rb.elapsed().as_secs_f64() * 1000.0;
+        let pm = IntSize::from_wh(w, h)
+            .and_then(|sz| Pixmap::from_vec(out, sz))
+            .ok_or_else(|| "Genie readback pixmap failed".to_string())?;
+        Ok::<(Pixmap, f64), String>((pm, rb_ms))
+    })
+    .ok_or_else(|| "Genie with_d3d unavailable".to_string())??;
+    Ok((pm, times, readback_ms))
 }
 
 #[cfg(test)]

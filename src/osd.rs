@@ -270,26 +270,28 @@ fn populate_volume_draw_list(
         dl.push_rrect(bx, by, fw, bh, bh * 0.5, [0.97, 0.98, 1.0, 0.96]);
     }
 
-    // Percentage readout on the right
+    // Percentage readout on the right (DirectWrite grayscale + fixed slot to avoid TexCache churn)
     let label = if muted { "0%".to_string() } else { format!("{pct}%") };
     let font = Font {
         face: gfx::ui_face(),
-        px: (12.5 * s * 2.0).round() as i32,
+        px: (12.5 * s).round().max(8.0) as i32,
         weight: 600,
     };
-    let txt_key = gpu_ui::text_tex_key(&label, font.face, font.px, font.weight, (240, 240, 245)) ^ 0x05D0_2000;
-    if !gpu.has_texture(txt_key) {
-        if let Some(txt) = gfx::panel_text(&label, font, (240, 240, 245)) {
-            gpu.ensure_texture(txt_key, &txt, false);
+    const OSD_PCT_SLOT: u64 = 0x05D0_2000;
+    if let Some(mask) = crate::dwrite::rasterize(&label, font, true) {
+        if gpu.upsert_texture_rgba(OSD_PCT_SLOT, mask.w, mask.h, &mask.bgra) {
+            let (tw, th) = (mask.w as f32, mask.h as f32);
+            let tx = (ox + pw - 16.0 * s - tw).round();
+            let ty = (oy + (ph - th) * 0.5).round();
+            dl.push_dwrite_gray_text(
+                OSD_PCT_SLOT,
+                tx,
+                ty,
+                tw,
+                th,
+                [240.0 / 255.0, 240.0 / 255.0, 245.0 / 255.0, 1.0],
+            );
         }
-    }
-    if gpu.has_texture(txt_key) {
-        let (mw, mh) = gfx::measure(&label, font);
-        let tw = mw as f32 * 0.5;
-        let th = mh as f32 * 0.5;
-        let tx = (ox + pw - 16.0 * s - tw).round();
-        let ty = (oy + (ph - th) * 0.5).round();
-        dl.push_textured_quad(txt_key, tx, ty, tw, th, [1.0, 1.0, 1.0, 1.0], 0.0);
     }
 }
 
@@ -299,9 +301,17 @@ pub fn show_toast(msg: &str) {
     let Some(hwnd) = ensure_hwnd() else { return };
     let (work, scale) = crate::display::cursor_work_area();
     let s = scale as f32;
-    let font = Font { face: gfx::ui_face(), px: (13.0 * s * 2.0).round() as i32, weight: 600 };
-    let (mw, mh) = gfx::measure(msg, font);
-    let tw = mw as f32 / (2.0 * s);
+    let font = Font { face: gfx::ui_face(), px: (13.0 * s).round().max(8.0) as i32, weight: 600 };
+    let mask = crate::dwrite::rasterize(msg, font, true);
+    let (mw, mh) = mask
+        .as_ref()
+        .map(|m| (m.w as f32, m.h as f32))
+        .or_else(|| crate::dwrite::measure_px(msg, font))
+        .unwrap_or_else(|| {
+            let (w, h) = gfx::measure(msg, font);
+            (w as f32, h as f32)
+        });
+    let tw = mw / s;
     let icon_d = 21.0f32;
     let gap = 9.0f32;
     let content_w = icon_d + gap + tw;
@@ -367,18 +377,18 @@ pub fn show_toast(msg: &str) {
         st.dl.push_line(cx - 4.2 * s, cy + 0.3 * s, cx - 1.1 * s, cy + 3.4 * s, stroke_w, [1.0; 4]);
         st.dl.push_line(cx - 1.1 * s, cy + 3.4 * s, cx + 4.8 * s, cy - 3.0 * s, stroke_w, [1.0; 4]);
 
-        let ink_rgb = if light { (20, 25, 36) } else { (250, 252, 255) };
-        let txt_key = gpu_ui::text_tex_key(msg, font.face, font.px, font.weight, ink_rgb) ^ 0x05D0_3000;
-        if !gpu.has_texture(txt_key) {
-            if let Some(txt) = gfx::panel_text(msg, font, ink_rgb) {
-                gpu.ensure_texture(txt_key, &txt, false);
+        let ink_rgba = if light {
+            [20.0 / 255.0, 25.0 / 255.0, 36.0 / 255.0, 1.0]
+        } else {
+            [250.0 / 255.0, 252.0 / 255.0, 1.0, 1.0]
+        };
+        const OSD_TOAST_SLOT: u64 = 0x05D0_3000;
+        if let Some(m) = &mask {
+            if gpu.upsert_texture_rgba(OSD_TOAST_SLOT, m.w, m.h, &m.bgra) {
+                let tx = (start_x + (icon_d + gap) * s).round();
+                let ty = (oy + (ph - mh) * 0.5).round();
+                st.dl.push_dwrite_gray_text(OSD_TOAST_SLOT, tx, ty, mw, mh, ink_rgba);
             }
-        }
-        if gpu.has_texture(txt_key) {
-            let tx = (start_x + (icon_d + gap) * s).round();
-            let th = mh as f32 * 0.5;
-            let ty = (oy + (ph - th) * 0.5).round();
-            st.dl.push_textured_quad(txt_key, tx, ty, mw as f32 * 0.5, th, [1.0; 4], 0.0);
         }
 
         let mut rendered = gpu.render(&mut st.dl, FrameOpts::default()).is_ok();
@@ -387,10 +397,8 @@ pub fn show_toast(msg: &str) {
             st.tag_seq = st.tag_seq.wrapping_add(1);
             let _ = gpu.upload_backdrop(st.tag_seq, &under);
             let _ = gpu.blur_backdrop(6.0 * s, true);
-            if !gpu.has_texture(txt_key) {
-                if let Some(txt) = gfx::panel_text(msg, font, ink_rgb) {
-                    gpu.ensure_texture(txt_key, &txt, false);
-                }
+            if let Some(m) = &mask {
+                let _ = gpu.upsert_texture_rgba(OSD_TOAST_SLOT, m.w, m.h, &m.bgra);
             }
             rendered = gpu.render(&mut st.dl, FrameOpts::default()).is_ok();
             st.last_gpu_gen = gpu.generation();
@@ -508,8 +516,8 @@ pub fn render_offscreen_sample(out_dir: &Path) -> Result<SurfaceTelemetry, Strin
         .ok_or_else(|| "Osd telemetry missing".into())
 }
 
-/// Render `frames` offscreen GPU OSD fade frames for `--bench`.
-pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
+/// Render `frames` offscreen GPU OSD fade frames for `--bench` (with 2 warmup frames + split timing).
+pub fn bench_offscreen_frames(frames: usize) -> Result<(Vec<f64>, f64), String> {
     let s = 1.5f32;
     let total_w = ((W_DIP + PAD_DIP * 2.0) * s).ceil() as u32;
     let total_h = ((H_DIP + PAD_DIP * 2.0) * s).ceil() as u32;
@@ -519,20 +527,26 @@ pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
     under.fill(Color::from_rgba8(48, 56, 74, 255));
     let mut dl = GpuDrawList::new();
     populate_volume_draw_list(&mut gpu, &mut dl, s, 0.68, 1, &under);
+    for _ in 0..2 {
+        let _ = gpu
+            .render_offscreen_timed(&mut dl, FrameOpts::default(), total_w, total_h)
+            .map_err(|e| format!("Osd bench warmup: {e}"))?;
+    }
     let mut times = Vec::with_capacity(frames);
+    let mut rb_sum = 0.0f64;
     for i in 0..frames {
         let t = (i as f32 / frames.max(1) as f32).clamp(0.0, 1.0);
         let opts = FrameOpts {
             opacity: 1.0 - t * 0.85,
             ..Default::default()
         };
-        let t0 = Instant::now();
-        let _ = gpu
-            .render_offscreen(&mut dl, opts, total_w, total_h)
+        let (_, submit_ms, readback_ms) = gpu
+            .render_offscreen_timed(&mut dl, opts, total_w, total_h)
             .map_err(|e| format!("Osd bench frame: {e}"))?;
-        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        times.push(submit_ms);
+        rb_sum += readback_ms;
     }
-    Ok(times)
+    Ok((times, rb_sum / frames.max(1) as f64))
 }
 
 unsafe extern "system" fn osd_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

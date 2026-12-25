@@ -28,7 +28,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const FMT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
-const MAX_QUADS: usize = 512;
+const INITIAL_QUADS: usize = 512;
 const MAX_TEX_CACHE: usize = 256;
 
 #[cfg(not(dock_embedded))]
@@ -79,9 +79,13 @@ enum DrawBatch {
 
 struct CachedTex {
     srv: ID3D11ShaderResourceView,
+    tex: ID3D11Texture2D,
     w: u32,
     h: u32,
-    last_used: u64,
+    mipmap: bool,
+    pinned_frame: u64,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
 /// GPU-accelerated Direct3D 11 + DirectComposition presenter for a single Dock window.
@@ -106,6 +110,7 @@ pub struct DockGpu {
     plate_cb: ID3D11Buffer,
     sprite_cb: ID3D11Buffer,
     vbuf: ID3D11Buffer,
+    vbuf_cap_verts: usize,
     sampler: ID3D11SamplerState,
     raster: ID3D11RasterizerState,
     blend: ID3D11BlendState,
@@ -116,9 +121,11 @@ pub struct DockGpu {
     backdrop_size: (u32, u32),
     backdrop_tag: (u64, usize),
 
-    // Cached icon & text GPU textures (mipmapped)
+    // Bounded O(1) LRU cached icon & text GPU textures (with same-frame pinning)
     textures: HashMap<usize, CachedTex>,
-    frame_tick: u64,
+    lru_head: Option<usize>,
+    lru_tail: Option<usize>,
+    frame_id: u64,
 
     // Reused per-frame batch buffers (zero per-frame heap allocations)
     verts: Vec<SpriteVertex>,
@@ -335,7 +342,7 @@ impl DockGpu {
             let mut vbuf = None;
             dev.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: (MAX_QUADS * 6 * size_of::<SpriteVertex>()) as u32,
+                    ByteWidth: (INITIAL_QUADS * 6 * size_of::<SpriteVertex>()) as u32,
                     Usage: D3D11_USAGE_DYNAMIC,
                     BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
                     CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
@@ -402,6 +409,7 @@ impl DockGpu {
                 plate_cb: plate_cb.unwrap(),
                 sprite_cb: sprite_cb.unwrap(),
                 vbuf: vbuf.unwrap(),
+                vbuf_cap_verts: INITIAL_QUADS * 6,
                 sampler: sampler.unwrap(),
                 raster: raster.unwrap(),
                 blend: blend.unwrap(),
@@ -410,7 +418,9 @@ impl DockGpu {
                 backdrop_size: (0, 0),
                 backdrop_tag: (0, 0),
                 textures: HashMap::with_capacity(64),
-                frame_tick: 0,
+                lru_head: None,
+                lru_tail: None,
+                frame_id: 1,
                 verts: Vec::with_capacity(1024),
                 batches: Vec::with_capacity(64),
             })
@@ -523,30 +533,125 @@ impl DockGpu {
         self.backdrop_tag = (0, 0);
     }
 
+    fn lru_detach(&mut self, key: usize) {
+        let (prev, next) = match self.textures.get_mut(&key) {
+            Some(n) => (n.prev.take(), n.next.take()),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(pn) = self.textures.get_mut(&p) {
+                pn.next = next;
+            }
+        } else {
+            self.lru_head = next;
+        }
+        if let Some(n) = next {
+            if let Some(nn) = self.textures.get_mut(&n) {
+                nn.prev = prev;
+            }
+        } else {
+            self.lru_tail = prev;
+        }
+    }
+
+    fn lru_push_front(&mut self, key: usize) {
+        let old_head = self.lru_head;
+        if let Some(node) = self.textures.get_mut(&key) {
+            node.prev = None;
+            node.next = old_head;
+        } else {
+            return;
+        }
+        if let Some(h) = old_head {
+            if let Some(hn) = self.textures.get_mut(&h) {
+                hn.prev = Some(key);
+            }
+        } else {
+            self.lru_tail = Some(key);
+        }
+        self.lru_head = Some(key);
+    }
+
+    fn lru_touch(&mut self, key: usize) {
+        if self.lru_head != Some(key) {
+            self.lru_detach(key);
+            self.lru_push_front(key);
+        }
+    }
+
+    fn trim_inner(&mut self, keep_max: usize, respect_pin: bool) {
+        let mut cursor = self.lru_tail;
+        while self.textures.len() > keep_max {
+            let Some(k) = cursor else { break };
+            let (prev, pinned) = match self.textures.get(&k) {
+                Some(e) => (e.prev, e.pinned_frame == self.frame_id),
+                None => break,
+            };
+            cursor = prev;
+            if respect_pin && pinned {
+                continue;
+            }
+            self.lru_detach(k);
+            self.textures.remove(&k);
+        }
+    }
+
+    fn ensure_vbuf_capacity(&mut self, dev: &ID3D11Device, needed_verts: usize) -> windows::core::Result<()> {
+        if needed_verts <= self.vbuf_cap_verts {
+            return Ok(());
+        }
+        let mut new_cap = self.vbuf_cap_verts.max(INITIAL_QUADS * 6);
+        while new_cap < needed_verts {
+            new_cap *= 2;
+        }
+        let mut vb = None;
+        unsafe {
+            dev.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: (new_cap * size_of::<SpriteVertex>()) as u32,
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut vb),
+            )?;
+        }
+        self.vbuf = vb.unwrap();
+        self.vbuf_cap_verts = new_cap;
+        Ok(())
+    }
+
+    pub fn has_texture(&self, key: usize) -> bool {
+        self.textures.contains_key(&key)
+    }
+
     /// Upload an icon or text pixmap once into a hardware-mipmapped GPU texture.
     pub fn ensure_texture(&mut self, key: usize, pm: &Pixmap, mipmap: bool) -> bool {
-        self.frame_tick += 1;
+        self.ensure_texture_rgba(key, pm.width(), pm.height(), pm.data(), mipmap)
+    }
+
+    /// Upload raw BGRA bytes into a cached GPU texture (O(1) LRU with same-frame pinning).
+    pub fn ensure_texture_rgba(&mut self, key: usize, w: u32, h: u32, bgra: &[u8], mipmap: bool) -> bool {
+        if w == 0 || h == 0 || bgra.len() < (w as usize * h as usize * 4) {
+            return false;
+        }
         if let Some(t) = self.textures.get_mut(&key) {
-            if t.w == pm.width() && t.h == pm.height() {
-                t.last_used = self.frame_tick;
+            if t.w == w && t.h == h && t.mipmap == mipmap {
+                t.pinned_frame = self.frame_id;
+                self.lru_touch(key);
                 return true;
             }
         }
-        let (w, h) = (pm.width(), pm.height());
-        if w == 0 || h == 0 {
-            return false;
+        if self.textures.contains_key(&key) {
+            self.lru_detach(key);
+            self.textures.remove(&key);
         }
-        // Evict least-recently-used textures when cache grows large
-        while self.textures.len() >= MAX_TEX_CACHE {
-            if let Some(old_k) = self.textures.iter().min_by_key(|(_, v)| v.last_used).map(|(&k, _)| k) {
-                self.textures.remove(&old_k);
-            } else {
-                break;
-            }
-        }
-        crate::gfx::with_d3d(|dev, ctx| unsafe {
+        self.trim_inner(MAX_TEX_CACHE.saturating_sub(1), true);
+        let created = crate::gfx::with_d3d(|dev, ctx| unsafe {
             if dev.as_raw() != self.dev.as_raw() {
-                return false;
+                return None;
             }
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -563,22 +668,65 @@ impl DockGpu {
             };
             let mut tex = None;
             if dev.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
-                return false;
+                return None;
             }
             let tex = tex.unwrap();
-            ctx.UpdateSubresource(&tex, 0, None, pm.data().as_ptr() as *const _, w * 4, 0);
+            ctx.UpdateSubresource(&tex, 0, None, bgra.as_ptr().cast(), w * 4, 0);
             let mut srv = None;
             if dev.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_err() {
-                return false;
+                return None;
             }
             let srv = srv.unwrap();
             if mipmap {
                 ctx.GenerateMips(&srv);
             }
-            self.textures.insert(key, CachedTex { srv, w, h, last_used: self.frame_tick });
-            true
+            Some((tex, srv))
         })
-        .unwrap_or(false)
+        .flatten();
+        let Some((tex, srv)) = created else { return false };
+        self.textures.insert(
+            key,
+            CachedTex {
+                srv,
+                tex,
+                w,
+                h,
+                mipmap,
+                pinned_frame: self.frame_id,
+                prev: None,
+                next: None,
+            },
+        );
+        self.lru_push_front(key);
+        true
+    }
+
+    /// Update a fixed-slot non-mipmapped texture in-place via `UpdateSubresource` when dimensions match
+    /// (zero allocation & zero orphan keys for dynamic wing/tooltip/badge slots).
+    pub fn upsert_slot_rgba(&mut self, key: usize, w: u32, h: u32, bgra: &[u8]) -> bool {
+        if w == 0 || h == 0 || bgra.len() < (w as usize * h as usize * 4) {
+            return false;
+        }
+        let same_slot = self.textures.get(&key).is_some_and(|t| t.w == w && t.h == h && !t.mipmap);
+        if same_slot {
+            let tex = self.textures.get(&key).map(|t| t.tex.clone()).unwrap();
+            let updated = crate::gfx::with_d3d(|dev, ctx| unsafe {
+                if dev.as_raw() != self.dev.as_raw() {
+                    return false;
+                }
+                ctx.UpdateSubresource(&tex, 0, None, bgra.as_ptr().cast(), w * 4, 0);
+                true
+            })
+            .unwrap_or(false);
+            if updated {
+                if let Some(t) = self.textures.get_mut(&key) {
+                    t.pinned_frame = self.frame_id;
+                }
+                self.lru_touch(key);
+                return true;
+            }
+        }
+        self.ensure_texture_rgba(key, w, h, bgra, false)
     }
 
     pub fn begin_frame(&mut self) {
@@ -594,9 +742,6 @@ impl DockGpu {
         extra: [f32; 4],
         tex_key: Option<usize>,
     ) {
-        if self.verts.len() + 6 > MAX_QUADS * 6 {
-            return;
-        }
         let start = self.verts.len() as u32;
         let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let idx = [0, 1, 2, 0, 2, 3];
@@ -674,6 +819,15 @@ impl DockGpu {
         self.push_quad_raw(corners, [1.0, 1.0, 1.0, opacity], [w, h, 0.0, 0.0], [2.0, 0.0, dim, 0.0], Some(key));
     }
 
+    /// Queue a DirectWrite gamma-corrected grayscale text quad (Mode 3 in `dock.hlsl`).
+    pub fn push_dwrite_text(&mut self, key: usize, x: f32, y: f32, w: f32, h: f32, rgba: [f32; 4]) {
+        if w <= 0.5 || h <= 0.5 || rgba[3] <= 0.001 || !self.textures.contains_key(&key) {
+            return;
+        }
+        let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        self.push_quad_raw(corners, rgba, [w, h, 0.0, 0.0], [3.0, 0.0, 0.0, 0.0], Some(key));
+    }
+
     /// Execute both GPU passes (supporting 1..N Clear Liquid Glass capsules in Pass 1) and flip DirectComposition.
     pub fn finish_and_present(&mut self, plates: &[PlateUniforms]) -> windows::core::Result<()> {
         let t0 = Instant::now();
@@ -732,6 +886,7 @@ impl DockGpu {
 
             // --- Pass 2: Batched Icons, Contact Glows, Dots, Badges & Tooltip Pill ---
             if !self.verts.is_empty() {
+                self.ensure_vbuf_capacity(dev, self.verts.len())?;
                 let mut sm = D3D11_MAPPED_SUBRESOURCE::default();
                 ctx.Map(&self.sprite_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut sm))?;
                 *(sm.pData as *mut SpriteCB) = SpriteCB { win_size, pad: [0.0; 2] };
@@ -788,27 +943,25 @@ impl DockGpu {
             crate::gfx::reset_d3d();
         }
         res?;
+        self.frame_id = self.frame_id.wrapping_add(1).max(1);
+        if self.textures.len() > MAX_TEX_CACHE {
+            self.trim_inner(MAX_TEX_CACHE, false);
+        }
         let cpu_us = t0.elapsed().as_micros() as u64;
         crate::gpu_ui::record_telemetry("Dock", cpu_us, self.size, self.textures.len());
         Ok(())
     }
 
-    /// Free stale GPU textures when idle.
+    /// Free stale GPU textures when idle in O(1) per eviction.
     pub fn trim_cache(&mut self, keep_max: usize) {
-        while self.textures.len() > keep_max {
-            if let Some(old_k) = self.textures.iter().min_by_key(|(_, v)| v.last_used).map(|(&k, _)| k) {
-                self.textures.remove(&old_k);
-            } else {
-                break;
-            }
-        }
+        self.trim_inner(keep_max, false);
     }
 }
 
 /// Render a representative Dock Clear Liquid Glass + icons frame via `dock.hlsl` offscreen readback.
 pub fn render_offscreen_sample(out_dir: &Path) -> Result<crate::gpu_ui::SurfaceTelemetry, String> {
     let (w, h) = (760u32, 192u32);
-    let (pm, _) = render_offscreen_dock(w, h, 1)?;
+    let (pm, _, _) = render_offscreen_dock(w, h, 1, 0)?;
     if !crate::gpu_ui::GpuSurface::write_png(&pm, &out_dir.join("Dock.png")) {
         return Err("Dock write_png failed".into());
     }
@@ -818,14 +971,14 @@ pub fn render_offscreen_sample(out_dir: &Path) -> Result<crate::gpu_ui::SurfaceT
         .ok_or_else(|| "Dock telemetry missing".into())
 }
 
-/// Render `frames` offscreen Dock hover frames via `dock.hlsl` for `--bench`.
-pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
+/// Render `frames` offscreen Dock hover frames via `dock.hlsl` for `--bench` (with 2 cold-warmup frames).
+pub fn bench_offscreen_frames(frames: usize) -> Result<(Vec<f64>, f64), String> {
     let (w, h) = (760u32, 192u32);
-    let (_, times) = render_offscreen_dock(w, h, frames)?;
-    Ok(times)
+    let (_, times, readback_ms) = render_offscreen_dock(w, h, frames, 2)?;
+    Ok((times, readback_ms))
 }
 
-fn render_offscreen_dock(w: u32, h: u32, frames: usize) -> Result<(Pixmap, Vec<f64>), String> {
+fn render_offscreen_dock(w: u32, h: u32, frames: usize, warmup: usize) -> Result<(Pixmap, Vec<f64>, f64), String> {
     let mut gpu = DockGpu::new().map_err(|e| format!("DockGpu init: {e}"))?;
     gpu.size = (w, h);
 
@@ -902,8 +1055,9 @@ fn render_offscreen_dock(w: u32, h: u32, frames: usize) -> Result<(Pixmap, Vec<f
     };
 
     let mut times = Vec::with_capacity(frames);
-    let mut last_pm = None;
-    for f in 0..frames.max(1) {
+    let total_iters = warmup + frames.max(1);
+    for iter in 0..total_iters {
+        let f = iter.saturating_sub(warmup);
         let t0 = Instant::now();
         let lens_x = 200.0 + (f as f32 / frames.max(1) as f32) * 360.0;
         gpu.begin_frame();
@@ -1025,31 +1179,46 @@ fn render_offscreen_dock(w: u32, h: u32, frames: usize) -> Result<(Pixmap, Vec<f
             }
             ctx.PSSetShaderResources(0, Some(&[None]));
             ctx.OMSetRenderTargets(None, None);
-            ctx.CopyResource(&staging, &rt_tex);
-
-            if f + 1 == frames.max(1) {
+            if iter + 1 == warmup {
+                // Drain cold shader JIT + mipmap generation before timed frames begin.
+                ctx.CopyResource(&staging, &rt_tex);
                 let mut rm = D3D11_MAPPED_SUBRESOURCE::default();
-                ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut rm))
-                    .map_err(|e| format!("Dock readback map: {e}"))?;
-                let row_bytes = w as usize * 4;
-                let mut out = vec![0u8; row_bytes * h as usize];
-                let src_base = rm.pData as *const u8;
-                let pitch = rm.RowPitch as usize;
-                for y in 0..h as usize {
-                    std::ptr::copy_nonoverlapping(src_base.add(y * pitch), out.as_mut_ptr().add(y * row_bytes), row_bytes);
+                if ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut rm)).is_ok() {
+                    ctx.Unmap(&staging, 0);
                 }
-                ctx.Unmap(&staging, 0);
-                last_pm = IntSize::from_wh(w, h).and_then(|sz| Pixmap::from_vec(out, sz));
             }
             Ok::<(), String>(())
         })
         .ok_or_else(|| "Dock with_d3d unavailable".to_string())??;
         let elapsed_us = t0.elapsed().as_micros() as u64;
-        crate::gpu_ui::record_telemetry("Dock", elapsed_us, (w, h), gpu.textures.len());
-        times.push(elapsed_us as f64 / 1000.0);
+        if iter >= warmup {
+            crate::gpu_ui::record_telemetry("Dock", elapsed_us, (w, h), gpu.textures.len());
+            times.push(elapsed_us as f64 / 1000.0);
+        }
     }
-    let pm = last_pm.ok_or_else(|| "Dock readback pixmap failed".to_string())?;
-    Ok((pm, times))
+    // Single staging readback outside the timed loop so `max_ms` reflects real draw submission.
+    let (pm, readback_ms) = crate::gfx::with_d3d(|_dev, ctx| unsafe {
+        let t_rb = Instant::now();
+        ctx.CopyResource(&staging, &rt_tex);
+        let mut rm = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut rm))
+            .map_err(|e| format!("Dock readback map: {e}"))?;
+        let row_bytes = w as usize * 4;
+        let mut out = vec![0u8; row_bytes * h as usize];
+        let src_base = rm.pData as *const u8;
+        let pitch = rm.RowPitch as usize;
+        for y in 0..h as usize {
+            std::ptr::copy_nonoverlapping(src_base.add(y * pitch), out.as_mut_ptr().add(y * row_bytes), row_bytes);
+        }
+        ctx.Unmap(&staging, 0);
+        let rb_ms = t_rb.elapsed().as_secs_f64() * 1000.0;
+        let pm = IntSize::from_wh(w, h)
+            .and_then(|sz| Pixmap::from_vec(out, sz))
+            .ok_or_else(|| "Dock readback pixmap failed".to_string())?;
+        Ok::<(Pixmap, f64), String>((pm, rb_ms))
+    })
+    .ok_or_else(|| "Dock with_d3d unavailable".to_string())??;
+    Ok((pm, times, readback_ms))
 }
 
 #[cfg(test)]

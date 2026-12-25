@@ -321,6 +321,7 @@ pub struct Genie {
     /// (minimize_secs, restore_secs)
     pub secs: (f64, f64),
     suppress_until: Option<(isize, Instant)>,
+    idle_since: Option<Instant>,
 }
 
 impl Genie {
@@ -331,6 +332,7 @@ impl Genie {
             active: None,
             secs: (0.34, 0.30),
             suppress_until: None,
+            idle_since: None,
         }
     }
 
@@ -343,8 +345,23 @@ impl Genie {
     pub fn stop(&mut self) {
         self.finish_active(false);
         self.snaps.clear();
+        self.idle_since = None;
         self.gpu = None;
         restore_system_animation();
+    }
+
+    /// Release large MSAA buffers once idle past the 2.5s grace window so rapid back-to-back
+    /// minimize/restore clicks avoid reallocating ~100 MB MSAA targets on every click.
+    pub fn poll_idle_release(&mut self) {
+        if self.active.is_some() {
+            return;
+        }
+        if self.idle_since.is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(2500)) {
+            self.idle_since = None;
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.release_buffers();
+            }
+        }
     }
 
     pub fn busy(&self) -> bool {
@@ -355,6 +372,7 @@ impl Genie {
         match ev {
             GenieEv::Display => {
                 self.finish_active(false);
+                self.idle_since = None;
                 if let Some(g) = self.gpu.as_mut() {
                     g.release_buffers();
                 }
@@ -392,6 +410,7 @@ impl Genie {
     }
 
     fn begin_anim(&mut self, hwnd: HWND, rest: Vec<HWND>, icon: R, pour: Pour, minimizing: bool) -> bool {
+        self.idle_since = None;
         // Velocity-preserving mid-flight reversal if clicking the same window while animating!
         if let Some(a) = self.active.as_mut().filter(|a| a.hwnd == hwnd) {
             a.minimizing = minimizing;
@@ -583,7 +602,7 @@ impl Genie {
                 let _ = ShowWindow(gpu.hwnd, SW_HIDE);
             }
             gpu.release_texture();
-            gpu.release_buffers();
+            self.idle_since = Some(Instant::now());
         }
     }
 }

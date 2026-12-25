@@ -230,6 +230,12 @@ fn bgra(r: u8, g: u8, b: u8, a: u8) -> Color {
     Color::from_rgba8(b, g, r, a)
 }
 
+fn measure_px_i32(text: &str, font: Font) -> i32 {
+    crate::dwrite::measure_px(text, font)
+        .map(|(w, _)| w.ceil() as i32)
+        .unwrap_or_else(|| gfx::measure(text, font).0)
+}
+
 fn wrap_lines(text: &str, font: Font, max_px: i32) -> Vec<String> {
     let mut lines = Vec::new();
     for para in text.lines() {
@@ -240,7 +246,7 @@ fn wrap_lines(text: &str, font: Font, max_px: i32) -> Vec<String> {
         let mut cur = String::new();
         for word in trimmed.split_whitespace() {
             let next = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
-            if gfx::measure(&next, font).0 <= max_px {
+            if measure_px_i32(&next, font) <= max_px {
                 cur = next;
                 continue;
             }
@@ -250,7 +256,7 @@ fn wrap_lines(text: &str, font: Font, max_px: i32) -> Vec<String> {
             for ch in word.chars() {
                 let prev = cur.len();
                 cur.push(ch);
-                if prev > 0 && gfx::measure(&cur, font).0 > max_px {
+                if prev > 0 && measure_px_i32(&cur, font) > max_px {
                     cur.truncate(prev);
                     lines.push(std::mem::take(&mut cur));
                     cur.push(ch);
@@ -357,6 +363,7 @@ struct TexRef {
     key: u64,
     w: f32,
     h: f32,
+    rgba: [f32; 4],
 }
 
 struct CachedLabels {
@@ -396,11 +403,17 @@ fn cache_text_tex(gpu: &mut GpuSurface, text: &str, font: Font, rgb: (u8, u8, u8
     if text.is_empty() {
         return None;
     }
-    let key = gpu_ui::text_tex_key(text, font.face, font.px, font.weight, rgb) ^ salt;
-    let pm = gfx::panel_text(text, font, rgb)?;
-    let (w, h) = (pm.width() as f32, pm.height() as f32);
-    if gpu.ensure_texture(key, &pm, false) {
-        Some(TexRef { key, w, h })
+    let rf = gfx::resolve_font(text, font);
+    let key = gpu_ui::text_tex_key(text, rf.face, rf.px, rf.weight, (255, 255, 255)) ^ salt ^ 0x4457_0000;
+    let mask = crate::dwrite::rasterize(text, font, true)?;
+    let (w, h) = (mask.w as f32, mask.h as f32);
+    if gpu.ensure_texture_rgba(key, mask.w, mask.h, &mask.bgra, false) {
+        Some(TexRef {
+            key,
+            w,
+            h,
+            rgba: [rgb.0 as f32 / 255.0, rgb.1 as f32 / 255.0, rgb.2 as f32 / 255.0, 1.0],
+        })
     } else {
         None
     }
@@ -424,14 +437,15 @@ fn build_labels(gpu: &mut GpuSurface, req: &AlertReq, body_lines: &[String], s: 
             key: icon_key,
             w: icon_sz as f32,
             h: icon_sz as f32,
+            rgba: [1.0; 4],
         })
     });
 
     let pri_rgb = if light { (18, 23, 33) } else { (250, 252, 255) };
     let sec_rgb = if light { (56, 66, 84) } else { (220, 230, 246) };
-    let title_font = Font { face: gfx::ui_face(), px: (15.5 * s * 2.0).round() as i32, weight: 700 };
-    let body_font = Font { face: gfx::ui_face(), px: (12.5 * s * 2.0).round() as i32, weight: 400 };
-    let btn_font = Font { face: gfx::ui_face(), px: (13.0 * s * 2.0).round() as i32, weight: 600 };
+    let title_font = Font { face: gfx::ui_face(), px: (15.5 * s).round().max(10.0) as i32, weight: 700 };
+    let body_font = Font { face: gfx::ui_face(), px: (12.5 * s).round().max(9.0) as i32, weight: 400 };
+    let btn_font = Font { face: gfx::ui_face(), px: (13.0 * s).round().max(9.0) as i32, weight: 600 };
 
     let title = cache_text_tex(gpu, &req.title, title_font, pri_rgb, 0xA1E7_0001);
     let body = body_lines
@@ -453,8 +467,8 @@ impl Alert {
         let s = scale as f32;
         let prev_fg = unsafe { GetForegroundWindow() };
 
-        let body_font = Font { face: gfx::ui_face(), px: (12.5 * s * 2.0).round() as i32, weight: 400 };
-        let body_lines = wrap_lines(&req.body, body_font, ((CARD_W - 44.0) * s * 2.0) as i32);
+        let body_font = Font { face: gfx::ui_face(), px: (12.5 * s).round().max(9.0) as i32, weight: 400 };
+        let body_lines = wrap_lines(&req.body, body_font, ((CARD_W - 44.0) * s) as i32);
         let body_line_h = 18.0f32;
         let body_block_h = if body_lines.is_empty() { 0.0 } else { body_lines.len() as f32 * body_line_h + 6.0 };
 
@@ -802,7 +816,7 @@ fn build_alert_draw_list(
     // 2. Centered bold title
     let title_y = (MARGIN + 20.0 + 46.0 + 14.0) * s;
     if let Some(t) = labels.title {
-        dl.push_textured_quad(t.key, (cx - t.w * 0.5).round(), title_y.round(), t.w, t.h, [1.0; 4], 0.0);
+        dl.push_dwrite_gray_text(t.key, (cx - t.w * 0.5).round(), title_y.round(), t.w, t.h, t.rgba);
     }
 
     // 3. Centered wrapped body
@@ -811,7 +825,7 @@ fn build_alert_draw_list(
         if let Some(t) = line_tex {
             let tx = (cx - t.w * 0.5).round();
             let ty = (body_top + idx as f32 * 18.0 * s).round();
-            dl.push_textured_quad(t.key, tx, ty, t.w, t.h, [1.0, 1.0, 1.0, 0.94], 0.0);
+            dl.push_dwrite_gray_text(t.key, tx, ty, t.w, t.h, [t.rgba[0], t.rgba[1], t.rgba[2], 0.94]);
         }
     }
 
@@ -836,14 +850,13 @@ fn build_alert_draw_list(
             dl.push_outline(bx - 2.5 * s, by - 2.5 * s, bw + 5.0 * s, bh + 5.0 * s, bh * 0.5 + 2.5 * s, 1.7 * s, ring);
         }
         if let Some(t) = labels.cancel {
-            dl.push_textured_quad(
+            dl.push_dwrite_gray_text(
                 t.key,
                 (bx + bw * 0.5 - t.w * 0.5).round(),
                 (by + bh * 0.5 - t.h * 0.5).round(),
                 t.w,
                 t.h,
-                [1.0; 4],
-                0.0,
+                t.rgba,
             );
         }
     }
@@ -870,14 +883,13 @@ fn build_alert_draw_list(
         dl.push_outline(bx - 2.5 * s, by - 2.5 * s, bw + 5.0 * s, bh + 5.0 * s, bh * 0.5 + 2.5 * s, 1.7 * s, ring);
     }
     if let Some(t) = labels.confirm {
-        dl.push_textured_quad(
+        dl.push_dwrite_gray_text(
             t.key,
             (bx + bw * 0.5 - t.w * 0.5).round(),
             (by + bh * 0.5 - t.h * 0.5).round(),
             t.w,
             t.h,
-            [1.0; 4],
-            0.0,
+            t.rgba,
         );
     }
 }
@@ -1018,10 +1030,10 @@ pub fn render_offscreen_sample(out_dir: &Path) -> Result<SurfaceTelemetry, Strin
     let s = 1.5f32;
     let req = AlertReq {
         icon: AlertIcon::Lock,
-        title: "Lock Screen".into(),
-        body: "Lock this PC now?".into(),
-        confirm_label: "Lock".into(),
-        cancel_label: Some("Cancel".into()),
+        title: crate::i18n::t("Lock Screen").into(),
+        body: crate::i18n::t("Lock this PC now?").into(),
+        confirm_label: crate::i18n::t("Lock").into(),
+        cancel_label: Some(crate::i18n::t("Cancel").into()),
         tone: AlertTone::Primary,
         default_confirm: false,
         on_confirm: None,
@@ -1070,15 +1082,15 @@ pub fn render_offscreen_sample(out_dir: &Path) -> Result<SurfaceTelemetry, Strin
         .ok_or_else(|| "Alert telemetry missing".into())
 }
 
-/// Render `frames` offscreen Alert reveal-zoom frames for `--bench`.
-pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
+/// Render `frames` offscreen Alert reveal-zoom frames for `--bench` (with 2 warmup frames + split timing).
+pub fn bench_offscreen_frames(frames: usize) -> Result<(Vec<f64>, f64), String> {
     let s = 1.5f32;
     let req = AlertReq {
         icon: AlertIcon::Lock,
-        title: "Lock Screen".into(),
-        body: "Lock this PC now?".into(),
-        confirm_label: "Lock".into(),
-        cancel_label: Some("Cancel".into()),
+        title: crate::i18n::t("Lock Screen").into(),
+        body: crate::i18n::t("Lock this PC now?").into(),
+        confirm_label: crate::i18n::t("Lock").into(),
+        cancel_label: Some(crate::i18n::t("Cancel").into()),
         tone: AlertTone::Primary,
         default_confirm: false,
         on_confirm: None,
@@ -1115,7 +1127,13 @@ pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
         0,
         &labels,
     );
+    for _ in 0..2 {
+        let _ = gpu
+            .render_offscreen_timed(&mut dl, FrameOpts::default(), pw, ph)
+            .map_err(|err| format!("Alert bench warmup: {err}"))?;
+    }
     let mut times = Vec::with_capacity(frames);
+    let mut rb_sum = 0.0f64;
     for i in 0..frames {
         let e = gfx::reveal((i as f32 / frames.max(1) as f32).clamp(0.0, 1.0));
         let opts = FrameOpts {
@@ -1124,13 +1142,13 @@ pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
             opacity: e,
             ..Default::default()
         };
-        let t0 = Instant::now();
-        let _ = gpu
-            .render_offscreen(&mut dl, opts, pw, ph)
+        let (_, submit_ms, readback_ms) = gpu
+            .render_offscreen_timed(&mut dl, opts, pw, ph)
             .map_err(|err| format!("Alert bench frame: {err}"))?;
-        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        times.push(submit_ms);
+        rb_sum += readback_ms;
     }
-    Ok(times)
+    Ok((times, rb_sum / frames.max(1) as f64))
 }
 
 #[cfg(test)]

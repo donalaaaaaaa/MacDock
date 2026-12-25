@@ -115,7 +115,7 @@ struct Switcher {
     last_gpu_gen: u64,
     dl: GpuDrawList,
     tag_seq: u64,
-    label: Option<(String, u32, Option<Pixmap>)>, // the selected app's name: (app key, panel width, text)
+    label: Option<(String, u32, Option<crate::dwrite::GlyphMask>)>, // the selected app's name: (app key, panel width, text)
     shown_at: Option<Instant>,                    // fading in since
     slide: Option<(f32, Instant)>,                // the selection gliding from this x since
     vdm: Option<IVirtualDesktopManager>,
@@ -163,15 +163,15 @@ fn monitor_of(h: HWND) -> isize {
     }
 }
 
-fn fit_name(name: &str, font: Font, room: f32) -> (String, Option<Pixmap>) {
+fn fit_name(name: &str, font: Font, room: f32) -> (String, Option<crate::dwrite::GlyphMask>) {
     let mut keep: Vec<char> = name.chars().take(39).collect();
     let mut text: String =
         if name.chars().count() > 39 { keep.iter().chain(Some(&'…')).collect() } else { keep.iter().collect() };
-    let mut t = gfx::text_ex(&text, font, (255, 255, 255));
-    while keep.len() > 1 && t.as_ref().is_some_and(|p| p.width() as f32 > room) {
+    let mut t = crate::dwrite::rasterize(&text, font, true);
+    while keep.len() > 1 && t.as_ref().is_some_and(|m| m.w as f32 > room) {
         keep.pop();
         text = keep.iter().chain(Some(&'…')).collect();
-        t = gfx::text_ex(&text, font, (255, 255, 255));
+        t = crate::dwrite::rasterize(&text, font, true);
     }
     (text, t)
 }
@@ -465,18 +465,17 @@ impl Switcher {
         }
 
         if let Some((_, _, Some(t))) = &self.label {
-            let tkey = gpu_ui::premul_pixmap_key(t, 0x5A17_7E00);
-            if gpu.ensure_texture(tkey, t, false) {
-                let x = name_x(sx + cell / 2.0, t.width() as f32, px, pw, s);
-                let y = sy + cell + (NAME_H * s - t.height() as f32) / 2.0;
-                self.dl.push_textured_quad(
-                    tkey,
+            const SW_LABEL_SLOT: u64 = 0x5A17_7E00;
+            if gpu.upsert_texture_rgba(SW_LABEL_SLOT, t.w, t.h, &t.bgra) {
+                let x = name_x(sx + cell / 2.0, t.w as f32, px, pw, s);
+                let y = sy + cell + (NAME_H * s - t.h as f32) / 2.0;
+                self.dl.push_dwrite_gray_text(
+                    SW_LABEL_SLOT,
                     x.round(),
                     y.round(),
-                    t.width() as f32,
-                    t.height() as f32,
+                    t.w as f32,
+                    t.h as f32,
                     [1.0; 4],
-                    0.0,
                 );
             }
         }

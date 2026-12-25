@@ -124,13 +124,17 @@ pub fn rgba8_f32(c: (u8, u8, u8, u8)) -> [f32; 4] {
 pub fn premul_pixmap_key(pm: &Pixmap, tag: u64) -> u64 {
     let d = pm.data();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (d.as_ptr() as usize).hash(&mut h);
+    // Content-addressed hash (never raw pointer address) so reallocated identical pixmaps never leak orphan textures.
     pm.width().hash(&mut h);
     pm.height().hash(&mut h);
     tag.hash(&mut h);
-    let step = (d.len() / 4 / 24).max(1) * 4;
+    let step = (d.len() / 4 / 32).max(1) * 4;
     for i in (0..d.len().saturating_sub(3)).step_by(step) {
         u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]).hash(&mut h);
+    }
+    if d.len() >= 4 {
+        let last = d.len() - 4;
+        u32::from_le_bytes([d[last], d[last + 1], d[last + 2], d[last + 3]]).hash(&mut h);
     }
     h.finish()
 }
@@ -841,15 +845,17 @@ pub struct CachedTex {
     pub w: u32,
     pub h: u32,
     pub mipmap: bool,
-    pub last_used: u64,
     pinned_frame: u64,
+    prev: Option<u64>,
+    next: Option<u64>,
 }
 
-/// Bounded LRU GPU texture cache (`MAX_UI_TEX = 384`) with same-frame pinning so
+/// Bounded O(1) doubly-linked LRU GPU texture cache (`MAX_UI_TEX = 384`) with same-frame pinning so
 /// textures already enqueued in the current frame are never evicted before `execute_draw`.
 pub struct TexCache {
     map: HashMap<u64, CachedTex>,
-    tick: u64,
+    head: Option<u64>, // most recently used
+    tail: Option<u64>, // least recently used
     frame_id: u64,
     cap: usize,
 }
@@ -864,7 +870,8 @@ impl TexCache {
     pub fn new(cap: usize) -> Self {
         Self {
             map: HashMap::with_capacity(64),
-            tick: 0,
+            head: None,
+            tail: None,
             frame_id: 1,
             cap: cap.max(1),
         }
@@ -876,26 +883,76 @@ impl TexCache {
 
     pub fn clear(&mut self) {
         self.map.clear();
+        self.head = None;
+        self.tail = None;
     }
 
     pub fn contains(&self, key: u64) -> bool {
         self.map.contains_key(&key)
     }
 
-    /// Evict oldest entries down to `keep_max`, optionally skipping textures pinned to the active frame.
-    fn trim_inner(&mut self, keep_max: usize, respect_pin: bool) {
-        while self.map.len() > keep_max {
-            let candidate = self
-                .map
-                .iter()
-                .filter(|(_, v)| !respect_pin || v.pinned_frame != self.frame_id)
-                .min_by_key(|(_, v)| v.last_used)
-                .map(|(&k, _)| k);
-            if let Some(old_k) = candidate {
-                self.map.remove(&old_k);
-            } else {
-                break;
+    fn detach(&mut self, key: u64) {
+        let (prev, next) = match self.map.get_mut(&key) {
+            Some(node) => (node.prev.take(), node.next.take()),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(pn) = self.map.get_mut(&p) {
+                pn.next = next;
             }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(nn) = self.map.get_mut(&n) {
+                nn.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_front(&mut self, key: u64) {
+        let old_head = self.head;
+        if let Some(node) = self.map.get_mut(&key) {
+            node.prev = None;
+            node.next = old_head;
+        } else {
+            return;
+        }
+        if let Some(h) = old_head {
+            if let Some(hn) = self.map.get_mut(&h) {
+                hn.prev = Some(key);
+            }
+        } else {
+            self.tail = Some(key);
+        }
+        self.head = Some(key);
+    }
+
+    fn touch_mru(&mut self, key: u64) {
+        if self.head != Some(key) {
+            self.detach(key);
+            self.push_front(key);
+        }
+    }
+
+    /// Evict oldest entries from `tail` in O(1) per entry down to `keep_max`,
+    /// optionally skipping textures pinned to the active frame.
+    fn trim_inner(&mut self, keep_max: usize, respect_pin: bool) {
+        let mut cursor = self.tail;
+        while self.map.len() > keep_max {
+            let Some(k) = cursor else { break };
+            let (prev, pinned) = match self.map.get(&k) {
+                Some(e) => (e.prev, e.pinned_frame == self.frame_id),
+                None => break,
+            };
+            cursor = prev;
+            if respect_pin && pinned {
+                continue;
+            }
+            self.detach(k);
+            self.map.remove(&k);
         }
     }
 
@@ -924,19 +981,22 @@ impl TexCache {
         if w == 0 || h == 0 || bgra.len() < (w as usize * h as usize * 4) {
             return false;
         }
-        self.tick = self.tick.saturating_add(1);
         if let Some(entry) = self.map.get_mut(&key) {
             if entry.w == w && entry.h == h && entry.mipmap == mipmap {
-                entry.last_used = self.tick;
                 entry.pinned_frame = self.frame_id;
+                self.touch_mru(key);
                 return true;
             }
+        }
+        if self.map.contains_key(&key) {
+            self.detach(key);
+            self.map.remove(&key);
         }
         self.trim_inner(self.cap.saturating_sub(1), true);
 
         unsafe {
             let max_mips = (32 - w.max(h).leading_zeros()).max(1);
-            let mip_levels = if mipmap { 3.min(max_mips) } else { 1 };
+            let mip_levels = if mipmap { max_mips } else { 1 };
             let gen_mips = mip_levels > 1;
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -973,17 +1033,17 @@ impl TexCache {
                     w,
                     h,
                     mipmap,
-                    last_used: self.tick,
                     pinned_frame: self.frame_id,
+                    prev: None,
+                    next: None,
                 },
             );
+            self.push_front(key);
             true
         }
     }
 
-    #[allow(dead_code)]
     pub fn update_existing(&mut self, ctx: &ID3D11DeviceContext, key: u64, w: u32, h: u32, bgra: &[u8]) -> bool {
-        self.tick = self.tick.saturating_add(1);
         let Some(entry) = self.map.get_mut(&key) else {
             return false;
         };
@@ -993,62 +1053,19 @@ impl TexCache {
         unsafe {
             ctx.UpdateSubresource(&entry.tex, 0, None, bgra.as_ptr().cast(), w * 4, 0);
         }
-        entry.last_used = self.tick;
         entry.pinned_frame = self.frame_id;
+        self.touch_mru(key);
         true
     }
 
     fn get_srv(&mut self, key: u64) -> Option<ID3D11ShaderResourceView> {
-        self.tick = self.tick.saturating_add(1);
-        let entry = self.map.get_mut(&key)?;
-        entry.last_used = self.tick;
-        entry.pinned_frame = self.frame_id;
-        Some(entry.srv.clone())
-    }
-}
-
-/// Pure LRU eviction tracker used by deterministic eviction tests until O(1) LRU lands in P1-4.
-#[cfg(test)]
-#[derive(Debug)]
-pub struct LruTracker {
-    map: HashMap<u64, u64>,
-    tick: u64,
-    cap: usize,
-}
-
-#[cfg(test)]
-impl LruTracker {
-    pub fn new(cap: usize) -> Self {
-        Self {
-            map: HashMap::with_capacity(cap.min(64)),
-            tick: 0,
-            cap: cap.max(1),
-        }
-    }
-
-    pub fn touch(&mut self, key: u64) -> Option<u64> {
-        self.tick = self.tick.saturating_add(1);
-        if let Some(t) = self.map.get_mut(&key) {
-            *t = self.tick;
-            return None;
-        }
-        let mut evicted = None;
-        if self.map.len() >= self.cap {
-            if let Some(old_k) = self.map.iter().min_by_key(|(_, &v)| v).map(|(&k, _)| k) {
-                self.map.remove(&old_k);
-                evicted = Some(old_k);
-            }
-        }
-        self.map.insert(key, self.tick);
-        evicted
-    }
-
-    pub fn contains(&self, key: u64) -> bool {
-        self.map.contains_key(&key)
-    }
-
-    pub fn len(&self) -> usize {
-        self.map.len()
+        let srv = {
+            let entry = self.map.get_mut(&key)?;
+            entry.pinned_frame = self.frame_id;
+            entry.srv.clone()
+        };
+        self.touch_mru(key);
+        Some(srv)
     }
 }
 
@@ -1970,7 +1987,14 @@ impl GpuSurface {
         ok
     }
 
-    #[allow(dead_code)]
+    /// Update a fixed-slot non-mipmapped texture in-place when dimensions match, or allocate/replace cleanly.
+    pub fn upsert_texture_rgba(&mut self, key: u64, w: u32, h: u32, bgra: &[u8]) -> bool {
+        if self.update_texture_rgba(key, w, h, bgra) {
+            return true;
+        }
+        self.ensure_texture_rgba(key, w, h, bgra, false)
+    }
+
     pub fn update_texture_rgba(&mut self, key: u64, w: u32, h: u32, bgra: &[u8]) -> bool {
         let mut stale = false;
         let ok = crate::gfx::with_d3d(|dev, ctx| {
@@ -2124,10 +2148,22 @@ impl GpuSurface {
         w: u32,
         h: u32,
     ) -> windows::core::Result<Pixmap> {
+        self.render_offscreen_timed(draw, opts, w, h).map(|(pm, _, _)| pm)
+    }
+
+    /// Render Pass 1 + Pass 2 offscreen and return `(pixmap, submit_ms, readback_ms)` separately so `--bench`
+    /// can isolate real GPU draw submission from synchronous staging `Map(D3D11_MAP_READ)` bandwidth.
+    pub fn render_offscreen_timed(
+        &mut self,
+        draw: &mut GpuDrawList,
+        opts: FrameOpts,
+        w: u32,
+        h: u32,
+    ) -> windows::core::Result<(Pixmap, f64, f64)> {
         let t0 = Instant::now();
         let (w, h) = (w.max(1), h.max(1));
         let mut stale = false;
-        let pix_res = crate::gfx::with_d3d(|dev, ctx| -> windows::core::Result<Pixmap> {
+        let pix_res = crate::gfx::with_d3d(|dev, ctx| -> windows::core::Result<(Pixmap, f64, f64)> {
             if self.pipe.as_ref().is_some_and(|p| p.dev_ptr != dev.as_raw() as usize) {
                 stale = true;
                 return Err(windows::core::Error::from(DXGI_ERROR_DEVICE_RESET));
@@ -2171,6 +2207,7 @@ impl GpuSurface {
                 self.raw_bd_size
             };
             unsafe {
+                let t_sub = Instant::now();
                 execute_draw(
                     dev,
                     ctx,
@@ -2184,6 +2221,9 @@ impl GpuSurface {
                     opts,
                 )?;
                 ctx.OMSetRenderTargets(None, None);
+                let submit_ms = t_sub.elapsed().as_secs_f64() * 1000.0;
+
+                let t_rb = Instant::now();
                 ctx.CopyResource(staging, &rt.tex);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
@@ -2199,23 +2239,24 @@ impl GpuSurface {
                     );
                 }
                 ctx.Unmap(staging, 0);
+                let readback_ms = t_rb.elapsed().as_secs_f64() * 1000.0;
                 let pm = IntSize::from_wh(w, h)
                     .and_then(|sz| Pixmap::from_vec(out, sz))
                     .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-                Ok(pm)
+                Ok((pm, submit_ms, readback_ms))
             }
         })
         .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
 
         if stale {
             self.invalidate_gpu_resources();
-            return self.render_offscreen(draw, opts, w, h);
+            return self.render_offscreen_timed(draw, opts, w, h);
         }
-        let pm = pix_res?;
+        let (pm, submit_ms, readback_ms) = pix_res?;
         let cpu_us = t0.elapsed().as_micros() as u64;
         self.tex_cache.end_frame();
         record_telemetry(&self.name, cpu_us, (w, h), self.tex_cache.len());
-        Ok(pm)
+        Ok((pm, submit_ms, readback_ms))
     }
 
     /// Write a premultiplied BGRA `Pixmap` (such as offscreen GPU readback) to a PNG file via WIC.
@@ -2556,19 +2597,23 @@ mod tests {
 
     #[test]
     fn lru_cache_evicts_at_max_ui_tex() {
-        let mut lru = LruTracker::new(MAX_UI_TEX);
-        for k in 0..(MAX_UI_TEX as u64) {
-            assert_eq!(lru.touch(k), None);
+        let mut surf = GpuSurface::new_offscreen("LruTest", 32, 32).expect("LruTest");
+        surf.tex_cache = TexCache::new(6);
+        let mut pm = Pixmap::new(4, 4).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(100, 140, 220, 255));
+        for k in 0..6u64 {
+            assert!(surf.ensure_texture(k, &pm, false));
+            surf.tex_cache.end_frame();
         }
-        assert_eq!(lru.len(), MAX_UI_TEX);
-        // Touch key 0 so key 1 becomes least recently used
-        assert_eq!(lru.touch(0), None);
-        let evicted = lru.touch(MAX_UI_TEX as u64);
-        assert_eq!(evicted, Some(1));
-        assert!(lru.contains(0));
-        assert!(!lru.contains(1));
-        assert!(lru.contains(MAX_UI_TEX as u64));
-        assert_eq!(lru.len(), MAX_UI_TEX);
+        assert_eq!(surf.cached_textures_len(), 6);
+        // Touch key 0 so key 1 becomes tail (least recently used)
+        assert!(surf.ensure_texture(0, &pm, false));
+        surf.tex_cache.end_frame();
+        assert!(surf.ensure_texture(6, &pm, false));
+        assert!(surf.has_texture(0));
+        assert!(!surf.has_texture(1));
+        assert!(surf.has_texture(6));
+        assert_eq!(surf.cached_textures_len(), 6);
     }
 
     #[test]
@@ -2678,7 +2723,7 @@ mod tests {
         unsafe {
             s1.tex_cache.map.get(&12345).unwrap().tex.GetDesc(&mut desc);
         }
-        assert_eq!(desc.MipLevels, 3);
+        assert_eq!(desc.MipLevels, 32 - 96u32.leading_zeros());
 
         // Exceed INITIAL_VBUF_QUADS (256) and verify dynamic growth renders cleanly
         let mut dl = GpuDrawList::new();

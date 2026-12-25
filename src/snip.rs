@@ -14,7 +14,6 @@
 
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, GENERIC_WRITE, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -456,11 +455,11 @@ impl SnipOverlay {
         let (_, scale) = crate::display::cursor_work_area();
         let s = scale as f32;
         let label = crate::i18n::t("Drag to select · Enter full screen · Esc cancel");
-        let font = Font { face: gfx::ui_face(), px: (13.0 * s * 2.0).round() as i32, weight: 500 };
-        gfx::panel_text(label, font, (250, 252, 255)).and_then(|pm| {
-            let key = gpu_ui::text_tex_key(label, font.face, font.px, font.weight, (250, 252, 255)) ^ 0x5A19_1000;
-            gpu.ensure_texture(key, &pm, false)
-                .then_some((key, pm.width() as f32, pm.height() as f32))
+        let font = Font { face: gfx::ui_face(), px: (13.0 * s).round().max(9.0) as i32, weight: 500 };
+        const SNIP_HINT_SLOT: u64 = 0x5A19_1000;
+        crate::dwrite::rasterize(label, font, true).and_then(|mask| {
+            gpu.upsert_texture_rgba(SNIP_HINT_SLOT, mask.w, mask.h, &mask.bgra)
+                .then_some((SNIP_HINT_SLOT, mask.w as f32, mask.h as f32))
         })
     }
 
@@ -502,40 +501,43 @@ impl SnipOverlay {
                     [1.0, 1.0, 1.0, 245.0 / 255.0],
                 );
 
-                // Floating GPU dimension pill (e.g. "640 × 360")
+                // Floating GPU dimension pill (e.g. "640 × 360") via DirectWrite + fixed slot (zero drag TexCache churn)
                 let badge = format!("{sw} × {sh}");
-                let font = Font { face: gfx::ui_face(), px: (12.0 * scale * 2.0).round() as i32, weight: 600 };
-                let badge_key = gpu_ui::text_tex_key(&badge, font.face, font.px, font.weight, (252, 253, 255)) ^ 0x5A19_2000;
-                if !self.gpu.has_texture(badge_key) {
-                    if let Some(txt) = gfx::panel_text(&badge, font, (252, 253, 255)) {
-                        self.gpu.ensure_texture(badge_key, &txt, false);
+                let font = Font { face: gfx::ui_face(), px: (12.0 * scale).round().max(8.0) as i32, weight: 600 };
+                const SNIP_BADGE_SLOT: u64 = 0x5A19_2000;
+                if let Some(mask) = crate::dwrite::rasterize(&badge, font, true) {
+                    if self.gpu.upsert_texture_rgba(SNIP_BADGE_SLOT, mask.w, mask.h, &mask.bgra) {
+                        let tw = mask.w as f32;
+                        let th = mask.h as f32;
+                        let bw = (tw + 18.0 * scale).ceil();
+                        let bh = (24.0 * scale).ceil();
+                        let bx = (x0 as f32).clamp(6.0, (self.vw as f32 - bw - 6.0).max(6.0));
+                        let by = if y0 as f32 >= bh + 10.0 * scale {
+                            y0 as f32 - bh - 6.0 * scale
+                        } else {
+                            (y0 as f32 + 8.0 * scale).min((self.vh as f32 - bh - 6.0).max(6.0))
+                        };
+                        self.dl.push_rrect_outlined(
+                            bx,
+                            by,
+                            bw,
+                            bh,
+                            bh * 0.5,
+                            [28.0 / 255.0, 22.0 / 255.0, 18.0 / 255.0, 215.0 / 255.0],
+                            1.0,
+                            [1.0, 1.0, 1.0, 92.0 / 255.0],
+                        );
+                        let tx = (bx + (bw - tw) * 0.5).round();
+                        let ty = (by + (bh - th) * 0.5).round();
+                        self.dl.push_dwrite_gray_text(
+                            SNIP_BADGE_SLOT,
+                            tx,
+                            ty,
+                            tw,
+                            th,
+                            [252.0 / 255.0, 253.0 / 255.0, 1.0, 1.0],
+                        );
                     }
-                }
-                if self.gpu.has_texture(badge_key) {
-                    let (mw, mh) = gfx::measure(&badge, font);
-                    let tw = mw as f32 * 0.5;
-                    let th = mh as f32 * 0.5;
-                    let bw = (tw + 18.0 * scale).ceil();
-                    let bh = (24.0 * scale).ceil();
-                    let bx = (x0 as f32).clamp(6.0, (self.vw as f32 - bw - 6.0).max(6.0));
-                    let by = if y0 as f32 >= bh + 10.0 * scale {
-                        y0 as f32 - bh - 6.0 * scale
-                    } else {
-                        (y0 as f32 + 8.0 * scale).min((self.vh as f32 - bh - 6.0).max(6.0))
-                    };
-                    self.dl.push_rrect_outlined(
-                        bx,
-                        by,
-                        bw,
-                        bh,
-                        bh * 0.5,
-                        [28.0 / 255.0, 22.0 / 255.0, 18.0 / 255.0, 215.0 / 255.0],
-                        1.0,
-                        [1.0, 1.0, 1.0, 92.0 / 255.0],
-                    );
-                    let tx = (bx + (bw - tw) * 0.5).round();
-                    let ty = (by + (bh - th) * 0.5).round();
-                    self.dl.push_textured_quad(badge_key, tx, ty, tw, th, [1.0; 4], 0.0);
                 }
             }
         } else if self.show_hint {
@@ -556,14 +558,13 @@ impl SnipOverlay {
                     (1.0 * s).max(1.0),
                     [1.0, 1.0, 1.0, 86.0 / 255.0],
                 );
-                self.dl.push_textured_quad(
+                self.dl.push_dwrite_gray_text(
                     key,
                     (lx + (pill_w - tw) * 0.5).round(),
                     (ly + (pill_h - th) * 0.5).round(),
                     tw,
                     th,
-                    [1.0; 4],
-                    0.0,
+                    [250.0 / 255.0, 252.0 / 255.0, 1.0, 1.0],
                 );
             }
         }
@@ -710,22 +711,25 @@ fn build_sample_snip_scene(gpu: &mut GpuSurface, dl: &mut GpuDrawList, w: u32, h
     let sh = (sel[3] - sel[1]).max(1.0);
     dl.push_outline(sel[0], sel[1], sw, sh, 0.0, 2.0, [1.0, 1.0, 1.0, 0.96]);
     let badge = format!("{} × {}", sw.round() as i32, sh.round() as i32);
-    let font = Font { face: gfx::ui_face(), px: 36, weight: 600 };
-    let bkey = gpu_ui::text_tex_key(&badge, font.face, font.px, font.weight, (252, 253, 255)) ^ 0x5A19_8888;
-    if !gpu.has_texture(bkey) {
-        if let Some(txt) = gfx::panel_text(&badge, font, (252, 253, 255)) {
-            gpu.ensure_texture(bkey, &txt, false);
+    let font = Font { face: gfx::ui_face(), px: 18, weight: 600 };
+    const SAMPLE_BADGE_SLOT: u64 = 0x5A19_8888;
+    if let Some(mask) = crate::dwrite::rasterize(&badge, font, true) {
+        if gpu.upsert_texture_rgba(SAMPLE_BADGE_SLOT, mask.w, mask.h, &mask.bgra) {
+            let (tw, th) = (mask.w as f32, mask.h as f32);
+            let bw = tw + 24.0;
+            let bh = 32.0;
+            let bx = sel[0];
+            let by = (sel[1] - bh - 8.0).max(8.0);
+            dl.push_rrect_outlined(bx, by, bw, bh, bh * 0.5, [0.11, 0.09, 0.07, 0.85], 1.0, [1.0, 1.0, 1.0, 0.36]);
+            dl.push_dwrite_gray_text(
+                SAMPLE_BADGE_SLOT,
+                (bx + (bw - tw) * 0.5).round(),
+                (by + (bh - th) * 0.5).round(),
+                tw,
+                th,
+                [252.0 / 255.0, 253.0 / 255.0, 1.0, 1.0],
+            );
         }
-    }
-    if gpu.has_texture(bkey) {
-        let (mw, mh) = gfx::measure(&badge, font);
-        let (tw, th) = (mw as f32 * 0.5, mh as f32 * 0.5);
-        let bw = tw + 24.0;
-        let bh = 32.0;
-        let bx = sel[0];
-        let by = (sel[1] - bh - 8.0).max(8.0);
-        dl.push_rrect_outlined(bx, by, bw, bh, bh * 0.5, [0.11, 0.09, 0.07, 0.85], 1.0, [1.0, 1.0, 1.0, 0.36]);
-        dl.push_textured_quad(bkey, bx + (bw - tw) * 0.5, by + (bh - th) * 0.5, tw, th, [1.0; 4], 0.0);
     }
     FrameOpts {
         snip_rect: sel,
@@ -752,8 +756,8 @@ pub fn render_offscreen_sample(out_dir: &Path) -> Result<SurfaceTelemetry, Strin
         .ok_or_else(|| "Snip telemetry missing".into())
 }
 
-/// Render `frames` offscreen Snip drag frames for `--bench`.
-pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
+/// Render `frames` offscreen Snip drag frames for `--bench` (with 2 warmup frames + split timing).
+pub fn bench_offscreen_frames(frames: usize) -> Result<(Vec<f64>, f64), String> {
     let (w, h) = (1280u32, 720u32);
     let mut gpu = GpuSurface::new_offscreen("Snip", w, h)
         .map_err(|e| format!("Snip bench init: {e}"))?;
@@ -763,7 +767,19 @@ pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
     }
     let tiles = gpu.upload_tiled_bgra(0x5A19_7777, w, h, &raw, gpu.max_texture_dim());
     let mut dl = GpuDrawList::new();
+    for _ in 0..2 {
+        dl.clear();
+        for &(key, tx, ty, tw, th) in &tiles {
+            dl.push_snip_quad(key, tx, ty, tw, th, DIM_FACTOR);
+        }
+        dl.push_outline(200.0, 120.0, 200.0, 120.0, 0.0, 2.0, [1.0, 1.0, 1.0, 0.96]);
+        let opts = FrameOpts { snip_rect: [200.0, 120.0, 400.0, 240.0], ..Default::default() };
+        let _ = gpu
+            .render_offscreen_timed(&mut dl, opts, w, h)
+            .map_err(|e| format!("Snip bench warmup: {e}"))?;
+    }
     let mut times = Vec::with_capacity(frames);
+    let mut rb_sum = 0.0f64;
     for i in 0..frames {
         let frac = (i as f32 / frames.max(1) as f32).clamp(0.1, 1.0);
         let x1 = 200.0 + 820.0 * frac;
@@ -777,13 +793,13 @@ pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
             snip_rect: [200.0, 120.0, x1, y1],
             ..Default::default()
         };
-        let t0 = Instant::now();
-        let _ = gpu
-            .render_offscreen(&mut dl, opts, w, h)
+        let (_, submit_ms, readback_ms) = gpu
+            .render_offscreen_timed(&mut dl, opts, w, h)
             .map_err(|e| format!("Snip bench frame: {e}"))?;
-        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        times.push(submit_ms);
+        rb_sum += readback_ms;
     }
-    Ok(times)
+    Ok((times, rb_sum / frames.max(1) as f64))
 }
 
 #[cfg(test)]

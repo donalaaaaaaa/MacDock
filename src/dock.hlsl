@@ -129,10 +129,10 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
     float gain = saturate(1.0 - shine - ret_light - extinction);
     float spec = shine + ret_light * 0.94;
 
-    // Directional Schlick-Fresnel glass rim: luminous at curved shoulders & top edge, feather-soft on bottom
+    // Directional Schlick-Fresnel glass rim: crisp physical-pixel 1px highlight aligned with gpu_ui.hlsl
     float v = saturate((i.px.y - plate_pos.y) / plate_size.y);
     float u = saturate((i.px.x - plate_pos.x) / plate_size.x);
-    float edge_ring = exp(-abs(d + 0.65 * dpi) / (0.95 * dpi));
+    float edge_ring = exp(-pow((d + 0.65) / 0.55, 2.0));
     float end_boost = 0.42 + 0.58 * pow(abs(u * 2.0 - 1.0), 2.4);
     float top_bias = lerp(0.18, 1.0, saturate(-n_grad.y * 0.5 + 0.5));
     float corner_bounce = pow(saturate(abs(n_grad.x)), 2.0) * 0.24;
@@ -141,7 +141,7 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
 
     // Whisper of top specular glass curvature (zero acrylic fog in center)
     float top_kiss = pow(saturate(1.0 - v * 6.0), 2.0) * 0.035;
-    float outer_line = exp(-abs(d - 0.40 * dpi) / (0.65 * dpi)) * 0.13;
+    float outer_line = exp(-pow((d - 0.40) / 0.55, 2.0)) * 0.13;
 
     if (has_backdrop > 0.5) {
         float3 bg = sample_clear_glass(sample_uv, disp_uv, e);
@@ -205,8 +205,18 @@ SpriteVOut vs_sprite(SpriteVIn v) {
 
 float4 ps_sprite(SpriteVOut i) : SV_TARGET {
     float mode = i.extra.x;
+    if (mode > 2.5) {
+        // Mode 3: DirectWrite gamma-corrected grayscale text (Dock tooltip & badge numerals)
+        float4 t = tex0.SampleLevel(smp_linear, i.uv, 0.0);
+        float cov = saturate(t.a);
+        float fg_luma = dot(i.color.rgb, float3(0.2126, 0.7152, 0.0722));
+        float cov_dark  = pow(cov, 1.40);
+        float cov_light = 1.0 - pow(1.0 - cov, 1.55);
+        float eff = lerp(cov_dark, cov_light, saturate(fg_luma)) * i.color.a;
+        return float4(i.color.rgb * eff, eff);
+    }
     if (mode > 1.5) {
-        // Mode 2: Hardware-mipmapped premultiplied BGRA texture (icons, badges, tooltip text)
+        // Mode 2: Hardware-mipmapped premultiplied BGRA texture (icons, wings)
         float4 t = tex0.Sample(smp_linear, i.uv);
         float dim = 1.0 - i.extra.z; // press darkening without washing alpha
         return float4(t.rgb * dim, t.a) * i.color.a;

@@ -853,6 +853,7 @@ pub fn panel_text(s:&str, doubled:Font, rgb:(u8,u8,u8))->Option<Pixmap> {
     cached_text(s,doubled,rgb,3)
 }
 
+#[cfg(test)]
 pub fn smooth_text(s: &str, f: Font) -> Option<Pixmap> {
     cached_text(s, f, (255, 255, 255), 2)
 }

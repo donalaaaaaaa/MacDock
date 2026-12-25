@@ -350,6 +350,28 @@ pub fn create_window() -> HWND {
     }
 }
 
+const SLOT_WING_LEFT: usize = 1;
+const SLOT_WING_RIGHT: usize = 2;
+const SLOT_TOOLTIP: usize = 3;
+
+#[inline]
+fn dock_badge_slot(item_key: &str) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    item_key.hash(&mut h);
+    0xBADC_E000u64.hash(&mut h);
+    ((h.finish() as usize) & !(0xC000_0000usize)) | 0x4000_0000usize
+}
+
+#[inline]
+fn dock_icon_key(item_key: &str, pm: &Pixmap) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    item_key.hash(&mut h);
+    crate::gpu_ui::premul_pixmap_key(pm, 0xD0C4_1C0A).hash(&mut h);
+    ((h.finish() as usize) & !(0xC000_0000usize)) | 0x8000_0000usize
+}
+
 // ------------------------------------------------------------------ dock items
 
 pub(super) struct Item {
@@ -364,6 +386,7 @@ pub(super) struct Item {
     pub folder: bool,
     pub sep_before: bool,
     pub icon: Option<Rc<Pixmap>>,
+    pub icon_tex_key: Option<(usize, usize)>,
     pub reflection: Option<([f32; 3], usize)>,
     pub wins: Vec<AppWindow>,
     pub ring: Vec<isize>,
@@ -389,7 +412,8 @@ pub(super) struct Item {
     pub attention_last: Option<Instant>,
     pub dot_dark: bool,
     pub badge: u32,
-    pub badge_text: Option<(u32, Pixmap)>,
+    pub badge_text: Option<(u32, i32, crate::dwrite::GlyphMask)>,
+    pub badge_uploaded: Option<(u32, i32)>,
 }
 
 impl Item {
@@ -406,6 +430,7 @@ impl Item {
             folder: false,
             sep_before: false,
             icon,
+            icon_tex_key: None,
             reflection: None,
             wins: Vec::new(),
             ring: Vec::new(),
@@ -430,6 +455,7 @@ impl Item {
             dot_dark: false,
             badge: 0,
             badge_text: None,
+            badge_uploaded: None,
         }
     }
 
@@ -772,7 +798,10 @@ pub struct Dock {
     behind: Option<(RECT, u64, usize, Pixmap)>,
 
     missing_pins: HashSet<String>,
-    label: Option<(String, Pixmap)>,
+    label: Option<(String, crate::dwrite::GlyphMask)>,
+    label_ver: u64,
+    label_uploaded_ver: u64,
+    wing_tex_sig: [usize; 2],
     label_alpha: Spring,
     label_x: Spring,
     label_y: Spring,
@@ -1036,6 +1065,9 @@ impl Dock {
             behind: None,
             missing_pins: HashSet::new(),
             label: None,
+            label_ver: 0,
+            label_uploaded_ver: 0,
+            wing_tex_sig: [0, 0],
             label_alpha: Spring::new(0.0),
             label_x: Spring::new(0.0),
             label_y: Spring::new(0.0),
@@ -1869,6 +1901,7 @@ impl Dock {
             }
             for it in &mut self.items {
                 it.badge_text = None;
+                it.badge_uploaded = None;
             }
         }
     }
@@ -3002,12 +3035,13 @@ impl Dock {
                 &item.name
             };
             if self.label.as_ref().map(|l| l.0.as_str()) != Some(name) {
-                let font = Font { face: gfx::ui_face(), px: (14.0 * self.dpi).round() as i32, weight: 500 };
-                self.label = gfx::smooth_text(name, font).map(|p| (name.to_string(), p));
+                let font = Font { face: gfx::ui_face(), px: (14.0 * self.dpi).round().max(9.0) as i32, weight: 500 };
+                self.label = crate::dwrite::rasterize(name, font, true).map(|m| (name.to_string(), m));
+                self.label_ver = self.label_ver.wrapping_add(1);
             }
             if let Some((_, txt)) = &self.label {
                 let it = &self.items[i];
-                let (lw, lh) = (txt.width() as f64 / self.dpi + 22.0, txt.height() as f64 / self.dpi + 10.0);
+                let (lw, lh) = (txt.w as f64 / self.dpi + 22.0, txt.h as f64 / self.dpi + 10.0);
                 let (ix, iy) = self.icon_xy(it.pos_x.value, it.size, 0.0);
                 let (tx, ty) = match edge {
                     DockEdge::Bottom => (
@@ -3039,11 +3073,12 @@ impl Dock {
             let playing = self.wing_media.as_ref().is_some_and(|m| m.playing);
             let name = btn.label(playing);
             if self.label.as_ref().map(|l| l.0.as_str()) != Some(name) {
-                let font = Font { face: gfx::ui_face(), px: (14.0 * self.dpi).round() as i32, weight: 500 };
-                self.label = gfx::smooth_text(name, font).map(|p| (name.to_string(), p));
+                let font = Font { face: gfx::ui_face(), px: (14.0 * self.dpi).round().max(9.0) as i32, weight: 500 };
+                self.label = crate::dwrite::rasterize(name, font, true).map(|m| (name.to_string(), m));
+                self.label_ver = self.label_ver.wrapping_add(1);
             }
             if let (Some((_, txt)), Some((bx, by, bw, _))) = (&self.label, self.wing_layout.button_rect(btn)) {
-                let (lw, lh) = (txt.width() as f64 / self.dpi + 22.0, txt.height() as f64 / self.dpi + 10.0);
+                let (lw, lh) = (txt.w as f64 / self.dpi + 22.0, txt.h as f64 / self.dpi + 10.0);
                 let tx = (bx + bw * 0.5 - lw * 0.5).clamp(4.0, (self.win_w - lw - 4.0).max(4.0));
                 let ty = by - lh - 10.0;
                 if self.label_alpha.value <= 0.05 || instant || self.label_w.value <= 1.0 {
@@ -3249,7 +3284,7 @@ impl Dock {
                 | ((self.cfg.dock_transparent as u64) << 3),
         );
         mix(self.backdrop_gen);
-        mix(self.label.as_ref().map_or(0, |l| l.1.data().as_ptr() as u64));
+        mix(self.label_ver);
         mix(self.wing_expand.value.to_bits());
         mix(self.wing_media.as_ref().map_or(0, crate::music::Media::key_hash));
         mix(
@@ -3296,15 +3331,15 @@ impl Dock {
         let (win_x, win_y) = (self.win_x(), self.win_y());
         let (wx_px, wy_px) = ((win_x * dpi).round() as i32, (win_y * dpi).round() as i32);
 
-        // Rasterize badge numbers lazily only when count changes
+        // Rasterize badge numbers lazily only when count or DPI/scale changes (DirectWrite grayscale)
         let b = self.b();
         let badge_h = b * 0.38;
-        let badge_px = (badge_h * 0.64 * dpi * self.cfg.magnify).round() as i32;
+        let badge_px = (badge_h * 0.64 * dpi * self.cfg.magnify).round().max(8.0) as i32;
         for it in &mut self.items {
-            if it.badge > 0 && it.badge_text.as_ref().map(|t| t.0) != Some(it.badge) {
+            if it.badge > 0 && it.badge_text.as_ref().map(|t| (t.0, t.1)) != Some((it.badge, badge_px)) {
                 let s = if it.badge > 999 { "999+".to_string() } else { it.badge.to_string() };
-                it.badge_text = gfx::text_ex(&s, Font { face: gfx::ui_face(), px: badge_px.max(6), weight: 600 }, (255, 255, 255))
-                    .map(|p| (it.badge, p));
+                it.badge_text = crate::dwrite::rasterize(&s, Font { face: gfx::ui_face(), px: badge_px, weight: 600 }, true)
+                    .map(|m| (it.badge, badge_px, m));
             }
         }
 
@@ -3572,7 +3607,7 @@ impl Dock {
             }
         }
 
-        // Pre-compute icon reflection RGB (cached per Rc pointer)
+        // Pre-compute icon reflection RGB & stable content-addressed texture key (never raw Rc pointer)
         for it in &mut self.items {
             if let Some(ic) = &it.icon {
                 let ptr = Rc::as_ptr(ic) as usize;
@@ -3580,6 +3615,11 @@ impl Dock {
                     let rgb = gfx::icon_reflection(ic);
                     it.reflection = Some(([rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0], ptr));
                 }
+                if it.icon_tex_key.is_none_or(|(p, _)| p != ptr) {
+                    it.icon_tex_key = Some((ptr, dock_icon_key(&it.key, ic)));
+                }
+            } else {
+                it.icon_tex_key = None;
             }
         }
 
@@ -3738,7 +3778,7 @@ impl Dock {
             }
 
             if let Some(ic) = &it.icon {
-                let key = Rc::as_ptr(ic) as usize;
+                let key = it.icon_tex_key.map_or_else(|| dock_icon_key(&it.key, ic), |(_, k)| k);
                 if gpu.ensure_texture(key, ic, true) {
                     gpu.push_texture(
                         key,
@@ -3806,14 +3846,15 @@ impl Dock {
             }
         }
 
-        // 3. Unread badges (SDF pill + cached text texture)
+        // 3. Unread badges (SDF pill + fixed-slot DirectWrite grayscale text)
         for (idx, ix, iy, draw_w, op) in badges_to_draw {
-            let it = &self.items[idx];
-            let Some((_, txt)) = &it.badge_text else { continue };
+            let it = &mut self.items[idx];
+            let Some((b_val, b_px, txt)) = &it.badge_text else { continue };
+            let (b_val, b_px) = (*b_val, *b_px);
             let s = draw_w / b;
             let h = badge_h * s;
             let text_scale = s / self.cfg.magnify;
-            let (tw, th) = (txt.width() as f64 / dpi * text_scale, txt.height() as f64 / dpi * text_scale);
+            let (tw, th) = (txt.w as f64 / dpi * text_scale, txt.h as f64 / dpi * text_scale);
             let bw = (tw + 2.0 * 0.26 * h).max(h);
             let bx = ix + draw_w * 0.94 - bw * 0.72;
             let by = iy + draw_w * 0.05 - h * 0.32;
@@ -3839,24 +3880,32 @@ impl Dock {
                 0.0,
                 0.0,
             );
-            let key = txt.data().as_ptr() as usize;
-            if gpu.ensure_texture(key, txt, true) {
+            let slot = dock_badge_slot(&it.key);
+            let ok = if !gpu.has_texture(slot) || it.badge_uploaded != Some((b_val, b_px)) {
+                let up = gpu.upsert_slot_rgba(slot, txt.w, txt.h, &txt.bgra);
+                if up {
+                    it.badge_uploaded = Some((b_val, b_px));
+                }
+                up
+            } else {
+                true
+            };
+            if ok {
                 let tx = bx + (bw - tw) * 0.5;
                 let ty = by + (h - th) * 0.5 - h * 0.02;
-                gpu.push_texture(
-                    key,
-                    ((tx + sox) * dpi) as f32,
-                    ((ty + soy) * dpi) as f32,
+                gpu.push_dwrite_text(
+                    slot,
+                    ((tx + sox) * dpi).round() as f32,
+                    ((ty + soy) * dpi).round() as f32,
                     (tw * dpi) as f32,
                     (th * dpi) as f32,
-                    op,
-                    0.0,
-                    0.0,
+                    [1.0, 1.0, 1.0, op],
                 );
             }
         }
 
         // 3b. Bottom Dock wing capsule foregrounds (Music controls + Desktop / Snip / Lock)
+        // Uses fixed slots SLOT_WING_LEFT / SLOT_WING_RIGHT updated in-place via UpdateSubresource (zero orphan keys).
         let wing_op = (1.0 - self.hide.value * 0.6).clamp(0.0, 1.0) as f32;
         if wing_op > 0.01 {
             if let Some(lr) = self.wing_layout.left {
@@ -3869,10 +3918,19 @@ impl Dock {
                     self.wing_pressed,
                     self.wing_dark_ink[0],
                 ) {
-                    let key = Arc::as_ptr(&pm) as usize;
-                    if gpu.ensure_texture(key, &pm, false) {
+                    let sig = Arc::as_ptr(&pm) as usize;
+                    let ok = if !gpu.has_texture(SLOT_WING_LEFT) || self.wing_tex_sig[0] != sig {
+                        let up = gpu.upsert_slot_rgba(SLOT_WING_LEFT, pm.width(), pm.height(), pm.data());
+                        if up {
+                            self.wing_tex_sig[0] = sig;
+                        }
+                        up
+                    } else {
+                        true
+                    };
+                    if ok {
                         gpu.push_texture(
-                            key,
+                            SLOT_WING_LEFT,
                             ((lr.x + sox) * dpi).round() as f32,
                             ((lr.y + soy) * dpi).round() as f32,
                             pm.width() as f32,
@@ -3892,10 +3950,19 @@ impl Dock {
                     self.wing_pressed,
                     self.wing_dark_ink[1],
                 ) {
-                    let key = Arc::as_ptr(&pm) as usize;
-                    if gpu.ensure_texture(key, &pm, false) {
+                    let sig = Arc::as_ptr(&pm) as usize;
+                    let ok = if !gpu.has_texture(SLOT_WING_RIGHT) || self.wing_tex_sig[1] != sig {
+                        let up = gpu.upsert_slot_rgba(SLOT_WING_RIGHT, pm.width(), pm.height(), pm.data());
+                        if up {
+                            self.wing_tex_sig[1] = sig;
+                        }
+                        up
+                    } else {
+                        true
+                    };
+                    if ok {
                         gpu.push_texture(
-                            key,
+                            SLOT_WING_RIGHT,
                             ((rr.x + sox) * dpi).round() as f32,
                             ((rr.y + soy) * dpi).round() as f32,
                             pm.width() as f32,
@@ -3909,7 +3976,7 @@ impl Dock {
             }
         }
 
-        // 4. Morphing Hover Tooltip Pill (Dynamic-Island style spring glide + lift)
+        // 4. Morphing Hover Tooltip Pill (Dynamic-Island style spring glide + DirectWrite fixed slot)
         let la = self.label_alpha.value as f32;
         if la > 0.01 {
             if let Some((_, txt)) = &self.label {
@@ -3945,13 +4012,21 @@ impl Dock {
                     0.9 * d,
                     0.26,
                 );
-                let key = txt.data().as_ptr() as usize;
-                if gpu.ensure_texture(key, txt, false) {
-                    let tw = txt.width() as f32;
-                    let th = txt.height() as f32;
+                let ok = if !gpu.has_texture(SLOT_TOOLTIP) || self.label_uploaded_ver != self.label_ver {
+                    let up = gpu.upsert_slot_rgba(SLOT_TOOLTIP, txt.w, txt.h, &txt.bgra);
+                    if up {
+                        self.label_uploaded_ver = self.label_ver;
+                    }
+                    up
+                } else {
+                    true
+                };
+                if ok {
+                    let tw = txt.w as f32;
+                    let th = txt.h as f32;
                     let tx = ((lx + (lw - tw as f64 / dpi) * 0.5 + sox) * dpi).round() as f32;
                     let ty = ((ly + (lh - th as f64 / dpi) * 0.5 + soy) * dpi).round() as f32;
-                    gpu.push_texture(key, tx, ty, tw, th, la, 0.0, 0.0);
+                    gpu.push_dwrite_text(SLOT_TOOLTIP, tx, ty, tw, th, [1.0, 1.0, 1.0, la]);
                 }
             }
         }

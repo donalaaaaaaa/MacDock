@@ -50,14 +50,19 @@ const WM_PICK_SHOW: u32 = WM_APP + 1;
 const WM_PICK_HIDE: u32 = WM_APP + 2;
 
 fn fit(title: &str, font: Font, room: f32) -> String {
-    if gfx::measure(title, font).0 as f32 <= room {
+    let measure_w = |s: &str| {
+        crate::dwrite::measure_px(s, font)
+            .map(|(w, _)| w)
+            .unwrap_or_else(|| gfx::measure(s, font).0 as f32)
+    };
+    if measure_w(title) <= room {
         return title.to_string();
     }
     let mut chars: Vec<char> = title.chars().collect();
     while !chars.is_empty() {
         chars.pop();
         let s: String = chars.iter().collect::<String>().trim_end().to_string() + "…";
-        if gfx::measure(&s, font).0 as f32 <= room {
+        if measure_w(&s) <= room {
             return s;
         }
     }
@@ -173,7 +178,7 @@ struct Cell {
     hwnd: isize,
     title: String,
     /// the title cut to the cell's width and rasterized (for the width it was last laid out at)
-    text: Option<(u32, Pixmap)>,
+    text: Option<(u32, crate::dwrite::GlyphMask)>,
     /// DWM's live picture of the window, registered on our window
     thumb: Option<isize>,
     /// the window's size as DWM draws it, px
@@ -746,14 +751,15 @@ impl Picker {
 
     fn titles(&mut self) {
         let s = self.s;
-        let font = Font { face: gfx::ui_face(), px: (12.0 * s).round() as i32, weight: 500 };
+        let font = Font { face: gfx::ui_face(), px: (12.0 * s).round().max(8.0) as i32, weight: 500 };
         let room = self.lay.cell_w - (2.0 * CELL_PAD + 2.0 * CLOSE_R + 8.0) * s;
         let key = self.lay.cell_w as u32;
         for c in &mut self.cells {
             if c.text.as_ref().is_some_and(|t| t.0 == key) {
                 continue;
             }
-            c.text = gfx::smooth_text(&fit(c.title.trim(), Font { px: font.px * 2, ..font }, room * 2.0), font).map(|p| (key, p));
+            let fitted = fit(c.title.trim(), font, room);
+            c.text = crate::dwrite::rasterize(&fitted, font, true).map(|m| (key, m));
         }
     }
 
@@ -796,17 +802,16 @@ impl Picker {
                 );
             }
             if let Some((_, t)) = &self.cells[i].text {
-                let tkey = gpu_ui::premul_pixmap_key(t, 0x91C4_7E00 ^ i as u64);
-                if gpu.ensure_texture(tkey, t, false) {
-                    let ty = cy + CELL_PAD * s + (HEAD_H * s - t.height() as f32) / 2.0;
-                    self.dl.push_textured_quad(
+                let tkey = 0x91C4_7E00u64 + i as u64;
+                if gpu.upsert_texture_rgba(tkey, t.w, t.h, &t.bgra) {
+                    let ty = cy + CELL_PAD * s + (HEAD_H * s - t.h as f32) / 2.0;
+                    self.dl.push_dwrite_gray_text(
                         tkey,
                         (cx + (CELL_PAD + 3.0) * s).round(),
                         ty.round(),
-                        t.width() as f32,
-                        t.height() as f32,
+                        t.w as f32,
+                        t.h as f32,
                         [1.0, 1.0, 1.0, fade],
-                        0.0,
                     );
                 }
             }

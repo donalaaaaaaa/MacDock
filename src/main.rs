@@ -635,6 +635,9 @@ impl App {
                     if self.fly.is_none() && self.win.is_none() {
                         flyout::release_closed_panels();
                     }
+                    if let Some(g) = self.genie.as_mut() {
+                        g.poll_idle_release();
+                    }
                     win_takeover::periodic_tick();
                     if let Some(pid) = taskbar::explorer_pid() {
                         if self.explorer_pid != Some(pid) {
@@ -1023,6 +1026,7 @@ fn verify_surfaces_cli(out_dir: &std::path::Path) -> i32 {
 fn summarize_bench(
     name: &str,
     mut times_ms: Vec<f64>,
+    readback_mean_ms: f64,
     snap: &[gpu_ui::SurfaceTelemetry],
 ) -> serde_json::Value {
     times_ms.sort_by(|a, b| a.total_cmp(b));
@@ -1039,6 +1043,7 @@ fn summarize_bench(
         "p50_ms": (p50 * 1000.0).round() / 1000.0,
         "p95_ms": (p95 * 1000.0).round() / 1000.0,
         "max_ms": (max * 1000.0).round() / 1000.0,
+        "readback_mean_ms": (readback_mean_ms * 1000.0).round() / 1000.0,
         "backend": tele.map_or("d3d11_dcomp", |t| t.backend),
         "gpu_textures": tele.map_or(0, |t| t.cached_textures),
     })
@@ -1051,21 +1056,29 @@ fn bench_gpu_surface_frames(
     frames: usize,
     setup: impl FnOnce(&mut gpu_ui::GpuSurface, &mut gpu_ui::GpuDrawList),
     per_frame: impl Fn(usize, &mut gpu_ui::GpuSurface, &mut gpu_ui::GpuDrawList) -> gpu_ui::FrameOpts,
-) -> Result<Vec<f64>, String> {
+) -> Result<(Vec<f64>, f64), String> {
     let mut gpu = gpu_ui::GpuSurface::new_offscreen(name, w, h)
         .map_err(|e| format!("{name} bench init: {e}"))?;
     let mut dl = gpu_ui::GpuDrawList::new();
     setup(&mut gpu, &mut dl);
+    const WARMUP: usize = 2;
+    for _ in 0..WARMUP {
+        let opts = per_frame(0, &mut gpu, &mut dl);
+        let _ = gpu
+            .render_offscreen_timed(&mut dl, opts, w, h)
+            .map_err(|e| format!("{name} bench warmup: {e}"))?;
+    }
     let mut times = Vec::with_capacity(frames);
+    let mut rb_sum = 0.0f64;
     for i in 0..frames {
         let opts = per_frame(i, &mut gpu, &mut dl);
-        let t0 = std::time::Instant::now();
-        let _ = gpu
-            .render_offscreen(&mut dl, opts, w, h)
+        let (_, submit_ms, readback_ms) = gpu
+            .render_offscreen_timed(&mut dl, opts, w, h)
             .map_err(|e| format!("{name} bench frame {i}: {e}"))?;
-        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        times.push(submit_ms);
+        rb_sum += readback_ms;
     }
-    Ok(times)
+    Ok((times, rb_sum / frames.max(1) as f64))
 }
 
 fn bench_cli() -> i32 {
@@ -1075,10 +1088,10 @@ fn bench_cli() -> i32 {
     let mut results = Vec::new();
     let mut failed = false;
 
-    let mut push_bench = |name: &str, res: Result<Vec<f64>, String>| match res {
-        Ok(times) => {
+    let mut push_bench = |name: &str, res: Result<(Vec<f64>, f64), String>| match res {
+        Ok((times, rb_mean)) => {
             let snap = gpu_ui::snapshot_telemetry();
-            results.push(summarize_bench(name, times, &snap));
+            results.push(summarize_bench(name, times, rb_mean, &snap));
         }
         Err(e) => {
             failed = true;
