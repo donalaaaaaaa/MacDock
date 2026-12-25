@@ -81,21 +81,48 @@ pub fn rgba8_f32(c: (u8, u8, u8, u8)) -> [f32; 4] {
 
 #[inline]
 pub fn premul_pixmap_key(pm: &Pixmap, tag: u64) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    #[inline]
+    fn mix(h: u64, v: u64) -> u64 {
+        (h.rotate_left(5) ^ v).wrapping_mul(K)
+    }
+    let (w, h_px) = (pm.width(), pm.height());
     let d = pm.data();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    // Content-addressed hash (never raw pointer address) so reallocated identical pixmaps never leak orphan textures.
-    pm.width().hash(&mut h);
-    pm.height().hash(&mut h);
-    tag.hash(&mut h);
-    let step = (d.len() / 4 / 32).max(1) * 4;
-    for i in (0..d.len().saturating_sub(3)).step_by(step) {
-        u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]).hash(&mut h);
+    let mut h = mix(mix(tag, ((w as u64) << 32) | (h_px as u64)), d.len() as u64);
+    // Content-addressed hash (never raw pointer address): hash 100% of bytes for icons/thumbnails <= 1 MB
+    // (avoiding stride % width == 0 column-0 aliasing on 128x128 padded icons), and a dense 32x32 2D grid
+    // for oversized captures > 1 MB.
+    if d.len() <= 1024 * 1024 {
+        let mut i = 0;
+        while i + 8 <= d.len() {
+            let word = u64::from_le_bytes([
+                d[i], d[i + 1], d[i + 2], d[i + 3], d[i + 4], d[i + 5], d[i + 6], d[i + 7],
+            ]);
+            h = mix(h, word);
+            i += 8;
+        }
+        if i + 4 <= d.len() {
+            let tail = u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) as u64;
+            h = mix(h, tail);
+        }
+    } else if w > 0 && h_px > 0 {
+        for gy in 0..32u32 {
+            let y = ((gy as u64 * 2 + 1) * h_px as u64 / 64).min(h_px as u64 - 1) as usize;
+            for gx in 0..32u32 {
+                let x = ((gx as u64 * 2 + 1) * w as u64 / 64).min(w as u64 - 1) as usize;
+                let off = (y * w as usize + x) * 4;
+                if off + 4 <= d.len() {
+                    let px = u32::from_le_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]]) as u64;
+                    h = mix(h, px);
+                }
+            }
+        }
     }
-    if d.len() >= 4 {
-        let last = d.len() - 4;
-        u32::from_le_bytes([d[last], d[last + 1], d[last + 2], d[last + 3]]).hash(&mut h);
-    }
-    h.finish()
+    // Final avalanche
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h
 }
 
 #[inline]
@@ -2705,6 +2732,26 @@ mod tests {
         assert!(first_px[3] > 240, "first texture in burst frame vanished: {:?}", first_px);
         // After end_frame(), excess textures are reclaimed back down to cap (4)
         assert_eq!(surf.cached_textures_len(), 4);
+    }
+
+    #[test]
+    fn premul_pixmap_key_distinguishes_padded_128x128_icons_with_transparent_column_zero() {
+        let mut a = Pixmap::new(128, 128).unwrap();
+        let mut b = Pixmap::new(128, 128).unwrap();
+        // Both icons have completely transparent margins (including x=0 and bottom-right corner)
+        // and differ only in their interior pixels — regression test for step % 128 == 0 aliasing.
+        for y in 24..104usize {
+            for x in 24..104usize {
+                let off = (y * 128 + x) * 4;
+                a.data_mut()[off..off + 4].copy_from_slice(&[240, 120, 40, 255]);
+                b.data_mut()[off..off + 4].copy_from_slice(&[40, 200, 90, 255]);
+            }
+        }
+        let salt = 0x4C41_4E43u64 ^ (96u64 << 16) ^ 96u64;
+        assert_ne!(premul_pixmap_key(&a, salt), premul_pixmap_key(&b, salt));
+        // Identical content at a different allocation must hash identically
+        let a_clone = a.clone();
+        assert_eq!(premul_pixmap_key(&a, salt), premul_pixmap_key(&a_clone, salt));
     }
 
     #[test]
