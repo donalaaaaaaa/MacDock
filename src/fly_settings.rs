@@ -3,7 +3,7 @@
 use crate::config::{Config, DOCK_GAP, GENIE_MS, HIDE_DELAY_MS, ICON_SIZE, MAGNIFY, POSITIONS, SPEED, TINTS, TINT_COLORS};
 use crate::flyout::{white, Cmd, Content, Ui, ACCENT4};
 use crate::i18n::{self, t};
-use crate::{push, Ev};
+use crate::Ev;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -524,16 +524,16 @@ impl Content for Settings {
         match id {
             ID_RESET_ANIM => {
                 reset_animations(&mut self.cfg);
-                push(Ev::Settings(Change::ResetAnimations));
+                return Cmd::Emit(Ev::Settings(Change::ResetAnimations));
             }
-            ID_RESET_ALL => push(Ev::Settings(Change::ResetAll)),
-            ID_RESTART => push(Ev::Settings(Change::Restart)),
-            ID_RECLAIM_NOW => push(Ev::Settings(Change::ReclaimMemory)),
-            ID_OPEN_SYSMON => push(Ev::Settings(Change::OpenSysMon)),
+            ID_RESET_ALL => return Cmd::Emit(Ev::Settings(Change::ResetAll)),
+            ID_RESTART => return Cmd::Emit(Ev::Settings(Change::Restart)),
+            ID_RECLAIM_NOW => return Cmd::Emit(Ev::Settings(Change::ReclaimMemory)),
+            ID_OPEN_SYSMON => return Cmd::Emit(Ev::Settings(Change::OpenSysMon)),
             ID_RESTORE_MENUS => {
                 self.cfg.menu_bar_hide_menus = false;
                 self.cfg.hidden_menus.clear();
-                push(Ev::Settings(Change::RestoreMenus));
+                return Cmd::Emit(Ev::Settings(Change::RestoreMenus));
             }
             _ if id >= ID_ROW_BASE => {
                 let idx = (id - ID_ROW_BASE) as usize;
@@ -541,13 +541,13 @@ impl Content for Settings {
                     Some(&Row::Switch(k, _)) => {
                         let next = (!self.bool_of(k)) as u8 as f64;
                         apply(&mut self.cfg, k, next);
-                        push(Ev::Settings(Change::Set(k, next, true)));
+                        return Cmd::Emit(Ev::Settings(Change::Set(k, next, true)));
                     }
                     Some(&Row::Slider(k, _, lo, hi)) => {
                         let raw = lo + (hi - lo) * fx.clamp(0.0, 1.0) as f64;
                         let val = if hi <= 5.0 { (raw * 20.0).round() / 20.0 } else { raw.round() };
                         apply(&mut self.cfg, k, val);
-                        push(Ev::Settings(Change::Set(k, val, true)));
+                        return Cmd::Emit(Ev::Settings(Change::Set(k, val, true)));
                     }
                     Some(&Row::Cycle(k, _, names)) => {
                         let next = ((self.idx_of(k) + 1) % names.len()) as f64;
@@ -555,7 +555,7 @@ impl Content for Settings {
                         if k == Key::Language {
                             i18n::set(&self.cfg.language);
                         }
-                        push(Ev::Settings(Change::Set(k, next, true)));
+                        return Cmd::Emit(Ev::Settings(Change::Set(k, next, true)));
                     }
                     _ => {}
                 }
@@ -565,15 +565,15 @@ impl Content for Settings {
         Cmd::None
     }
 
-    fn drag(&mut self, id: u32, fx: f32) {
+    fn drag(&mut self, id: u32, fx: f32) -> Cmd {
         if id < ID_ROW_BASE {
-            return;
+            return Cmd::None;
         }
         let idx = (id - ID_ROW_BASE) as usize;
-        let Some(&Row::Slider(k, _, lo, hi)) = self.rows.get(idx) else { return };
+        let Some(&Row::Slider(k, _, lo, hi)) = self.rows.get(idx) else { return Cmd::None };
         let raw = lo + (hi - lo) * fx.clamp(0.0, 1.0) as f64;
         let val = if hi <= 5.0 { (raw * 20.0).round() / 20.0 } else { raw.round() };
         apply(&mut self.cfg, k, val);
-        push(Ev::Settings(Change::Set(k, val, false)));
+        Cmd::Emit(Ev::Settings(Change::Set(k, val, false)))
     }
 }

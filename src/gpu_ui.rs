@@ -11,7 +11,6 @@
 //!           `TexturedQuad`, `RoundedImageQuad`, `SnipQuad`) with nested offset & clip-fade stacks
 //!           and an LRU-bounded (`MAX_UI_TEX = 384`) hardware-mipmapped texture cache.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
@@ -66,47 +65,7 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
 
 // ------------------------------------------------------------------ Global Surface Telemetry
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SurfaceTelemetry {
-    pub name: String,
-    pub backend: &'static str,
-    pub frames_presented: u64,
-    pub last_cpu_us: u64,
-    pub size_px: (u32, u32),
-    pub cached_textures: usize,
-}
-
-static TELEMETRY: LazyLock<Mutex<HashMap<String, SurfaceTelemetry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-pub fn record_telemetry(name: &str, cpu_us: u64, size_px: (u32, u32), cached_textures: usize) {
-    let mut map = TELEMETRY.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map.entry(name.to_string()).or_insert_with(|| SurfaceTelemetry {
-        name: name.to_string(),
-        backend: "d3d11_dcomp",
-        frames_presented: 0,
-        last_cpu_us: 0,
-        size_px,
-        cached_textures,
-    });
-    entry.backend = "d3d11_dcomp";
-    entry.frames_presented = entry.frames_presented.saturating_add(1);
-    entry.last_cpu_us = cpu_us;
-    entry.size_px = size_px;
-    entry.cached_textures = cached_textures;
-}
-
-pub fn snapshot_telemetry() -> Vec<SurfaceTelemetry> {
-    let map = TELEMETRY.lock().unwrap_or_else(|e| e.into_inner());
-    let mut out: Vec<_> = map.values().cloned().collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
-}
-
-pub fn reset_telemetry() {
-    let mut map = TELEMETRY.lock().unwrap_or_else(|e| e.into_inner());
-    map.clear();
-}
+pub use crate::gpu_core::{record_telemetry, reset_telemetry, snapshot_telemetry, SurfaceTelemetry};
 
 // ------------------------------------------------------------------ Color & Cache Key Helpers
 
@@ -1097,10 +1056,6 @@ struct Pipeline {
 
 static SHARED_PIPE: LazyLock<Mutex<Option<(usize, Arc<Pipeline>)>>> = LazyLock::new(|| Mutex::new(None));
 
-thread_local! {
-    static THREAD_DCOMP: RefCell<Option<(usize, IDCompositionDevice)>> = const { RefCell::new(None) };
-}
-
 unsafe fn shared_pipeline(dev: &ID3D11Device) -> windows::core::Result<Arc<Pipeline>> {
     let dev_ptr = dev.as_raw() as usize;
     let mut slot = SHARED_PIPE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1122,26 +1077,8 @@ fn clear_shared_pipeline(dev_ptr: Option<usize>) {
     }
 }
 
-unsafe fn thread_dcomp(dev: &ID3D11Device) -> windows::core::Result<IDCompositionDevice> {
-    let dev_ptr = dev.as_raw() as usize;
-    if let Some(dc) = THREAD_DCOMP.with(|slot| {
-        let b = slot.borrow();
-        b.as_ref().and_then(|(p, dc)| (*p == dev_ptr).then(|| dc.clone()))
-    }) {
-        return Ok(dc);
-    }
-    let dxgi: IDXGIDevice = dev.cast()?;
-    let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-    THREAD_DCOMP.with(|slot| {
-        *slot.borrow_mut() = Some((dev_ptr, dcomp.clone()));
-    });
-    Ok(dcomp)
-}
-
 fn clear_thread_dcomp() {
-    THREAD_DCOMP.with(|slot| {
-        *slot.borrow_mut() = None;
-    });
+    crate::gpu_core::dcomp::clear_thread_dcomp();
 }
 
 impl Pipeline {
@@ -1475,41 +1412,13 @@ impl Drop for DcompChain {
 impl DcompChain {
     unsafe fn new(dev: &ID3D11Device, hwnd: HWND, w: u32, h: u32, opacity: f32) -> windows::core::Result<Self> {
         let (w, h) = (w.max(1), h.max(1));
-        let dxgi: IDXGIDevice = dev.cast()?;
-        let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: w,
-            Height: h,
-            Format: FMT,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            ..Default::default()
-        };
-        let swap = factory.CreateSwapChainForComposition(dev, &desc, None)?;
-        let dcomp = thread_dcomp(dev)?;
-        let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-        let visual = dcomp.CreateVisual()?;
-        visual.SetContent(&swap)?;
-        let effect = if opacity < 0.999 {
-            let eg = dcomp.CreateEffectGroup()?;
-            eg.SetOpacity2(opacity.clamp(0.0, 1.0))?;
-            visual.SetEffect(&eg)?;
-            Some(eg)
-        } else {
-            None
-        };
-        target.SetRoot(&visual)?;
-        dcomp.Commit()?;
+        let binding = crate::gpu_core::dcomp::create_composition_binding(dev, hwnd, w, h, FMT, true, opacity)?;
         let mut out = Self {
-            swap,
-            dcomp,
-            target,
-            visual,
-            effect,
+            swap: binding.swap,
+            dcomp: binding.dcomp,
+            target: binding.target,
+            visual: binding.visual,
+            effect: binding.effect,
             rtv: None,
             size: (w, h),
         };

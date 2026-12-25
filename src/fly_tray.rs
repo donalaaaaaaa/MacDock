@@ -52,56 +52,6 @@ fn wechat_hover_is_local_and_click_activates_once() {
     assert_eq!(messages(Input::Click, false, 0), [WM_LBUTTONUP]);
 }
 
-// A tray menu lives in another process. While it owns focus the flyout
-// cannot receive a second WM_ACTIVATE on an outside click.
-pub struct MenuWatch {
-    owner: u32,
-    down: bool,
-}
-
-impl MenuWatch {
-    pub fn new(owner: u32) -> Self { Self { owner, down: false } }
-
-    fn outside_press(&mut self, down: bool, inside: impl FnOnce() -> bool) -> bool {
-        let was_down = std::mem::replace(&mut self.down, down);
-        down && !was_down && !inside()
-    }
-
-    pub fn dismiss(&mut self, panel: windows::Win32::Foundation::HWND) -> bool {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*};
-        unsafe {
-            if GetAsyncKeyState(0x1b) < 0 || (GetAsyncKeyState(0x12) < 0 && GetAsyncKeyState(9) < 0) {
-                return true;
-            }
-            let down = [1, 2, 4].into_iter().any(|vk| GetAsyncKeyState(vk) < 0);
-            let owner = self.owner;
-            self.outside_press(down, || {
-                let mut point = POINT::default();
-                if GetCursorPos(&mut point).is_err() { return true; }
-                let hit = GetAncestor(WindowFromPoint(point), GA_ROOT);
-                if hit == panel { return true; }
-                let mut buf = [0u16; 32];
-                let n = GetClassNameW(hit, &mut buf).max(0) as usize;
-                let native_menu = buf[..n].iter().copied().eq("#32768".encode_utf16());
-                let popup = GetWindowLongPtrW(hit, GWL_STYLE) as u32 & WS_POPUP.0 != 0;
-                native_menu || (popup && crate::shell::window_pid(hit) == owner)
-            })
-        }
-    }
-}
-
-#[test]
-fn tray_menu_click_does_not_become_an_outside_click_when_the_menu_disappears() {
-    let mut watch = MenuWatch::new(5);
-    for _ in 0..3 {
-        assert!(!watch.outside_press(true, || true));
-        assert!(!watch.outside_press(true, || false));
-        assert!(!watch.outside_press(false, || false));
-    }
-    assert!(watch.outside_press(true, || false));
-}
-
 pub struct TrayFly {
     opened: Instant,
     hosted: bool,

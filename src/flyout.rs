@@ -141,21 +141,70 @@ thread_local! {
     static LAST_COMPACT: std::cell::Cell<Option<std::time::Instant>> = const {std::cell::Cell::new(None)};
     static PANEL_CLOSED: std::cell::Cell<Option<std::time::Instant>> = const {std::cell::Cell::new(None)};
 }
-pub fn release_closed_panels(){
+/// Release idle caches after panels stay closed for >=2s; returns true if the idle sweep ran
+/// so the caller (`main.rs`) can also trim panel-specific catalogs (like Launchpad icons).
+pub fn release_closed_panels() -> bool {
     PANEL_CLOSED.with(|last| {
-        if last.get().is_some_and(|t|t.elapsed().as_secs()>=2) {
+        if last.get().is_some_and(|t| t.elapsed().as_secs() >= 2) {
             last.set(None);
             gfx::release_idle_caches();
             crate::dock::release_unused_icons();
-            crate::launchpad::trim_icons();
             LAST_COMPACT.with(|stamp| {
-                if stamp.get().is_none_or(|t|t.elapsed().as_secs()>=30) {
+                if stamp.get().is_none_or(|t| t.elapsed().as_secs() >= 30) {
                     stamp.set(Some(std::time::Instant::now()));
-                    let _=crate::genie::release_free_heap();
+                    let _ = crate::genie::release_free_heap();
                 }
             });
+            true
+        } else {
+            false
         }
-    });
+    })
+}
+
+/// Watches an external tray popup menu owned by another process so an outside click dismisses
+/// the tray flyout even when Windows does not deliver a second `WM_ACTIVATE`.
+pub(crate) struct MenuWatch {
+    owner: u32,
+    down: bool,
+}
+
+impl MenuWatch {
+    pub(crate) fn new(owner: u32) -> Self {
+        Self { owner, down: false }
+    }
+
+    pub(crate) fn outside_press(&mut self, down: bool, inside: impl FnOnce() -> bool) -> bool {
+        let was_down = std::mem::replace(&mut self.down, down);
+        down && !was_down && !inside()
+    }
+
+    pub(crate) fn dismiss(&mut self, panel: windows::Win32::Foundation::HWND) -> bool {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging::*};
+        unsafe {
+            if GetAsyncKeyState(0x1b) < 0 || (GetAsyncKeyState(0x12) < 0 && GetAsyncKeyState(9) < 0) {
+                return true;
+            }
+            let down = [1, 2, 4].into_iter().any(|vk| GetAsyncKeyState(vk) < 0);
+            let owner = self.owner;
+            self.outside_press(down, || {
+                let mut point = POINT::default();
+                if GetCursorPos(&mut point).is_err() {
+                    return true;
+                }
+                let hit = GetAncestor(WindowFromPoint(point), GA_ROOT);
+                if hit == panel {
+                    return true;
+                }
+                let mut buf = [0u16; 32];
+                let n = GetClassNameW(hit, &mut buf).max(0) as usize;
+                let native_menu = buf[..n].iter().copied().eq("#32768".encode_utf16());
+                let popup = GetWindowLongPtrW(hit, GWL_STYLE) as u32 & WS_POPUP.0 != 0;
+                native_menu || (popup && crate::shell::window_pid(hit) == owner)
+            })
+        }
+    }
 }
 
 /// Straight (r, g, b, a) to the BGRA layout our surfaces use.
@@ -205,6 +254,8 @@ pub enum Cmd {
     PasteClipboard(String, isize),
     /// close and open MacDock's Settings
     Settings,
+    /// emit an app-level event while keeping the current window/panel open and repainting
+    Emit(crate::Ev),
 }
 
 enum UiTarget<'a> {
@@ -1065,7 +1116,9 @@ pub trait Content {
     }
     /// A press started on this spot (sliders follow the mouse from here).
     fn press(&mut self, _id: u32, _fx: f32) {}
-    fn drag(&mut self, _id: u32, _fx: f32) {}
+    fn drag(&mut self, _id: u32, _fx: f32) -> Cmd {
+        Cmd::None
+    }
     fn release(&mut self, _id: u32, _fx: f32) {}
     fn drop_on(&mut self, _from:u32, _to:u32) {}
     /// Mouse over a spot changed (the tray forwards it to the app).
@@ -1305,7 +1358,7 @@ pub struct Flyout {
     feed: crate::backdrop::PanelFeed,
     tracking: bool,
     pub stay_open: bool,
-    tray_menu: Option<crate::fly_tray::MenuWatch>,
+    tray_menu: Option<MenuWatch>,
     /// a window panel: stays open, can be dragged, minimized and zoomed to fill the screen
     window: bool,
     /// where the user dragged the window to (screen px of its top-left), if anywhere
@@ -1501,7 +1554,7 @@ impl Flyout {
                 self.mouse = Some(p);
                 if let Some(id) = self.press {
                     if let Some(s) = self.spots.iter().find(|s| s.id == id).copied() {
-                        self.content.drag(id, Self::frac(&s, p));
+                        cmd = self.content.drag(id, Self::frac(&s, p));
                     }
                 }
                 let hot = self.spot_at(p).map(|s| s.id);
@@ -1652,9 +1705,12 @@ impl Flyout {
             Cmd::None => {}
             Cmd::TrayMenu(owner) => unsafe {
                 if SetTimer(self.hwnd, TIMER_TRAY_MENU, 16, None) != 0 {
-                    self.tray_menu = Some(crate::fly_tray::MenuWatch::new(owner));
+                    self.tray_menu = Some(MenuWatch::new(owner));
                 }
             },
+            Cmd::Emit(ev) => {
+                push(ev);
+            }
             cmd => return Some(cmd),
         }
         self.render();
@@ -2180,12 +2236,15 @@ impl Flyout {
 
 }
 
-/// Render representative offscreen GPU frames for all Flyout surfaces and write PNGs to `out_dir`.
-#[allow(dead_code)]
-pub fn render_offscreen_samples(out_dir: &std::path::Path) -> Result<Vec<(String, gpu_ui::SurfaceTelemetry)>, String> {
+/// Render a single `Content` panel offscreen via D3D11 readback and write `{name}.png` to `out_dir`.
+pub fn render_content_sample(
+    name: &str,
+    content: &mut dyn Content,
+    control: bool,
+    out_dir: &std::path::Path,
+) -> Result<(String, gpu_ui::SurfaceTelemetry), String> {
     let _ = std::fs::create_dir_all(out_dir);
     let s = 1.5f32;
-    let motion = false;
 
     let make_backdrop = |pw: u32, ph: u32| -> Pixmap {
         let mut bd = Pixmap::new(pw, ph).unwrap();
@@ -2207,145 +2266,110 @@ pub fn render_offscreen_samples(out_dir: &std::path::Path) -> Result<Vec<(String
         bd
     };
 
-    let render_one = |name: &str, content: &mut dyn Content, control: bool| -> Result<(String, gpu_ui::SurfaceTelemetry), String> {
-        let w = content.width() - 2.0 * MARGIN;
-        let (padx, pady) = content.padding();
-        let cw = w - 2.0 * padx;
-        let is_glass = content.glass().is_some();
-        let clear = control && content.clear_glass();
-        let floating = clear && content.floating_cards();
-        let blur_dip = if is_glass || !clear { 17.0 } else { content.blur_dip() };
+    let w = content.width() - 2.0 * MARGIN;
+    let (padx, pady) = content.padding();
+    let cw = w - 2.0 * padx;
+    let is_glass = content.glass().is_some();
+    let clear = control && content.clear_glass();
+    let floating = clear && content.floating_cards();
+    let blur_dip = if is_glass || !clear { 17.0 } else { content.blur_dip() };
 
-        // Measure height first when needed (zero-allocation measurement target)
-        let mut spots = Vec::new();
-        let ch = if let Some(h) = content.glass().or_else(|| content.fixed_height()) {
-            h
-        } else {
-            let mut ui = Ui {
-                target: UiTarget::Measure,
-                s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots,
-                w: cw, fs: s, still: true, light_glass: false, layer_alpha: 1.0, layer_zoom: None,
-            };
-            content.draw(&mut ui)
+    let mut spots = Vec::new();
+    let ch = if let Some(h) = content.glass().or_else(|| content.fixed_height()) {
+        h
+    } else {
+        let mut ui = Ui {
+            target: UiTarget::Measure,
+            s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots,
+            w: cw, fs: s, still: true, light_glass: false, layer_alpha: 1.0, layer_zoom: None,
         };
-        let panel_h = (ch + 2.0 * pady).min(860.0);
-        let full_h = content.glass_top().map_or(panel_h, |t| t.1.min(panel_h + 60.0));
-        let pw = ((w + 2.0 * MARGIN) * s).ceil() as u32;
-        let ph = ((full_h + 2.0 * MARGIN) * s).ceil() as u32;
+        content.draw(&mut ui)
+    };
+    let panel_h = (ch + 2.0 * pady).min(860.0);
+    let full_h = content.glass_top().map_or(panel_h, |t| t.1.min(panel_h + 60.0));
+    let pw = ((w + 2.0 * MARGIN) * s).ceil() as u32;
+    let ph = ((full_h + 2.0 * MARGIN) * s).ceil() as u32;
 
-        let mut surf = GpuSurface::new_offscreen(name, pw, ph).map_err(|e| format!("{name}: GpuSurface::new_offscreen: {e}"))?;
-        let bd = make_backdrop(pw, ph);
-        surf.upload_backdrop(1, &bd);
-        surf.blur_backdrop(blur_dip * s, clear);
-        let bd_xform = [0.0, 0.0, 1.0 / pw.max(1) as f32, 1.0 / ph.max(1) as f32];
+    let mut surf = GpuSurface::new_offscreen(name, pw, ph).map_err(|e| format!("{name}: GpuSurface::new_offscreen: {e}"))?;
+    let bd = make_backdrop(pw, ph);
+    surf.upload_backdrop(1, &bd);
+    surf.blur_backdrop(blur_dip * s, clear);
+    let bd_xform = [0.0, 0.0, 1.0 / pw.max(1) as f32, 1.0 / ph.max(1) as f32];
 
-        let mut dl = GpuDrawList::new();
-        if is_glass {
+    let mut dl = GpuDrawList::new();
+    if is_glass {
+        dl.push_plate(PlateSpec {
+            rect: [MARGIN * s, MARGIN * s, w * s, panel_h * s],
+            radius: GLASS_R * s,
+            dpi: s,
+            style: PlateStyle::FrostedPanel,
+            bevel_band: 16.0 * s,
+            shadow_alpha: 0x70 as f32 / 255.0,
+            shadow_radius: 12.0 * s,
+            shadow_drop: 5.0 * s,
+            rim_alpha: 1.0,
+            alpha: 1.0,
+            ..Default::default()
+        });
+    } else if !floating {
+        if control {
             dl.push_plate(PlateSpec {
                 rect: [MARGIN * s, MARGIN * s, w * s, panel_h * s],
                 radius: GLASS_R * s,
                 dpi: s,
-                style: PlateStyle::FrostedPanel,
-                bevel_band: 16.0 * s,
-                shadow_alpha: 0x70 as f32 / 255.0,
-                shadow_radius: 12.0 * s,
-                shadow_drop: 5.0 * s,
+                style: if clear { PlateStyle::ClearDark } else { PlateStyle::FrostedPanel },
+                bevel_band: if clear { 10.0 * s } else { 16.0 * s },
+                shadow_alpha: if clear { 52.0 / 255.0 } else { 0x70 as f32 / 255.0 },
+                shadow_radius: if clear { 7.0 * s } else { 12.0 * s },
+                shadow_drop: if clear { 2.6 * s } else { 5.0 * s },
                 rim_alpha: 1.0,
                 alpha: 1.0,
                 ..Default::default()
             });
-        } else if !floating {
-            if control {
-                dl.push_plate(PlateSpec {
-                    rect: [MARGIN * s, MARGIN * s, w * s, panel_h * s],
-                    radius: GLASS_R * s,
-                    dpi: s,
-                    style: if clear { PlateStyle::ClearDark } else { PlateStyle::FrostedPanel },
-                    bevel_band: if clear { 10.0 * s } else { 16.0 * s },
-                    shadow_alpha: if clear { 52.0 / 255.0 } else { 0x70 as f32 / 255.0 },
-                    shadow_radius: if clear { 7.0 * s } else { 12.0 * s },
-                    shadow_drop: if clear { 2.6 * s } else { 5.0 * s },
-                    rim_alpha: 1.0,
-                    alpha: 1.0,
-                    ..Default::default()
-                });
-            } else {
-                let fill = content.panel_fill();
-                dl.push_plate(PlateSpec {
-                    rect: [MARGIN * s, MARGIN * s, w * s, panel_h * s],
-                    radius: 16.0 * s,
-                    dpi: s,
-                    style: PlateStyle::ClearDark,
-                    tint_rgba: gpu_ui::rgba8_f32(fill),
-                    shadow_alpha: 0.5,
-                    shadow_radius: 13.0 * s,
-                    shadow_drop: 6.0 * s,
-                    rim_alpha: 0.0,
-                    alpha: 1.0,
-                    ..Default::default()
-                });
-                dl.push_rrect_outlined(
-                    MARGIN * s, MARGIN * s, w * s, panel_h * s, 16.0 * s,
-                    gpu_ui::rgba8_f32(fill), 1.0 * s, gpu_ui::rgba8_f32(white(0x2A)),
-                );
-            }
+        } else {
+            let fill = content.panel_fill();
+            dl.push_plate(PlateSpec {
+                rect: [MARGIN * s, MARGIN * s, w * s, panel_h * s],
+                radius: 16.0 * s,
+                dpi: s,
+                style: PlateStyle::ClearDark,
+                tint_rgba: gpu_ui::rgba8_f32(fill),
+                shadow_alpha: 0.5,
+                shadow_radius: 13.0 * s,
+                shadow_drop: 6.0 * s,
+                rim_alpha: 0.0,
+                alpha: 1.0,
+                ..Default::default()
+            });
+            dl.push_rrect_outlined(
+                MARGIN * s, MARGIN * s, w * s, panel_h * s, 16.0 * s,
+                gpu_ui::rgba8_f32(fill), 1.0 * s, gpu_ui::rgba8_f32(white(0x2A)),
+            );
         }
-        dl.push_offset(((MARGIN + padx) * s).round(), ((MARGIN + pady) * s).round());
-        spots.clear();
-        {
-            let mut ui = Ui {
-                target: UiTarget::Gpu { surf: &mut surf, dl: &mut dl },
-                s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots,
-                w: cw, fs: s, still: true, light_glass: false, layer_alpha: 1.0, layer_zoom: None,
-            };
-            content.draw(&mut ui);
-        }
-        dl.pop_offset();
+    }
+    dl.push_offset(((MARGIN + padx) * s).round(), ((MARGIN + pady) * s).round());
+    spots.clear();
+    {
+        let mut ui = Ui {
+            target: UiTarget::Gpu { surf: &mut surf, dl: &mut dl },
+            s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots,
+            w: cw, fs: s, still: true, light_glass: false, layer_alpha: 1.0, layer_zoom: None,
+        };
+        content.draw(&mut ui);
+    }
+    dl.pop_offset();
 
-        let pm = surf.render_offscreen(&mut dl, FrameOpts { bd_xform, ..Default::default() }, pw, ph)
-            .map_err(|e| format!("{name}: render_offscreen: {e}"))?;
-        let png_path = out_dir.join(format!("{name}.png"));
-        if !GpuSurface::write_png(&pm, &png_path) {
-            return Err(format!("{name}: write_png failed for {}", png_path.display()));
-        }
-        let tel = gpu_ui::snapshot_telemetry()
-            .into_iter()
-            .find(|t| t.name == name)
-            .ok_or_else(|| format!("{name}: missing telemetry"))?;
-        Ok((name.to_string(), tel))
-    };
-
-    let mut out = Vec::new();
-    let mut cc = crate::fly_cc::ControlCenter::new();
-    out.push(render_one("ControlCenter", &mut cc, true)?);
-    cc.seed_wifi_preview();
-    out.push(render_one("ControlCenterWifi", &mut cc, true)?);
-
-    let mut apps = crate::apps::Apps::new(motion);
-    out.push(render_one("Launchpad", &mut apps, false)?);
-
-    let mut spot = crate::spotlight::Spotlight::new(motion);
-    spot.char('2');
-    spot.char('+');
-    spot.char('3');
-    out.push(render_one("Spotlight", &mut spot, false)?);
-
-    let mut notices = crate::badges::Center::new();
-    out.push(render_one("Notifications", &mut notices, true)?);
-
-    let mut clip = crate::clipboard::ClipboardFlyout::new();
-    out.push(render_one("Clipboard", &mut clip, false)?);
-
-    let mut sysmon = crate::fly_sysmon::SysMonFlyout::new_sync();
-    out.push(render_one("SysMon", &mut sysmon, false)?);
-
-    let mut tray = crate::fly_tray::TrayFly::new();
-    out.push(render_one("Tray", &mut tray, true)?);
-
-    let mut settings = crate::fly_settings::Settings::new(crate::config::Config::load(), [true, true]);
-    out.push(render_one("Settings", &mut settings, false)?);
-
-    Ok(out)
+    let pm = surf.render_offscreen(&mut dl, FrameOpts { bd_xform, ..Default::default() }, pw, ph)
+        .map_err(|e| format!("{name}: render_offscreen: {e}"))?;
+    let png_path = out_dir.join(format!("{name}.png"));
+    if !GpuSurface::write_png(&pm, &png_path) {
+        return Err(format!("{name}: write_png failed for {}", png_path.display()));
+    }
+    let tel = gpu_ui::snapshot_telemetry()
+        .into_iter()
+        .find(|t| t.name == name)
+        .ok_or_else(|| format!("{name}: missing telemetry"))?;
+    Ok((name.to_string(), tel))
 }
 
 /// Test aid: a glass window rendered through the production GPU pipeline over a mid-grey backdrop.
@@ -2454,28 +2478,14 @@ fn gpu_ui_swipe_card_and_offscreen_samples_render_cleanly() {
 
 #[cfg(test)]
 #[test]
-fn flyout_offscreen_samples_render_all_surfaces_on_gpu() {
-    let dir = std::env::temp_dir().join(format!("macdock_flyout_samples_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let results = render_offscreen_samples(&dir).expect("render_offscreen_samples");
-    let expected = [
-        "ControlCenter",
-        "ControlCenterWifi",
-        "Launchpad",
-        "Spotlight",
-        "Notifications",
-        "Clipboard",
-        "SysMon",
-        "Tray",
-        "Settings",
-    ];
-    for name in expected {
-        let found = results.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("missing {name}"));
-        assert_eq!(found.1.backend, "d3d11_dcomp");
-        assert!(found.1.frames_presented >= 1);
-    assert!(dir.join(format!("{name}.png")).is_file(), "missing PNG for {name}");
+fn tray_menu_click_does_not_become_an_outside_click_when_the_menu_disappears() {
+    let mut watch = MenuWatch::new(5);
+    for _ in 0..3 {
+        assert!(!watch.outside_press(true, || true));
+        assert!(!watch.outside_press(true, || false));
+        assert!(!watch.outside_press(false, || false));
     }
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(watch.outside_press(true, || false));
 }
 
 #[cfg(test)]

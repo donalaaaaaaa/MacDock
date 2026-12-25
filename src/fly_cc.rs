@@ -530,11 +530,12 @@ impl Content for ControlCenter {
             self.set_slider(id, v);
         }
     }
-    fn drag(&mut self, id: u32, fx: f32) {
+    fn drag(&mut self, id: u32, fx: f32) -> Cmd {
         if Self::is_slider(id) {
             let v = self.slider_value(id, fx, SLIDER_W);
             self.set_slider(id, v);
         }
+        Cmd::None
     }
     fn release(&mut self, id: u32, fx: f32) {
         if Self::is_slider(id) {

@@ -614,15 +614,16 @@ impl crate::flyout::Content for Center {
         self.skip_click = false;
         self.swipe = matches!(id, 10..2000).then_some((id, x, 0.0));
     }
-    fn drag(&mut self, id: u32, x: f32) {
+    fn drag(&mut self, id: u32, x: f32) -> crate::flyout::Cmd {
         if let Some((key, from, dx)) = &mut self.swipe {
             if id == *key {
                 *dx = (*from - x).clamp(0.0, 0.38);
             }
         }
+        crate::flyout::Cmd::None
     }
     fn release(&mut self, id: u32, x: f32) {
-        self.drag(id, x);
+        let _ = self.drag(id, x);
         if let Some((key, _, dx)) = self.swipe.take() {
             self.skip_click = dx > 0.025;
             if key == id && dx >= 0.22 {

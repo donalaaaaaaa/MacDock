@@ -225,27 +225,8 @@ impl DockGpu {
 
     unsafe fn build(vis_hwnd: HWND) -> windows::core::Result<Self> {
         crate::gfx::with_d3d(|dev, _ctx| unsafe {
-            let dxgi: IDXGIDevice = dev.cast()?;
-            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: 16,
-                Height: 16,
-                Format: FMT,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                ..Default::default()
-            };
-            let swap = factory.CreateSwapChainForComposition(dev, &desc, None)?;
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target = dcomp.CreateTargetForHwnd(vis_hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
-            dcomp.Commit()?;
+            let binding = crate::gpu_core::dcomp::create_composition_binding(dev, vis_hwnd, 16, 16, FMT, false, 1.0)?;
+            let (swap, dcomp, target, visual) = (binding.swap, binding.dcomp, binding.target, binding.visual);
 
             #[cfg(dock_embedded)]
             let (vp_b, pp_b, vs_b, ps_b): (&[u8], &[u8], &[u8], &[u8]) = (

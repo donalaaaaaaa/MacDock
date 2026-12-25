@@ -109,20 +109,8 @@ impl Gpu {
     unsafe fn build(hwnd: HWND) -> windows::core::Result<Gpu> {
         // the process-wide device the glass backdrop uses too: a second one cost ~50 MB and ~50 driver threads
         crate::gfx::with_d3d(|dev, _ctx| unsafe {
-            let dxgi: IDXGIDevice = dev.cast()?;
-            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: 8, Height: 8, Format: FMT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default()
-            };
-            let swap = factory.CreateSwapChainForComposition(dev, &desc, None)?;
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
-            dcomp.Commit()?;
+            let binding = crate::gpu_core::dcomp::create_composition_binding(dev, hwnd, 8, 8, FMT, false, 1.0)?;
+            let (swap, dcomp, target, visual) = (binding.swap, binding.dcomp, binding.target, binding.visual);
 
             #[cfg(genie_embedded)]
             let (vsb,psb) = (include_bytes!(concat!(env!("OUT_DIR"),"/genie.vs")).as_slice(),

@@ -25,6 +25,7 @@ mod flyout;
 mod genie;
 mod genie_gpu;
 mod gfx;
+mod gpu_core;
 mod gpu_ui;
 mod i18n;
 mod icon_adjustments;
@@ -34,6 +35,7 @@ mod menubar;
 mod music;
 mod osd;
 mod picker;
+mod samples;
 mod shell;
 mod snip;
 mod spotlight;
@@ -649,8 +651,8 @@ impl App {
                     }
                 }
                 if primary && matches!(de, DockEv::Refresh) {
-                    if self.fly.is_none() && self.win.is_none() {
-                        flyout::release_closed_panels();
+                    if self.fly.is_none() && self.win.is_none() && flyout::release_closed_panels() {
+                        launchpad::trim_icons();
                     }
                     if let Some(g) = self.genie.as_mut() {
                         g.poll_idle_release();
@@ -1056,7 +1058,7 @@ fn verify_surfaces_cli(out_dir: &std::path::Path) -> i32 {
     record_err("Genie", genie_gpu::render_offscreen_sample(out_dir).map(|_| ()));
     record_err("MenuBar", menubar::render_offscreen_sample(out_dir).map(|_| ()));
     record_err("Menu", menu::render_offscreen_sample(out_dir).map(|_| ()));
-    record_err("Flyouts", flyout::render_offscreen_samples(out_dir).map(|_| ()));
+    record_err("Flyouts", samples::render_flyout_samples(out_dir).map(|_| ()));
     record_err("Osd", osd::render_offscreen_sample(out_dir).map(|_| ()));
     record_err("Alert", alert::render_offscreen_sample(out_dir).map(|_| ()));
     record_err("Snip", snip::render_offscreen_sample(out_dir).map(|_| ()));
