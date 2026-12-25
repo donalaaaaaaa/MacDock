@@ -708,7 +708,6 @@ impl App {
                         self.dock.update_config(|c| match o {
                             menubar::BarOpt::BatteryPercent => c.battery_percent = on,
                             menubar::BarOpt::TrayIcons => c.tray_icons = on,
-                            menubar::BarOpt::HideMenus => c.menu_bar_hide_menus = on,
                         });
                     }
                     Some(menubar::BarAct::MenuVisibility(hide_all, hidden)) => {

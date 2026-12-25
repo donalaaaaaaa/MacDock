@@ -72,7 +72,6 @@ pub enum BarAct {
 pub enum BarOpt {
     BatteryPercent,
     TrayIcons,
-    HideMenus,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1093,7 +1092,6 @@ impl MenuBar {
         let f = match o {
             BarOpt::BatteryPercent => &mut self.battery_pct,
             BarOpt::TrayIcons => &mut self.tray,
-            BarOpt::HideMenus => &mut self.hide_menus,
         };
         if *f == on {
             return;
@@ -1531,7 +1529,6 @@ impl MenuBar {
                 let f = match o {
                     BarOpt::BatteryPercent => &mut self.battery_pct,
                     BarOpt::TrayIcons => &mut self.tray,
-                    BarOpt::HideMenus => &mut self.hide_menus,
                 };
                 *f = !*f;
                 let on = *f;

@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 
 #[cfg(test)]
-use tiny_skia::{Color, FillRule, Paint, PixmapPaint, Stroke, Transform};
+use tiny_skia::Color;
 use tiny_skia::Pixmap;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -16,8 +16,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, Se
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::{self, Font};
-#[cfg(test)]
-use crate::gfx::Surface;
 use crate::gpu_ui::{self, FrameOpts, GpuDrawList, GpuSurface, PlateSpec, PlateStyle};
 
 pub enum Entry {
@@ -606,20 +604,50 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
 
 #[test]
 fn menu_glass_keeps_rounded_transparency_and_fallback() {
-    for dpi in [1., 1.5, 2.] {
-        let mut sf = Surface::new(460,320).unwrap();
-        for c in [None,Some(0),Some(255)] {
-            let under = c.map(|v| {
-                let mut p = Pixmap::new(460,320).unwrap();
-                p.fill(Color::from_rgba8(v,v,v,255));
-                p
-            });
-            paint_panel(&mut sf,dpi,under);
-            let bytes = sf.bytes();
+    for dpi in [1.0f64, 1.5, 2.0] {
+        let (wpx, hpx) = (460u32, 320u32);
+        let (pw, ph) = (wpx as f32 - 2.0 * MARGIN as f32 * dpi as f32, hpx as f32 - 2.0 * MARGIN as f32 * dpi as f32);
+        let mut surf = GpuSurface::new_offscreen("MenuGlassTest", wpx, hpx).unwrap();
+        for c in [None, Some(0u8), Some(255u8)] {
+            let mut dl = GpuDrawList::new();
+            let bd_xform = if let Some(v) = c {
+                let mut p = Pixmap::new(wpx, hpx).unwrap();
+                p.fill(Color::from_rgba8(v, v, v, 255));
+                surf.upload_backdrop(v as u64 + 1, &p);
+                surf.blur_backdrop(18.0 * dpi as f32, false);
+                dl.push_plate(PlateSpec {
+                    rect: [MARGIN as f32 * dpi as f32, MARGIN as f32 * dpi as f32, pw, ph],
+                    radius: MENU_RADIUS * dpi as f32,
+                    dpi: dpi as f32,
+                    style: PlateStyle::FrostedPanel,
+                    bevel_band: 14.0 * dpi as f32,
+                    shadow_alpha: 0x73 as f32 / 255.0,
+                    shadow_radius: 10.0 * dpi as f32,
+                    shadow_drop: 5.0 * dpi as f32,
+                    rim_alpha: 1.0,
+                    alpha: 1.0,
+                    ..Default::default()
+                });
+                [0.0, 0.0, 1.0 / wpx as f32, 1.0 / hpx as f32]
+            } else {
+                dl.push_rrect(
+                    MARGIN as f32 * dpi as f32,
+                    MARGIN as f32 * dpi as f32,
+                    pw,
+                    ph,
+                    MENU_RADIUS * dpi as f32,
+                    gpu_ui::rgba8_f32((0x30, 0x2D, 0x2C, 0xE7)),
+                );
+                [0.0; 4]
+            };
+            let pm = surf
+                .render_offscreen(&mut dl, FrameOpts { bd_xform, ..Default::default() }, wpx, hpx)
+                .unwrap();
+            let bytes = pm.data();
             assert!(bytes[3] < 20);
-            let center = (460*160+230)*4;
-            assert!(bytes[center+3] >= 220 && bytes[center] < 150);
-            assert!(bytes.chunks_exact(4).all(|p| p[..3].iter().all(|&v|v<=p[3])));
+            let center = (wpx as usize * 160 + 230) * 4;
+            assert!(bytes[center + 3] >= 220 && bytes[center] < 150);
+            assert!(bytes.chunks_exact(4).all(|p| p[..3].iter().all(|&v| v <= p[3])));
         }
     }
 }
@@ -657,43 +685,6 @@ fn layout(entries:&[Entry],dpi:f64,from_bar:bool)->(Labels,Vec<(f64,f64,bool)>,f
     let content_w = (6.0 + 18.0 + text_w + gest_w + 12.0).max(if from_bar { 238. } else if entries.iter().any(|e|matches!(e,Entry::Item{symbol:Some(_),..})) {172.} else { MIN_W }).ceil();
     let (pw, ph) = (content_w + 2.0 * (PAD + MARGIN), y + 2.0 * (PAD + MARGIN));
     (texts,rows,content_w,pw,ph)
-}
-
-#[cfg(test)]
-fn paint_panel(sf: &mut Surface, dpi: f64, under: Option<Pixmap>) {
-    let (pw, ph) = (sf.w as f64 / dpi - 2.0 * MARGIN, sf.h as f64 / dpi - 2.0 * MARGIN);
-    let mut pm = sf.pixmap();
-    pm.fill(Color::TRANSPARENT);
-    let base = Transform::from_scale(dpi as f32, dpi as f32);
-    let Some(panel) = gfx::rrect(MARGIN as f32, MARGIN as f32, pw as f32, ph as f32, MENU_RADIUS) else { return };
-    // shadow: blur 20, 5 down, 45% black
-    if let Some(sp) = panel.clone().transform(base.pre_translate(0.0, 5.0)) {
-        if let Some((sh, ox, oy)) = gfx::shadow(&sp, (20.0 * dpi) as f32 / 2.0, (0, 0, 0, 0x73)) {
-            pm.draw_pixmap(ox.round() as i32, oy.round() as i32, sh.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        }
-    }
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
-    // knock the shadow out under the panel so the translucent fill shows the desktop, not the shadow
-    paint.blend_mode = tiny_skia::BlendMode::Clear;
-    pm.fill_path(&panel, &paint, FillRule::Winding, base, None);
-    paint.blend_mode = tiny_skia::BlendMode::SourceOver;
-    let s = dpi as f32;
-    let glass = under.and_then(|mut pixels| {
-        gfx::blur(&mut pixels, 18.*s);
-        let pad = MARGIN as f32*s;
-        gfx::panel_glass(&pixels,pad,pad,pw as f32*s,ph as f32*s,MENU_RADIUS*s,14.*s)
-    });
-    if let Some((layer, gx, gy)) = glass {
-        gfx::blit_over(&mut pm,&layer,gx,gy);
-        gfx::panel_sheen(&mut pm,MARGIN as f32*s,MARGIN as f32*s,pw as f32*s,ph as f32*s,MENU_RADIUS*s);
-    } else {
-        paint.set_color(Color::from_rgba8(0x30, 0x2D, 0x2C, 0xE7));
-        pm.fill_path(&panel, &paint, FillRule::Winding, base, None);
-    }
-    gfx::dock_edge(&mut pm,base,(MARGIN as f32,MARGIN as f32,pw as f32,ph as f32),MENU_RADIUS,s);
-    paint.set_color(Color::from_rgba8(255, 255, 255, 0x21));
-    pm.stroke_path(&panel, &paint, &Stroke { width: 0.8, ..Default::default() }, base, None);
 }
 
 #[inline]

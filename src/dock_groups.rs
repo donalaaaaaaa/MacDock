@@ -170,6 +170,15 @@ impl Groups {
     }
 }
 
+pub(super) fn owner(pins:&[Item], app:&AppWindow) -> Option<usize> {
+    super::best_pinned_match(pins,app).or_else(||{
+        let exe=app.exe.as_deref()?;
+        let mut matches=pins.iter().enumerate().filter(|(_,p)|pin_path(p,exe));
+        let (i,_) = matches.next()?;
+        matches.next().is_none().then_some(i)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,13 +234,4 @@ mod tests {
         }
         assert!(!covered(&[pin],&serde_json::json!({"Exe":r"E:\ACLOS\Launcher\无畏契约登录器.exe"})));
     }
-}
-
-pub(super) fn owner(pins:&[Item], app:&AppWindow) -> Option<usize> {
-    super::best_pinned_match(pins,app).or_else(||{
-        let exe=app.exe.as_deref()?;
-        let mut matches=pins.iter().enumerate().filter(|(_,p)|pin_path(p,exe));
-        let (i,_) = matches.next()?;
-        matches.next().is_none().then_some(i)
-    })
 }

@@ -27,10 +27,11 @@ jobs:
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
           rustup default stable-x86_64-pc-windows-gnu
 
-      - name: Run unit tests
+      - name: Run unit and acceptance tests
         shell: pwsh
         run: |
-          cargo +stable-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu -- anim:: config:: dock:: dock_wings:: alert:: snip:: badges:: genie:: shell:: music:: apps:: launchpad:: --skip packaged_icons --skip myterm_dock_icon --skip notification_probe
+          cargo +stable-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu --bin macdock -- --skip packaged_icons --skip myterm_dock_icon --skip notification_probe
+          cargo +stable-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu --test cli_acceptance
 
       - name: Build release binary (with embedded GPU shaders)
         shell: pwsh

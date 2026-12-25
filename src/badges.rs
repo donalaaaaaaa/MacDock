@@ -195,7 +195,7 @@ fn query(details: bool) -> Vec<Notice> {
         macro_rules! f {
             ($name:expr, $t:ty) => {
                 match GetProcAddress(lib, $name) {
-                    Some(p) => std::mem::transmute::<_, $t>(p),
+                    Some(p) => std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(p),
                     None => return list,
                 }
             };
@@ -847,6 +847,72 @@ impl crate::flyout::Content for Center {
     }
 }
 
+pub struct Seen {
+    map: HashMap<String, i64>, // lower-case AUMID → FILETIME
+    baseline: i64,             // first run / last Clear All: toasts up to here don't count
+}
+
+fn seen_path() -> String {
+    format!("{}\\seen.json", crate::config::dir())
+}
+
+pub fn now_filetime() -> i64 {
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (unix / 100) as i64 + 116_444_736_000_000_000
+}
+
+impl Seen {
+    pub fn load() -> Seen {
+        let mut map: HashMap<String, i64> = std::fs::read_to_string(seen_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<HashMap<String, i64>>(s.trim_start_matches('\u{feff}')).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (k.to_lowercase(), v))
+            .collect();
+        let baseline = match map.get("*") {
+            Some(&b) => b,
+            None => {
+                let b = now_filetime();
+                map.insert("*".into(), b);
+                b
+            }
+        };
+        let s = Seen { map, baseline };
+        s.save();
+        s
+    }
+
+    /// Advance the global seen baseline after a one-click Clear All so all unread badges clear immediately.
+    pub fn advance_all(cutoff: i64) {
+        let mut s = Self::load();
+        if cutoff > s.baseline {
+            s.baseline = cutoff;
+            s.map.insert("*".into(), cutoff);
+            s.save();
+        }
+    }
+
+    fn save(&self) {
+        let _ = std::fs::create_dir_all(crate::config::dir());
+        if let Ok(j) = serde_json::to_string(&self.map) {
+            let _ = std::fs::write(seen_path(), j);
+        }
+    }
+
+    pub fn at(&self, app: &str) -> i64 {
+        self.map.get(&app.to_lowercase()).copied().unwrap_or(0).max(self.baseline)
+    }
+
+    pub fn mark(&mut self, app: &str) {
+        self.map.insert(app.to_lowercase(), now_filetime());
+        self.save();
+    }
+}
+
 #[cfg(test)]
 mod center_tests {
     use super::*;
@@ -930,71 +996,5 @@ mod center_tests {
         let rows = query(true);
         println!("{} entries, {} with text", rows.len(), rows.iter().filter(|n| !n.lines.is_empty()).count());
         assert!(rows.len() <= 60 && rows.windows(2).all(|v| v[0].at >= v[1].at));
-    }
-}
-
-pub struct Seen {
-    map: HashMap<String, i64>, // lower-case AUMID → FILETIME
-    baseline: i64,             // first run / last Clear All: toasts up to here don't count
-}
-
-fn seen_path() -> String {
-    format!("{}\\seen.json", crate::config::dir())
-}
-
-pub fn now_filetime() -> i64 {
-    let unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    (unix / 100) as i64 + 116_444_736_000_000_000
-}
-
-impl Seen {
-    pub fn load() -> Seen {
-        let mut map: HashMap<String, i64> = std::fs::read_to_string(seen_path())
-            .ok()
-            .and_then(|s| serde_json::from_str::<HashMap<String, i64>>(s.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(k, v)| (k.to_lowercase(), v))
-            .collect();
-        let baseline = match map.get("*") {
-            Some(&b) => b,
-            None => {
-                let b = now_filetime();
-                map.insert("*".into(), b);
-                b
-            }
-        };
-        let s = Seen { map, baseline };
-        s.save();
-        s
-    }
-
-    /// Advance the global seen baseline after a one-click Clear All so all unread badges clear immediately.
-    pub fn advance_all(cutoff: i64) {
-        let mut s = Self::load();
-        if cutoff > s.baseline {
-            s.baseline = cutoff;
-            s.map.insert("*".into(), cutoff);
-            s.save();
-        }
-    }
-
-    fn save(&self) {
-        let _ = std::fs::create_dir_all(crate::config::dir());
-        if let Ok(j) = serde_json::to_string(&self.map) {
-            let _ = std::fs::write(seen_path(), j);
-        }
-    }
-
-    pub fn at(&self, app: &str) -> i64 {
-        self.map.get(&app.to_lowercase()).copied().unwrap_or(0).max(self.baseline)
-    }
-
-    pub fn mark(&mut self, app: &str) {
-        self.map.insert(app.to_lowercase(), now_filetime());
-        self.save();
     }
 }

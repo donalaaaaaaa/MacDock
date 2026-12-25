@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use tiny_skia::{IntSize, Pixmap};
 use windows::core::{implement, Interface, PCWSTR};
 use windows::Win32::Foundation::{BOOL, RECT};
 use windows::Win32::Graphics::DirectWrite::*;
@@ -28,33 +27,6 @@ pub struct GlyphMask {
     pub w: u32,
     pub h: u32,
     pub bgra: Arc<Vec<u8>>,
-}
-
-impl GlyphMask {
-    /// Convert the grayscale coverage channel (`A`) into a premultiplied BGRA `Pixmap` for CPU paths.
-    pub fn to_premul_pixmap(&self, rgb: (u8, u8, u8)) -> Option<Pixmap> {
-        let mut out = vec![0u8; self.bgra.len()];
-        let (r, g, b) = (rgb.0 as u32, rgb.1 as u32, rgb.2 as u32);
-        let fg_luma = (0.2126 * rgb.0 as f32 + 0.7152 * rgb.1 as f32 + 0.0722 * rgb.2 as f32) / 255.0;
-        for (dst, src) in out.chunks_exact_mut(4).zip(self.bgra.chunks_exact(4)) {
-            let cov = src[3] as f32 / 255.0;
-            let eff = if cov <= 0.0 {
-                0.0
-            } else if cov >= 1.0 {
-                1.0
-            } else {
-                let d = cov.powf(1.45);
-                let l = 1.0 - (1.0 - cov).powf(1.80);
-                d + (l - d) * fg_luma
-            };
-            let a = (eff * 255.0).round().clamp(0.0, 255.0) as u32;
-            dst[0] = ((b * a + 127) / 255) as u8;
-            dst[1] = ((g * a + 127) / 255) as u8;
-            dst[2] = ((r * a + 127) / 255) as u8;
-            dst[3] = a as u8;
-        }
-        Pixmap::from_vec(out, IntSize::from_wh(self.w, self.h)?)
-    }
 }
 
 struct DwState {

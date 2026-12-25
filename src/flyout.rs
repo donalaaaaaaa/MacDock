@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 
-use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
+#[cfg(test)]
+use tiny_skia::PixmapPaint;
+use tiny_skia::{Color, FillRule, LineCap, Paint, Pixmap, Stroke, Transform};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -14,8 +16,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::{self, Font};
-#[cfg(test)]
-use crate::gfx::Surface;
 use crate::gpu_ui::{self, FrameOpts, GpuDrawList, GpuSurface, PlateSpec, PlateStyle};
 use crate::{push, Ev};
 
@@ -156,7 +156,6 @@ pub fn release_closed_panels(){
             });
         }
     });
-    SCALED.with(|m|m.borrow_mut().clear());
 }
 
 /// Straight (r, g, b, a) to the BGRA layout our surfaces use.
@@ -206,61 +205,12 @@ pub enum Cmd {
     Settings,
 }
 
-thread_local! {
-    /// Images already scaled to a size, keyed by the source's address, a sample of its pixels and the size:
-    /// a full-screen Launchpad draws 35 icons a frame and scaling them each time was most of a frame.
-    static SCALED: std::cell::RefCell<std::collections::HashMap<(usize, u64, u32, u32), std::rc::Rc<Pixmap>>> = Default::default();
-}
-
-fn scaled(img: &Pixmap, dw: u32, dh: u32) -> Option<std::rc::Rc<Pixmap>> {
-    let d = img.data();
-    // the address alone could be reused by another image after this one is dropped
-    let mut sample = (img.width() as u64) << 32 | img.height() as u64;
-    let step = (d.len() / 4 / 32).max(1) * 4;
-    for i in (0..d.len().saturating_sub(3)).step_by(step) {
-        sample = sample.rotate_left(7) ^ u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) as u64;
-    }
-    let key = (d.as_ptr() as usize, sample, dw, dh);
-    if let Some(p) = SCALED.with(|m| m.borrow().get(&key).cloned()) {
-        return Some(p);
-    }
-    let small = if dw <= img.width() && dh <= img.height() && img.width() <= 512 && img.height() <= 512 {
-        gfx::resize_area(img, dw, dh)?
-    } else {
-        let mut out = Pixmap::new(dw, dh)?;
-        let tf = Transform::from_scale(dw as f32 / img.width() as f32, dh as f32 / img.height() as f32);
-        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
-        out.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
-        out
-    };
-    let small = std::rc::Rc::new(small);
-    SCALED.with(|m| {
-        let mut m = m.borrow_mut();
-        let bytes=small.data().len();
-        if bytes>512*1024 {return;}
-        if m.len()>=200 || bytes+m.values().map(|p|p.data().len()).sum::<usize>()>3*1024*1024 {
-            m.clear();
-        }
-        m.insert(key, small.clone());
-    });
-    Some(small)
-}
-
-/// Cached per-card Clear Liquid Glass layers (shadow + refractive lens + Fresnel rim), keyed by device rect & mode.
-pub type CardCache = HashMap<(i32, i32, i32, i32, i32, bool), (Pixmap, i32, i32)>;
-
 enum UiTarget<'a> {
     Gpu {
         surf: &'a mut GpuSurface,
         dl: &'a mut GpuDrawList,
     },
-    Cpu {
-        pm: &'a mut Pixmap,
-        backdrop: Option<&'a Pixmap>,
-        bd_ox: f32,
-        bd_oy: f32,
-        card_cache: Option<&'a mut CardCache>,
-    },
+    Measure,
 }
 
 fn mark_tex_key(p: &tiny_skia::Path, lx: f32, ly: f32, width: f32, s: f32, tw: u32, th: u32) -> u64 {
@@ -432,57 +382,7 @@ impl Ui<'_> {
                 };
             }
             dl.push_plate(spec);
-            return;
         }
-        let UiTarget::Cpu { pm, backdrop, bd_ox, bd_oy, card_cache } = &mut self.target else { return };
-        if let Some(bg) = *backdrop {
-            let gx = *bd_ox + (self.ox + x) * s;
-            let gy = *bd_oy + (self.oy + y) * s;
-            let gw = w * s;
-            let gh = h * s;
-            let gr = r * s;
-            let key = (
-                gx.round() as i32,
-                gy.round() as i32,
-                gw.round() as i32,
-                gh.round() as i32,
-                gr.round() as i32,
-                light,
-            );
-            let cached = if let Some(cache) = card_cache.as_deref_mut() {
-                if !cache.contains_key(&key) {
-                    if cache.len() >= 48 {
-                        cache.clear();
-                    }
-                    if let Some(built) = build_glass_card(bg, gx, gy, gw, gh, gr, s, light) {
-                        cache.insert(key, built);
-                    }
-                }
-                cache.get(&key)
-            } else {
-                None
-            };
-            let dst_ox = bd_ox.round() as i32;
-            let dst_oy = bd_oy.round() as i32;
-            if let Some((card_pm, cx, cy)) = cached {
-                gfx::blit_over(&mut pm.as_mut(), card_pm, *cx - dst_ox, *cy - dst_oy);
-            } else if let Some((card_pm, cx, cy)) = build_glass_card(bg, gx, gy, gw, gh, gr, s, light) {
-                gfx::blit_over(&mut pm.as_mut(), &card_pm, cx - dst_ox, cy - dst_oy);
-            }
-            if hot {
-                self.fill(x, y, w, h, r, subtle);
-            }
-            if let Some(p) = self.mouse {
-                let (col, rim) = if light {
-                    ((255, 255, 255, if self.pressed.is_some() { 96 } else { 70 }), 126)
-                } else {
-                    ((226, 241, 255, if self.pressed.is_some() { 54 } else { 36 }), 164)
-                };
-                self.light((x, y, w, h), r, p, 92.0, col, rim);
-            }
-            return;
-        }
-        self.inset(x, y, w, h, light, hot);
     }
 
     // One pointer in content coordinates lights adjacent surfaces, including across gaps.
@@ -497,11 +397,6 @@ impl Ui<'_> {
         let rim_col = self.rgba_norm((color.0, color.1, color.2, rim));
         if let UiTarget::Gpu { dl, .. } = &mut self.target {
             dl.push_glass_light([rx * s, ry * s, rw * s, rh * s], rr * s, [cx * s, cy * s], rad * s, fill_col, rim_col, 1.15 * s);
-            return;
-        }
-        let tf = self.tf();
-        if let UiTarget::Cpu { pm, .. } = &mut self.target {
-            gfx::glass_light(&mut pm.as_mut(), tf, rect, r, center, radius, color, rim);
         }
     }
 
@@ -519,7 +414,6 @@ impl Ui<'_> {
     /// Shared inset material. One gradient and a physical-pixel rim, no
     /// backdrop capture or offscreen surface for individual controls.
     pub fn inset(&mut self,x:f32,y:f32,w:f32,h:f32,light:bool,hot:bool) {
-        use tiny_skia::{GradientStop,LinearGradient,Point,SpreadMode};
         let r=(h*0.5).min(19.);
         let s = self.s;
         if let UiTarget::Gpu { .. } = self.target {
@@ -552,47 +446,7 @@ impl Ui<'_> {
             }
             let stroke = 1.0 / s.max(1.0);
             self.outline(x, y, w, h, (r - stroke * 0.5).max(0.0), stroke, white(if light { 151 } else if hot { 82 } else { 43 }));
-            return;
         }
-        let Some(p)=gfx::rrect(x,y,w,h,r) else{return};
-        if self.light_glass && !light {
-            let (a, b) = if hot { (26, 16) } else { (14, 8) };
-            if let Some(shader) = LinearGradient::new(
-                Point::from_xy(x, y),
-                Point::from_xy(x + w * 0.11, y + h),
-                vec![
-                    GradientStop::new(0.0, rgba((15, 23, 42, a))),
-                    GradientStop::new(1.0, rgba((15, 23, 42, b))),
-                ],
-                SpreadMode::Pad,
-                Transform::identity(),
-            ) {
-                let tf = self.tf();
-                if let UiTarget::Cpu { pm, .. } = &mut self.target {
-                    pm.fill_path(&p, &Paint { shader, anti_alias: true, ..Default::default() }, FillRule::Winding, tf, None);
-                }
-            }
-            let stroke = 1.0 / self.s.max(1.0);
-            self.outline(x, y, w, h, (r - stroke * 0.5).max(0.0), stroke, (15, 23, 42, if hot { 44 } else { 28 }));
-            return;
-        }
-        let (a,b)=match (light,hot) {
-            (true,true)=>(192,121), (true,false)=>(149,74),
-            (false,true)=>(65,33), (false,false)=>(38,14),
-        };
-        if let Some(shader)=LinearGradient::new(Point::from_xy(x,y),Point::from_xy(x+w*0.11,y+h),
-            vec![GradientStop::new(0.,rgba(white(a))),GradientStop::new(1.,rgba((211,229,255,b)))],
-            SpreadMode::Pad,Transform::identity()) {
-            let tf=self.tf();
-            if let UiTarget::Cpu { pm, .. } = &mut self.target {
-                pm.fill_path(&p,&Paint{shader,anti_alias:true,..Default::default()},FillRule::Winding,tf,None);
-            }
-        }
-        if let Some(p)=self.mouse {
-            self.light((x,y,w,h),r,p,83.,(226,241,255,if self.pressed.is_some(){54}else{36}),174);
-        }
-        let stroke=1./self.s.max(1.);
-        self.outline(x,y,w,h,(r-stroke*0.5).max(0.),stroke,white(if light{151}else if hot{82}else{43}));
     }
 
     pub fn symbol_button(&mut self,id:u32,cx:f32,cy:f32,glyph:char){
@@ -600,9 +454,6 @@ impl Ui<'_> {
         self.inset(cx-16.,cy-16.,32.,32.,false,over);
         let ink = self.ink(242);
         self.glyph(cx,cy,glyph,if self.pressed==Some(id){13.}else{15.},ink);
-    }
-    fn tf(&self) -> Transform {
-        Transform::from_row(self.s, 0.0, 0.0, self.s, self.ox * self.s, self.oy * self.s)
     }
 
     // Only a card being swiped needs its own clipped layer.
@@ -619,7 +470,6 @@ impl Ui<'_> {
                     dl.pop_offset();
                 }
             } else {
-                ui.ox -= dx;
                 out = Some(paint(ui));
             }
         });
@@ -680,31 +530,21 @@ impl Ui<'_> {
             if let UiTarget::Gpu { dl, .. } = &mut self.target {
                 dl.pop_clip_fade();
             }
-            let added: Vec<Spot> = self.spots.drain(n0..).collect();
-            for sp in added {
-                let (l, t, r, b) = (sp.x.max(x), sp.y.max(y), (sp.x + sp.w).min(x + w), (sp.y + sp.h).min(y + h));
-                if r > l && b > t {
-                    self.spots.push(Spot { id: sp.id, x: l, y: t, w: r - l, h: b - t });
-                }
-            }
-            return;
-        }
-        let UiTarget::Cpu { pm: parent_pm, backdrop, bd_ox, bd_oy, card_cache } = &mut self.target else { return };
-        let (dx0, dy0) = (((self.ox + x) * s).floor(), ((self.oy + y) * s).floor());
-        let (dw, dh) = ((w * s).ceil() as u32 + 1, (h * s).ceil() as u32 + 1);
-        let Some(mut pm) = Pixmap::new(dw, dh) else { return };
-        {
+        } else {
             let mut ui = Ui {
-                target: UiTarget::Cpu {
-                    pm: &mut pm,
-                    backdrop: *backdrop,
-                    bd_ox: *bd_ox + dx0,
-                    bd_oy: *bd_oy + dy0,
-                    card_cache: card_cache.as_deref_mut(),
-                },
-                s, ox: self.ox - dx0 / s, oy: self.oy - dy0 / s, mouse: self.mouse.filter(inside),
-                pressed: self.pressed, spots: &mut *self.spots, w: self.w, fs: self.fs, still: self.still,
-                light_glass: self.light_glass, layer_alpha: 1.0, layer_zoom: None,
+                target: UiTarget::Measure,
+                s: s_val,
+                ox: ox_val,
+                oy: oy_val,
+                mouse: mouse_val,
+                pressed: pressed_val,
+                spots: &mut *self.spots,
+                w: w_val,
+                fs: fs_val,
+                still: still_val,
+                light_glass: light_val,
+                layer_alpha: child_alpha,
+                layer_zoom: child_zoom,
             };
             f(&mut ui);
         }
@@ -715,42 +555,6 @@ impl Ui<'_> {
                 self.spots.push(Spot { id: sp.id, x: l, y: t, w: r - l, h: b - t });
             }
         }
-        if opacity <= 0.0 {
-            return;
-        }
-        // soft edges: scale whole rows and columns down (the data is premultiplied, so all four bytes)
-        let smooth = |v: f32| v * v * (3.0 - 2.0 * v);
-        let (fw, fh) = (dw as usize, dh as usize);
-        let data = pm.data_mut();
-        for (k, &f) in fade.iter().enumerate() {
-            let n = (f * s).ceil() as usize;
-            if n == 0 {
-                continue;
-            }
-            for i in 0..n.min(if k < 2 { fh } else { fw }) {
-                let a = smooth((i as f32 + 0.5) / n as f32);
-                let m = (a * 256.0) as u32;
-                if k < 2 {
-                    let row = if k == 0 { i } else { fh - 1 - i };
-                    for b in &mut data[row * fw * 4..(row + 1) * fw * 4] {
-                        *b = ((*b as u32 * m) >> 8) as u8;
-                    }
-                } else {
-                    let col = if k == 2 { i } else { fw - 1 - i };
-                    for row in 0..fh {
-                        let o = (row * fw + col) * 4;
-                        for b in &mut data[o..o + 4] {
-                            *b = ((*b as u32 * m) >> 8) as u8;
-                        }
-                    }
-                }
-            }
-        }
-        let quality = if (zoom - 1.0).abs() > 0.0005 { tiny_skia::FilterQuality::Bilinear } else { tiny_skia::FilterQuality::Nearest };
-        let paint = PixmapPaint { opacity: opacity.min(1.0), quality, ..Default::default() };
-        let (cx, cy) = (dw as f32 / 2.0, dh as f32 / 2.0);
-        let tf = Transform::from_row(zoom, 0.0, 0.0, zoom, dx0 + cx - cx * zoom, dy0 + cy - cy * zoom);
-        parent_pm.draw_pixmap(0, 0, pm.as_ref(), &paint, tf, None);
     }
 
     /// Name a clickable spot; returns whether the mouse is over it.
@@ -769,16 +573,6 @@ impl Ui<'_> {
         let s = self.s;
         if let UiTarget::Gpu { dl, .. } = &mut self.target {
             dl.push_rrect(rx * s, ry * s, rw * s, rh * s, rr * s, col);
-            return;
-        }
-        if let Some(p) = gfx::rrect(x, y, w, h, r) {
-            let mut paint = Paint::default();
-            paint.set_color(rgba(c));
-            paint.anti_alias = true;
-            let tf = self.tf();
-            if let UiTarget::Cpu { pm, .. } = &mut self.target {
-                pm.fill_path(&p, &paint, FillRule::Winding, tf, None);
-            }
         }
     }
 
@@ -793,16 +587,6 @@ impl Ui<'_> {
         let s = self.s;
         if let UiTarget::Gpu { dl, .. } = &mut self.target {
             dl.push_outline(rx * s, ry * s, rw * s, rh * s, rr * s, sw * s, col);
-            return;
-        }
-        if let Some(p) = gfx::rrect(x + width / 2.0, y + width / 2.0, w - width, h - width, r) {
-            let mut paint = Paint::default();
-            paint.set_color(rgba(c));
-            paint.anti_alias = true;
-            let tf = self.tf();
-            if let UiTarget::Cpu { pm, .. } = &mut self.target {
-                pm.stroke_path(&p, &paint, &Stroke { width, ..Default::default() }, tf, None);
-            }
         }
     }
 
@@ -816,16 +600,6 @@ impl Ui<'_> {
         let s = self.s;
         if let UiTarget::Gpu { dl, .. } = &mut self.target {
             dl.push_circle(rcx * s, rcy * s, rr * s, col);
-            return;
-        }
-        if let Some(p) = PathBuilder::from_circle(cx, cy, r) {
-            let mut paint = Paint::default();
-            paint.set_color(rgba(c));
-            paint.anti_alias = true;
-            let tf = self.tf();
-            if let UiTarget::Cpu { pm, .. } = &mut self.target {
-                pm.fill_path(&p, &paint, FillRule::Winding, tf, None);
-            }
         }
     }
 
@@ -840,19 +614,6 @@ impl Ui<'_> {
         let s = self.s;
         if let UiTarget::Gpu { dl, .. } = &mut self.target {
             dl.push_line(ax * s, ay * s, bx * s, by * s, sw * s, col);
-            return;
-        }
-        let mut pb = PathBuilder::new();
-        pb.move_to(x0, y0);
-        pb.line_to(x1, y1);
-        if let Some(p) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color(rgba(c));
-            paint.anti_alias = true;
-            let tf = self.tf();
-            if let UiTarget::Cpu { pm, .. } = &mut self.target {
-                pm.stroke_path(&p, &paint, &Stroke { width, line_cap: LineCap::Round, ..Default::default() }, tf, None);
-            }
         }
     }
 
@@ -954,18 +715,6 @@ impl Ui<'_> {
             } else {
                 dl.push_cleartype_text(key, (x * s).round(), (y * s).round(), tw as f32, th as f32, tint);
             }
-            return width;
-        }
-        let img = crate::dwrite::rasterize(&text, font, true)
-            .and_then(|m| m.to_premul_pixmap((color.0, color.1, color.2)))
-            .or_else(|| gfx::panel_text(&text, Font { px: font.px * 2, ..font }, (color.0, color.1, color.2)));
-        let Some(img) = img else { return 0.0 };
-        let (x,y)=position(width,img.height() as f32/self.s);
-        let px=((self.ox+x)*self.s).round() as i32;
-        let py=((self.oy+y)*self.s).round() as i32;
-        let paint=PixmapPaint{opacity:color.3 as f32/255.,..Default::default()};
-        if let UiTarget::Cpu { pm, .. } = &mut self.target {
-            pm.draw_pixmap(px,py,img.as_ref(),&paint,Transform::identity(),None);
         }
         width
     }
@@ -1018,16 +767,6 @@ impl Ui<'_> {
                     dl.push_crisp_quad(key, (rx * s).round(), (ry * s).round(), tw as f32, th as f32, tint);
                 }
             }
-            return;
-        }
-        let mut ink=Paint::default();
-        ink.anti_alias=true;
-        ink.set_color(rgba(c));
-        let tf=self.tf();
-        if let UiTarget::Cpu { pm, .. } = &mut self.target {
-            if width>0. {
-                pm.stroke_path(&p,&ink,&Stroke{width,line_cap:LineCap::Round,line_join:tiny_skia::LineJoin::Round,..Default::default()},tf,None);
-            } else {pm.fill_path(&p,&ink,FillRule::Winding,tf,None);}
         }
     }
 
@@ -1063,9 +802,9 @@ impl Ui<'_> {
                 }
                 return;
             }
+            let (w, h) = gfx::measure(&s_str, f);
+            self.draw_text(cx - w as f32 / self.fs / 2.0, cy - h as f32 / self.fs / 2.0, &s_str, f, c);
         }
-        let (w, h) = gfx::measure(&s_str, f);
-        self.draw_text(cx - w as f32 / self.fs / 2.0, cy - h as f32 / self.fs / 2.0, &s_str, f, c);
     }
 
     fn draw_text(&mut self, x: f32, y: f32, s: &str, f: Font, c: (u8, u8, u8, u8)) -> f32 {
@@ -1103,15 +842,7 @@ impl Ui<'_> {
             }
             return w;
         }
-        let Some(t) = gfx::text_ex(s, f, (c.0, c.1, c.2)) else { return 0.0 };
-        let w = (t.width() as f32 - 2.0) / self.fs;
-        let paint = PixmapPaint { opacity: c.3 as f32 / 255.0, ..Default::default() };
-        let px = ((self.ox + x) * self.s).round() as i32;
-        let py = ((self.oy + y) * self.s).round() as i32;
-        if let UiTarget::Cpu { pm, .. } = &mut self.target {
-            pm.draw_pixmap(px, py, t.as_ref(), &paint, Transform::identity(), None);
-        }
-        w
+        gfx::measure(s, f).0 as f32 / self.fs
     }
 
     /// An image (premultiplied BGRA) scaled into the box.
@@ -1148,34 +879,6 @@ impl Ui<'_> {
                     dl.push_textured_quad(key, rx * s, ry * s, rw * s, rh * s, [1.0, 1.0, 1.0, alpha], 0.0);
                 }
             }
-            return;
-        }
-        let (dw, dh) = ((w * self.s).round() as u32, (h * self.s).round() as u32);
-        if dw == img.width() && dh == img.height() {
-            let px = ((self.ox + x) * self.s).round() as i32;
-            let py = ((self.oy + y) * self.s).round() as i32;
-            if let UiTarget::Cpu { pm, .. } = &mut self.target {
-                pm.draw_pixmap(px, py, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-            }
-            return;
-        }
-        if self.still && dw > 0 && dh > 0 && dw <= 512 && dh <= 512 {
-            if let Some(small) = scaled(img, dw, dh) {
-                let px = ((self.ox + x) * self.s).round() as i32;
-                let py = ((self.oy + y) * self.s).round() as i32;
-                if let UiTarget::Cpu { pm, .. } = &mut self.target {
-                    pm.draw_pixmap(px, py, (*small).as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-                }
-                return;
-            }
-        }
-        let sx = w * self.s / img.width() as f32;
-        let sy = h * self.s / img.height() as f32;
-        let tf = Transform::from_row(sx, 0.0, 0.0, sy, (self.ox + x) * self.s, (self.oy + y) * self.s);
-        let quality = if self.still { tiny_skia::FilterQuality::Bicubic } else { tiny_skia::FilterQuality::Bilinear };
-        let paint = PixmapPaint { quality, ..Default::default() };
-        if let UiTarget::Cpu { pm, .. } = &mut self.target {
-            pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
         }
     }
 
@@ -1216,35 +919,6 @@ impl Ui<'_> {
                 }
                 dl.push_textured_quad(key, px, py, rw, rh, [1.0, 1.0, 1.0, alpha], 0.0);
             }
-            return;
-        }
-        let adapted = gfx::adaptive_tray_icon(img, self.light_glass);
-        let img = adapted.as_ref().unwrap_or(img);
-        let (iw, ih) = (img.width(), img.height());
-        if iw == 0 || ih == 0 {
-            return;
-        }
-        let slot_px = (slot_dip * self.s).round().max(16.0) as u32;
-        let max_side = iw.max(ih);
-        let (tw, th, nearest) = if max_side <= slot_px {
-            let factor = (slot_px / max_side).max(1);
-            (iw * factor, ih * factor, factor > 1)
-        } else {
-            let scale = slot_px as f32 / max_side as f32;
-            (((iw as f32 * scale).round() as u32).max(1), ((ih as f32 * scale).round() as u32).max(1), false)
-        };
-        let px = ((self.ox + cx) * self.s - tw as f32 * 0.5).round() as i32;
-        let py = ((self.oy + cy) * self.s - th as f32 * 0.5).round() as i32;
-        if let UiTarget::Cpu { pm, .. } = &mut self.target {
-            if tw == iw && th == ih {
-                pm.draw_pixmap(px, py, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-            } else if nearest {
-                let tf = Transform::from_row(tw as f32 / iw as f32, 0.0, 0.0, th as f32 / ih as f32, px as f32, py as f32);
-                let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Nearest, ..Default::default() };
-                pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
-            } else if let Some(small) = scaled(img, tw, th) {
-                pm.draw_pixmap(px, py, (*small).as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-            }
         }
     }
 
@@ -1272,18 +946,7 @@ impl Ui<'_> {
                     dl.push_rounded_image_quad(key, rx * s, ry * s, rw * s, rh * s, [cx * s, cy * s, cw * s, ch * s], rr * s, alpha);
                 }
             }
-            return;
         }
-        let UiTarget::Cpu { pm, .. } = &mut self.target else { return };
-        let Some(mut mask) = tiny_skia::Mask::new(pm.width(), pm.height()) else { return };
-        if let Some(p) = gfx::rrect((self.ox + clip.0) * s, (self.oy + clip.1) * s, clip.2 * s, clip.3 * s, r * s) {
-            mask.fill_path(&p, FillRule::Winding, true, Transform::identity());
-        }
-        let sx = w * s / img.width() as f32;
-        let sy = h * s / img.height() as f32;
-        let tf = Transform::from_row(sx, 0.0, 0.0, sy, (self.ox + x) * s, (self.oy + y) * s);
-        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
-        pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, Some(&mask));
     }
 
     /// macOS switch, 36x20 at (x, y).
@@ -1370,10 +1033,6 @@ impl Ui<'_> {
                     dl.push_crisp_quad(key, (rx * s).round(), (ry * s).round(), tw as f32, th as f32, [1.0, 1.0, 1.0, alpha]);
                 }
             }
-            return;
-        }
-        if let UiTarget::Cpu { pm, .. } = &mut self.target {
-            crate::menubar::draw_wifi(pm, (self.ox + x) * s, (self.oy + y) * s, w * s, h * s, bars, off);
         }
     }
 }
@@ -1578,97 +1237,41 @@ fn work_bottom_px() -> i32 {
     }
 }
 
-/// Build a cached per-card Clear Liquid Glass layer (ambient shadow + lens refraction + 2D Fresnel rim).
-#[allow(clippy::too_many_arguments)]
-fn build_glass_card(
-    bg: &Pixmap,
-    gx: f32,
-    gy: f32,
-    gw: f32,
-    gh: f32,
-    gr: f32,
-    s: f32,
-    light: bool,
-) -> Option<(Pixmap, i32, i32)> {
-    if gw <= 1.0 || gh <= 1.0 {
-        return None;
-    }
-    let pad = (11.0 * s).ceil() as i32;
-    let x0 = gx.floor() as i32 - pad;
-    let y0 = gy.floor() as i32 - pad;
-    let x1 = (gx + gw).ceil() as i32 + pad;
-    let y1 = (gy + gh).ceil() as i32 + pad + (5.0 * s).ceil() as i32;
-    let cw = (x1 - x0).max(1) as u32;
-    let ch = (y1 - y0).max(1) as u32;
-    let mut pm = Pixmap::new(cw, ch)?;
-    let lx = gx - x0 as f32;
-    let ly = gy - y0 as f32;
-    let sh_col = if light { (15, 23, 42, 42) } else { (0, 0, 0, 96) };
-    if let Some((sh, sx, sy)) = gfx::rrect_shadow(lx, ly + 3.2 * s, gw, gh, gr, 8.5 * s, sh_col) {
-        gfx::blit_over(&mut pm.as_mut(), &sh, sx.round() as i32, sy.round() as i32);
-    }
-    let band = (gw.min(gh) * 0.16).clamp(6.0 * s, 10.0 * s);
-    let (g, px, py) = gfx::clear_glass(bg, gx, gy, gw, gh, gr, band, s, light)?;
-    gfx::blit_over(&mut pm.as_mut(), &g, px - x0, py - y0);
-    gfx::clear_glass_edge(
-        &mut pm.as_mut(),
-        Transform::from_scale(s, s),
-        (lx / s, ly / s, gw / s, gh / s),
-        gr / s,
-        s,
-        light,
-    );
-    Some((pm, x0, y0))
-}
-
-// Blend straight into the layered window's DIB. The old path allocated
-// a full copy of the lens and another transformed frame on every tick.
-#[cfg(test)]
-fn compose_panel(sf:&mut Surface,glass:&Pixmap,labels:&Pixmap,s:f32,t:f32) {
-    if t>=1. {
-        sf.bytes().copy_from_slice(glass.data());
-        gfx::blit_over(&mut sf.pixmap(),labels,0,0);
-        return;
-    }
-    let e=gfx::reveal(t);
-    let z=0.96+0.04*e;
-    let ax=sf.w as f32-MARGIN*s;
-    let ay=MARGIN*s;
-    let mut dst=sf.pixmap();
-    dst.fill(Color::TRANSPARENT);
-    let paint=PixmapPaint{opacity:e,quality:tiny_skia::FilterQuality::Bilinear,..Default::default()};
-    dst.draw_pixmap(0,0,glass.as_ref(),&paint,Transform::from_row(z,0.,0.,z,ax-ax*z,ay-ay*z),None);
-    dst.draw_pixmap(0,0,labels.as_ref(),&PixmapPaint{opacity:e,..Default::default()},Transform::identity(),None);
-}
-
 #[test]
-fn direct_panel_matches_two_buffer_animation() {
-    for s in [1.,1.25,1.5,2.] {
-        let mut glass=Pixmap::new(153,125).unwrap();
-        glass.fill(Color::from_rgba8(32,90,120,220));
-        let mut labels=Pixmap::new(153,150).unwrap();
-        let glyph=gfx::smooth_text("12:45", Font{face:gfx::ui_face(),px:14,weight:400}).unwrap();
-        gfx::blit_over(&mut labels.as_mut(),&glyph,19,36);
-        let mut sf=Surface::new(153,125).unwrap();
-        for t in [0.,0.33,0.75,1.] {
-            let e=gfx::reveal(t);
-            let z=0.96+0.04*e;
-            let ax=153.-MARGIN*s;
-            let ay=MARGIN*s;
-            let mut reference=Pixmap::new(153,125).unwrap();
-            if t<1. {
-                let paint=PixmapPaint{opacity:e,quality:tiny_skia::FilterQuality::Bilinear,..Default::default()};
-                reference.draw_pixmap(0,0,glass.as_ref(),&paint,Transform::from_row(z,0.,0.,z,ax-ax*z,ay-ay*z),None);
-                reference.draw_pixmap(0,0,labels.as_ref(),&PixmapPaint{opacity:e,..Default::default()},Transform::identity(),None);
-            } else {
-                reference.data_mut().copy_from_slice(glass.data());
-                gfx::blit_over(&mut reference.as_mut(),&labels,0,0);
-            }
-            sf.bytes().fill(255);
-            compose_panel(&mut sf,&glass,&labels,s,t);
-            assert!(sf.bytes()==reference.data(),"scale {s}, progress {t}");
-        }
+fn gpu_panel_reveal_animation_is_premultiplied_and_monotonic() {
+    let (w, h) = (160u32, 128u32);
+    let mut surf = GpuSurface::new_offscreen("FlyoutRevealTest", w, h).unwrap();
+    let mut bd = Pixmap::new(w, h).unwrap();
+    bd.fill(Color::from_rgba8(32, 90, 120, 255));
+    surf.upload_backdrop(1, &bd);
+    surf.blur_backdrop(12.0, false);
+    let mut prev_center_a = 0u8;
+    for t in [0.05f32, 0.33, 0.75, 1.0] {
+        let e = gfx::reveal(t);
+        let z = 0.96 + 0.04 * e;
+        let mut dl = GpuDrawList::new();
+        dl.push_plate(PlateSpec {
+            rect: [13.0, 13.0, 134.0, 102.0],
+            radius: 18.0,
+            dpi: 1.0,
+            style: PlateStyle::FrostedPanel,
+            alpha: 1.0,
+            ..Default::default()
+        });
+        let opts = FrameOpts {
+            anchor: [w as f32 - 13.0, 13.0],
+            scale: z,
+            opacity: e,
+            bd_xform: [0.0, 0.0, 1.0 / w as f32, 1.0 / h as f32],
+            ..Default::default()
+        };
+        let pm = surf.render_offscreen(&mut dl, opts, w, h).unwrap();
+        assert!(pm.data().chunks_exact(4).all(|c| c[..3].iter().all(|&v| v <= c[3])));
+        let center_a = pm.data()[((64 * w + 80) * 4 + 3) as usize];
+        assert!(center_a >= prev_center_a, "center alpha regressed at t={t}: {center_a} < {prev_center_a}");
+        prev_center_a = center_a;
     }
+    assert!(prev_center_a >= 240);
 }
 
 pub struct Flyout {
@@ -1846,17 +1449,7 @@ impl Flyout {
         (x as f32 / s - ox, y as f32 / s - oy)
     }
 
-    /// Bring a minimized window panel back and to the front.
     pub fn sync_settings(&mut self,c:&crate::config::Config){self.content.sync_settings(c);self.render();}
-    pub fn raise(&mut self) {
-        unsafe {
-            if IsIconic(self.hwnd).as_bool() {
-                let _ = ShowWindow(self.hwnd, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(self.hwnd);
-        }
-        self.render();
-    }
 
     /// Start a title-bar drag: Windows moves the window until the button comes up.
     fn drag_window(&mut self) {
@@ -2073,44 +1666,12 @@ impl Flyout {
         }
     }
 
-    /// The glass window: what is on screen behind it, blurred and bent at the rim like a lens, with a dark tint
-    /// so the labels read on any wallpaper. Captured once, before the window first shows.
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    fn build_glass(x: i32, y: i32, pw: u32, ph: u32, w: f32, panel_h: f32, s: f32) -> Option<Pixmap> {
-        let under = Self::glass_under(x, y, pw, ph, s)?;
-        Self::glass_body(&under, pw, ph, w, panel_h, s)
-    }
-
-    /// What is on screen where the window will be, blurred.
-    #[cfg(test)]
-    fn glass_under(x: i32, y: i32, pw: u32, ph: u32, s: f32) -> Option<Pixmap> {
-        let mut under=Self::raw_under(x,y,pw,ph)?;
-        gfx::blur(&mut under,17.*s);
-        Some(under)
-    }
-
     fn raw_under(x:i32,y:i32,pw:u32,ph:u32)->Option<Pixmap> {
         gfx::capture_screen(x, y, pw, ph).or_else(|| {
             let mut p = Pixmap::new(pw, ph)?;
             p.fill(Color::from_rgba8(0x30, 0x30, 0x34, 0xFF));
             Some(p)
         })
-    }
-
-    #[cfg(test)]
-    fn glass_body(under: &Pixmap, pw: u32, ph: u32, w: f32, panel_h: f32, s: f32) -> Option<Pixmap> {
-        let mut pm = Pixmap::new(pw, ph)?;
-        let (gx, gy, gw, gh, r) = (MARGIN * s, MARGIN * s, w * s, panel_h * s, GLASS_R * s);
-        if let Some((sh, sx, sy)) = gfx::rrect_shadow(gx, gy + 5.0 * s, gw, gh, r, 12.0 * s, (0, 0, 0, 0x70)) {
-            // straight row blends (tiny-skia's general pipeline took several ms for these two big copies)
-            gfx::blit_over(&mut pm.as_mut(), &sh, sx.round() as i32, sy.round() as i32);
-        }
-        let (g, lx, ly) = gfx::panel_glass(under,gx,gy,gw,gh,r,16.*s)?;
-        gfx::blit_over(&mut pm.as_mut(), &g, lx, ly);
-        gfx::panel_sheen(&mut pm.as_mut(),gx,gy,gw,gh,r);
-        gfx::dock_edge(&mut pm.as_mut(),Transform::from_scale(s,s),(MARGIN,MARGIN,w,panel_h),GLASS_R,s);
-        Some(pm)
     }
 
     fn ensure_gpu_created(&mut self) -> Option<&mut GpuSurface> {
@@ -2590,15 +2151,13 @@ pub fn render_offscreen_samples(out_dir: &std::path::Path) -> Result<Vec<(String
         let floating = clear && content.floating_cards();
         let blur_dip = if is_glass || !clear { 17.0 } else { content.blur_dip() };
 
-        // Measure height first when needed
-        let mut dummy = Pixmap::new(((w + 2.0 * MARGIN) * s).ceil() as u32, (900.0 * s).ceil() as u32)
-            .ok_or_else(|| format!("{name}: scratch pixmap alloc failed"))?;
+        // Measure height first when needed (zero-allocation measurement target)
         let mut spots = Vec::new();
         let ch = if let Some(h) = content.glass().or_else(|| content.fixed_height()) {
             h
         } else {
             let mut ui = Ui {
-                target: UiTarget::Cpu { pm: &mut dummy, backdrop: None, bd_ox: 0.0, bd_oy: 0.0, card_cache: None },
+                target: UiTarget::Measure,
                 s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots,
                 w: cw, fs: s, still: true, light_glass: false, layer_alpha: 1.0, layer_zoom: None,
             };
@@ -2724,24 +2283,45 @@ pub fn render_offscreen_samples(out_dir: &std::path::Path) -> Result<Vec<(String
     Ok(out)
 }
 
-/// Test aid: a glass window the way `render_glass` paints it, over what is on screen in the middle right now.
+/// Test aid: a glass window rendered through the production GPU pipeline over a mid-grey backdrop.
 #[cfg(test)]
 pub fn snapshot_glass(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) {
     let w = content.width() - 2.0 * MARGIN;
     let (padx, pady) = content.padding();
     let panel_h = content.glass().unwrap() + 2.0 * pady;
     let (pw, ph) = (((w + 2.0 * MARGIN) * s).ceil() as u32, ((panel_h + 2.0 * MARGIN) * s).ceil() as u32);
-    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let (x, y) = ((sw - pw as i32) / 2, (sh - ph as i32) / 2);
-    let mut pm = Flyout::build_glass(x, y, pw, ph, w, panel_h, s).unwrap();
+    let mut surf = GpuSurface::new_offscreen("SnapshotGlass", pw, ph).expect("SnapshotGlass offscreen");
+    let mut bd = Pixmap::new(pw, ph).unwrap();
+    bd.fill(Color::from_rgba8(0x80, 0x80, 0x80, 255));
+    surf.upload_backdrop(1, &bd);
+    surf.blur_backdrop(17.0 * s, false);
+    let bd_xform = [0.0, 0.0, 1.0 / pw.max(1) as f32, 1.0 / ph.max(1) as f32];
+    let mut dl = GpuDrawList::new();
+    dl.push_plate(PlateSpec {
+        rect: [MARGIN * s, MARGIN * s, w * s, panel_h * s],
+        radius: GLASS_R * s,
+        dpi: s,
+        style: PlateStyle::FrostedPanel,
+        bevel_band: 16.0 * s,
+        shadow_alpha: 0x70 as f32 / 255.0,
+        shadow_radius: 12.0 * s,
+        shadow_drop: 5.0 * s,
+        rim_alpha: 1.0,
+        alpha: 1.0,
+        ..Default::default()
+    });
+    dl.push_offset(((MARGIN + padx) * s).round(), ((MARGIN + pady) * s).round());
     let mut spots = Vec::new();
-    let mut ui = Ui {
-        target: UiTarget::Cpu { pm: &mut pm, backdrop: None, bd_ox: 0.0, bd_oy: 0.0, card_cache: None },
-        s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true,
-        light_glass: false, layer_alpha: 1.0, layer_zoom: None,
-    };
-    content.draw(&mut ui);
-    // on a mid-grey so the shadow and the rim show
+    {
+        let mut ui = Ui {
+            target: UiTarget::Gpu { surf: &mut surf, dl: &mut dl },
+            s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true,
+            light_glass: false, layer_alpha: 1.0, layer_zoom: None,
+        };
+        content.draw(&mut ui);
+    }
+    dl.pop_offset();
+    let pm = surf.render_offscreen(&mut dl, FrameOpts { bd_xform, ..Default::default() }, pw, ph).unwrap();
     let mut out = Pixmap::new(pw, ph).unwrap();
     out.fill(Color::from_rgba8(0x80, 0x80, 0x80, 255));
     out.draw_pixmap(0, 0, pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
@@ -2752,10 +2332,9 @@ pub fn snapshot_glass(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) 
 #[test]
 fn smooth_labels_measure_the_text_that_is_drawn() {
     for s in [1.0, 1.25, 1.5, 2.0] {
-        let mut pm = Pixmap::new(500, 80).unwrap();
         let mut spots = Vec::new();
         let mut ui = Ui {
-            target: UiTarget::Cpu { pm: &mut pm, backdrop: None, bd_ox: 0.0, bd_oy: 0.0, card_cache: None },
+            target: UiTarget::Measure,
             s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: 200.0, fs: s, still: true,
             light_glass: false, layer_alpha: 1.0, layer_zoom: None,
         };

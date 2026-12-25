@@ -267,30 +267,6 @@ fn wrap_lines(text: &str, font: Font, max_px: i32) -> Vec<String> {
     lines
 }
 
-#[cfg(test)]
-fn build_glass_base(under: &Pixmap, pw: u32, ph: u32, card_w: f32, card_h: f32, s: f32, light: bool) -> Option<Pixmap> {
-    use tiny_skia::PixmapPaint;
-    let mut pm = Pixmap::new(pw, ph)?;
-    let (gx, gy, gw, gh, r) = (MARGIN * s, MARGIN * s, card_w * s, card_h * s, CARD_R * s);
-    let sh_col = if light { (15, 23, 42, 54) } else { (0, 0, 0, 128) };
-    if let Some((sh, sx, sy)) = gfx::rrect_shadow(gx, gy + 7.0 * s, gw, gh, r, 15.0 * s, sh_col) {
-        gfx::blit_over(&mut pm.as_mut(), &sh, sx.round() as i32, sy.round() as i32);
-    }
-    let band = (gw.min(gh) * 0.14).clamp(7.0 * s, 11.5 * s);
-    let (g, lx, ly) = gfx::clear_glass(under, gx, gy, gw, gh, r, band, s, light)?;
-    gfx::blit_over(&mut pm.as_mut(), &g, lx, ly);
-    gfx::clear_glass_edge(
-        &mut pm.as_mut(),
-        Transform::from_scale(s, s),
-        (MARGIN, MARGIN, card_w, card_h),
-        CARD_R,
-        s,
-        light,
-    );
-    let _ = PixmapPaint::default();
-    Some(pm)
-}
-
 unsafe extern "system" fn alert_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let pt = || ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match msg {
@@ -1163,10 +1139,30 @@ mod tests {
 
     #[test]
     fn alert_glass_base_is_premultiplied_in_light_and_dark() {
-        for (light, bg_col) in [(true, Color::WHITE), (false, Color::from_rgba8(32, 36, 48, 255))] {
+        let mut gpu = GpuSurface::new_offscreen("AlertGlassTest", 540, 360).unwrap();
+        let s = 1.5f32;
+        for (idx, (light, bg_col)) in [(true, Color::WHITE), (false, Color::from_rgba8(32, 36, 48, 255))].into_iter().enumerate() {
             let mut under = Pixmap::new(540, 360).unwrap();
             under.fill(bg_col);
-            let pm = build_glass_base(&under, 540, 360, CARD_W, 184.0, 1.5, light).unwrap();
+            gpu.upload_backdrop(idx as u64 + 1, &under);
+            gpu.blur_backdrop(8.0 * s, true);
+            let mut dl = GpuDrawList::new();
+            dl.push_plate(PlateSpec {
+                rect: [MARGIN * s, MARGIN * s, CARD_W * s, 184.0 * s],
+                radius: CARD_R * s,
+                dpi: s,
+                style: if light { PlateStyle::ClearLight } else { PlateStyle::ClearDark },
+                bevel_band: (CARD_W.min(184.0) * s * 0.14).clamp(7.0 * s, 11.5 * s),
+                shadow_alpha: if light { 54.0 / 255.0 } else { 128.0 / 255.0 },
+                shadow_radius: 15.0 * s,
+                shadow_drop: 7.0 * s,
+                rim_alpha: 1.0,
+                alpha: 1.0,
+                ..Default::default()
+            });
+            let pm = gpu
+                .render_offscreen(&mut dl, FrameOpts { bd_xform: [0.0, 0.0, 1.0 / 540.0, 1.0 / 360.0], ..Default::default() }, 540, 360)
+                .unwrap();
             assert!(pm.data().chunks_exact(4).all(|c| c[..3].iter().all(|&v| v <= c[3])));
         }
     }

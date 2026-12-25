@@ -695,20 +695,22 @@ mod wlan {
         API.get_or_init(|| unsafe {
             let lib = LoadLibraryW(w!("wlanapi.dll")).ok()?;
             macro_rules! sym {
-                ($name:literal) => {
-                    std::mem::transmute(GetProcAddress(lib, PCSTR(concat!($name, "\0").as_ptr()))?)
+                ($name:literal, $t:ty) => {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(
+                        GetProcAddress(lib, PCSTR(concat!($name, "\0").as_ptr()))?,
+                    )
                 };
             }
             Some(WlanApi {
-                open_handle: sym!("WlanOpenHandle"),
-                close_handle: sym!("WlanCloseHandle"),
-                enum_interfaces: sym!("WlanEnumInterfaces"),
-                scan: sym!("WlanScan"),
-                get_available_network_list: sym!("WlanGetAvailableNetworkList"),
-                get_profile_list: sym!("WlanGetProfileList"),
-                connect: sym!("WlanConnect"),
-                disconnect: sym!("WlanDisconnect"),
-                free_memory: sym!("WlanFreeMemory"),
+                open_handle: sym!("WlanOpenHandle", FnWlanOpenHandle),
+                close_handle: sym!("WlanCloseHandle", FnWlanCloseHandle),
+                enum_interfaces: sym!("WlanEnumInterfaces", FnWlanEnumInterfaces),
+                scan: sym!("WlanScan", FnWlanScan),
+                get_available_network_list: sym!("WlanGetAvailableNetworkList", FnWlanGetAvailableNetworkList),
+                get_profile_list: sym!("WlanGetProfileList", FnWlanGetProfileList),
+                connect: sym!("WlanConnect", FnWlanConnect),
+                disconnect: sym!("WlanDisconnect", FnWlanDisconnect),
+                free_memory: sym!("WlanFreeMemory", FnWlanFreeMemory),
             })
         })
         .as_ref()

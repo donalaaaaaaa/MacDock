@@ -6,15 +6,15 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
 
-use tiny_skia::{IntSize, Path, PathBuilder, Pixmap, PixmapMut};
+use tiny_skia::{IntSize, Path, PathBuilder, Pixmap};
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, GENERIC_READ, HWND, LPARAM, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{BOOL, COLORREF, GENERIC_READ, HWND, LPARAM, RECT, SIZE};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, HICON, DI_NORMAL, EnumWindows, GetClassNameW, GetWindowRect, IsWindowVisible, SystemParametersInfoW, UpdateLayeredWindow, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, ULW_ALPHA,
+    DrawIconEx, HICON, DI_NORMAL, EnumWindows, GetClassNameW, GetWindowRect, IsWindowVisible, SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 use crate::shell::wide;
@@ -64,41 +64,11 @@ impl Surface {
         }
     }
 
-    pub fn pixmap(&mut self) -> PixmapMut<'_> {
-        let len = (self.w * self.h * 4) as usize;
-        let bytes = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
-        PixmapMut::from_bytes(bytes, self.w, self.h).unwrap()
-    }
-
-    /// Push the pixels to the layered window and move/resize it in the same call.
-    pub fn present(&self, hwnd: HWND, x: i32, y: i32) {
-        self.present_alpha(hwnd, x, y, 255);
-    }
-
-    /// [`present`](Self::present) with the whole window at `alpha` (fading it costs nothing this way).
-    pub fn present_alpha(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) {
-        unsafe {
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
-            let pos = POINT { x, y };
-            let size = SIZE { cx: self.w as i32, cy: self.h as i32 };
-            let src = POINT::default();
-            let _ = UpdateLayeredWindow(hwnd, HDC::default(), Some(&pos), Some(&size), self.dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
-        }
-    }
-
     pub(crate) fn dc(&self) -> HDC { self.dc }
 
     pub fn bytes(&mut self) -> &mut [u8] {
         let len = (self.w * self.h * 4) as usize;
         unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
-    }
-}
-
-/// Change only a layered window's overall opacity, keeping its pixels (safe from any thread).
-pub fn set_alpha(hwnd: HWND, alpha: u8) {
-    unsafe {
-        let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
-        let _ = UpdateLayeredWindow(hwnd, HDC::default(), None, None, HDC::default(), None, COLORREF(0), Some(&blend), ULW_ALPHA);
     }
 }
 
@@ -126,31 +96,6 @@ impl Drop for Surface {
             let _ = DeleteDC(self.dc);
         }
     }
-}
-
-/// Same sRGB light falloff and rim on every BGRA glass surface.
-pub fn glass_light(pm:&mut PixmapMut, tf:tiny_skia::Transform, rect:(f32,f32,f32,f32),
-                   r:f32, center:(f32,f32), radius:f32, color:(u8,u8,u8,u8), rim:u8) {
-        use tiny_skia::{FillRule,Paint,Transform,Color};
-        use tiny_skia::{GradientStop,RadialGradient,Point,SpreadMode,Stroke};
-        let (x,y,w,h)=rect;
-        let (mx,my)=center;
-        if mx<x-radius || mx>x+w+radius || my<y-radius || my>y+h+radius {return}
-        let Some(path)=rrect(x,y,w,h,r) else{return};
-        let pt=Point::from_xy(mx,my);
-        let (red,g,b,a)=color;
-        for (edge,alpha) in [(false,a),(true,rim)] {
-            if alpha==0 {continue}
-            let stop=|t,k|GradientStop::new(t,Color::from_rgba8(b,g,red,k));
-            let Some(shader)=RadialGradient::new(pt,pt,radius,
-                vec![stop(0.,alpha),stop(0.46,alpha/2),stop(1.,0)],SpreadMode::Pad,Transform::identity()) else {continue};
-            let paint=Paint{shader,anti_alias:true,..Default::default()};
-            if edge {
-                pm.stroke_path(&path,&paint,&Stroke{width:1.15,..Default::default()},tf,None);
-            } else {
-                pm.fill_path(&path,&paint,FillRule::Winding,tf,None);
-            }
-        }
 }
 
 pub fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
@@ -1006,44 +951,6 @@ pub fn shadow(path: &Path, radius: f32, rgba: (u8, u8, u8, u8)) -> Option<(Pixma
     Some((pm, ox, oy))
 }
 
-type ShadowKey = (u32, u32, u32, (u8, u8, u8, u8));
-thread_local! {
-    static RR_SHADOW: std::cell::RefCell<Option<(ShadowKey, Pixmap, f32, f32)>> = const { std::cell::RefCell::new(None) };
-}
-
-/// A rounded rect's soft shadow at any height, cheaply: a short one is blurred once per width and corner, and a
-/// taller one is its top half, its middle row repeated, then its bottom half (rows clear of the corners and the
-/// blur are all alike). Spotlight's glass grows every frame; blurring the whole shadow each time took ~20 ms.
-pub fn rrect_shadow(x: f32, y: f32, w: f32, h: f32, r: f32, radius: f32, rgba: (u8, u8, u8, u8)) -> Option<(Pixmap, f32, f32)> {
-    let pad = (radius * 2.0).ceil() + 2.0;
-    let h0 = (2.0 * (r + pad) + 4.0).ceil();
-    if h <= h0 {
-        return shadow(&rrect(x, y, w, h, r)?, radius, rgba);
-    }
-    let key = (w.to_bits(), r.to_bits(), radius.to_bits(), rgba);
-    RR_SHADOW.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.as_ref().is_none_or(|e| e.0 != key) {
-            let (pm, ox, oy) = shadow(&rrect(0.0, 0.0, w, h0, r)?, radius, rgba)?;
-            *c = Some((key, pm, ox, oy));
-        }
-        let (_, base, ox, oy) = c.as_ref()?;
-        let extra = (h - h0).round() as usize;
-        let (bw, bh) = (base.width() as usize, base.height() as usize);
-        let mut out = Pixmap::new(bw as u32, (bh + extra) as u32)?;
-        let (src, dst) = (base.data(), out.data_mut());
-        let row = bw * 4;
-        let m = bh / 2;
-        dst[..m * row].copy_from_slice(&src[..m * row]);
-        for k in 0..extra {
-            dst[(m + k) * row..(m + k + 1) * row].copy_from_slice(&src[m * row..(m + 1) * row]);
-        }
-        dst[(m + extra) * row..].copy_from_slice(&src[m * row..]);
-        Some((out, x + ox, y + oy))
-    })
-}
-
-/// Three box blurs ≈ a gaussian with sigma ≈ radius / 2. Works on premultiplied data, all four channels.
 /// `src` over `dst` at (x, y), premultiplied; opaque pixels are copied straight.
 pub fn blit_over(dst: &mut tiny_skia::PixmapMut, src: &Pixmap, x: i32, y: i32) {
     let (dw, dh, sw, sh) = (dst.width() as i32, dst.height() as i32, src.width() as i32, src.height() as i32);
@@ -1173,95 +1080,6 @@ fn box_v(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
         }
         if y >= r {
             sub(&mut acc, y - r);
-        }
-    }
-}
-
-/// Edge-clamped 3-pass separable box blur (zero dark border bleed on bright backdrops).
-pub fn blur_clamped(pm: &mut Pixmap, radius: f32) {
-    if radius <= 0.4 {
-        return;
-    }
-    let r = ((radius / 2.0) * 0.9).round().max(1.0) as usize;
-    let (w, h) = (pm.width() as usize, pm.height() as usize);
-    if w == 0 || h == 0 {
-        return;
-    }
-    let data = pm.data_mut();
-    let mut tmp = vec![0u8; data.len()];
-    for _ in 0..3 {
-        box_h_clamped(data, &mut tmp, w, h, r);
-        box_v_clamped(&tmp, data, w, h, r);
-    }
-}
-
-fn box_h_clamped(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let div = (2 * r + 1) as u32;
-    let inv = box_div(div);
-    let q = |a: u32| match inv {
-        Some(k) => ((a * k) >> 24) as u8,
-        None => (a / div) as u8,
-    };
-    let last = w - 1;
-    for (row, out) in src.chunks_exact(w * 4).zip(dst.chunks_exact_mut(w * 4)).take(h) {
-        let px = |i: usize| -> [u32; 4] {
-            let k = i.min(last) * 4;
-            [row[k] as u32, row[k + 1] as u32, row[k + 2] as u32, row[k + 3] as u32]
-        };
-        let first = px(0);
-        let mut acc = [first[0] * (r as u32 + 1), first[1] * (r as u32 + 1), first[2] * (r as u32 + 1), first[3] * (r as u32 + 1)];
-        for i in 1..=r {
-            let p = px(i);
-            for c in 0..4 {
-                acc[c] += p[c];
-            }
-        }
-        for i in 0..w {
-            for c in 0..4 {
-                out[i * 4 + c] = q(acc[c]);
-            }
-            let add_p = px(i + r + 1);
-            let sub_p = px(i.saturating_sub(r));
-            for c in 0..4 {
-                acc[c] = acc[c] + add_p[c] - sub_p[c];
-            }
-        }
-    }
-}
-
-fn box_v_clamped(src: &[u8], dst: &mut [u8], w: usize, h: usize, r: usize) {
-    let stride = w * 4;
-    let div = (2 * r + 1) as u32;
-    let inv = box_div(div);
-    let last = h - 1;
-    let mut acc = vec![0u32; stride];
-    for (a, &s) in acc.iter_mut().zip(&src[..stride]) {
-        *a = s as u32 * (r as u32 + 1);
-    }
-    for y in 1..=r {
-        let row = &src[y.min(last) * stride..][..stride];
-        for (a, &s) in acc.iter_mut().zip(row) {
-            *a += s as u32;
-        }
-    }
-    for y in 0..h {
-        let out = &mut dst[y * stride..][..stride];
-        match inv {
-            Some(k) => {
-                for (o, &a) in out.iter_mut().zip(&acc) {
-                    *o = ((a * k) >> 24) as u8;
-                }
-            }
-            None => {
-                for (o, &a) in out.iter_mut().zip(&acc) {
-                    *o = (a / div) as u8;
-                }
-            }
-        }
-        let add_row = &src[(y + r + 1).min(last) * stride..][..stride];
-        let sub_row = &src[y.saturating_sub(r) * stride..][..stride];
-        for i in 0..stride {
-            acc[i] = acc[i] + add_row[i] as u32 - sub_row[i] as u32;
         }
     }
 }
@@ -1633,41 +1451,6 @@ mod tests {
     }
 }
 
-/// macOS 26 "Liquid Glass" body for a rounded rect at device px (`x`, `y`, `w`, `h`, corner `r`): the wallpaper
-/// (`src`, in screen px with its top-left at screen px `src_at`) seen through it, almost sharp, bent inward
-/// within `band` px of the rim like a lens, with a light specular edge brightest along the top.
-/// `origin` is the screen position of device (0, 0). Returns the layer and where it goes.
-pub fn panel_sheen(pm:&mut PixmapMut,gx:f32,gy:f32,gw:f32,gh:f32,r:f32) {
-    use tiny_skia::{GradientStop,LinearGradient,Point,SpreadMode,Transform,Paint};
-    use crate::flyout::rgba;
-        if let Some(path)=rrect(gx,gy,gw,gh,r) {
-            if let Some(shader)=LinearGradient::new(Point::from_xy(gx,gy),Point::from_xy(gx+gw,gy+gh),
-                vec![GradientStop::new(0.,rgba((221,239,255,61))),
-                     GradientStop::new(0.38,rgba((128,172,239,3))),
-                     GradientStop::new(0.77,rgba((12,17,34,16))),
-                     GradientStop::new(1.,rgba((202,195,255,18)))],SpreadMode::Pad,Transform::identity()) {
-                pm.fill_path(&path,&Paint{shader,anti_alias:true,..Default::default()},tiny_skia::FillRule::Winding,Transform::identity(),None);
-            }
-        }
-}
-
-pub fn panel_glass(src:&Pixmap,x:f32,y:f32,w:f32,h:f32,r:f32,band:f32)->Option<(Pixmap,i32,i32)> {
-    let (mut p,px,py)=dock_glass(src,x,y,w,h,r,band,(0.,0.),(0.,0.))?;
-    // Compress bright areas continuously across the rim too. A hard inset
-    // leaves a visible rectangle over white windows.
-    for c in p.data_mut().chunks_exact_mut(4) {
-        let l=(c[0] as u32+6*c[1] as u32+3*c[2] as u32)/10;
-        // Keep chroma through the midtones while limiting white behind text.
-        let gain=256*112/(100+l);
-        let a=c[3] as u32;
-        for (ch,tint) in c[..3].iter_mut().zip([12,8,7]) {
-            let vivid=((*ch as i32*13-l as i32*3)/10).max(0) as u32;
-            *ch=((vivid*gain/256+tint*a/255).min(a)) as u8;
-        }
-    }
-    Some((p,px,py))
-}
-
 /// Auto-adapt pure monochrome template tray icons (e.g. white Windows Speaker/Battery on light glass,
 /// or black monochrome glyphs on dark glass) while leaving colored and boxed icons untouched.
 pub fn adaptive_tray_icon(img: &Pixmap, light_glass: bool) -> Option<Pixmap> {
@@ -1737,200 +1520,6 @@ fn adaptive_tray_icon_inverts_monochrome_templates_only() {
     assert!(adaptive_tray_icon(&red_ico, false).is_none());
 }
 
-/// Apple macOS 26 Tahoe Clear Liquid Glass body: crisp curved lens refraction & RGB dispersion
-/// with adaptive light/dark optical glaze (no muddy grey luminance crushing or heavy embossed groove).
-#[allow(clippy::too_many_arguments)]
-pub fn clear_glass(
-    src: &Pixmap,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    r: f32,
-    band: f32,
-    _dpi: f32,
-    light: bool,
-) -> Option<(Pixmap, i32, i32)> {
-    let (mut p, px, py) = lens_impl(src, x, y, w, h, r.min(w.min(h) * 0.5), band, (0.0, 0.0), (0.0, 0.0), Some(light))?;
-    let pw = p.width() as usize;
-    let ph = p.height().max(1) as usize;
-    let data = p.data_mut();
-    for (row_idx, row) in data.chunks_exact_mut(pw * 4).enumerate() {
-        let v = row_idx as f32 / ph as f32;
-        let top_kiss = (1.0 - v * 4.5).max(0.0).powi(2);
-        for c in row.chunks_exact_mut(4) {
-            let a = c[3] as u32;
-            if a == 0 {
-                continue;
-            }
-            let (b0, g0, r0) = (c[0] as f32, c[1] as f32, c[2] as f32);
-            let lum = 0.0722 * b0 + 0.7152 * g0 + 0.2126 * r0;
-            let sat = if light { 1.08 } else { 1.12 };
-            let af = a as f32;
-            let mut b = (lum + (b0 - lum) * sat).clamp(0.0, af);
-            let mut g = (lum + (g0 - lum) * sat).clamp(0.0, af);
-            let mut r = (lum + (r0 - lum) * sat).clamp(0.0, af);
-            if light {
-                // Crisp luminous frosted light glass (~70% crystal frost stops dark underlying text bleeding through)
-                let glaze = 0.70 + 0.08 * top_kiss;
-                let keep = 1.0 - glaze;
-                b = b * keep + af * glaze;
-                g = g * keep + af * glaze;
-                r = r * keep + af * glaze;
-            } else {
-                // Airy dark/photo glass: keeps ~76% optical clarity while giving crisp contrast for white text
-                let veil = 0.24;
-                let keep = 1.0 - veil;
-                let lift = top_kiss * 0.075 * af;
-                b = (b * keep + (30.0 / 255.0) * af * veil + lift).clamp(0.0, af);
-                g = (g * keep + (20.0 / 255.0) * af * veil + lift * 0.98).clamp(0.0, af);
-                r = (r * keep + (16.0 / 255.0) * af * veil + lift * 0.96).clamp(0.0, af);
-            }
-            c[0] = b.round().clamp(0.0, af) as u8;
-            c[1] = g.round().clamp(0.0, af) as u8;
-            c[2] = r.round().clamp(0.0, af) as u8;
-        }
-    }
-    Some((p, px, py))
-}
-
-/// Razor-thin 2D directional Schlick-Fresnel glass rim for Apple Clear Liquid Glass cards and panels.
-pub fn clear_glass_edge(
-    pm: &mut PixmapMut,
-    base: tiny_skia::Transform,
-    (x, y, w, h): (f32, f32, f32, f32),
-    radius: f32,
-    dpi: f32,
-    light: bool,
-) {
-    use tiny_skia::{Color, GradientStop, LinearGradient, Paint, Point, SpreadMode, Stroke, Transform};
-    let px = 1.0 / dpi.max(1.0);
-    let r = radius.min(w.min(h) * 0.5);
-
-    // 1. Ultra-fine outer hairline definition (keeps clear glass distinct on pure white without double-bevel chunkiness)
-    if let Some(outer) = rrect(x + 0.35 * px, y + 0.35 * px, w - 0.7 * px, h - 0.7 * px, (r - 0.35 * px).max(0.0)) {
-        let mut p = Paint { anti_alias: true, ..Default::default() };
-        p.set_color(if light {
-            Color::from_rgba8(42, 23, 15, 28)
-        } else {
-            Color::from_rgba8(0, 0, 0, 44)
-        });
-        pm.stroke_path(&outer, &p, &Stroke { width: 0.85 * px, ..Default::default() }, base, None);
-    }
-
-    // 2. Single crisp diagonal Schlick-Fresnel specular rim (no heavy inner tube or 3rd stroke)
-    let inset = 0.75 * px;
-    if let Some(inner) = rrect(x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset, (r - inset).max(0.0)) {
-        let stops = if light {
-            vec![
-                GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 225)),
-                GradientStop::new(0.24, Color::from_rgba8(255, 254, 252, 115)),
-                GradientStop::new(0.55, Color::from_rgba8(248, 250, 255, 42)),
-                GradientStop::new(0.84, Color::from_rgba8(255, 253, 250, 96)),
-                GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 195)),
-            ]
-        } else {
-            vec![
-                GradientStop::new(0.0, Color::from_rgba8(255, 254, 252, 190)),
-                GradientStop::new(0.22, Color::from_rgba8(255, 246, 236, 98)),
-                GradientStop::new(0.56, Color::from_rgba8(255, 252, 248, 28)),
-                GradientStop::new(0.85, Color::from_rgba8(255, 240, 226, 78)),
-                GradientStop::new(1.0, Color::from_rgba8(255, 248, 240, 142)),
-            ]
-        };
-        if let Some(shader) = LinearGradient::new(
-            Point::from_xy(x, y),
-            Point::from_xy(x + w * 0.72, y + h),
-            stops,
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) {
-            let paint = Paint { anti_alias: true, shader, ..Default::default() };
-            pm.stroke_path(&inner, &paint, &Stroke { width: 1.0 * px, ..Default::default() }, base, None);
-        }
-    }
-}
-
-#[test]
-fn blur_clamped_preserves_uniform_white_edges() {
-    let mut pm = Pixmap::new(64, 48).unwrap();
-    pm.fill(tiny_skia::Color::WHITE);
-    blur_clamped(&mut pm, 8.0);
-    for px in pm.data().chunks_exact(4) {
-        assert_eq!(px, &[255, 255, 255, 255]);
-    }
-}
-
-#[test]
-fn clear_glass_preserves_light_and_dark_clarity() {
-    let mut white_bg = Pixmap::new(200, 150).unwrap();
-    white_bg.fill(tiny_skia::Color::WHITE);
-    assert!(backdrop_luma(&white_bg, 0, 0, 200, 150) > 0.99);
-    let (p_light, _, _) = clear_glass(&white_bg, 0.0, 0.0, 200.0, 150.0, 22.0, 12.0, 1.5, true).unwrap();
-    let k = 4 * (75 * 200 + 100);
-    // Light clear glass stays bright luminous crystal (never muddy grey < 90!)
-    assert!(p_light.data()[k + 1] > 230, "expected bright clear glass, got {}", p_light.data()[k + 1]);
-    assert!(p_light.data().chunks_exact(4).all(|v| v[..3].iter().all(|ch| *ch <= v[3])));
-
-    let mut photo_bg = Pixmap::new(200, 150).unwrap();
-    photo_bg.fill(tiny_skia::Color::from_rgba8(140, 160, 190, 255));
-    let (p_dark, _, _) = clear_glass(&photo_bg, 0.0, 0.0, 200.0, 150.0, 22.0, 12.0, 1.5, false).unwrap();
-    // Dark/photo clear glass keeps high optical transmission (~80%+) instead of crushing brightness
-    assert!(p_dark.data()[k + 1] > 120, "expected clear transmission, got {}", p_dark.data()[k + 1]);
-    assert!(p_dark.data().chunks_exact(4).all(|v| v[..3].iter().all(|ch| *ch <= v[3])));
-}
-
-#[test]
-fn panel_limits_bright_wallpaper_without_an_inset_seam() {
-    let mut bg=Pixmap::new(200,150).unwrap();
-    bg.fill(tiny_skia::Color::WHITE);
-    let (p,_,_)=panel_glass(&bg,0.,0.,200.,150.,22.,12.).unwrap();
-    let k=4*(75*200+100);
-    assert!(p.data()[k+1]<90);
-    assert_eq!(p.data()[k+3],255);
-    assert!(p.data().chunks_exact(4).all(|v|v[..3].iter().all(|ch|*ch<=v[3])));
-}
-
-/// Glancing highlights run along the long axis. The curved ends catch
-/// stronger light than the centre. Draw once into the cached foreground.
-pub(crate) fn dock_edge(pm:&mut PixmapMut,base:tiny_skia::Transform,
-                        rect:(f32,f32,f32,f32),radius:f32,dpi:f32) {
-    plate_edge(pm,base,rect,radius,dpi,1.)
-}
-
-pub(crate) fn plate_edge(pm:&mut PixmapMut,base:tiny_skia::Transform,
-                        (x,y,w,h):(f32,f32,f32,f32),radius:f32,dpi:f32,opacity:f32) {
-    use tiny_skia::{Color,GradientStop,LinearGradient,Paint,Point,SpreadMode,Stroke,Transform};
-    let inset=0.58/dpi;
-    let Some(path)=rrect(x+inset,y+inset,w-2.*inset,h-2.*inset,radius-inset) else {return;};
-    let (dx,dy)=if w>=h {(w,0.)} else {(0.,h)};
-    // Cards have a reflective perimeter on all sides; avoid an opaque
-    // outline on the short edges. A long Dock keeps the full glints.
-    let intensity=if opacity<0.5 {opacity} else {opacity*(0.48+0.52*((w.max(h)/w.min(h)-2.)/3.).clamp(0.,1.))};
-    let p=|t,b,g,r,a:u8|GradientStop::new(t,Color::from_rgba8(b,g,r,(a as f32*intensity).round() as u8));
-    let cap=(radius/w.max(h)).min(0.10);
-    // Balance highlights around the rounded ends.
-    let stops=if opacity<0.5 {
-        vec![p(0.,255,242,225,30),p(cap*0.83,255,254,251,246),
-            p(cap*1.7,255,242,230,58),p(0.23,255,251,246,4),
-            p(0.45,255,246,229,48),p(0.62,255,249,243,8),
-            p(0.79,236,245,255,37),p(1.-cap*1.6,255,248,241,24),
-            p(1.-cap*0.72,251,255,255,225),p(1.,255,251,249,18)]
-    }else{
-        vec![p(0.,255,211,177,80),p(cap*0.68,233,249,255,238),
-             p(cap*1.6,255,218,179,73),p(0.21,255,189,150,22),
-             p(0.37,255,227,192,123),p(0.48,255,218,184,49),
-             p(0.54,255,244,221,181),p(0.68,255,170,170,35),
-             p(0.80,255,181,239,125),p(1.-cap*1.6,255,183,194,44),
-             p(1.-cap*0.68,220,247,255,230),p(1.,255,157,206,120)]
-    };
-    let skew=0.;
-    let Some(shader)=LinearGradient::new(Point::from_xy(x,y),Point::from_xy(x+dx,y+dy+skew),
-        stops,SpreadMode::Pad,Transform::identity()) else {return;};
-    let paint=Paint{anti_alias:true,shader,..Default::default()};
-    pm.stroke_path(&path,&paint,&Stroke{width:1.06/dpi,..Default::default()},base,None);
-}
-
 /// Weight coloured glyphs above their neutral tiles. The fixed sample
 /// count keeps work independent of DPI and source icon resolution.
 pub(crate) fn icon_reflection(icon:&Pixmap)->[u8;3] {
@@ -1962,278 +1551,6 @@ fn icon_glow_favours_the_mark() {
     assert!(c[0]==255 && c[2]<50);
 }
 
-pub fn dock_glass(
-    src: &Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, band: f32, origin: (f32, f32), src_at: (f32, f32),
-) -> Option<(Pixmap, i32, i32)> {
-    lens(src, x, y, w, h, r.min(w.min(h) * 0.5), band, origin, src_at)
-}
-
-// Match the straight spans to the curved ends. Blend toward white so highlights
-// retain detail. A narrow shadow on the inside remains visible on pale backgrounds.
-fn dispersion(e:f32, band:f32)->f32 {
-    let t=e.clamp(0.,1.);
-    (band*0.022).min(0.36)*t*t*(3.-2.*t)
-}
-
-#[test]
-fn chromatic_rim_keeps_neutral_center() {
-    let mut src=Pixmap::new(144,80).unwrap();
-    for (i,p) in src.data_mut().chunks_exact_mut(4).enumerate(){
-        let v=((i/144)*3) as u8;
-        p.copy_from_slice(&[v,v,v,255]);
-    }
-    let (p,_,_)=dock_glass(&src,0.,0.,144.,80.,18.,12.,(0.,0.),(0.,0.)).unwrap();
-    let center=4*(40*144+72);
-    assert_eq!(&p.data()[center..center+4],&[120,120,120,255]);
-    assert!((0..10).any(|j| {let i=4*(j*144+72);p.data()[i]!=p.data()[i+2]}));
-}
-
-fn lens_pull(band: f32, e: f32) -> f32 {
-    // A slope below one across the rim avoids folded reflections.
-    band * e * e * (0.98 - 0.325 * e)
-}
-
-#[test]
-fn dock_refraction_preserves_sample_order() {
-    for i in 0..100 {
-        let e = i as f32 / 100.;
-        assert!((0.0..1.0).contains(&(lens_pull(100., e + 0.01) - lens_pull(100., e))));
-    }
-}
-
-// Preserve highlights on dark glass and give near-white wallpaper a visible
-// inner edge. Identical arithmetic on the fast spans and the rounded ends.
-#[inline]
-fn bevel(value: f32, gain: f32, spec: f32, coverage: f32) -> u8 {
-    let v = value * gain + spec;
-    let shoulder = (value - 180.).max(0.) * (1. - gain).max(0.) * 0.27;
-    ((v - shoulder).clamp(0.,255.) * coverage) as u8
-}
-
-#[test]
-fn bevel_keeps_highlight_headroom() {
-    assert!(bevel(255.,0.5,127.5,1.) < 255);
-    assert_eq!(bevel(255.,1.,0.,1.),255);
-    assert_eq!(bevel(0.,0.5,88.,1.),88);
-}
-
-fn rim_light(depth: f32, band: f32, lit: f32) -> (f32, f32) {
-    // The rolled edge uses the same signed distance on the straight runs
-    // and around the corners. Separate the glint from the inner return.
-    let t=(depth/band).clamp(0.,1.);
-    let crown=(1.-t*4.1).max(0.).powi(2);
-    let trough=(1.-((t-0.27)*4.4).powi(2)).max(0.).powi(2);
-    let lip=(1.-((t-0.14)*7.1).powi(2)).max(0.).powi(2);
-    let roll=(1.-((t-0.49)*2.15).powi(2)).max(0.).powi(2);
-    let shine=crown*(0.065+0.51*lit);
-    let return_light=lip*0.26*(1.-lit)+roll*(0.015+0.055*lit);
-    let extinction=trough*(0.25-0.09*lit)+crown*0.15*(1.-lit);
-    (1.-shine-return_light-extinction,shine*255.+return_light*242.)
-}
-
-#[cfg(test)]
-mod dock_lens_tests {
-    use super::*;
-
-    #[test]
-    fn rim_keeps_contrast_and_preserves_the_center() {
-        let mut src = Pixmap::new(240, 100).unwrap();
-        src.fill(tiny_skia::Color::from_rgba8(225, 185, 150, 255));
-        let (img, _, _) = dock_glass(&src, 0., 0., 220., 64., 24., 12., (0., 0.), (0., 0.)).unwrap();
-        let at = |x: usize, y: usize| img.data()[(y * 220 + x) * 4];
-        assert_eq!(at(110, 32), 225);
-        assert!((226..255).contains(&at(110, 0)));
-        assert!(at(110, 3) < 225);
-        // Adjacent pixel centers on the arc and straight edge have slightly different coverage.
-        assert!(at(23, 0).abs_diff(at(24, 0)) <= 2);
-        assert_eq!(at(24, 0), at(110, 0));
-        assert_eq!(img.data()[3], 0);
-    }
-
-    #[test]
-    fn clipped_plate_remains_premultiplied() {
-        let src = Pixmap::new(1, 1).unwrap();
-        for scale in [1., 1.25, 1.5, 2.] {
-            let (p, _, _) = dock_glass(&src, -5.2, 0.4, 36.*scale, 210.*scale, 24.*scale,
-                12.*scale, (-1920., 0.), (0., 0.)).unwrap();
-            assert!(p.data().chunks_exact(4).all(|c| c[..3].iter().all(|&v| v <= c[3])));
-        }
-    }
-}
-
-fn clear_rim_light(depth: f32, band: f32, lit: f32, light: bool) -> (f32, f32) {
-    let t = (depth / band).clamp(0.0, 1.0);
-    let crown = (1.0 - t * 4.5).max(0.0).powi(2);
-    let trough = (1.0 - ((t - 0.22) * 5.0).powi(2)).max(0.0).powi(2);
-    let lip = (1.0 - ((t - 0.12) * 7.2).powi(2)).max(0.0).powi(2);
-    let roll = (1.0 - ((t - 0.48) * 2.2).powi(2)).max(0.0).powi(2);
-    if light {
-        let shine = crown * (0.025 + 0.14 * lit);
-        let ret = lip * 0.05 * (1.0 - lit) + roll * (0.006 + 0.015 * lit);
-        let ext = trough * (0.028 - 0.012 * lit) + crown * 0.015 * (1.0 - lit);
-        ((1.0 - shine - ret - ext).clamp(0.0, 1.0), shine * 255.0 + ret * 248.0)
-    } else {
-        let shine = crown * (0.035 + 0.26 * lit);
-        let ret = lip * 0.09 * (1.0 - lit) + roll * (0.008 + 0.024 * lit);
-        let ext = trough * (0.068 - 0.024 * lit) + crown * 0.035 * (1.0 - lit);
-        ((1.0 - shine - ret - ext).clamp(0.0, 1.0), shine * 255.0 + ret * 242.0)
-    }
-}
-
-fn lens(
-    src: &Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, band: f32, origin: (f32, f32), src_at: (f32, f32),
-) -> Option<(Pixmap, i32, i32)> {
-    lens_impl(src, x, y, w, h, r, band, origin, src_at, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn lens_impl(
-    src: &Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, band: f32, origin: (f32, f32), src_at: (f32, f32), airy: Option<bool>,
-) -> Option<(Pixmap, i32, i32)> {
-    let (x0, y0) = (x.floor() as i32, y.floor() as i32);
-    let (pw, ph) = ((x + w).ceil() as i32 - x0, (y + h).ceil() as i32 - y0);
-    if pw <= 0 || ph <= 0 {
-        return None;
-    }
-    let mut out = Pixmap::new(pw as u32, ph as u32)?;
-    let (sw, sh) = (src.width() as i32, src.height() as i32);
-    let sd = src.data();
-    let (cx, cy, hx, hy) = (x + w / 2.0, y + h / 2.0, w / 2.0 - r, h / 2.0 - r);
-    let od = out.data_mut();
-    let px_at = |sx: i32, sy: i32| -> [f32; 4] {
-        let i = ((sy.clamp(0, sh - 1) * sw + sx.clamp(0, sw - 1)) * 4) as usize;
-        [sd[i] as f32, sd[i + 1] as f32, sd[i + 2] as f32, sd[i + 3] as f32]
-    };
-    // well inside the rim the lens does nothing: those spans are a straight copy of the source
-    let inner = band.max(r);
-    let (ix0, ix1) = (((x + inner) - x0 as f32).ceil().max(0.0) as i32, ((x + w - inner) - x0 as f32).floor().min(pw as f32) as i32);
-    let (iy0, iy1) = ((y + band - y0 as f32).ceil() as i32, (y + h - band - y0 as f32).floor() as i32);
-    let (offx, offy) = ((origin.0 - src_at.0).round() as i32 + x0, (origin.1 - src_at.1).round() as i32 + y0);
-    for j in 0..ph {
-        let copy_row = j >= iy0 && j < iy1 && ix1 > ix0;
-        if copy_row {
-            let (sy, sx0) = (offy + j, offx + ix0);
-            if sy >= 0 && sy < sh && sx0 >= 0 && sx0 + (ix1 - ix0) <= sw {
-                let s = ((sy * sw + sx0) * 4) as usize;
-                let d = ((j * pw + ix0) * 4) as usize;
-                let n = ((ix1 - ix0) * 4) as usize;
-                od[d..d + n].copy_from_slice(&sd[s..s + n]);
-            } else {
-                for i in ix0..ix1 {
-                    let p = px_at(offx + i, sy);
-                    let d = ((j * pw + i) * 4) as usize;
-                    for k in 0..4 {
-                        od[d + k] = p[k] as u8;
-                    }
-                }
-            }
-        }
-        // straight top and bottom edges: the lens only moves rows, the same for the whole span, so blend two source rows
-        let band_row = !copy_row && ix1 > ix0 && (j < iy0 || j >= iy1);
-        if band_row {
-            let py = y0 as f32 + j as f32 + 0.5;
-            let top = py - y < y + h - py;
-            let depth = if top { py - y } else { y + h - py };
-            let cov = (0.5 + depth).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                let ny: f32 = if top { -1.0 } else { 1.0 };
-                let e = (1.0 - depth / band).max(0.0);
-                let pull = lens_pull(band, e);
-                let scy = origin.1 + py - ny * pull - src_at.1 - 0.5;
-                let split = dispersion(e,band);
-                // A shifted channel can cross a texel boundary. Interpolate
-                // its own neighbours instead of extrapolating the green pair.
-                let rows = [scy-ny*split,scy,scy+ny*split].map(|v| {
-                    let f=v.floor();
-                    let row=|y:i32| (y.clamp(0,sh-1)*sw) as usize*4;
-                    (row(f as i32),row(f as i32+1),v-f)
-                });
-                let lit = (0.35 + 0.65 * (-ny * 0.85).max(0.0)).min(1.0);
-                let (gain, spec) = match airy {
-                    Some(light) => clear_rim_light(depth, band, lit, light),
-                    None => rim_light(depth, band, lit),
-                };
-
-                for i in ix0..ix1 {
-                    let sx = (offx + i).clamp(0, sw - 1) as usize * 4;
-                    let o = ((j * pw + i) * 4) as usize;
-                    for k in 0..3 {
-                        let (r0,r1,weight)=rows[k];
-                        let (a, b) = (sd[r0 + sx + k] as f32, sd[r1 + sx + k] as f32);
-                        let val = a + (b - a) * weight;
-                        od[o + k] = if airy == Some(true) {
-                            ((val * gain + spec).clamp(0.0, 255.0) * cov) as u8
-                        } else {
-                            bevel(val, gain, spec, cov)
-                        };
-                    }
-                    od[o + 3] = (255.0 * cov) as u8;
-                }
-            }
-        }
-        for i in 0..pw {
-            if (copy_row || band_row) && i >= ix0 && i < ix1 {
-                continue;
-            }
-            let (px, py) = (x0 as f32 + i as f32 + 0.5, y0 as f32 + j as f32 + 0.5);
-            // signed distance to the rounded rect, and the outward normal
-            let (dx, dy) = (px - cx, py - cy);
-            let (qx, qy) = (dx.abs() - hx, dy.abs() - hy);
-            let (mx, my) = (qx.max(0.0), qy.max(0.0));
-            let outer = (mx * mx + my * my).sqrt();
-            let d = outer + qx.max(qy).min(0.0) - r;
-            if d > 0.5 {
-                continue;
-            }
-            let (mut nx, mut ny) = if outer > 0.0 { (mx / outer, my / outer) } else if qx > qy { (1.0, 0.0) } else { (0.0, 1.0) };
-            nx *= dx.signum();
-            ny *= dy.signum();
-            let depth = -d; // px inside the rim
-            // lens: near the rim, look further in (the wallpaper is pulled toward the edge and stretched)
-            let e = (1.0 - depth / band).max(0.0);
-            let pull = lens_pull(band, e);
-            let (scx, scy) = (origin.0 + px - nx * pull - src_at.0 - 0.5, origin.1 + py - ny * pull - src_at.1 - 0.5);
-            let (fx, fy) = (scx.floor(), scy.floor());
-            let (tx, ty) = (scx - fx, scy - fy);
-            let (ix, iy) = (fx as i32, fy as i32);
-            let (a, b, c, dd) = (px_at(ix, iy), px_at(ix + 1, iy), px_at(ix, iy + 1), px_at(ix + 1, iy + 1));
-            let mut col = [0f32; 4];
-            let split = dispersion(e,band);
-            for k in 0..3 {
-                let delta = (k as f32-1.)*split;
-                let (tx,ty)=(tx+nx*delta,ty+ny*delta);
-                let (a,b,c,d,tx,ty) = if (0.0..=1.0).contains(&tx) && (0.0..=1.0).contains(&ty) {
-                    (a[k],b[k],c[k],dd[k],tx,ty)
-                } else {
-                    let (dx,dy)=(tx.floor(),ty.floor());
-                    let (x,y)=(ix+dx as i32,iy+dy as i32);
-                    (px_at(x,y)[k],px_at(x+1,y)[k],px_at(x,y+1)[k],px_at(x+1,y+1)[k],tx-dx,ty-dy)
-                };
-                col[k] = (a+(b-a)*tx)*(1.-ty)+(c+(d-c)*tx)*ty;
-            }
-            // specular rim: light from above, a little from the left
-            let key=(-ny*0.85-nx*0.15).max(0.);
-            let glint=(2.*nx*ny).max(0.).powi(4);
-            let lit=(0.35+0.65*key+0.57*glint).min(1.);
-            let (gain, spec) = match airy {
-                Some(light) => clear_rim_light(depth, band, lit, light),
-                None => rim_light(depth, band, lit),
-            };
-            let cov = (0.5 - d).clamp(0.0, 1.0); // anti-aliased edge
-            let o = ((j * pw + i) * 4) as usize;
-            for k in 0..3 {
-                od[o + k] = if airy == Some(true) {
-                    ((col[k] * gain + spec).clamp(0.0, 255.0) * cov) as u8
-                } else {
-                    bevel(col[k], gain, spec, cov)
-                };
-            }
-            od[o + 3] = (255.0 * cov) as u8;
-        }
-    }
-    Some((out, x0, y0))
-}
-
 static D3D_DEV: std::sync::LazyLock<
     std::sync::Mutex<
         Option<(
@@ -2246,9 +1563,8 @@ static D3D_DEV: std::sync::LazyLock<
 static D3D_CTX_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
 
-/// Drop unused thread-local text/shadow caches when transient surfaces close.
+/// Drop unused thread-local text caches when transient surfaces close.
 pub fn release_idle_caches() {
-    RR_SHADOW.with(|slot| { slot.borrow_mut().take(); });
     RENDERED.with(|slot| {
         let mut images = slot.borrow_mut();
         if images.values().flatten().map(|p| p.data().len()).sum::<usize>() > 512*1024 {

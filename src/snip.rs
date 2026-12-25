@@ -376,10 +376,6 @@ pub fn take_staged_capture() -> Option<CapturedScreen> {
 }
 
 impl SnipOverlay {
-    pub fn open() -> Option<Self> {
-        capture_virtual_screen().and_then(Self::open_captured)
-    }
-
     pub fn open_captured(cap: CapturedScreen) -> Option<Self> {
         unsafe {
             let CapturedScreen { vx, vy, vw, vh, prev_fg, mut raw } = cap;

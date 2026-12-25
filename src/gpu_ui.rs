@@ -154,7 +154,6 @@ pub enum PlateStyle {
     ClearDark = 1,
     FrostedPanel = 2,
     SolidBar = 3,
-    SnipDim = 4,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -346,14 +345,17 @@ impl GpuDrawList {
         self.offset_stack.clear();
     }
 
+    #[cfg(test)]
     pub fn vertex_count(&self) -> usize {
         self.verts.len()
     }
 
+    #[cfg(test)]
     pub fn batch_count(&self) -> usize {
         self.cmds.len()
     }
 
+    #[cfg(test)]
     pub fn plate_count(&self) -> usize {
         self.plates.len()
     }
@@ -862,10 +864,6 @@ impl TexCache {
         self.map.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-
     pub fn clear(&mut self) {
         self.map.clear();
     }
@@ -952,6 +950,7 @@ impl TexCache {
         }
     }
 
+    #[allow(dead_code)]
     pub fn update_existing(&mut self, ctx: &ID3D11DeviceContext, key: u64, w: u32, h: u32, bgra: &[u8]) -> bool {
         self.tick = self.tick.saturating_add(1);
         let Some(entry) = self.map.get_mut(&key) else {
@@ -975,7 +974,8 @@ impl TexCache {
     }
 }
 
-/// Pure LRU eviction tracker used both by `TexCache` unit tests and deterministic eviction checks.
+/// Pure LRU eviction tracker used by deterministic eviction tests until O(1) LRU lands in P1-4.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct LruTracker {
     map: HashMap<u64, u64>,
@@ -983,6 +983,7 @@ pub struct LruTracker {
     cap: usize,
 }
 
+#[cfg(test)]
 impl LruTracker {
     pub fn new(cap: usize) -> Self {
         Self {
@@ -1604,6 +1605,7 @@ impl GpuSurface {
         self.pipe.as_ref().map_or(8192, |p| p.max_tex_dim)
     }
 
+    #[cfg(test)]
     pub fn cached_textures_len(&self) -> usize {
         self.tex_cache.len()
     }
@@ -1935,6 +1937,7 @@ impl GpuSurface {
         ok
     }
 
+    #[allow(dead_code)]
     pub fn update_texture_rgba(&mut self, key: u64, w: u32, h: u32, bgra: &[u8]) -> bool {
         let mut stale = false;
         let ok = crate::gfx::with_d3d(|dev, ctx| {
