@@ -1,11 +1,11 @@
-MacDock V51.1 · Quick Start (Windows 11 x64)
+MacDock V51.2 · Quick Start (Windows 11 x64)
 
 1. Launch
    - Extract the entire ZIP to a normal folder (keep the `fonts` folder) and run `macdock.exe`.
    - On first run, MacDock hides the Windows taskbar and auto-discovers pinned apps (up to 10).
 
 2. Everyday Controls
-   - Hover the Dock: translucent Liquid Glass bar with frameless transparent icons by default, plus GPU lens and spring magnification.
+   - Hover the Dock: Apple-style Clear Liquid Glass bar with frameless transparent icons by default, plus GPU lens and spring magnification.
    - Win tap opens the Apps drawer; Win+S / Win+Q Spotlight; Win+A Control Center; Win+N Notification Center; Win+V clipboard history (native Rust takeover, toggle in Settings → Takeover).
    - Drag icons: reorder pinned apps smoothly or drag away from the Dock to unpin.
    - Drag & drop files: drop onto an app icon to open, or onto Recycle Bin to delete.

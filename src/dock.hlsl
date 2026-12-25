@@ -41,14 +41,15 @@ float sd_rrect(float2 p, float2 half_sz, float r) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-// Fast 5-tap GPU dual-pass frosted sample around uv
-float3 sample_frost(float2 uv, float2 spread) {
-    float3 c = tex0.SampleLevel(smp_linear, saturate(uv), 0.0).rgb * 0.36;
-    c += tex0.SampleLevel(smp_linear, saturate(uv + float2( spread.x,  spread.y)), 0.0).rgb * 0.16;
-    c += tex0.SampleLevel(smp_linear, saturate(uv + float2(-spread.x,  spread.y)), 0.0).rgb * 0.16;
-    c += tex0.SampleLevel(smp_linear, saturate(uv + float2( spread.x, -spread.y)), 0.0).rgb * 0.16;
-    c += tex0.SampleLevel(smp_linear, saturate(uv + float2(-spread.x, -spread.y)), 0.0).rgb * 0.16;
-    return c;
+// Fast edge-bevel optical dispersion sampler on crisp 1:1 native backdrop (no frosted acrylic wash)
+float3 sample_clear_glass(float2 uv, float2 disp_uv, float disp_strength) {
+    if (disp_strength <= 0.001) {
+        return tex0.SampleLevel(smp_linear, saturate(uv), 0.0).rgb;
+    }
+    float cr = tex0.SampleLevel(smp_linear, saturate(uv + disp_uv), 0.0).r;
+    float cg = tex0.SampleLevel(smp_linear, saturate(uv), 0.0).g;
+    float cb = tex0.SampleLevel(smp_linear, saturate(uv - disp_uv), 0.0).b;
+    return float3(cr, cg, cb);
 }
 
 float4 ps_plate(PlateVOut i) : SV_TARGET {
@@ -61,40 +62,39 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
     float r = min(plate_radius, min(half_sz.x, half_sz.y));
     float d = sd_rrect(p, half_sz, r);
 
-    // 1. Analytical multi-layered soft drop shadow (outside plate)
-    float2 sp = p - float2(0.0, (vertical > 0.5 ? 2.0 : 3.5) * dpi);
+    // 1. Soft grounded ambient drop shadow outside the glass capsule
+    float2 sp = p - float2(0.0, (vertical > 0.5 ? 2.2 : 4.2) * dpi);
     float ds = sd_rrect(sp, half_sz, r);
-    float sh_far  = exp(-max(ds, 0.0) / (9.5 * dpi)) * (vertical > 0.5 ? 0.16 : 0.24);
-    float sh_near = exp(-max(d,  0.0) / (2.6 * dpi)) * (vertical > 0.5 ? 0.14 : 0.20);
+    float sh_far  = exp(-max(ds, 0.0) / (10.5 * dpi)) * (vertical > 0.5 ? 0.18 : 0.30);
+    float sh_near = exp(-max(d,  0.0) / (2.8 * dpi)) * (vertical > 0.5 ? 0.14 : 0.22);
     float shadow_a = saturate(sh_far + sh_near) * plate_alpha;
 
-    // Early out far outside shadow bounds
     if (d > 28.0 * dpi) {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
 
-    // Anti-aliased coverage for glass interior
     float aa = max(fwidth(d), 0.75);
     float inside = saturate(0.5 - d / aa);
     if (inside <= 0.001) {
         return float4(0.0, 0.0, 0.0, shadow_a);
     }
 
-    // 2. Liquid Glass Edge Bevel & Refraction
-    float band = clamp(min(plate_size.x, plate_size.y) * 0.22, 6.0 * dpi, 18.0 * dpi);
+    // 2. Apple macOS 26 Clear Liquid Glass: optically clear interior + curved refractive lens bevel
+    float band = clamp(min(plate_size.x, plate_size.y) * 0.22, 8.5 * dpi, 15.5 * dpi);
     float depth_in = max(-d, 0.0);
-    float bevel = saturate(1.0 - depth_in / band);
-    float bevel2 = bevel * bevel;
+    float e = saturate(1.0 - depth_in / band);
+    float e2 = e * e;
 
-    // Outward SDF gradient for normal direction
+    // Outward SDF normal along straight runs and rounded ends
     float2 q = abs(p) - half_sz + r;
     float2 n_grad = (q.x > 0.0 && q.y > 0.0)
         ? normalize(q) * sign(p)
         : (q.x > q.y ? float2(sign(p.x), 0.0) : float2(0.0, sign(p.y)));
 
-    // Subtle inward refraction + chromatic dispersion along glass rim
+    // Monotonic fold-free lens refraction pull (zero distortion in center, crisp optical bend at glass rim)
+    float pull = band * e2 * (0.98 - 0.325 * e);
     float2 base_uv = (i.px - bd_xform.xy) * bd_xform.zw;
-    float2 refr_px = -n_grad * (bevel2 * 6.5 * dpi);
+    float2 refr_px = -n_grad * pull;
 
     // 3. Interactive Cursor Liquid Moving Lens
     float lens_fall = 0.0;
@@ -104,54 +104,69 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
         float2 ld = i.px - lens_pos;
         float u2 = dot(ld, ld) / (rad * rad);
         lens_fall = pow(saturate(1.0 - u2), 2.0) * lens_power;
-        lens_shift = -ld * float2(0.11, 0.18) * lens_fall;
+        lens_shift = -ld * float2(0.08, 0.14) * lens_fall;
     }
 
     float2 sample_uv = base_uv + (refr_px + lens_shift) * bd_xform.zw;
-    float2 blur_spread = (1.6 * dpi) * bd_xform.zw;
+    float disp_px = clamp(band * 0.11, 0.9 * dpi, 2.2 * dpi) * (e2 * e);
+    float2 disp_uv = n_grad * disp_px * bd_xform.zw;
 
-    float3 glass_rgb;
-    if (has_backdrop > 0.5) {
-        float2 disp = n_grad * (bevel2 * 1.15 * dpi) * bd_xform.zw;
-        float3 mid = sample_frost(sample_uv, blur_spread);
-        float  cr  = tex0.SampleLevel(smp_linear, saturate(sample_uv + disp), 0.0).r;
-        float  cb  = tex0.SampleLevel(smp_linear, saturate(sample_uv - disp), 0.0).b;
-        glass_rgb  = lerp(mid, float3(cr, mid.g, cb), bevel2 * 0.42);
-        // Subtle saturation & vibrancy lift (macOS Liquid Glass optical polish)
-        float lum = dot(glass_rgb, float3(0.2126, 0.7152, 0.0722));
-        glass_rgb = saturate(lerp(float3(lum, lum, lum), glass_rgb, 1.18));
-    } else {
-        glass_rgb = dark_mode > 0.5 ? float3(0.14, 0.15, 0.18) : float3(0.86, 0.88, 0.92);
-    }
+    // 4. Physical rolled-edge Clear Liquid Glass lighting (airy, crystal-light Fresnel bevel)
+    float t = saturate(depth_in / band);
+    float key = saturate(-n_grad.y * 0.85 - n_grad.x * 0.15);
+    float glint = pow(saturate(2.0 * n_grad.x * n_grad.y), 4.0);
+    float lit = saturate(0.28 + 0.72 * key + 0.52 * glint);
 
-    // Soft glass body fill (adaptive contrast)
-    float3 body = dark_mode > 0.5 ? float3(0.11, 0.12, 0.15) : float3(0.95, 0.96, 0.98);
-    float body_mix = has_backdrop > 0.5 ? (dark_mode > 0.5 ? 0.20 : 0.16) : 0.78;
-    glass_rgb = lerp(glass_rgb, body, body_mix);
+    float crown = pow(saturate(1.0 - t * 4.5), 2.0);
+    float trough = pow(saturate(1.0 - pow((t - 0.20) * 5.2, 2.0)), 2.0);
+    float lip = pow(saturate(1.0 - pow((t - 0.12) * 7.2, 2.0)), 2.0);
+    float roll = pow(saturate(1.0 - pow((t - 0.48) * 2.2, 2.0)), 2.0);
 
-    // Optional user glass tint
-    glass_rgb = lerp(glass_rgb, tint_rgba.rgb, tint_rgba.a);
+    float shine = crown * (0.04 + 0.34 * lit);
+    float ret_light = lip * 0.13 * (1.0 - lit) + roll * (0.01 + 0.032 * lit);
+    float extinction = trough * (0.085 - 0.03 * lit) + crown * 0.05 * (1.0 - lit);
+    float gain = saturate(1.0 - shine - ret_light - extinction);
+    float spec = shine + ret_light * 0.94;
 
-    // 4. Vertical sky sheen & Fresnel rim specular highlight
+    // Directional Schlick-Fresnel glass rim: luminous at curved shoulders & top edge, feather-soft on bottom
     float v = saturate((i.px.y - plate_pos.y) / plate_size.y);
-    float top_sheen = pow(saturate(1.0 - v * 2.4), 2.0) * 0.12;
-    float bot_bounce = pow(saturate((v - 0.65) / 0.35), 2.0) * 0.06;
-    glass_rgb += float3(1.0, 0.99, 0.97) * top_sheen + float3(0.92, 0.95, 1.0) * bot_bounce;
+    float u = saturate((i.px.x - plate_pos.x) / plate_size.x);
+    float edge_ring = exp(-abs(d + 0.65 * dpi) / (0.95 * dpi));
+    float end_boost = 0.42 + 0.58 * pow(abs(u * 2.0 - 1.0), 2.4);
+    float top_bias = lerp(0.18, 1.0, saturate(-n_grad.y * 0.5 + 0.5));
+    float corner_bounce = pow(saturate(abs(n_grad.x)), 2.0) * 0.24;
+    float lens_gleam = lens_fall * pow(saturate(1.0 - depth_in / (5.5 * dpi)), 2.0) * (v < 0.5 ? 0.32 : 0.18);
+    float rim_spec = edge_ring * ((0.06 + 0.28 * top_bias + corner_bounce) * end_boost) + lens_gleam;
 
-    // Sharp 1.1px specular border (stronger along top & bottom edges, boosted by cursor lens)
-    float edge_ring = exp(-abs(d + 0.65 * dpi) / (0.85 * dpi));
-    float top_bias  = lerp(0.55, 1.0, saturate(-n_grad.y * 0.5 + 0.5));
-    float lens_gleam = lens_fall * pow(saturate(1.0 - depth_in / (5.0 * dpi)), 2.0) * (v < 0.5 ? 0.36 : 0.22);
-    float rim_strength = edge_ring * (0.28 + 0.22 * top_bias) + lens_gleam;
-    glass_rgb = saturate(glass_rgb + float3(1.0, 0.98, 0.95) * rim_strength);
+    // Whisper of top specular glass curvature (zero acrylic fog in center)
+    float top_kiss = pow(saturate(1.0 - v * 6.0), 2.0) * 0.035;
+    float outer_line = exp(-abs(d - 0.40 * dpi) / (0.65 * dpi)) * 0.13;
 
-    // Subtle dark outer hairline for crisp edge separation on bright wallpapers
-    float outer_line = exp(-abs(d - 0.45 * dpi) / (0.55 * dpi)) * 0.16;
+    if (has_backdrop > 0.5) {
+        float3 bg = sample_clear_glass(sample_uv, disp_uv, e);
+        // Very subtle optical clarity/vibrancy boost without washing out to white acrylic
+        float lum = dot(bg, float3(0.2126, 0.7152, 0.0722));
+        bg = saturate(lerp(float3(lum, lum, lum), bg, 1.06));
 
-    float glass_a = (has_backdrop > 0.5 ? 0.94 : 0.84) * plate_alpha;
-    float final_a = inside * glass_a + (1.0 - inside) * shadow_a;
-    float3 premul = glass_rgb * (inside * glass_a) * (1.0 - outer_line * 0.4);
-    return float4(premul, final_a);
+        // Optional user glass tint (zero when DockTint == "none")
+        bg = lerp(bg, tint_rgba.rgb, tint_rgba.a);
+
+        // Apply physical rolled-edge gain + specular + highlight shoulder preservation (keeps rim crisp on white wallpapers)
+        float3 shoulder = max(bg - 0.72, 0.0) * max(1.0 - gain, 0.0) * 0.27;
+        float3 glass_rgb = saturate(bg * gain + float3(spec, spec * 0.995, spec * 0.985) - shoulder);
+        glass_rgb = saturate(glass_rgb + float3(1.0, 0.99, 0.97) * (rim_spec + top_kiss));
+
+        float glass_a = plate_alpha;
+        float final_a = inside * glass_a + (1.0 - inside) * shadow_a;
+        float3 premul = glass_rgb * (inside * glass_a) * (1.0 - outer_line * 0.35);
+        return float4(premul, final_a);
+    } else {
+        // Pure transparent glass fallback when no backdrop texture is available (zero opaque acrylic fill)
+        float rim_a = saturate(rim_spec + spec * 0.85 + top_kiss + 0.08) * plate_alpha;
+        float3 rim_rgb = lerp(float3(0.95, 0.97, 1.0), tint_rgba.rgb, tint_rgba.a);
+        float final_a = inside * rim_a + (1.0 - inside) * shadow_a;
+        return float4(rim_rgb * (inside * rim_a), final_a);
+    }
 }
 
 // ------------------------------------------------------------------ Pass 2: Batched Sprites & SDF Primitives

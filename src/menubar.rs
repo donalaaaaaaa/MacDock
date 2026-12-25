@@ -107,7 +107,6 @@ enum Item {
     Net,
     Apps,
     Search,
-    Cc,
     Clock,
 }
 
@@ -1036,7 +1035,7 @@ impl MenuBar {
                 matches!(
                     (s.item, e),
                     (Item::Chevron, Extra::Tray)
-                        | (Item::Cc, Extra::ControlCenter)
+                        | (Item::Net, Extra::ControlCenter)
                         | (Item::Clock, Extra::Notifications)
                         | (Item::Apps, Extra::Launchpad)
                         | (Item::Search, Extra::Spotlight)
@@ -1053,7 +1052,7 @@ impl MenuBar {
     pub fn extra_span(&self, e: Extra) -> Option<(i32, i32)> {
         let item = match e {
             Extra::Tray => Item::Chevron,
-            Extra::ControlCenter => Item::Cc,
+            Extra::ControlCenter => Item::Net,
             Extra::Notifications => Item::Clock,
             Extra::Settings => Item::Logo,
             Extra::Launchpad => Item::Apps,
@@ -1083,7 +1082,6 @@ impl MenuBar {
                 return None;
             }
             Item::Net => return Some(BarAct::Flyout(Extra::ControlCenter, r)),
-            Item::Cc => return Some(BarAct::Flyout(Extra::ControlCenter, r)),
             Item::Search => return Some(BarAct::Flyout(Extra::Spotlight, r)),
             Item::Apps => return Some(BarAct::Flyout(Extra::Launchpad, r)),
             Item::Clock => return Some(BarAct::Flyout(Extra::Notifications, r)),
@@ -1407,7 +1405,6 @@ impl MenuBar {
             Item::Net => if matches!(self.net, Net::WifiLimited | Net::WiredLimited) { 17.0 + NET_BANG } else { 17.0 },
             Item::Search => self.text_w("\u{E721}", self.glyph_font(GLYPH_PX)),
             Item::Apps => 16.,
-            Item::Cc => 19.0,
             Item::Clock => self.text_w(&self.clock, self.font(500)),
         }
     }
@@ -1429,7 +1426,7 @@ impl MenuBar {
         if self.battery.is_some() {
             right.push(Item::Battery);
         }
-        right.extend([Item::Net, Item::Apps, Item::Search, Item::Cc, Item::Clock]);
+        right.extend([Item::Net, Item::Apps, Item::Search, Item::Clock]);
         let mut x = self.screen_w - SIDE;
         for it in right.into_iter().rev() {
             let w = self.content_w(it) + PAD_X * 2.0;
@@ -1590,7 +1587,6 @@ impl MenuBar {
                         }
                     }
                 }
-                Item::Cc => draw_cc(&mut content, cx, mid, dpi),
                 Item::Clock => self.draw_text(&mut content, &self.clock, self.font(500), cx, mid),
             }
         }
@@ -1873,24 +1869,6 @@ fn draw_logo(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
     if let Some(path)=p.finish() {
         pm.fill_path(&path,&white(255),FillRule::Winding,
             Transform::from_scale(dpi,dpi).post_translate(x.round(),(mid-9.1*dpi).round()),None);
-    }
-}
-
-/// Two switch pills, knob left in the top one and right in the bottom one.
-fn draw_cc(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
-    let (w, h, gap) = (19.0 * dpi, 6.9 * dpi, 2.2 * dpi);
-    let top = mid - (h * 2.0 + gap) / 2.0;
-    for i in 0..2 {
-        let y=top+i as f32*(h+gap);
-        if let Some(p)=gfx::rrect(x,y,w,h,h/2.) {
-            pm.fill_path(&p,&white(255),FillRule::Winding,Transform::identity(),None);
-        }
-        let cx=if i==0 {x+h/2.} else {x+w-h/2.};
-        if let Some(p)=PathBuilder::from_circle(cx,y+h/2.,2.28*dpi) {
-            let mut hole=white(255);
-            hole.blend_mode=tiny_skia::BlendMode::Clear;
-            pm.fill_path(&p,&hole,FillRule::Winding,Transform::identity(),None);
-        }
     }
 }
 

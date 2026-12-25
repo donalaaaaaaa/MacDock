@@ -1288,6 +1288,9 @@ impl Dock {
             self.look_pending = true;
             self.fit_icons();
             self.fit_window();
+            if old.icon_size != self.cfg.icon_size {
+                self.load_frost();
+            }
             if !self.cfg.auto_hide {
                 self.reserve();
             }
@@ -1309,6 +1312,7 @@ impl Dock {
         }
         if old.dock_gap != self.cfg.dock_gap {
             self.fit_window();
+            self.load_frost();
             if !self.cfg.auto_hide {
                 self.reserve();
             }
@@ -1375,17 +1379,20 @@ impl Dock {
             self.glass = None;
             self.wall_strip = None;
             self.behind = None;
+            self.backdrop_gen += 1;
             self.drawn_hash = 0;
             return;
         }
         let sig = gfx::wallpaper_sig();
         self.wall_sig = (sig, 0);
-        if let Some((pm, map)) = gfx::wallpaper_band(self.display.rect, self.edge()) {
+        let band_px = ((self.plate_h() + self.bottom_gap() + 64.0) * self.dpi).ceil().max(180.0) as u32;
+        if let Some((pm, map)) = gfx::wallpaper_band(self.display.rect, self.edge(), band_px) {
             self.glass = Some(pm);
             self.glass_map = map;
         }
         self.wall_strip = None;
         self.behind = None;
+        self.backdrop_gen += 1;
         self.drawn_hash = 0;
     }
 
@@ -3205,19 +3212,26 @@ impl Dock {
         }
 
         let transparent = self.cfg.dock_transparent;
-        // Prepare wallpaper + optional live backdrop texture ONLY when glass plate is enabled
+        // Prepare crisp 1:1 native wallpaper + live window backdrop texture (with 16 DIP refraction margin)
         if transparent {
             self.behind = None;
         } else {
+            let pad_dip = 16.0;
             let (rl, rt, rr, rb) = match edge {
-                DockEdge::Bottom => (win_x, win_y + ply, win_x + self.win_w, win_y + ply + plh),
-                DockEdge::Left | DockEdge::Right => (win_x + plx, win_y + ply, win_x + plx + plw, win_y + ply + plh),
+                DockEdge::Bottom => (win_x, win_y + ply - pad_dip, win_x + self.win_w, win_y + ply + plh + pad_dip),
+                DockEdge::Left | DockEdge::Right => (
+                    win_x + plx - pad_dip,
+                    win_y + ply - pad_dip,
+                    win_x + plx + plw + pad_dip,
+                    win_y + ply + plh + pad_dip,
+                ),
             };
+            let dr = self.display.rect;
             let region = RECT {
-                left: (rl * dpi).floor() as i32,
-                top: (rt * dpi).floor() as i32,
-                right: (rr * dpi).ceil() as i32,
-                bottom: (rb * dpi).ceil() as i32,
+                left: ((rl * dpi).floor() as i32).max(dr.left),
+                top: ((rt * dpi).floor() as i32).max(dr.top),
+                right: ((rr * dpi).ceil() as i32).min(dr.right),
+                bottom: ((rb * dpi).ceil() as i32).min(dr.bottom),
             };
             let glass_id = self.glass.as_ref().map_or(0, |g| g.data().as_ptr() as usize);
             let bd_cached = self.behind.as_ref().is_some_and(|c| c.0 == region && c.1 == self.backdrop_gen && c.2 == glass_id)
@@ -3228,15 +3242,19 @@ impl Dock {
                     if self.wall_strip.as_ref().is_none_or(|w| w.0 != region || w.1 != glass_id) {
                         if let Some(mut strip) = Pixmap::new((region.right - region.left).max(1) as u32, (region.bottom - region.top).max(1) as u32) {
                             let (sx, sy, ox, oy) = self.glass_map;
+                            let dx = (self.display.rect.left - region.left) as f32 + ox;
+                            let dy = (self.display.rect.top - region.top) as f32 + oy;
+                            let quality = if (sx - 1.0).abs() < 0.001 && (sy - 1.0).abs() < 0.001 {
+                                FilterQuality::Nearest
+                            } else {
+                                FilterQuality::Bilinear
+                            };
                             strip.draw_pixmap(
                                 0,
                                 0,
                                 g.as_ref(),
-                                &PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() },
-                                Transform::from_scale(sx, sy).post_translate(
-                                    (self.display.rect.left - region.left) as f32 + ox,
-                                    (self.display.rect.top - region.top) as f32 + oy,
-                                ),
+                                &PixmapPaint { quality, ..Default::default() },
+                                Transform::from_scale(sx, sy).post_translate(dx, dy),
                                 None,
                             );
                             self.wall_strip = Some((region, glass_id, strip));
@@ -3249,7 +3267,7 @@ impl Dock {
                             }
                             bd.draw(region, &mut comp);
                         }
-                        gfx::blur(&mut comp, (5.5 * d).clamp(4.0, 10.0));
+                        // Zero CPU acrylic blur: keep full 1:1 native sharpness for Apple Clear Liquid Glass optics.
                         self.behind = Some((region, self.backdrop_gen, glass_id, comp));
                     }
                 }
@@ -3311,29 +3329,21 @@ impl Dock {
 
         gpu.begin_frame();
 
-        // 1. Separators (analytical SDF hairline; subtle dual-contrast when dock is transparent)
-        let sep_rgba = if transparent {
-            [1.0, 1.0, 1.0, 0.42]
-        } else if self.system_dark {
-            [1.0, 1.0, 1.0, 0.34]
-        } else {
-            [0.12, 0.12, 0.14, 0.32]
-        };
+        // 1. Separators (analytical dual-contrast SDF hairline: crisp over both light and dark wallpapers)
+        let sep_rgba = [1.0, 1.0, 1.0, 0.44];
         for &sx in &self.seps {
             let pad = if vertical { (plh.min(plw) * 0.24) as f32 } else { (plh * 0.20).round() as f32 };
             if vertical {
-                if transparent {
-                    gpu.push_rrect(
-                        ((plx + sox) as f32 + pad) * d,
-                        ((sx + soy) as f32) * d,
-                        (plw as f32 - 2.0 * pad) * d,
-                        1.5 * d,
-                        0.75 * d,
-                        [0.0, 0.0, 0.0, 0.24],
-                        0.0,
-                        0.0,
-                    );
-                }
+                gpu.push_rrect(
+                    ((plx + sox) as f32 + pad) * d,
+                    ((sx + soy) as f32) * d,
+                    (plw as f32 - 2.0 * pad) * d,
+                    1.5 * d,
+                    0.75 * d,
+                    [0.0, 0.0, 0.0, 0.22],
+                    0.0,
+                    0.0,
+                );
                 gpu.push_rrect(
                     ((plx + sox) as f32 + pad) * d,
                     ((sx + soy - 0.5) as f32) * d,
@@ -3345,18 +3355,16 @@ impl Dock {
                     0.0,
                 );
             } else {
-                if transparent {
-                    gpu.push_rrect(
-                        ((sx + sox) as f32) * d,
-                        ((ply + soy) as f32 + pad) * d,
-                        1.5 * d,
-                        (plh as f32 - 2.0 * pad) * d,
-                        0.75 * d,
-                        [0.0, 0.0, 0.0, 0.24],
-                        0.0,
-                        0.0,
-                    );
-                }
+                gpu.push_rrect(
+                    ((sx + sox) as f32) * d,
+                    ((ply + soy) as f32 + pad) * d,
+                    1.5 * d,
+                    (plh as f32 - 2.0 * pad) * d,
+                    0.75 * d,
+                    [0.0, 0.0, 0.0, 0.22],
+                    0.0,
+                    0.0,
+                );
                 gpu.push_rrect(
                     ((sx + sox - 0.5) as f32) * d,
                     ((ply + soy) as f32 + pad) * d,

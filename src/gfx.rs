@@ -189,18 +189,68 @@ pub fn wallpaper(fw: u32, fh: u32) -> Option<Pixmap> {
     wallpaper_on(None, fw, fh)
 }
 
-/// Wallpaper crop for the edge behind a dock, plus `(sx, sy, ox, oy)` mapping into monitor screen pixels.
-pub fn wallpaper_band(mon: RECT, edge: crate::config::DockEdge) -> Option<(Pixmap, (f32, f32, f32, f32))> {
+/// Crisp 1:1 native-pixel wallpaper strip behind a dock edge, plus `(sx, sy, ox, oy)` where `sx = sy = 1.0`
+/// and `(ox, oy)` is the strip's top-left offset in physical pixels inside `mon`.
+pub fn wallpaper_band(mon: RECT, edge: crate::config::DockEdge, band_px: u32) -> Option<(Pixmap, (f32, f32, f32, f32))> {
     let mw = (mon.right - mon.left).max(1) as u32;
     let mh = (mon.bottom - mon.top).max(1) as u32;
-    let (fw, fh) = if edge.vertical() {
-        (mw.min(240), mh.min(720))
-    } else {
-        (mw.min(720), mh.min(240))
+    let (ox, oy, sw, sh) = dock_strip_rect(mw, mh, edge, band_px);
+    let screen_strip = RECT {
+        left: mon.left + ox as i32,
+        top: mon.top + oy as i32,
+        right: mon.left + (ox + sw) as i32,
+        bottom: mon.top + (oy + sh) as i32,
     };
-    let pm = wallpaper_on(Some(mon), fw, fh)?;
-    let map = (mw as f32 / pm.width().max(1) as f32, mh as f32 / pm.height().max(1) as f32, 0.0, 0.0);
-    Some((pm, map))
+    let pm = wallpaper_strip_pixels(mon, screen_strip, ox, oy, sw, sh)?;
+    Some((pm, (1.0, 1.0, ox as f32, oy as f32)))
+}
+
+fn dock_strip_rect(mw: u32, mh: u32, edge: crate::config::DockEdge, band_px: u32) -> (u32, u32, u32, u32) {
+    match edge {
+        crate::config::DockEdge::Bottom => {
+            let sh = band_px.clamp(1, mh);
+            (0, mh - sh, mw, sh)
+        }
+        crate::config::DockEdge::Left => {
+            let sw = band_px.clamp(1, mw);
+            (0, 0, sw, mh)
+        }
+        crate::config::DockEdge::Right => {
+            let sw = band_px.clamp(1, mw);
+            (mw - sw, 0, sw, mh)
+        }
+    }
+}
+
+fn wallpaper_strip_pixels(mon: RECT, screen_strip: RECT, ox: u32, oy: u32, sw: u32, sh: u32) -> Option<Pixmap> {
+    if let Some(p) = render_desktop_strip(screen_strip) {
+        return Some(p);
+    }
+    let path = spi_wallpaper()?;
+    if path.is_empty() {
+        return solid_background(sw, sh);
+    }
+    let path = if std::path::Path::new(&path).is_file() {
+        path
+    } else {
+        format!("{}\\Microsoft\\Windows\\Themes\\TranscodedWallpaper", std::env::var("APPDATA").ok()?)
+    };
+    let mw = (mon.right - mon.left).max(1) as u32;
+    let mh = (mon.bottom - mon.top).max(1) as u32;
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wp = wide(&path);
+        let dec = f.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        fill_strip_from(&frame.cast().ok()?, mw, mh, ox as i32, oy as i32, sw, sh)
+    }
+}
+
+#[test]
+fn dock_strip_rect_stays_aligned_to_each_edge() {
+    assert_eq!(dock_strip_rect(2560, 1600, crate::config::DockEdge::Bottom, 220), (0, 1380, 2560, 220));
+    assert_eq!(dock_strip_rect(2560, 1600, crate::config::DockEdge::Left, 220), (0, 0, 220, 1600));
+    assert_eq!(dock_strip_rect(2560, 1600, crate::config::DockEdge::Right, 220), (2340, 0, 220, 1600));
 }
 
 /// What the desktop shows on the monitor at `mon` (screen px; None = the primary one), fitted to `fw` x `fh`.
@@ -367,6 +417,93 @@ fn wall_crop_preserves_bounds(){
     assert_eq!((crop.left,crop.top,crop.right,crop.bottom),(800,2,1760,540));
     assert!(!half_wall(RECT{right:1919,..at}));
 }
+/// Render the desktop window and copy only `strip` (screen px) at full 1:1 native resolution.
+fn render_desktop_strip(strip: RECT) -> Option<Pixmap> {
+    let (host, r) = desktop_host()?;
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(host) }.as_bool() {
+        return None;
+    }
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let x0 = (strip.left - r.left).clamp(0, w);
+    let y0 = (strip.top - r.top).clamp(0, h);
+    let x1 = (strip.right - r.left).clamp(x0, w);
+    let y1 = (strip.bottom - r.top).clamp(y0, h);
+    let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    unsafe {
+        let sdc = GetDC(None);
+        let dc = CreateCompatibleDC(sdc);
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let out = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok().and_then(|bm| {
+            let old = SelectObject(dc, bm);
+            let ok = PrintWindow(host, dc, PRINT_WINDOW_FLAGS(2)).as_bool();
+            let _ = GdiFlush();
+            let res = if ok {
+                let src = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+                let mut v = vec![0u8; (cw * ch * 4) as usize];
+                let src_stride = w as usize * 4;
+                let dst_stride = cw as usize * 4;
+                for row in 0..ch as usize {
+                    let s_off = (y0 as usize + row) * src_stride + x0 as usize * 4;
+                    let d_off = row * dst_stride;
+                    v[d_off..d_off + dst_stride].copy_from_slice(&src[s_off..s_off + dst_stride]);
+                }
+                for p in v.chunks_exact_mut(4) {
+                    p[3] = 255;
+                }
+                has_rgb(&v).then(|| Pixmap::from_vec(v, IntSize::from_wh(cw, ch)?)).flatten()
+            } else {
+                None
+            };
+            SelectObject(dc, old);
+            let _ = DeleteObject(bm);
+            res
+        });
+        let _ = DeleteDC(dc);
+        let _ = GdiFlush();
+        ReleaseDC(None, sdc);
+        out
+    }
+}
+
+/// Cover-fit `src` to monitor `(mw, mh)` and pull only the exact 1:1 sub-rect `(sx, sy, sw, sh)` via WIC.
+fn fill_strip_from(src: &IWICBitmapSource, mw: u32, mh: u32, sx: i32, sy: i32, sw: u32, sh: u32) -> Option<Pixmap> {
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        src.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || sw == 0 || sh == 0 {
+            return None;
+        }
+        let s = (mw as f64 / w as f64).max(mh as f64 / h as f64);
+        let dw = ((w as f64 * s).ceil() as u32).max(mw);
+        let dh = ((h as f64 * s).ceil() as u32).max(mh);
+        let sc = f.CreateBitmapScaler().ok()?;
+        sc.Initialize(src, dw, dh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
+        let cv = f.CreateFormatConverter().ok()?;
+        cv.Initialize(&sc, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let rx = (((dw - mw) / 2) as i32 + sx).clamp(0, (dw.saturating_sub(sw)) as i32);
+        let ry = (((dh - mh) / 2) as i32 + sy).clamp(0, (dh.saturating_sub(sh)) as i32);
+        let rc = WICRect { X: rx, Y: ry, Width: sw as i32, Height: sh as i32 };
+        let mut v = vec![0u8; (sw * sh * 4) as usize];
+        cv.CopyPixels(&rc, sw * 4, &mut v).ok()?;
+        Pixmap::from_vec(v, IntSize::from_wh(sw, sh)?)
+    }
+}
+
 fn render_desktop() -> Option<(IWICBitmap, RECT)> {
     let (host, r) = desktop_host()?;
     // PrintWindow waits for Explorer to paint; when it is hung the callers fall back to the wallpaper file
