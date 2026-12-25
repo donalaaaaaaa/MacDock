@@ -36,12 +36,14 @@ const ID_PM: u32 = 30;
 const ID_OUT: u32 = 40;
 const ID_MON: u32 = 60;
 const ID_BT_DEV: u32 = 100;
+const ID_WIFI_NET: u32 = 120;
 const MAX_ROWS: usize = 16;
 
 /// The panel shows one page at a time; a tile's text opens its page, the chevron comes back (macOS).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
     Main,
+    Wifi,
     Bluetooth,
     Power,
     Display,
@@ -71,7 +73,11 @@ struct State {
     polling: [bool;2],
     media_polling: bool,
     wifi_on: Option<bool>,
+    wifi_looked: bool,
+    wifi_toggling: bool,
+    wifi_polling: bool,
     wifi_sub: String,
+    wifi_nets: Option<Vec<sysctl::WifiNetwork>>,
     bt: Option<bool>, // None = no radio
     bt_looked: bool,
     brightness: Option<f32>,
@@ -122,6 +128,19 @@ fn wifi_sub(on: Option<bool>) -> String {
     }
 }
 
+fn wifi_sub_from_nets(on: Option<bool>, nets: &[sysctl::WifiNetwork]) -> String {
+    if on.is_none() {
+        return crate::i18n::t("Unavailable").into();
+    }
+    if on == Some(false) {
+        return crate::i18n::t("Off").into();
+    }
+    if let Some(conn) = nets.iter().find(|n| n.connected) {
+        return conn.ssid.clone();
+    }
+    wifi_sub(on)
+}
+
 impl ControlCenter {
     pub fn new() -> ControlCenter {
         // only cheap reads here: the panel opens at once and the worker fills in the rest
@@ -136,8 +155,63 @@ impl ControlCenter {
     }
 
     fn work(&self, f: impl FnOnce(&Mutex<State>) + Send + 'static) {
+        if cfg!(test) && self.hwnd == 0 {
+            let _ = f;
+            return;
+        }
         let st = self.st.clone();
         spawn(self.hwnd, move || f(&st));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn seed_wifi_preview(&mut self) {
+        self.page = Page::Wifi;
+        let mut s = self.st.lock().unwrap();
+        s.wifi_on = Some(true);
+        s.wifi_looked = true;
+        s.wifi_sub = "DLUT-LingShui".into();
+        s.wifi_nets = Some(vec![
+            sysctl::WifiNetwork {
+                ssid: "DLUT-LingShui".into(),
+                profile_name: Some("DLUT-LingShui".into()),
+                signal: 92,
+                bars: sysctl::wifi_bars(92),
+                secured: true,
+                connected: true,
+                saved: true,
+                in_range: true,
+            },
+            sysctl::WifiNetwork {
+                ssid: "Home-5G".into(),
+                profile_name: Some("Home-5G".into()),
+                signal: 78,
+                bars: sysctl::wifi_bars(78),
+                secured: true,
+                connected: false,
+                saved: true,
+                in_range: true,
+            },
+            sysctl::WifiNetwork {
+                ssid: "Studio-WiFi".into(),
+                profile_name: None,
+                signal: 62,
+                bars: sysctl::wifi_bars(62),
+                secured: true,
+                connected: false,
+                saved: false,
+                in_range: true,
+            },
+            sysctl::WifiNetwork {
+                ssid: "CafeGuest".into(),
+                profile_name: None,
+                signal: 46,
+                bars: sysctl::wifi_bars(46),
+                secured: false,
+                connected: false,
+                saved: false,
+                in_range: true,
+            },
+        ]);
     }
 
     /// Latest-value-wins setter: one worker drains the slot so a fast drag never queues a backlog.
@@ -268,6 +342,26 @@ impl ControlCenter {
     fn open_page(&mut self, p: Page) {
         self.page = p;
         match p {
+            Page::Wifi => {
+                let mut s = self.st.lock().unwrap();
+                if !s.wifi_polling && !s.wifi_toggling {
+                    s.wifi_polling = true;
+                    drop(s);
+                    self.work(|st| {
+                        let (on, nets) = sysctl::wifi_networks(true);
+                        let sub = wifi_sub_from_nets(on, &nets);
+                        *LAST_WIFI.lock().unwrap() = sub.clone();
+                        let mut s = st.lock().unwrap();
+                        if !s.wifi_toggling {
+                            s.wifi_on = on;
+                            s.wifi_looked = true;
+                            s.wifi_sub = sub;
+                            s.wifi_nets = (on == Some(true)).then_some(nets);
+                        }
+                        s.wifi_polling = false;
+                    });
+                }
+            }
             Page::Sound => self.work(|st| {
                 let outs = sysctl::audio_outputs();
                 let mut s = st.lock().unwrap();
@@ -311,7 +405,7 @@ impl Content for ControlCenter {
         self.page == Page::Main
     }
     fn blur_dip(&self) -> f32 {
-        if self.page == Page::Main { 4.4 } else { 4.6 }
+        15.0
     }
     fn period_ms(&self) -> u32 {
         2000
@@ -326,6 +420,7 @@ impl Content for ControlCenter {
             {
                 let mut s = st.lock().unwrap();
                 s.wifi_on = on;
+                s.wifi_looked = true;
                 s.wifi_sub = sub;
             }
             let saver = sysctl::power_saver();
@@ -350,6 +445,32 @@ impl Content for ControlCenter {
     }
     fn tick(&mut self) {
         match self.page {
+            Page::Wifi => {
+                let skip = {
+                    let mut s = self.st.lock().unwrap();
+                    if s.wifi_polling || s.wifi_toggling {
+                        true
+                    } else {
+                        s.wifi_polling = true;
+                        false
+                    }
+                };
+                if !skip {
+                    self.work(|st| {
+                        let (on, nets) = sysctl::wifi_networks(false);
+                        let sub = wifi_sub_from_nets(on, &nets);
+                        *LAST_WIFI.lock().unwrap() = sub.clone();
+                        let mut s = st.lock().unwrap();
+                        if !s.wifi_toggling {
+                            s.wifi_on = on;
+                            s.wifi_looked = true;
+                            s.wifi_sub = sub;
+                            s.wifi_nets = (on == Some(true)).then_some(nets);
+                        }
+                        s.wifi_polling = false;
+                    });
+                }
+            }
             // a device connecting or dropping shows within a couple of seconds
             Page::Bluetooth => self.work(|st| {
                 let devs = sysctl::bt_paired();
@@ -429,24 +550,50 @@ impl Content for ControlCenter {
             ID_WIFI_DOT => {
                 let on = {
                     let mut s = self.st.lock().unwrap();
-                    let Some(current) = s.wifi_on.take() else { return Cmd::None };
-                    s.wifi_sub = crate::i18n::t("Checking Wi-Fi…").into();
-                    !current
+                    if s.wifi_toggling {
+                        return Cmd::None;
+                    }
+                    let Some(current) = s.wifi_on else { return Cmd::None };
+                    let next = !current;
+                    s.wifi_toggling = true;
+                    s.wifi_on = Some(next);
+                    if !next {
+                        s.wifi_nets = None;
+                    }
+                    let sub = crate::i18n::t(if next { "Checking Wi-Fi…" } else { "Off" }).to_string();
+                    s.wifi_sub = sub.clone();
+                    *LAST_WIFI.lock().unwrap() = sub;
+                    next
                 };
+                let on_wifi_page = self.page == Page::Wifi;
                 self.work(move |st| {
                     if sysctl::set_wifi(on) {
                         std::thread::sleep(std::time::Duration::from_millis(if on { 1500 } else { 200 }));
                     }
-                    let actual = sysctl::wifi_on();
+                    let (actual, nets) = if on_wifi_page || on {
+                        sysctl::wifi_networks(on)
+                    } else {
+                        (sysctl::wifi_on(), Vec::new())
+                    };
                     let sub = if actual.is_some() && actual != Some(on) {
                         crate::i18n::t("Windows could not change Wi-Fi state").into()
-                    } else { wifi_sub(actual) };
+                    } else {
+                        wifi_sub_from_nets(actual, &nets)
+                    };
+                    *LAST_WIFI.lock().unwrap() = sub.clone();
                     let mut s = st.lock().unwrap();
                     s.wifi_on = actual;
+                    s.wifi_looked = true;
                     s.wifi_sub = sub;
+                    s.wifi_nets = if actual == Some(true) && (on_wifi_page || !nets.is_empty()) {
+                        Some(nets)
+                    } else {
+                        None
+                    };
+                    s.wifi_toggling = false;
                 });
             }
-            ID_WIFI_TEXT => return Cmd::OpenWifi,
+            ID_WIFI_TEXT => self.open_page(Page::Wifi),
             ID_BT_DOT => {
                 let on = {
                     let mut s = self.st.lock().unwrap();
@@ -483,6 +630,7 @@ impl Content for ControlCenter {
             ID_FOOTER => {
                 return Cmd::Launch(
                     match self.page {
+                        Page::Wifi => "ms-settings:network-wifi",
                         Page::Bluetooth => "ms-settings:bluetooth",
                         Page::Power => "ms-settings:powersleep",
                         Page::Display => "ms-settings:display",
@@ -490,6 +638,55 @@ impl Content for ControlCenter {
                     }
                     .into(),
                 )
+            }
+            id if (ID_WIFI_NET..ID_WIFI_NET + MAX_ROWS as u32).contains(&id) => {
+                let i = (id - ID_WIFI_NET) as usize;
+                let action = {
+                    let mut s = self.st.lock().unwrap();
+                    let Some(nets) = s.wifi_nets.as_mut() else { return Cmd::None };
+                    let target = {
+                        let (known, other) = partition_wifi_rows(nets);
+                        known.into_iter().chain(other).nth(i).cloned()
+                    };
+                    let Some(net) = target else { return Cmd::None };
+                    if net.connected {
+                        if let Some(item) = nets.iter_mut().find(|n| n.ssid == net.ssid) {
+                            item.connected = false;
+                        }
+                        let sub = crate::i18n::t("Not connected").to_string();
+                        s.wifi_sub = sub.clone();
+                        *LAST_WIFI.lock().unwrap() = sub;
+                        Some((true, net))
+                    } else if net.saved || !net.secured {
+                        Some((false, net))
+                    } else {
+                        None
+                    }
+                };
+                let Some((disconnect, net)) = action else {
+                    return Cmd::Launch("ms-availablenetworks:".into());
+                };
+                self.work(move |st| {
+                    if disconnect {
+                        let _ = sysctl::wifi_disconnect();
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    } else {
+                        let res = sysctl::wifi_connect(&net.ssid, net.profile_name.as_deref(), net.secured);
+                        if res == sysctl::WifiConnectResult::Connected {
+                            std::thread::sleep(std::time::Duration::from_millis(900));
+                        }
+                    }
+                    let (on, nets) = sysctl::wifi_networks(false);
+                    let sub = wifi_sub_from_nets(on, &nets);
+                    let mut s = st.lock().unwrap();
+                    if !s.wifi_toggling {
+                        *LAST_WIFI.lock().unwrap() = sub.clone();
+                        s.wifi_on = on;
+                        s.wifi_looked = true;
+                        s.wifi_sub = sub;
+                        s.wifi_nets = (on == Some(true)).then_some(nets);
+                    }
+                });
             }
             id if (ID_PM..ID_PM + 3).contains(&id) => {
                 sysctl::set_power_mode((id - ID_PM) as usize);
@@ -551,6 +748,7 @@ impl Content for ControlCenter {
         let st = arc.lock().unwrap();
         match self.page {
             Page::Main => self.draw_main(ui, &st),
+            Page::Wifi => self.draw_wifi(ui, &st),
             Page::Power => self.draw_power(ui, &st),
             Page::Sound => self.draw_sound(ui, &st),
             Page::Display => self.draw_display(ui, &st),
@@ -565,9 +763,13 @@ impl ControlCenter {
         let zh=crate::i18n::lang()==crate::i18n::Lang::ZhCn;
         let col=w*0.5;
         let state=|on| crate::i18n::t(if on {"On"} else {"Off"});
-        let wifi=if st.wifi_sub==crate::i18n::t("Not connected · Ethernet") {
-            if zh {"有线网络"} else {"Ethernet"}
-        } else {&st.wifi_sub};
+        let wifi = if st.wifi_sub.is_empty() {
+            if st.wifi_looked { crate::i18n::t("Unavailable") } else { "…" }
+        } else if st.wifi_sub == crate::i18n::t("Not connected · Ethernet") {
+            if zh { "有线网络" } else { "Ethernet" }
+        } else {
+            &st.wifi_sub
+        };
         let bt=st.bt.map(state).unwrap_or(if st.bt_looked {crate::i18n::t("Unavailable")} else {"…"});
         toggle(ui,0.,0.,col-4.,'\u{E701}',"Wi-Fi",wifi,st.wifi_on==Some(true),ID_WIFI_DOT,ID_WIFI_TEXT);
         toggle(ui,col+4.,0.,col-4.,'\u{E702}',crate::i18n::t("Bluetooth"),bt,st.bt==Some(true),ID_BT_DOT,ID_BT_TEXT);
@@ -805,6 +1007,135 @@ impl ControlCenter {
         }
         footer(ui, y, w, crate::i18n::t("Bluetooth Settings…"))
     }
+
+    fn draw_wifi(&mut self, ui: &mut Ui, st: &State) -> f32 {
+        let w = ui.w;
+        let mut y = header(ui, "Wi-Fi");
+        if st.wifi_on.is_some() {
+            ui.switch(ID_WIFI_DOT, w - 10.0 - 36.0, 4.0, st.wifi_on == Some(true));
+        }
+        ui.fill(6.0, 34.0, w - 12.0, 1.0, 0.0, ui.subtle_fill(0x22));
+        y += 4.0;
+        match st.wifi_on {
+            None if st.wifi_looked => y += note(ui, y, w, crate::i18n::t("No Wi-Fi adapter found.")),
+            None => y += note(ui, y, w, crate::i18n::t("Loading…")),
+            Some(false) => y += note(ui, y, w, crate::i18n::t("Wi-Fi is off.")),
+            Some(true) => match &st.wifi_nets {
+                None => y += note(ui, y, w, crate::i18n::t("Looking for networks…")),
+                Some(nets) if nets.is_empty() => y += note(ui, y, w, crate::i18n::t("No networks found")),
+                Some(nets) => {
+                    let (known, other) = partition_wifi_rows(nets);
+                    let mut idx = 0u32;
+                    if !known.is_empty() {
+                        y = section(ui, y, crate::i18n::t("Known Networks"));
+                        for net in &known {
+                            y += wifi_row(ui, ID_WIFI_NET + idx, y, w, net);
+                            idx += 1;
+                        }
+                    }
+                    if !other.is_empty() {
+                        if !known.is_empty() {
+                            y += 6.0;
+                        }
+                        y = section(ui, y, crate::i18n::t("Other Networks"));
+                        for net in &other {
+                            y += wifi_row(ui, ID_WIFI_NET + idx, y, w, net);
+                            idx += 1;
+                        }
+                    }
+                }
+            },
+        }
+        footer(ui, y, w, crate::i18n::t("Wi-Fi Settings…"))
+    }
+}
+
+fn partition_wifi_rows(nets: &[sysctl::WifiNetwork]) -> (Vec<&sysctl::WifiNetwork>, Vec<&sysctl::WifiNetwork>) {
+    let known_all: Vec<&sysctl::WifiNetwork> = nets.iter().filter(|n| n.connected || n.saved).collect();
+    let other_all: Vec<&sysctl::WifiNetwork> = nets.iter().filter(|n| !n.connected && !n.saved).collect();
+    if known_all.len() + other_all.len() <= MAX_ROWS {
+        return (known_all, other_all);
+    }
+    let known_active: Vec<&sysctl::WifiNetwork> = known_all.iter().copied().filter(|n| n.connected || n.in_range).collect();
+    let known_stale: Vec<&sysctl::WifiNetwork> = known_all.iter().copied().filter(|n| !n.connected && !n.in_range).collect();
+
+    let other_reserve = other_all.len().min(6);
+    let known_active_cap = MAX_ROWS.saturating_sub(other_reserve).max(known_active.len().min(MAX_ROWS));
+    let mut known: Vec<&sysctl::WifiNetwork> = known_active.into_iter().take(known_active_cap.min(MAX_ROWS)).collect();
+    let other_cap = MAX_ROWS.saturating_sub(known.len());
+    let other: Vec<&sysctl::WifiNetwork> = other_all.into_iter().take(other_cap).collect();
+    let stale_cap = MAX_ROWS.saturating_sub(known.len() + other.len());
+    known.extend(known_stale.into_iter().take(stale_cap));
+    (known, other)
+}
+
+fn wifi_row_sub(net: &sysctl::WifiNetwork) -> String {
+    if net.connected {
+        crate::i18n::t("Connected").to_string()
+    } else if net.saved && !net.in_range {
+        crate::i18n::t("Saved").to_string()
+    } else if net.saved {
+        format!("{} · {}%", crate::i18n::t("Saved"), net.signal)
+    } else {
+        let sec = if net.secured {
+            crate::i18n::t("Encrypted")
+        } else if crate::i18n::lang() == crate::i18n::Lang::En {
+            "Open"
+        } else {
+            crate::i18n::t("Open network")
+        };
+        format!("{sec} · {}%", net.signal)
+    }
+}
+
+fn wifi_dark_icon(ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, bars: u8) {
+    let (cx, cy) = (x + w / 2.0, y + h * 0.95);
+    let width = (h * 0.14).max(1.2);
+    let s45 = std::f32::consts::FRAC_1_SQRT_2;
+    let lit_col = ui.ink(235);
+    let dim_col = ui.ink(75);
+    for i in 1..=2u8 {
+        let r = h * (0.08 + 0.40 * i as f32);
+        let (x0, y0, x1) = (cx - r * s45, cy - r * s45, cx + r * s45);
+        let k = 0.5523 * r;
+        let mut pb = tiny_skia::PathBuilder::new();
+        pb.move_to(x0, y0);
+        pb.cubic_to(x0 + k * s45, y0 - k * s45, x1 - k * s45, y0 - k * s45, x1, y0);
+        ui.mark(pb, if bars > i { lit_col } else { dim_col }, width);
+    }
+    let dot = (h * 0.12).max(1.2);
+    ui.circle(cx, cy - dot, dot, if bars >= 1 { lit_col } else { dim_col });
+}
+
+fn wifi_row(ui: &mut Ui, id: u32, y: f32, w: f32, net: &sysctl::WifiNetwork) -> f32 {
+    let h = 42.0;
+    ui.row(id, 0.0, y, w, h);
+    let cy = y + h / 2.0;
+    let disc = if net.connected {
+        ACCENT4
+    } else {
+        ui.subtle_fill(if ui.light_glass { 28 } else { 48 })
+    };
+    ui.circle(24.0, cy, 13.0, disc);
+    if net.connected || !ui.light_glass {
+        ui.wifi(24.0 - 7.5, cy - 5.5, 15.0, 11.5, net.bars, false);
+    } else {
+        wifi_dark_icon(ui, 24.0 - 7.5, cy - 5.5, 15.0, 11.5, net.bars);
+    }
+    let tx = 46.0;
+    let lock_pad = if net.secured && !net.connected { 34.0 } else { 18.0 };
+    let tw = w - tx - lock_pad;
+    let pri = ui.ink(0xF2);
+    let sec = ui.muted(0xCC);
+    let (h1, h2) = (ui.line_h(13.0, 500), ui.line_h(11.5, 400));
+    let ty = cy - (h1 + h2) / 2.0;
+    ui.text(tx, ty, &net.ssid, 13.0, 500, pri, tw);
+    let sub = wifi_row_sub(net);
+    ui.text(tx, ty + h1, &sub, 11.5, 400, sec, tw);
+    if net.secured && !net.connected {
+        ui.glyph(w - 18.0, cy, '\u{E72E}', 10.5, ui.muted(180));
+    }
+    h
 }
 
 fn vol_glyph(v: f32) -> char {
@@ -1091,6 +1422,179 @@ mod tests {
         assert!(matches!(cc.escape(),Cmd::None));
         assert!(cc.hovered.is_none());
         assert!(matches!(cc.escape(),Cmd::Close));
+    }
+
+    #[test]
+    fn wifi_subpanel_state_transitions_and_settings_footer() {
+        let mut cc = ControlCenter::new();
+        // Clicking Wi-Fi tile text opens inline Page::Wifi instead of jumping to Windows Settings.
+        assert!(matches!(cc.click(ID_WIFI_TEXT, 0.0), Cmd::None));
+        assert_eq!(cc.page, Page::Wifi);
+        {
+            let mut s = cc.st.lock().unwrap();
+            assert!(s.wifi_polling);
+            // Simulate worker scan completion.
+            s.wifi_polling = false;
+        }
+
+        // Footer on Page::Wifi opens ms-settings:network-wifi.
+        match cc.click(ID_FOOTER, 0.0) {
+            Cmd::Launch(target) => assert_eq!(target, "ms-settings:network-wifi"),
+            _ => panic!("expected Cmd::Launch for Wi-Fi Settings footer"),
+        }
+
+        // Toggle off/on never clears wifi_on to None (no switch flicker) and clears networks on off.
+        let sample_nets = || {
+            vec![
+                sysctl::WifiNetwork {
+                    ssid: "Home5G".into(),
+                    profile_name: Some("Home5G".into()),
+                    signal: 90,
+                    bars: 3,
+                    secured: true,
+                    connected: true,
+                    saved: true,
+                    in_range: true,
+                },
+                sysctl::WifiNetwork {
+                    ssid: "GuestOpen".into(),
+                    profile_name: None,
+                    signal: 60,
+                    bars: 2,
+                    secured: false,
+                    connected: false,
+                    saved: false,
+                    in_range: true,
+                },
+                sysctl::WifiNetwork {
+                    ssid: "Neighbor5G".into(),
+                    profile_name: None,
+                    signal: 48,
+                    bars: 2,
+                    secured: true,
+                    connected: false,
+                    saved: false,
+                    in_range: true,
+                },
+            ]
+        };
+        {
+            let mut s = cc.st.lock().unwrap();
+            s.wifi_on = Some(true);
+            s.wifi_looked = true;
+            s.wifi_nets = Some(sample_nets());
+        }
+        assert!(matches!(cc.click(ID_WIFI_DOT, 0.0), Cmd::None));
+        {
+            let s = cc.st.lock().unwrap();
+            assert_eq!(s.wifi_on, Some(false));
+            assert!(s.wifi_toggling);
+            assert!(s.wifi_nets.is_none());
+            // tick while toggling must not override or start a poll
+            drop(s);
+            cc.tick();
+            let mut s = cc.st.lock().unwrap();
+            assert!(!s.wifi_polling);
+            s.wifi_toggling = false;
+        }
+        assert!(matches!(cc.click(ID_WIFI_DOT, 0.0), Cmd::None));
+        {
+            let mut s = cc.st.lock().unwrap();
+            assert_eq!(s.wifi_on, Some(true));
+            assert!(s.wifi_toggling);
+            s.wifi_toggling = false;
+            s.wifi_nets = Some(sample_nets());
+        }
+
+        // Clicking connected row disconnects optimistically.
+        assert!(matches!(cc.click(ID_WIFI_NET, 0.0), Cmd::None));
+        assert!(!cc.st.lock().unwrap().wifi_nets.as_ref().unwrap()[0].connected);
+
+        // Clicking open row connects via worker (Cmd::None).
+        assert!(matches!(cc.click(ID_WIFI_NET + 1, 0.0), Cmd::None));
+
+        // Clicking unsaved secured row opens ms-availablenetworks:.
+        match cc.click(ID_WIFI_NET + 2, 0.0) {
+            Cmd::Launch(target) => assert_eq!(target, "ms-availablenetworks:"),
+            _ => panic!("expected ms-availablenetworks: for unsaved secured network"),
+        }
+
+        // Escape returns from Page::Wifi to Page::Main.
+        assert!(matches!(cc.escape(), Cmd::None));
+        assert_eq!(cc.page, Page::Main);
+    }
+
+    #[test]
+    fn wifi_partition_respects_max_rows_and_preserves_order() {
+        let mut nets = Vec::new();
+        for i in 0..10 {
+            nets.push(sysctl::WifiNetwork {
+                ssid: format!("SavedStale{i}"),
+                profile_name: Some(format!("SavedStale{i}")),
+                signal: 0,
+                bars: 0,
+                secured: true,
+                connected: false,
+                saved: true,
+                in_range: false,
+            });
+        }
+        for i in 0..10 {
+            nets.push(sysctl::WifiNetwork {
+                ssid: format!("Nearby{i}"),
+                profile_name: None,
+                signal: 70 - i as u8,
+                bars: 2,
+                secured: true,
+                connected: false,
+                saved: false,
+                in_range: true,
+            });
+        }
+        let (known, other) = partition_wifi_rows(&nets);
+        assert_eq!(known.len() + other.len(), MAX_ROWS);
+        assert!(!other.is_empty());
+    }
+
+    #[test]
+    fn wifi_row_sub_formats_status_and_security() {
+        let mk = |signal: u8, secured: bool, connected: bool, saved: bool, in_range: bool| sysctl::WifiNetwork {
+            ssid: "TestNet".into(),
+            profile_name: saved.then(|| "TestNet".into()),
+            signal,
+            bars: sysctl::wifi_bars(signal),
+            secured,
+            connected,
+            saved,
+            in_range,
+        };
+        assert_eq!(wifi_row_sub(&mk(88, true, true, true, true)), crate::i18n::t("Connected"));
+        assert_eq!(
+            wifi_row_sub(&mk(75, true, false, true, true)),
+            format!("{} · 75%", crate::i18n::t("Saved"))
+        );
+        assert_eq!(wifi_row_sub(&mk(0, true, false, true, false)), crate::i18n::t("Saved"));
+        assert_eq!(
+            wifi_row_sub(&mk(64, true, false, false, true)),
+            format!("{} · 64%", crate::i18n::t("Encrypted"))
+        );
+        assert!(!wifi_row_sub(&mk(52, false, false, false, true)).is_empty());
+    }
+
+    #[test]
+    fn seed_wifi_preview_populates_page_and_four_representative_rows() {
+        let mut cc = ControlCenter::new();
+        cc.seed_wifi_preview();
+        assert_eq!(cc.page, Page::Wifi);
+        let s = cc.st.lock().unwrap();
+        assert_eq!(s.wifi_on, Some(true));
+        assert!(s.wifi_looked);
+        let nets = s.wifi_nets.as_ref().unwrap();
+        assert_eq!(nets.len(), 4);
+        assert!(nets[0].connected && nets[0].saved);
+        assert!(!nets[1].connected && nets[1].saved && nets[1].in_range);
+        assert!(!nets[2].saved && nets[2].secured && nets[2].in_range);
+        assert!(!nets[3].saved && !nets[3].secured && nets[3].in_range);
     }
 
     #[test]

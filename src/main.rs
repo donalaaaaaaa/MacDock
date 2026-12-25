@@ -24,6 +24,7 @@ mod flyout;
 mod genie;
 mod genie_gpu;
 mod gfx;
+mod gpu_ui;
 mod i18n;
 mod icon_adjustments;
 mod launchpad;
@@ -144,9 +145,11 @@ impl App {
         self.dock.awake
             || self.secondary.iter().any(|d| d.awake)
             || self.genie.as_ref().is_some_and(|g| g.busy())
+            || self.bar.as_ref().is_some_and(|b| b.animating())
             || self.fly.as_ref().is_some_and(|f| f.animating())
             || self.win.as_ref().is_some_and(|f| f.animating())
             || self.alert.as_ref().is_some_and(|a| a.animating())
+            || osd::animating()
     }
 
     fn icon_for(&mut self, h: HWND, source: Option<HWND>) -> (genie::R, genie::Pour) {
@@ -374,10 +377,24 @@ impl App {
                 self.open_sysmon();
                 return true;
             }
+            Change::RestoreMenus => {
+                self.dock.update_config(|c| {
+                    c.menu_bar_hide_menus = false;
+                    c.hidden_menus.clear();
+                });
+                if let Some(b) = self.bar.as_mut() {
+                    b.set_menu_visibility(false, Vec::new());
+                }
+                return true;
+            }
             Change::ResetAnimations => {
                 self.dock.update_config(fly_settings::reset_animations);
             }
             Change::ResetAll => {
+                self.dock.update_config(|c| c.hidden_menus.clear());
+                if let Some(b) = self.bar.as_mut() {
+                    b.set_menu_visibility(false, Vec::new());
+                }
                 for (k, v) in fly_settings::defaults_differing(self.dock.config()) {
                     self.on_settings(Change::Set(k, v, true));
                 }
@@ -438,6 +455,11 @@ impl App {
                     Key::MenuBarSolid => {
                         if let Some(b) = self.bar.as_mut() {
                             b.set_solid_option(c.menu_bar_solid);
+                        }
+                    }
+                    Key::MenuBarHideMenus => {
+                        if let Some(b) = self.bar.as_mut() {
+                            b.set_menu_visibility(c.menu_bar_hide_menus, c.hidden_menus.clone());
                         }
                     }
                     Key::ReduceMotion => {
@@ -659,6 +681,13 @@ impl App {
                         self.dock.update_config(|c| match o {
                             menubar::BarOpt::BatteryPercent => c.battery_percent = on,
                             menubar::BarOpt::TrayIcons => c.tray_icons = on,
+                            menubar::BarOpt::HideMenus => c.menu_bar_hide_menus = on,
+                        });
+                    }
+                    Some(menubar::BarAct::MenuVisibility(hide_all, hidden)) => {
+                        self.dock.update_config(|c| {
+                            c.menu_bar_hide_menus = hide_all;
+                            c.hidden_menus = hidden;
                         });
                     }
                     Some(menubar::BarAct::Flyout(kind, r)) => self.toggle_flyout(kind, r),
@@ -691,7 +720,6 @@ impl App {
                             clipboard::paste_into(s, target);
                         }
                         flyout::Cmd::Settings => self.open_settings(),
-                        flyout::Cmd::OpenWifi => shell::launch("ms-settings:network-wifi"),
                         _ => {}
                     }
                 }
@@ -865,7 +893,312 @@ fn handle_thread_msg(msg: &MSG, notices_key: bool) {
     }
 }
 
+fn init_headless_env() {
+    let cfg = Config::load();
+    i18n::set(&cfg.language);
+    gfx::load_fonts();
+    gfx::set_interface_font(&cfg.interface_font);
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+}
+
+fn verify_surfaces_cli(out_dir: &std::path::Path) -> i32 {
+    init_headless_env();
+    gpu_ui::reset_telemetry();
+    if let Err(e) = std::fs::create_dir_all(out_dir) {
+        eprintln!("failed to create {}: {e}", out_dir.display());
+        return 1;
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut record_err = |label: &str, res: Result<(), String>| {
+        if let Err(e) = res {
+            errors.push(format!("{label}: {e}"));
+        }
+    };
+
+    record_err("Dock", dock_gpu::render_offscreen_sample(out_dir).map(|_| ()));
+    record_err("Genie", genie_gpu::render_offscreen_sample(out_dir).map(|_| ()));
+    record_err("MenuBar", menubar::render_offscreen_sample(out_dir).map(|_| ()));
+    record_err("Menu", menu::render_offscreen_sample(out_dir).map(|_| ()));
+    record_err("Flyouts", flyout::render_offscreen_samples(out_dir).map(|_| ()));
+    record_err("Osd", osd::render_offscreen_sample(out_dir).map(|_| ()));
+    record_err("Alert", alert::render_offscreen_sample(out_dir).map(|_| ()));
+    record_err("Snip", snip::render_offscreen_sample(out_dir).map(|_| ()));
+    record_err("Picker", picker::render_offscreen_sample(out_dir).map(|_| ()));
+    record_err("Switcher", switcher::render_offscreen_sample(out_dir).map(|_| ()));
+
+    let required = [
+        "Dock",
+        "Genie",
+        "MenuBar",
+        "Menu",
+        "ControlCenter",
+        "Launchpad",
+        "Spotlight",
+        "Notifications",
+        "Clipboard",
+        "SysMon",
+        "Tray",
+        "Settings",
+        "Osd",
+        "Alert",
+        "Snip",
+        "Picker",
+        "Switcher",
+    ];
+    let snap = gpu_ui::snapshot_telemetry();
+    let mut missing_or_bad = Vec::new();
+    for name in required {
+        match snap.iter().find(|t| t.name == name) {
+            Some(t) if t.backend == "d3d11_dcomp" && t.frames_presented > 0 => {}
+            Some(t) => missing_or_bad.push(format!("{name}: backend={}, frames={}", t.backend, t.frames_presented)),
+            None => missing_or_bad.push(format!("{name}: missing")),
+        }
+    }
+
+    let json_items: Vec<serde_json::Value> = snap
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "name": t.name,
+                "backend": t.backend,
+                "frames_presented": t.frames_presented,
+                "last_cpu_us": t.last_cpu_us,
+                "size_px": [t.size_px.0, t.size_px.1],
+                "cached_textures": t.cached_textures,
+            })
+        })
+        .collect();
+    println!("{}", serde_json::to_string_pretty(&json_items).unwrap_or_else(|_| "[]".into()));
+
+    if !errors.is_empty() || !missing_or_bad.is_empty() {
+        for e in errors.iter().chain(missing_or_bad.iter()) {
+            eprintln!("verify-surfaces error: {e}");
+        }
+        1
+    } else {
+        0
+    }
+}
+
+fn summarize_bench(
+    name: &str,
+    mut times_ms: Vec<f64>,
+    snap: &[gpu_ui::SurfaceTelemetry],
+) -> serde_json::Value {
+    times_ms.sort_by(|a, b| a.total_cmp(b));
+    let n = times_ms.len().max(1);
+    let mean = times_ms.iter().sum::<f64>() / n as f64;
+    let p50 = times_ms[(n / 2).min(n - 1)];
+    let p95 = times_ms[((n * 95) / 100).min(n - 1)];
+    let max = times_ms[n - 1];
+    let tele = snap.iter().find(|t| t.name == name);
+    serde_json::json!({
+        "surface": name,
+        "frames": times_ms.len(),
+        "mean_ms": (mean * 1000.0).round() / 1000.0,
+        "p50_ms": (p50 * 1000.0).round() / 1000.0,
+        "p95_ms": (p95 * 1000.0).round() / 1000.0,
+        "max_ms": (max * 1000.0).round() / 1000.0,
+        "backend": tele.map_or("d3d11_dcomp", |t| t.backend),
+        "gpu_textures": tele.map_or(0, |t| t.cached_textures),
+    })
+}
+
+fn bench_gpu_surface_frames(
+    name: &str,
+    w: u32,
+    h: u32,
+    frames: usize,
+    setup: impl FnOnce(&mut gpu_ui::GpuSurface, &mut gpu_ui::GpuDrawList),
+    per_frame: impl Fn(usize, &mut gpu_ui::GpuSurface, &mut gpu_ui::GpuDrawList) -> gpu_ui::FrameOpts,
+) -> Result<Vec<f64>, String> {
+    let mut gpu = gpu_ui::GpuSurface::new_offscreen(name, w, h)
+        .map_err(|e| format!("{name} bench init: {e}"))?;
+    let mut dl = gpu_ui::GpuDrawList::new();
+    setup(&mut gpu, &mut dl);
+    let mut times = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let opts = per_frame(i, &mut gpu, &mut dl);
+        let t0 = std::time::Instant::now();
+        let _ = gpu
+            .render_offscreen(&mut dl, opts, w, h)
+            .map_err(|e| format!("{name} bench frame {i}: {e}"))?;
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok(times)
+}
+
+fn bench_cli() -> i32 {
+    init_headless_env();
+    gpu_ui::reset_telemetry();
+    const FRAMES: usize = 120;
+    let mut results = Vec::new();
+    let mut failed = false;
+
+    let mut push_bench = |name: &str, res: Result<Vec<f64>, String>| match res {
+        Ok(times) => {
+            let snap = gpu_ui::snapshot_telemetry();
+            results.push(summarize_bench(name, times, &snap));
+        }
+        Err(e) => {
+            failed = true;
+            eprintln!("bench error ({name}): {e}");
+        }
+    };
+
+    push_bench("Dock", dock_gpu::bench_offscreen_frames(FRAMES));
+    push_bench("Genie", genie_gpu::bench_offscreen_frames(FRAMES));
+
+    push_bench(
+        "MenuBar",
+        bench_gpu_surface_frames(
+            "MenuBar",
+            1920,
+            45,
+            FRAMES,
+            |gpu, _| {
+                if let Some(pm) = gfx::panel_text("Finder  File  Edit  View  Go  Window  Help", gfx::Font { face: gfx::ui_face(), px: 28, weight: 600 }, (255, 255, 255)) {
+                    gpu.ensure_texture(0xB401, &pm, false);
+                }
+            },
+            |i, _gpu, dl| {
+                dl.clear();
+                let lx = 80.0 + (i as f32 / FRAMES as f32) * 1400.0;
+                dl.push_plate(gpu_ui::PlateSpec {
+                    rect: [0.0, 0.0, 1920.0, 45.0],
+                    dpi: 1.5,
+                    style: gpu_ui::PlateStyle::SolidBar,
+                    tint_rgba: [0.10, 0.11, 0.13, 0.72],
+                    solid_mix: 0.65,
+                    lens_pos: [lx, 22.5],
+                    lens_radius: 120.0,
+                    lens_alpha: 0.22,
+                    ..Default::default()
+                });
+                dl.push_glass_light([lx - 42.0, 4.0, 84.0, 36.0], 10.0, [lx, 22.5], 80.0, [1.0; 4], [1.0; 4], 1.2);
+                dl.push_textured_quad(0xB401, 64.0, 10.0, 320.0, 24.0, [1.0; 4], 0.0);
+                gpu_ui::FrameOpts::default()
+            },
+        ),
+    );
+
+    push_bench(
+        "ControlCenter",
+        bench_gpu_surface_frames(
+            "ControlCenter",
+            480,
+            620,
+            FRAMES,
+            |gpu, _| {
+                if let Some(mut bd) = tiny_skia::Pixmap::new(480, 620) {
+                    bd.fill(tiny_skia::Color::from_rgba8(56, 70, 96, 255));
+                    let _ = gpu.upload_backdrop(1, &bd);
+                    let _ = gpu.blur_backdrop(14.0, true);
+                }
+                if let Some(pm) = gfx::panel_text("Wi-Fi · Connected", gfx::Font { face: gfx::ui_face(), px: 28, weight: 600 }, (255, 255, 255)) {
+                    gpu.ensure_texture(0xCC01, &pm, false);
+                }
+            },
+            |i, _gpu, dl| {
+                let t = (i as f32 / FRAMES as f32).clamp(0.0, 1.0);
+                dl.clear();
+                dl.push_plate(gpu_ui::PlateSpec {
+                    rect: [20.0, 20.0, 440.0, 580.0],
+                    radius: 26.0,
+                    dpi: 1.5,
+                    style: gpu_ui::PlateStyle::ClearDark,
+                    shadow_alpha: 0.45,
+                    shadow_radius: 14.0,
+                    shadow_drop: 6.0,
+                    ..Default::default()
+                });
+                for row in 0..8 {
+                    let y = 84.0 + row as f32 * 56.0;
+                    dl.push_rrect_outlined(36.0, y, 408.0, 48.0, 14.0, [1.0, 1.0, 1.0, if row == 0 { 0.16 } else { 0.08 }], 1.0, [1.0, 1.0, 1.0, 0.15]);
+                    dl.push_circle(60.0, y + 24.0, 14.0, if row == 0 { [0.04, 0.52, 1.0, 1.0] } else { [1.0, 1.0, 1.0, 0.18] });
+                    dl.push_textured_quad(0xCC01, 86.0, y + 12.0, 160.0, 24.0, [1.0; 4], 0.0);
+                }
+                gpu_ui::FrameOpts {
+                    anchor: [240.0, 20.0],
+                    scale: 0.94 + 0.06 * crate::gfx::reveal(t),
+                    opacity: crate::gfx::reveal(t),
+                    ..Default::default()
+                }
+            },
+        ),
+    );
+
+    push_bench(
+        "Launchpad",
+        bench_gpu_surface_frames(
+            "Launchpad",
+            1120,
+            720,
+            FRAMES,
+            |gpu, _| {
+                if let Some(mut bd) = tiny_skia::Pixmap::new(1120, 720) {
+                    bd.fill(tiny_skia::Color::from_rgba8(42, 52, 74, 255));
+                    let _ = gpu.upload_backdrop(1, &bd);
+                    let _ = gpu.blur_backdrop(24.0, true);
+                }
+                for idx in 0..24u64 {
+                    if let Some(mut ic) = tiny_skia::Pixmap::new(96, 96) {
+                        ic.fill(tiny_skia::Color::from_rgba8(((idx * 37) % 200 + 40) as u8, ((idx * 71) % 200 + 40) as u8, 220, 255));
+                        gpu.ensure_texture(0xAA00 + idx, &ic, true);
+                    }
+                }
+            },
+            |i, _gpu, dl| {
+                let scroll = (i as f32) * 1.5;
+                dl.clear();
+                dl.push_plate(gpu_ui::PlateSpec {
+                    rect: [20.0, 20.0, 1080.0, 680.0],
+                    radius: 26.0,
+                    dpi: 1.5,
+                    style: gpu_ui::PlateStyle::FrostedPanel,
+                    shadow_alpha: 0.45,
+                    shadow_radius: 18.0,
+                    shadow_drop: 8.0,
+                    ..Default::default()
+                });
+                dl.push_rrect_outlined(360.0, 44.0, 400.0, 42.0, 21.0, [1.0, 1.0, 1.0, 0.12], 1.0, [1.0, 1.0, 1.0, 0.28]);
+                dl.push_clip_fade([40.0, 110.0, 1040.0, 560.0], [16.0, 24.0, 0.0, 0.0]);
+                for idx in 0..24u64 {
+                    let col = (idx % 6) as f32;
+                    let row = (idx / 6) as f32;
+                    let x = 90.0 + col * 165.0;
+                    let y = 130.0 + row * 145.0 - scroll;
+                    dl.push_textured_quad(0xAA00 + idx, x, y, 88.0, 88.0, [1.0; 4], 0.0);
+                }
+                dl.pop_clip_fade();
+                gpu_ui::FrameOpts::default()
+            },
+        ),
+    );
+
+    push_bench("Osd", osd::bench_offscreen_frames(FRAMES));
+    push_bench("Alert", alert::bench_offscreen_frames(FRAMES));
+    push_bench("Snip", snip::bench_offscreen_frames(FRAMES));
+
+    println!("{}", serde_json::to_string_pretty(&results).unwrap_or_else(|_| "[]".into()));
+    if failed { 1 } else { 0 }
+}
+
 fn main() {
+    if let Some(pos) = std::env::args().position(|a| a == "--verify-surfaces") {
+        let out_dir = std::env::args()
+            .nth(pos + 1)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("macdock_verify_surfaces"));
+        std::process::exit(verify_surfaces_cli(&out_dir));
+    }
+    if std::env::args().any(|a| a == "--bench") {
+        std::process::exit(bench_cli());
+    }
     if std::env::args().any(|a| a == "--restore") {
         taskbar::restore(true);
         genie::restore_system_animation();
@@ -924,6 +1257,7 @@ fn main() {
         let mut b = menubar::MenuBar::new(menubar::create_window(), cfg.tray_icons, cfg.battery_percent);
         b.set_solid_option(cfg.menu_bar_solid);
         b.set_reduce_motion(cfg.reduce_motion);
+        b.set_menu_visibility(cfg.menu_bar_hide_menus, cfg.hidden_menus.clone());
         b
     });
     let want_switcher = cfg.app_switcher;
@@ -1021,6 +1355,11 @@ fn main() {
                         d.frame();
                     }
                 }
+                if let Some(b) = app.bar.as_mut() {
+                    if b.animating() {
+                        b.anim_tick();
+                    }
+                }
                 for f in [app.fly.as_mut(), app.win.as_mut()].into_iter().flatten() {
                     if f.animating() {
                         f.anim_tick();
@@ -1030,6 +1369,9 @@ fn main() {
                     if a.animating() {
                         a.anim_tick();
                     }
+                }
+                if osd::animating() {
+                    osd::anim_tick();
                 }
                 if let Some(g) = app.genie.as_mut() {
                     g.frame();

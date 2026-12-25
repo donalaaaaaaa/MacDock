@@ -255,6 +255,17 @@ fn id(s: &str) -> Option<&'static str> {
         "Takeover Active" => "Aktif",
         "Partial Takeover" => "Sebagian",
         "Takeover Off" => "Mati",
+        "Known Networks" => "Jaringan Dikenal",
+        "Other Networks" => "Jaringan Lainnya",
+        "Saved" => "Tersimpan",
+        "Wi-Fi Settings…" => "Pengaturan Wi-Fi…",
+        "Wi-Fi is off." => "Wi-Fi mati.",
+        "No Wi-Fi adapter found." => "Adaptor Wi-Fi tidak ditemukan.",
+        "Looking for networks…" => "Mencari jaringan…",
+        "No networks found" => "Tidak ada jaringan ditemukan",
+        "Encrypted" => "Terenkripsi",
+        "Open network" => "Terbuka",
+        "Loading apps…" => "Memuat aplikasi…",
         _ => return None,
     })
 }
@@ -472,6 +483,10 @@ fn zh(s: &str) -> Option<&'static str> {
         "Show menu bar (restart)" => "显示顶部菜单栏（需重启）",
         "Solid bar over maximized windows" => "窗口最大化时菜单栏不透明",
         "Keep bar over full-screen apps" => "在全屏应用上保持显示",
+        "Hide app menus (File, Edit, View…)" => "隐藏顶部应用菜单（文件、编辑、视图…）",
+        "Hide app menus" => "隐藏顶部应用菜单",
+        "Restore hidden menu items" => "恢复已隐藏的顶部菜单项",
+        "Show all menus" => "恢复全部菜单",
         "Show system tray chevron" => "显示系统托盘按钮",
         "Show battery percentage" => "显示电池百分比",
         "System & Shortcuts" => "系统与快捷键",
@@ -591,6 +606,17 @@ fn zh(s: &str) -> Option<&'static str> {
         "Drag to select · Enter full screen · Esc cancel" => "拖拽选择区域 · Enter 全屏 · Esc 取消",
         "Windows could not enter sleep." => "Windows 未能进入睡眠。",
         "Snipping Overlay → Native Rust Snip" => "系统截图层 → 原生 Rust 截图",
+        "Known Networks" => "已知网络",
+        "Other Networks" => "其他网络",
+        "Saved" => "已保存",
+        "Wi-Fi Settings…" => "Wi-Fi 设置…",
+        "Wi-Fi is off." => "Wi-Fi 已关闭。",
+        "No Wi-Fi adapter found." => "未找到 Wi-Fi 适配器。",
+        "Looking for networks…" => "正在查找网络…",
+        "No networks found" => "未找到网络",
+        "Encrypted" => "已加密",
+        "Open network" => "开放",
+        "Loading apps…" => "正在加载应用…",
         _ => return None,
     })
 }
@@ -655,6 +681,35 @@ mod tests {
         assert_eq!(t("Close Current Window…"),"Close Current Window…");
         assert_eq!(fill("Close the window “{}”?","A"),"Close the window “A”?");
         assert_eq!(fill("Quit {}", "Chrome"), "Quit Chrome");
+    }
+
+    #[test]
+    fn wifi_subpanel_strings_are_translated() {
+        for s in [
+            "Known Networks",
+            "Other Networks",
+            "Saved",
+            "Wi-Fi Settings…",
+            "Wi-Fi is off.",
+            "No Wi-Fi adapter found.",
+            "Looking for networks…",
+            "No networks found",
+            "Encrypted",
+            "Open network",
+            "Connected",
+            "Loading apps…",
+        ] {
+            assert!(id(s).is_some(), "no Indonesian for {s:?}");
+            assert!(zh(s).is_some(), "no Simplified Chinese for {s:?}");
+        }
+        assert_eq!(zh("Loading apps…"), Some("正在加载应用…"));
+        assert_eq!(id("Loading apps…"), Some("Memuat aplikasi…"));
+        assert_eq!(zh("Known Networks"), Some("已知网络"));
+        assert_eq!(zh("Other Networks"), Some("其他网络"));
+        assert_eq!(zh("Wi-Fi Settings…"), Some("Wi-Fi 设置…"));
+        assert_eq!(zh("Encrypted"), Some("已加密"));
+        assert_eq!(zh("Open network"), Some("开放"));
+        assert_eq!(zh("Open"), Some("打开"));
     }
 }
 

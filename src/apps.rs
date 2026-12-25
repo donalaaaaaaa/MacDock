@@ -322,8 +322,11 @@ pub struct Apps {
     focus: bool,
     focus_t: f32,
     blink: Instant,
+    caret_on: bool,
+    tick_dirty: bool,
     changed: Option<Instant>,
-    last_tick: Option<Instant>,
+    clock: crate::anim::FrameClock,
+    scroll_spring: crate::anim::Spring,
     motion: bool,
 }
 
@@ -346,7 +349,8 @@ impl Apps {
             apps, cat_of: Vec::new(), overrides: Categories::default(), folders:vec![],naming:None,order:Default::default(), cats: Vec::new(), recent_specs, query: String::new(), cat: None, recent: Vec::new(),
             shown: Vec::new(), sel: 0, kb: false, scroll: 0.0, target: 0.0, max_scroll: 0.0, chip_scroll: 0.0,
             chip_max: 0.0, over_chips: false, touch: None, focus: true, focus_t: 1.0, blink: Instant::now(),
-            changed: None, last_tick: None, motion,
+            caret_on: true, tick_dirty: false, changed: None, clock: crate::anim::FrameClock::new(),
+            scroll_spring: crate::anim::Spring::new(0.0), motion,
         }
     }
 
@@ -452,6 +456,7 @@ impl Apps {
         self.max_scroll = (self.list_h() - (self.height - GRID_Y)).max(0.0);
         self.target = self.target.clamp(0.0, self.max_scroll);
         self.scroll = self.scroll.clamp(0.0, self.max_scroll);
+        self.scroll_spring.snap(self.scroll as f64);
     }
 
     fn top_of_rest(&self) -> f32 {
@@ -480,7 +485,9 @@ impl Apps {
     fn changed_now(&mut self) {
         self.target = 0.0;
         self.scroll = 0.0;
+        self.scroll_spring.snap(0.0);
         self.sel = 0;
+        self.clock.reset();
         if self.motion {
             self.changed = Some(Instant::now());
         }
@@ -491,6 +498,7 @@ impl Apps {
         self.focus = true;
         self.kb = !self.query.is_empty();
         self.blink = Instant::now();
+        self.caret_on = true;
         self.filter();
         self.changed_now();
     }
@@ -540,6 +548,7 @@ impl Apps {
         }
         if !self.motion {
             self.scroll = self.target;
+            self.scroll_spring.snap(self.scroll as f64);
         }
     }
 
@@ -563,7 +572,7 @@ impl Apps {
         if self.focus {ui.outline(start,-3.,field,34.,16.5,1.,(65,153,255,135));}
         ui.outline(start+12.,my-7.,12.,12.,5.25,1.6,c);
         ui.line(start+22.,my+3.,start+26.,my+7.,1.8,c);
-        let caret_on = self.focus && (self.blink.elapsed().as_millis() / BLINK_MS) % 2 == 0;
+        let caret_on = self.focus && self.caret_on;
         let caret = (ACCENT.0, ACCENT.1, ACCENT.2, 255);
         let tx = fx + 6.0;
         let max = fw - 14.0;
@@ -704,14 +713,16 @@ impl Apps {
             let over = self.scroll - self.scroll.clamp(0.0, self.max_scroll);
             let k = if over * d > 0.0 { 0.42 / (1.0 + over.abs() / 36.0) } else { 1.0 };
             self.scroll = (self.scroll + d * k).clamp(-80.0, self.max_scroll + 80.0);
+            self.scroll_spring.snap(self.scroll as f64);
             self.target = self.scroll;
         } else {
             self.target = (self.target + d).clamp(0.0, self.max_scroll);
             if !self.motion {
                 self.scroll = self.target;
+                self.scroll_spring.snap(self.scroll as f64);
             }
         }
-        self.last_tick = None;
+        self.clock.reset();
     }
 }
 
@@ -738,7 +749,8 @@ impl Content for Apps {
 
     fn animating(&self) -> bool {
         self.touch.is_some()
-            || (self.scroll - self.target).abs() > 0.3
+            || (self.scroll - self.target).abs() > 0.15
+            || self.scroll_spring.velocity.abs() > 1.5
             || (self.focus_t - if self.focus { 1.0 } else { 0.0 }).abs() > 0.001
             || self.changed.is_some()
     }
@@ -747,30 +759,42 @@ impl Content for Apps {
         BLINK_MS as u32 / 2
     }
 
+    fn needs_redraw_on_tick(&self) -> bool {
+        self.tick_dirty
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
+        let prev_dark = self.dark;
         if now.duration_since(self.theme_checked).as_millis() >= 250 {
             self.dark = crate::sysctl::dark();
             self.theme_checked = now;
         }
-        let dt = self.last_tick.map_or(0.016, |t| (now - t).as_secs_f32()).min(0.05);
-        self.last_tick = Some(now);
+        let next_caret = (self.blink.elapsed().as_millis() / BLINK_MS) % 2 == 0;
+        let caret_changed = next_caret != self.caret_on;
+        self.caret_on = next_caret;
+
+        let was_animating = self.animating();
+        let dt = self.clock.tick();
         let goal = if self.focus { 1.0 } else { 0.0 };
-        self.focus_t = if !self.motion || (self.focus_t - goal).abs() < 0.001 { goal } else { goal + (self.focus_t - goal) * (-dt * 16.0).exp() };
+        self.focus_t = if !self.motion || (self.focus_t - goal).abs() < 0.001 {
+            goal
+        } else {
+            crate::anim::exp_smooth_f32(self.focus_t, goal, 16.0, dt as f32)
+        };
         if self.changed.is_some_and(|c| c.elapsed().as_secs_f32() * 1000.0 > RESULTS_IN_MS) {
             self.changed = None;
         }
         if self.touch.is_some_and(|t| t.elapsed().as_millis() > TOUCH_END_MS) {
             self.touch = None;
             self.target = self.scroll.clamp(0.0, self.max_scroll);
+            self.scroll_spring.snap(self.scroll as f64);
         }
         if self.touch.is_none() {
-            if (self.scroll - self.target).abs() <= 0.3 {
-                self.scroll = self.target;
-            } else {
-                self.scroll = self.target + (self.scroll - self.target) * (-dt * 15.0).exp();
-            }
+            self.scroll_spring.advance(self.target as f64, crate::anim::SCROLL, dt, !self.motion);
+            self.scroll = self.scroll_spring.value as f32;
         }
+        self.tick_dirty = was_animating || self.animating() || caret_changed || prev_dark != self.dark;
     }
 
     fn opened(&mut self, hwnd: isize) {
@@ -805,7 +829,7 @@ impl Content for Apps {
         let spec=self.apps[ai].spec.clone();
         if to==ID_SEARCH {
             self.naming=Some(spec);
-            self.query.clear();self.focus=true;
+            self.query.clear();self.focus=true;self.caret_on=true;self.blink=Instant::now();
         }else if (ID_CHIP..ID_APP).contains(&to){
             let c=(to-ID_CHIP) as usize;
             if !self.cats.contains(&c){return;}
@@ -829,6 +853,7 @@ impl Content for Apps {
             ID_SEARCH => {
                 self.focus = true;
                 self.blink = Instant::now();
+                self.caret_on = true;
                 Cmd::None
             }
             ID_MORE => Cmd::Settings,
@@ -1117,5 +1142,32 @@ mod tests {
         }
         let (_, y) = a.cell_xy(a.sel, a.width - 2.0 * PAD.0);
         assert!(y + CELL_H <= a.target + (a.height - GRID_Y) + 8.5 && y >= a.target - 0.5, "y {y} target {}", a.target);
+    }
+
+    #[test]
+    fn caret_blink_idempotency_and_no_refilter() {
+        let mut a = apps(&["Terminal", "Code", "Notes"], &["Code"]);
+        a.set_query("c".into());
+        let shown_before = a.shown.clone();
+        let recent_before = a.recent.clone();
+        // Within the same blink phase, tick() does not request unnecessary redraws or alter filter results
+        a.blink = Instant::now();
+        a.caret_on = true;
+        a.tick();
+        assert!(!a.needs_redraw_on_tick());
+        assert_eq!(a.shown, shown_before);
+        assert_eq!(a.recent, recent_before);
+
+        // Crossing BLINK_MS flips only caret_on and requests a single GPU redraw without re-filtering
+        a.blink = Instant::now() - std::time::Duration::from_millis(BLINK_MS as u64 + 10);
+        a.tick();
+        assert!(!a.caret_on);
+        assert!(a.needs_redraw_on_tick());
+        assert_eq!(a.shown, shown_before);
+        assert_eq!(a.recent, recent_before);
+
+        // Next tick in the same off-phase is a no-op
+        a.tick();
+        assert!(!a.needs_redraw_on_tick());
     }
 }

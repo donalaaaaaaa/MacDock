@@ -392,9 +392,12 @@ pub struct Spotlight {
     sel: usize,
     /// the content height on screen, easing to `want_h()`
     h: f32,
+    h_spring: crate::anim::Spring,
     blink: Instant,
+    caret_on: bool,
+    tick_dirty: bool,
     changed: Option<Instant>,
-    last_tick: Option<Instant>,
+    clock: crate::anim::FrameClock,
     motion: bool,
 }
 
@@ -439,9 +442,12 @@ impl Spotlight {
             sum: None,
             sel: 0,
             h: BAR,
+            h_spring: crate::anim::Spring::new(BAR as f64),
             blink: Instant::now(),
+            caret_on: true,
+            tick_dirty: false,
             changed: None,
-            last_tick: None,
+            clock: crate::anim::FrameClock::new(),
             motion,
         }
     }
@@ -551,11 +557,14 @@ impl Spotlight {
         self.hits.clear();
         self.sel = 0;
         self.blink = Instant::now();
+        self.caret_on = true;
         self.filter();
         if self.motion {
             self.changed = Some(Instant::now());
+            self.clock.reset();
         } else {
             self.h = self.want_h();
+            self.h_spring.snap(self.h as f64);
         }
     }
 
@@ -587,7 +596,7 @@ impl Spotlight {
         ui.hit(ID_FIELD, 0.0, 0.0, cw, BAR);
         let tx = 30.0;
         let max = cw - tx - 8.0;
-        let caret_on = (self.blink.elapsed().as_millis() / BLINK_MS) % 2 == 0;
+        let caret_on = self.caret_on;
         let caret = (ACCENT.0, ACCENT.1, ACCENT.2, 255);
         let end = if self.query.is_empty() {
             ui.text_mid(tx, my, t("Spotlight Search"), 21.0, 400, white(0x8C), max);
@@ -699,23 +708,30 @@ impl Content for Spotlight {
     }
 
     fn animating(&self) -> bool {
-        (self.h - self.want_h()).abs() > 0.25 || self.changed.is_some()
+        (self.h - self.want_h()).abs() > 0.15 || self.h_spring.velocity.abs() > 1.5 || self.changed.is_some()
     }
 
     fn period_ms(&self) -> u32 {
         BLINK_MS as u32 / 2
     }
 
+    fn needs_redraw_on_tick(&self) -> bool {
+        self.tick_dirty
+    }
+
     fn tick(&mut self) {
-        let now = Instant::now();
-        let dt = self.last_tick.map_or(0.016, |t| (now - t).as_secs_f32()).min(0.05);
-        self.last_tick = Some(now);
-        let goal = self.want_h();
-        // a quick spring-like ease, the way the capsule opens into the list on macOS
-        self.h = if !self.motion || (self.h - goal).abs() <= 0.25 { goal } else { goal + (self.h - goal) * (-dt * 18.0).exp() };
+        let next_caret = (self.blink.elapsed().as_millis() / BLINK_MS) % 2 == 0;
+        let caret_changed = next_caret != self.caret_on;
+        self.caret_on = next_caret;
+        let was_animating = self.animating();
+        let dt = self.clock.tick();
+        let goal = self.want_h() as f64;
+        self.h_spring.advance(goal, crate::anim::SCROLL, dt, !self.motion);
+        self.h = self.h_spring.value as f32;
         if self.changed.is_some_and(|c| c.elapsed().as_secs_f32() * 1000.0 > RESULTS_IN_MS) {
             self.changed = None;
         }
+        self.tick_dirty = was_animating || self.animating() || caret_changed;
     }
 
     fn opened(&mut self, hwnd: isize) {
@@ -747,6 +763,7 @@ impl Content for Spotlight {
             Some(r) => self.open(r as usize),
             None => {
                 self.blink = Instant::now();
+                self.caret_on = true;
                 Cmd::None
             }
         }

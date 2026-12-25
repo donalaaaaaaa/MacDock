@@ -37,6 +37,7 @@ pub enum Key {
     MenuBar,
     MenuBarSolid,
     MenuBarFullscreen,
+    MenuBarHideMenus,
     TrayIcons,
     BatteryPct,
     HideTaskbar,
@@ -58,6 +59,7 @@ pub enum Change {
     Restart,
     ReclaimMemory,
     OpenSysMon,
+    RestoreMenus,
 }
 
 const LANGS: [&str; 4] = ["auto", "en", "zh-CN", "id"];
@@ -99,6 +101,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::MenuBar => set_b(&mut c.menu_bar, b),
         Key::MenuBarSolid => set_b(&mut c.menu_bar_solid, b),
         Key::MenuBarFullscreen => set_b(&mut c.menu_bar_fullscreen, b),
+        Key::MenuBarHideMenus => set_b(&mut c.menu_bar_hide_menus, b),
         Key::TrayIcons => set_b(&mut c.tray_icons, b),
         Key::BatteryPct => set_b(&mut c.battery_percent, b),
         Key::HideTaskbar => set_b(&mut c.hide_taskbar, b),
@@ -176,6 +179,7 @@ pub fn defaults_differing(c: &Config) -> Vec<(Key, f64)> {
     chk(Key::ReduceMotion, c.reduce_motion as u8 as f64, d.reduce_motion as u8 as f64);
     chk(Key::MenuBar, c.menu_bar as u8 as f64, d.menu_bar as u8 as f64);
     chk(Key::MenuBarSolid, c.menu_bar_solid as u8 as f64, d.menu_bar_solid as u8 as f64);
+    chk(Key::MenuBarHideMenus, c.menu_bar_hide_menus as u8 as f64, d.menu_bar_hide_menus as u8 as f64);
     chk(Key::TrayIcons, c.tray_icons as u8 as f64, d.tray_icons as u8 as f64);
     chk(Key::BatteryPct, c.battery_percent as u8 as f64, d.battery_percent as u8 as f64);
     chk(Key::HideTaskbar, c.hide_taskbar as u8 as f64, d.hide_taskbar as u8 as f64);
@@ -203,6 +207,7 @@ const ID_RESET_ALL: u32 = 902;
 const ID_RESTART: u32 = 903;
 const ID_RECLAIM_NOW: u32 = 904;
 const ID_OPEN_SYSMON: u32 = 905;
+const ID_RESTORE_MENUS: u32 = 906;
 
 const TABS: [&str; 5] = ["Dock", "Motion", "Menu Bar", "Takeover", "General"];
 
@@ -246,8 +251,10 @@ fn rows_for(tab: usize) -> Vec<Row> {
             Row::Switch(Key::MenuBar, "Show menu bar (restart)"),
             Row::Switch(Key::MenuBarSolid, "Solid bar over maximized windows"),
             Row::Switch(Key::MenuBarFullscreen, "Keep bar over full-screen apps"),
+            Row::Switch(Key::MenuBarHideMenus, "Hide app menus (File, Edit, View…)"),
             Row::Switch(Key::TrayIcons, "Show system tray chevron"),
             Row::Switch(Key::BatteryPct, "Show battery percentage"),
+            Row::Action(ID_RESTORE_MENUS, "Restore hidden menu items"),
         ],
         3 => vec![
             Row::Header("Rust Windows Takeover"),
@@ -303,6 +310,7 @@ impl Settings {
             Key::MenuBar => self.cfg.menu_bar,
             Key::MenuBarSolid => self.cfg.menu_bar_solid,
             Key::MenuBarFullscreen => self.cfg.menu_bar_fullscreen,
+            Key::MenuBarHideMenus => self.cfg.menu_bar_hide_menus,
             Key::TrayIcons => self.cfg.tray_icons,
             Key::BatteryPct => self.cfg.battery_percent,
             Key::HideTaskbar => self.cfg.hide_taskbar,
@@ -462,6 +470,11 @@ impl Content for Settings {
             ID_RESTART => push(Ev::Settings(Change::Restart)),
             ID_RECLAIM_NOW => push(Ev::Settings(Change::ReclaimMemory)),
             ID_OPEN_SYSMON => push(Ev::Settings(Change::OpenSysMon)),
+            ID_RESTORE_MENUS => {
+                self.cfg.menu_bar_hide_menus = false;
+                self.cfg.hidden_menus.clear();
+                push(Ev::Settings(Change::RestoreMenus));
+            }
             _ if id >= ID_ROW_BASE => {
                 let idx = (id - ID_ROW_BASE) as usize;
                 match self.rows.get(idx) {

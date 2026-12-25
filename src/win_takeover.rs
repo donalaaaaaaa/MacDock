@@ -15,13 +15,14 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, FILETIME, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -38,12 +39,12 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL,
-    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
+    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP,
-    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, EnumWindows, GetMessageW, GetWindowThreadProcessId, IsWindowVisible,
+    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT,
+    LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// Thread message posted to the main UI thread when an intercepted Windows hotkey fires.
@@ -76,12 +77,14 @@ static ENABLE_GUARDIAN: AtomicBool = AtomicBool::new(true);
 static ENABLE_CLIPBOARD: AtomicBool = AtomicBool::new(true);
 static ENABLE_OSD: AtomicBool = AtomicBool::new(true);
 static SWEEP_RUNNING: AtomicBool = AtomicBool::new(false);
-static POLICIES_APPLIED: AtomicBool = AtomicBool::new(false);
+static TAKEOVER_POLICIES_APPLIED: AtomicBool = AtomicBool::new(false);
+static GUARDIAN_POLICIES_APPLIED: AtomicBool = AtomicBool::new(false);
 
 // Hook state (only mutated on the single WH_KEYBOARD_LL thread)
 static LWIN_DOWN: AtomicBool = AtomicBool::new(false);
 static RWIN_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_CHORD: AtomicBool = AtomicBool::new(false);
+static PRTSC_SWALLOWED: AtomicBool = AtomicBool::new(false);
 
 // Cumulative session memory-reclamation counters
 static TOTAL_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -100,6 +103,8 @@ pub const SHELL_HOST_TARGETS: &[(&str, &str)] = &[
     ("WidgetService.exe", "Widgets Service"),
     ("ShellExperienceHost.exe", "Quick Settings / Volume OSD"),
     ("ScreenClippingHost.exe", "Snipping Overlay → Native Rust Snip"),
+    ("SnippingTool.exe", "Snipping Overlay → Native Rust Snip"),
+    ("ScreenSketch.exe", "Snipping Overlay → Native Rust Snip"),
 ];
 
 #[derive(Clone, Debug)]
@@ -151,29 +156,47 @@ static LAST_SWEEP: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::ne
 
 pub fn start(flags: TakeoverFlags) {
     MAIN_TID.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
-    update_flags(flags);
+    ENABLE_HOTKEYS.store(flags.shell_hotkeys, Ordering::Relaxed);
+    ENABLE_CLIPBOARD.store(flags.rust_clipboard, Ordering::Relaxed);
+    ENABLE_OSD.store(flags.rust_osd, Ordering::Relaxed);
+    ENABLE_GUARDIAN.store(flags.memory_guardian, Ordering::Relaxed);
 
     // Spawn dedicated ultra-low-latency keyboard hook thread once
     if HOOK_TID.load(Ordering::Acquire) == 0 {
         std::thread::spawn(hook_thread);
     }
 
+    if flags.shell_hotkeys {
+        apply_policy_group(PolicyGroup::Takeover);
+    } else {
+        restore_policy_group(PolicyGroup::Takeover);
+    }
+
     if flags.memory_guardian {
-        apply_policies();
+        apply_policy_group(PolicyGroup::Guardian);
         reclaim_async();
+    } else {
+        restore_policy_group(PolicyGroup::Guardian);
     }
 }
 
 pub fn update_flags(flags: TakeoverFlags) {
-    ENABLE_HOTKEYS.store(flags.shell_hotkeys, Ordering::Relaxed);
+    let prev_hotkeys = ENABLE_HOTKEYS.swap(flags.shell_hotkeys, Ordering::Relaxed);
     ENABLE_CLIPBOARD.store(flags.rust_clipboard, Ordering::Relaxed);
     ENABLE_OSD.store(flags.rust_osd, Ordering::Relaxed);
     let prev_guard = ENABLE_GUARDIAN.swap(flags.memory_guardian, Ordering::Relaxed);
+
+    if flags.shell_hotkeys && !prev_hotkeys {
+        apply_policy_group(PolicyGroup::Takeover);
+    } else if !flags.shell_hotkeys && prev_hotkeys {
+        restore_policy_group(PolicyGroup::Takeover);
+    }
+
     if flags.memory_guardian && !prev_guard {
-        apply_policies();
+        apply_policy_group(PolicyGroup::Guardian);
         reclaim_async();
     } else if !flags.memory_guardian && prev_guard {
-        restore_policies();
+        restore_policy_group(PolicyGroup::Guardian);
     }
 }
 
@@ -272,6 +295,128 @@ fn mod_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HookState {
+    lwin_down: bool,
+    rwin_down: bool,
+    win_chord: bool,
+    prtsc_swallowed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KeyInput {
+    vk: u16,
+    is_down: bool,
+    is_up: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    lwin_async: bool,
+    rwin_async: bool,
+    enable_hotkeys: bool,
+    enable_clipboard: bool,
+    enable_osd: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HotkeyDecision {
+    PassThrough,
+    ActionPassThrough(usize),
+    MaskActionPassThrough(usize),
+    SwallowOnly,
+    SwallowWithAction(usize),
+    SwallowWithMaskAndAction(usize),
+}
+
+fn classify_hotkey(st: &mut HookState, inp: KeyInput) -> HotkeyDecision {
+    // 1. Hardware Volume / Mute keys → pass through to OS Core Audio + trigger lightweight Rust OSD
+    if inp.is_down
+        && inp.enable_osd
+        && (inp.vk == VK_VOLUME_UP.0 || inp.vk == VK_VOLUME_DOWN.0 || inp.vk == VK_VOLUME_MUTE.0)
+    {
+        return HotkeyDecision::ActionPassThrough(ACT_VOLUME_OSD);
+    }
+
+    if !inp.enable_hotkeys {
+        st.lwin_down = false;
+        st.rwin_down = false;
+        st.win_chord = false;
+        st.prtsc_swallowed = false;
+        return HotkeyDecision::PassThrough;
+    }
+
+    // 2. Track Win key press & single-tap release
+    if inp.vk == VK_LWIN.0 || inp.vk == VK_RWIN.0 {
+        let is_lwin = inp.vk == VK_LWIN.0;
+        let (slot, other_down) = if is_lwin {
+            (&mut st.lwin_down, st.rwin_down)
+        } else {
+            (&mut st.rwin_down, st.lwin_down)
+        };
+        if inp.is_down {
+            if !*slot {
+                *slot = true;
+                st.win_chord = false;
+            }
+            return HotkeyDecision::PassThrough;
+        } else if inp.is_up {
+            let was_down = std::mem::take(slot);
+            let chord = std::mem::take(&mut st.win_chord);
+            let other_mods = inp.ctrl || inp.alt || inp.shift;
+            if was_down && !other_down && !chord && !other_mods {
+                // Suppress Windows Start Menu cleanly while still letting Win key-up release modifier state
+                return HotkeyDecision::MaskActionPassThrough(ACT_APPS);
+            }
+            return HotkeyDecision::PassThrough;
+        }
+    }
+
+    // 3. Auto-clear stale Win flags if a key-up was missed across Lock Screen (Win+L) or UAC secure desktop.
+    if st.lwin_down && !inp.lwin_async {
+        st.lwin_down = false;
+    }
+    if st.rwin_down && !inp.rwin_async {
+        st.rwin_down = false;
+    }
+    let win_held = st.lwin_down || st.rwin_down;
+
+    // Run WIN_CHORD tracking before intercepting VK_SNAPSHOT so Win+PrtSc marks WIN_CHORD = true
+    // and never triggers ACT_APPS on Win release.
+    if win_held && inp.is_down {
+        st.win_chord = true;
+        let no_ctrl_alt = !inp.ctrl && !inp.alt;
+        if no_ctrl_alt && inp.shift && inp.vk == b'S' as u16 {
+            return HotkeyDecision::SwallowWithMaskAndAction(ACT_SNIP);
+        }
+        if no_ctrl_alt && !inp.shift {
+            let act = match inp.vk {
+                x if x == b'S' as u16 || x == b'Q' as u16 => Some(ACT_SPOTLIGHT),
+                x if x == b'A' as u16 => Some(ACT_CONTROL_CENTER),
+                x if x == b'N' as u16 => Some(ACT_NOTICES),
+                x if x == b'V' as u16 && inp.enable_clipboard => Some(ACT_CLIPBOARD),
+                _ => None,
+            };
+            if let Some(a) = act {
+                return HotkeyDecision::SwallowWithMaskAndAction(a);
+            }
+        }
+    }
+
+    // 4. Intercept standalone PrtSc (VK_SNAPSHOT) with auto-repeat suppression
+    if inp.vk == VK_SNAPSHOT.0 {
+        if inp.is_down && !inp.ctrl && !inp.alt && !win_held {
+            if !std::mem::replace(&mut st.prtsc_swallowed, true) {
+                return HotkeyDecision::SwallowWithAction(ACT_SNIP);
+            }
+            return HotkeyDecision::SwallowOnly;
+        } else if inp.is_up && std::mem::take(&mut st.prtsc_swallowed) {
+            return HotkeyDecision::SwallowOnly;
+        }
+    }
+
+    HotkeyDecision::PassThrough
+}
+
 unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code < 0 {
         return CallNextHookEx(HHOOK::default(), code, wp, lp);
@@ -287,98 +432,86 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
     let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
     let vk = kb.vkCode as u16;
 
-    // 1. Hardware Volume / Mute keys → pass through to OS Core Audio + trigger lightweight Rust OSD
-    if is_down
-        && ENABLE_OSD.load(Ordering::Relaxed)
-        && (vk == VK_VOLUME_UP.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_MUTE.0)
-    {
-        post_action(ACT_VOLUME_OSD);
-        return CallNextHookEx(HHOOK::default(), code, wp, lp);
-    }
+    let mut st = HookState {
+        lwin_down: LWIN_DOWN.load(Ordering::Relaxed),
+        rwin_down: RWIN_DOWN.load(Ordering::Relaxed),
+        win_chord: WIN_CHORD.load(Ordering::Relaxed),
+        prtsc_swallowed: PRTSC_SWALLOWED.load(Ordering::Relaxed),
+    };
+    let decision = classify_hotkey(
+        &mut st,
+        KeyInput {
+            vk,
+            is_down,
+            is_up,
+            ctrl: mod_down(VK_CONTROL),
+            alt: mod_down(VK_MENU),
+            shift: mod_down(VK_SHIFT),
+            lwin_async: mod_down(VK_LWIN),
+            rwin_async: mod_down(VK_RWIN),
+            enable_hotkeys: ENABLE_HOTKEYS.load(Ordering::Relaxed),
+            enable_clipboard: ENABLE_CLIPBOARD.load(Ordering::Relaxed),
+            enable_osd: ENABLE_OSD.load(Ordering::Relaxed),
+        },
+    );
+    LWIN_DOWN.store(st.lwin_down, Ordering::Relaxed);
+    RWIN_DOWN.store(st.rwin_down, Ordering::Relaxed);
+    WIN_CHORD.store(st.win_chord, Ordering::Relaxed);
+    PRTSC_SWALLOWED.store(st.prtsc_swallowed, Ordering::Relaxed);
 
-    if !ENABLE_HOTKEYS.load(Ordering::Relaxed) {
-        LWIN_DOWN.store(false, Ordering::Relaxed);
-        RWIN_DOWN.store(false, Ordering::Relaxed);
-        WIN_CHORD.store(false, Ordering::Relaxed);
-        return CallNextHookEx(HHOOK::default(), code, wp, lp);
-    }
-
-    // 2. Track Win key press & single-tap release
-    if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
-        let slot = if vk == VK_LWIN.0 { &LWIN_DOWN } else { &RWIN_DOWN };
-        if is_down {
-            if !slot.swap(true, Ordering::Relaxed) {
-                WIN_CHORD.store(false, Ordering::Relaxed);
-            }
-            return CallNextHookEx(HHOOK::default(), code, wp, lp);
-        } else if is_up {
-            let was_down = slot.swap(false, Ordering::Relaxed);
-            let other_down = if vk == VK_LWIN.0 {
-                RWIN_DOWN.load(Ordering::Relaxed)
-            } else {
-                LWIN_DOWN.load(Ordering::Relaxed)
-            };
-            let chord = WIN_CHORD.swap(false, Ordering::Relaxed);
-            let other_mods = mod_down(VK_CONTROL) || mod_down(VK_MENU) || mod_down(VK_SHIFT);
-            if was_down && !other_down && !chord && !other_mods {
-                // Suppress Windows Start Menu cleanly while still letting Win key-up release modifier state
-                send_mask_key();
-                post_action(ACT_APPS);
-            }
-            return CallNextHookEx(HHOOK::default(), code, wp, lp);
+    match decision {
+        HotkeyDecision::PassThrough => CallNextHookEx(HHOOK::default(), code, wp, lp),
+        HotkeyDecision::ActionPassThrough(act) => {
+            post_action(act);
+            CallNextHookEx(HHOOK::default(), code, wp, lp)
         }
-    }
-
-    // 3. Intercept targeted Win+<key> shell chords while letting Win+E/D/L/Arrows/Shift+S/Tab pass through
-    // Auto-clear stale Win flags if a key-up was missed across Lock Screen (Win+L) or UAC secure desktop.
-    if LWIN_DOWN.load(Ordering::Relaxed) && !mod_down(VK_LWIN) {
-        LWIN_DOWN.store(false, Ordering::Relaxed);
-    }
-    if RWIN_DOWN.load(Ordering::Relaxed) && !mod_down(VK_RWIN) {
-        RWIN_DOWN.store(false, Ordering::Relaxed);
-    }
-    let win_held = LWIN_DOWN.load(Ordering::Relaxed) || RWIN_DOWN.load(Ordering::Relaxed);
-    if win_held && is_down {
-        WIN_CHORD.store(true, Ordering::Relaxed);
-        let shift = mod_down(VK_SHIFT);
-        let no_ctrl_alt = !mod_down(VK_CONTROL) && !mod_down(VK_MENU);
-        if no_ctrl_alt && shift && vk == b'S' as u16 {
+        HotkeyDecision::MaskActionPassThrough(act) => {
             send_mask_key();
-            post_action(ACT_SNIP);
-            return LRESULT(1); // Handled by native zero-RAM Rust region capture (no ScreenClippingHost bloat)
+            post_action(act);
+            CallNextHookEx(HHOOK::default(), code, wp, lp)
         }
-        if no_ctrl_alt && !shift {
-            let act = match vk {
-                x if x == b'S' as u16 || x == b'Q' as u16 => Some(ACT_SPOTLIGHT),
-                x if x == b'A' as u16 => Some(ACT_CONTROL_CENTER),
-                x if x == b'N' as u16 => Some(ACT_NOTICES),
-                x if x == b'V' as u16 && ENABLE_CLIPBOARD.load(Ordering::Relaxed) => Some(ACT_CLIPBOARD),
-                _ => None,
-            };
-            if let Some(a) = act {
-                send_mask_key();
-                post_action(a);
-                return LRESULT(1); // Swallow so SearchHost / ShellExperienceHost / TextInputHost never wake!
-            }
+        HotkeyDecision::SwallowOnly => LRESULT(1),
+        HotkeyDecision::SwallowWithAction(act) => {
+            post_action(act);
+            LRESULT(1)
+        }
+        HotkeyDecision::SwallowWithMaskAndAction(act) => {
+            send_mask_key();
+            post_action(act);
+            LRESULT(1)
         }
     }
-
-    CallNextHookEx(HHOOK::default(), code, wp, lp)
 }
 
 // ------------------------------------------------------------------ Reversible HKCU Policy Suppression
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PolicyGroup {
+    Takeover,
+    Guardian,
+}
+
 struct RegPolicy {
     key_id: &'static str,
+    group: PolicyGroup,
     subkey: &'static str,
     value_name: &'static str,
     desired: u32,
 }
 
 const HKCU_POLICIES: &[RegPolicy] = &[
+    // Unbind Windows Snipping Tool from PrtSc while MacDock shell takeover owns PrtSc
+    RegPolicy {
+        key_id: "PrintScreenKeyForSnippingEnabled",
+        group: PolicyGroup::Takeover,
+        subkey: r"Control Panel\Keyboard",
+        value_name: "PrintScreenKeyForSnippingEnabled",
+        desired: 0,
+    },
     // Prevent Windows 11 Widgets (Edge WebView2) from auto-launching in the background
     RegPolicy {
         key_id: "TaskbarDa",
+        group: PolicyGroup::Guardian,
         subkey: r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
         value_name: "TaskbarDa",
         desired: 0,
@@ -386,11 +519,49 @@ const HKCU_POLICIES: &[RegPolicy] = &[
     // Prevent SearchHost from warming Bing WebView2 suggestions in the background
     RegPolicy {
         key_id: "BingSearchEnabled",
+        group: PolicyGroup::Guardian,
         subkey: r"Software\Microsoft\Windows\CurrentVersion\Search",
         value_name: "BingSearchEnabled",
         desired: 0,
     },
+    // Disable background residency for Microsoft Snipping Tool (ScreenSketch UWP)
+    RegPolicy {
+        key_id: "ScreenSketchBgDisabled",
+        group: PolicyGroup::Guardian,
+        subkey: r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\Microsoft.ScreenSketch_8wekyb3d8bbwe",
+        value_name: "Disabled",
+        desired: 1,
+    },
+    RegPolicy {
+        key_id: "ScreenSketchBgDisabledByUser",
+        group: PolicyGroup::Guardian,
+        subkey: r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\Microsoft.ScreenSketch_8wekyb3d8bbwe",
+        value_name: "DisabledByUser",
+        desired: 1,
+    },
 ];
+
+trait PolicyStore {
+    fn read_dword(&self, subkey: &str, name: &str) -> Option<u32>;
+    fn write_dword(&mut self, subkey: &str, name: &str, value: u32);
+    fn delete_value(&mut self, subkey: &str, name: &str);
+}
+
+struct HkcuStore;
+
+impl PolicyStore for HkcuStore {
+    fn read_dword(&self, subkey: &str, name: &str) -> Option<u32> {
+        read_hkcu_dword(subkey, name)
+    }
+
+    fn write_dword(&mut self, subkey: &str, name: &str, value: u32) {
+        write_hkcu_dword(subkey, name, value);
+    }
+
+    fn delete_value(&mut self, subkey: &str, name: &str) {
+        delete_hkcu_value(subkey, name);
+    }
+}
 
 fn backup_path() -> String {
     format!("{}\\win_policy_backup.json", crate::config::dir())
@@ -463,17 +634,36 @@ fn delete_hkcu_value(subkey: &str, name: &str) {
     }
 }
 
-/// Apply reversible per-user HKCU policies, saving exact original values first.
-pub fn apply_policies() {
-    if POLICIES_APPLIED.swap(true, Ordering::AcqRel) {
-        return;
+fn write_backup_atomic(path: &Path, map: &serde_json::Map<String, Value>) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
-    let bp = backup_path();
-    // Never overwrite an existing backup (preserves true pre-MacDock Windows defaults across crashes).
-    if !std::path::Path::new(&bp).exists() {
-        let mut map = serde_json::Map::new();
-        for p in HKCU_POLICIES {
-            match read_hkcu_dword(p.subkey, p.value_name) {
+    let Ok(s) = serde_json::to_string_pretty(&Value::Object(map.clone())) else { return };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, s).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn load_backup_map(path: &Path) -> serde_json::Map<String, Value> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return serde_json::Map::new();
+    };
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
+fn apply_policies_with(store: &mut dyn PolicyStore, bp: &Path, groups: &[PolicyGroup]) {
+    let mut map = load_backup_map(bp);
+    let mut dirty = !bp.exists();
+    for p in HKCU_POLICIES.iter().filter(|p| groups.contains(&p.group)) {
+        // Merge only missing key_ids so already-recorded pre-MacDock values are never overwritten.
+        if !map.contains_key(p.key_id) {
+            match store.read_dword(p.subkey, p.value_name) {
                 Some(v) => {
                     map.insert(p.key_id.to_string(), json!(v));
                 }
@@ -481,41 +671,127 @@ pub fn apply_policies() {
                     map.insert(p.key_id.to_string(), Value::Null);
                 }
             }
-        }
-        let _ = std::fs::create_dir_all(crate::config::dir());
-        if let Ok(s) = serde_json::to_string_pretty(&Value::Object(map)) {
-            let _ = std::fs::write(&bp, s);
+            dirty = true;
         }
     }
-    for p in HKCU_POLICIES {
-        write_hkcu_dword(p.subkey, p.value_name, p.desired);
+    if dirty {
+        write_backup_atomic(bp, &map);
+    }
+    for p in HKCU_POLICIES.iter().filter(|p| groups.contains(&p.group)) {
+        store.write_dword(p.subkey, p.value_name, p.desired);
+    }
+}
+
+fn restore_policies_with(store: &mut dyn PolicyStore, bp: &Path, groups: &[PolicyGroup]) {
+    let Ok(raw) = std::fs::read_to_string(bp) else { return };
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&raw) else { return };
+    let mut changed = false;
+    for p in HKCU_POLICIES.iter().filter(|p| groups.contains(&p.group)) {
+        if let Some(orig) = map.remove(p.key_id) {
+            changed = true;
+            match orig {
+                Value::Number(n) => {
+                    if let Some(v) = n.as_u64() {
+                        store.write_dword(p.subkey, p.value_name, v as u32);
+                    }
+                }
+                Value::Null => store.delete_value(p.subkey, p.value_name),
+                _ => {}
+            }
+        }
+    }
+    if map.is_empty() {
+        let _ = std::fs::remove_file(bp);
+    } else if changed {
+        write_backup_atomic(bp, &map);
+    }
+}
+
+fn apply_policy_group(group: PolicyGroup) {
+    let flag = match group {
+        PolicyGroup::Takeover => &TAKEOVER_POLICIES_APPLIED,
+        PolicyGroup::Guardian => &GUARDIAN_POLICIES_APPLIED,
+    };
+    if flag.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let bp = backup_path();
+    let mut store = HkcuStore;
+    apply_policies_with(&mut store, Path::new(&bp), &[group]);
+}
+
+fn restore_policy_group(group: PolicyGroup) {
+    match group {
+        PolicyGroup::Takeover => TAKEOVER_POLICIES_APPLIED.store(false, Ordering::Release),
+        PolicyGroup::Guardian => GUARDIAN_POLICIES_APPLIED.store(false, Ordering::Release),
+    }
+    let bp = backup_path();
+    let mut store = HkcuStore;
+    restore_policies_with(&mut store, Path::new(&bp), &[group]);
+}
+
+/// Apply reversible per-user HKCU policies, saving exact original values first.
+#[allow(dead_code)]
+pub fn apply_policies() {
+    if ENABLE_HOTKEYS.load(Ordering::Relaxed) {
+        apply_policy_group(PolicyGroup::Takeover);
+    }
+    if ENABLE_GUARDIAN.load(Ordering::Relaxed) {
+        apply_policy_group(PolicyGroup::Guardian);
     }
 }
 
 /// Restore exact original per-user HKCU values from backup (called on exit, toggle-off, and `--restore`).
 pub fn restore_policies() {
-    POLICIES_APPLIED.store(false, Ordering::Release);
+    TAKEOVER_POLICIES_APPLIED.store(false, Ordering::Release);
+    GUARDIAN_POLICIES_APPLIED.store(false, Ordering::Release);
     let bp = backup_path();
-    let Ok(raw) = std::fs::read_to_string(&bp) else { return };
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else { return };
-    for p in HKCU_POLICIES {
-        match map.get(p.key_id) {
-            Some(Value::Number(n)) => {
-                if let Some(v) = n.as_u64() {
-                    write_hkcu_dword(p.subkey, p.value_name, v as u32);
-                }
-            }
-            Some(Value::Null) => delete_hkcu_value(p.subkey, p.value_name),
-            _ => {}
-        }
-    }
-    let _ = std::fs::remove_file(&bp);
+    let mut store = HkcuStore;
+    restore_policies_with(&mut store, Path::new(&bp), &[PolicyGroup::Takeover, PolicyGroup::Guardian]);
 }
 
 // ------------------------------------------------------------------ Process Guardian & Working Set Trimmer
 
 fn is_shell_bloat_target(name: &str) -> bool {
     SHELL_HOST_TARGETS.iter().any(|(target, _)| target.eq_ignore_ascii_case(name))
+}
+
+fn is_snipping_editor_proc(name: &str) -> bool {
+    name.eq_ignore_ascii_case("SnippingTool.exe") || name.eq_ignore_ascii_case("ScreenSketch.exe")
+}
+
+fn pid_has_visible_window(target_pid: u32) -> bool {
+    struct Probe {
+        target_pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let probe = &mut *(lp.0 as *mut Probe);
+        if IsWindowVisible(hwnd).as_bool() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == probe.target_pid {
+                probe.found = true;
+                return false.into();
+            }
+        }
+        true.into()
+    }
+    let mut probe = Probe { target_pid, found: false };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut probe as *mut Probe as isize));
+    }
+    probe.found
+}
+
+fn should_terminate_host(name: &str, has_visible_window: impl FnOnce() -> bool) -> bool {
+    if !is_shell_bloat_target(name) {
+        return false;
+    }
+    if is_snipping_editor_proc(name) {
+        return !has_visible_window();
+    }
+    true
 }
 
 fn proc_working_set(h: HANDLE) -> u64 {
@@ -578,7 +854,7 @@ pub fn reclaim_now() -> u64 {
         if pid == 0 || pid == self_pid {
             continue;
         }
-        if is_shell_bloat_target(&name) {
+        if should_terminate_host(&name, || pid_has_visible_window(pid)) {
             unsafe {
                 if let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                     let ws = proc_working_set(h);
@@ -730,27 +1006,19 @@ pub fn system_snapshot() -> SystemSnapshot {
     all_procs.sort_by(|a, b| b.working_set_mb.total_cmp(&a.working_set_mb));
     all_procs.truncate(8);
 
-    // Collapse the 3 Search* aliases into one clean status entry for readability
+    // Collapse related aliases into clean status entries for readability
     let display_targets: &[(&str, &str, &[&str])] = &[
         ("StartMenuExperienceHost", "Start Menu → Apps", &["startmenuexperiencehost.exe"]),
         ("SearchHost", "Windows Search → Spotlight", &["searchhost.exe", "searchapp.exe", "searchui.exe"]),
         ("Widgets / WebView2", "Widgets Bloat", &["widgets.exe", "widgetservice.exe"]),
         ("ShellExperienceHost", "Quick Settings / OSD", &["shellexperiencehost.exe"]),
+        (
+            "SnippingTool / ScreenClipping",
+            "Snipping Overlay → Native Rust Snip",
+            &["snippingtool.exe", "screenclippinghost.exe", "screensketch.exe"],
+        ),
     ];
-    let hosts = display_targets
-        .iter()
-        .map(|&(name, role, aliases)| {
-            let mut mb = 0.0;
-            let mut running = false;
-            for &a in aliases {
-                if let Some(&v) = host_mem.get(a) {
-                    mb += v;
-                    running = true;
-                }
-            }
-            HostStatus { name, role, running, working_set_mb: mb }
-        })
-        .collect();
+    let hosts = collapse_display_targets(display_targets, &host_mem);
 
     SystemSnapshot {
         cpu_percent,
@@ -769,9 +1037,69 @@ pub fn system_snapshot() -> SystemSnapshot {
     }
 }
 
+fn collapse_display_targets(
+    display_targets: &[(&'static str, &'static str, &[&'static str])],
+    host_mem: &HashMap<String, f64>,
+) -> Vec<HostStatus> {
+    display_targets
+        .iter()
+        .map(|&(name, role, aliases)| {
+            let mut mb = 0.0;
+            let mut running = false;
+            for &a in aliases {
+                if let Some(&v) = host_mem.get(a) {
+                    mb += v;
+                    running = true;
+                }
+            }
+            HostStatus { name, role, running, working_set_mb: mb }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct InMemoryRegStore {
+        vals: HashMap<(String, String), u32>,
+    }
+
+    impl InMemoryRegStore {
+        fn new() -> Self {
+            Self { vals: HashMap::new() }
+        }
+    }
+
+    impl PolicyStore for InMemoryRegStore {
+        fn read_dword(&self, subkey: &str, name: &str) -> Option<u32> {
+            self.vals.get(&(subkey.to_string(), name.to_string())).copied()
+        }
+
+        fn write_dword(&mut self, subkey: &str, name: &str, value: u32) {
+            self.vals.insert((subkey.to_string(), name.to_string()), value);
+        }
+
+        fn delete_value(&mut self, subkey: &str, name: &str) {
+            self.vals.remove(&(subkey.to_string(), name.to_string()));
+        }
+    }
+
+    fn base_input(vk: u16, is_down: bool) -> KeyInput {
+        KeyInput {
+            vk,
+            is_down,
+            is_up: !is_down,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            lwin_async: false,
+            rwin_async: false,
+            enable_hotkeys: true,
+            enable_clipboard: true,
+            enable_osd: true,
+        }
+    }
 
     #[test]
     fn shell_bloat_target_matching_is_case_insensitive_and_safe() {
@@ -779,10 +1107,238 @@ mod tests {
         assert!(is_shell_bloat_target("searchhost.exe"));
         assert!(is_shell_bloat_target("WIDGETS.EXE"));
         assert!(is_shell_bloat_target("ShellExperienceHost.exe"));
+        assert!(is_shell_bloat_target("ScreenClippingHost.exe"));
+        assert!(is_shell_bloat_target("SnippingTool.exe"));
+        assert!(is_shell_bloat_target("ScreenSketch.exe"));
         // Explorer & critical system processes must NEVER be in the kill target list
         assert!(!is_shell_bloat_target("explorer.exe"));
         assert!(!is_shell_bloat_target("dwm.exe"));
         assert!(!is_shell_bloat_target("csrss.exe"));
         assert!(!is_shell_bloat_target("chrome.exe"));
+    }
+
+    #[test]
+    fn snipping_editor_only_terminated_when_background_only() {
+        assert!(should_terminate_host("SnippingTool.exe", || false));
+        assert!(!should_terminate_host("SnippingTool.exe", || true));
+        assert!(should_terminate_host("ScreenSketch.exe", || false));
+        assert!(!should_terminate_host("ScreenSketch.exe", || true));
+        assert!(should_terminate_host("ScreenClippingHost.exe", || false));
+        assert!(should_terminate_host("StartMenuExperienceHost.exe", || false));
+        assert!(!should_terminate_host("explorer.exe", || false));
+    }
+
+    #[test]
+    fn display_targets_collapse_snipping_hosts() {
+        let mut mem = HashMap::new();
+        mem.insert("snippingtool.exe".to_string(), 60.0);
+        mem.insert("screenclippinghost.exe".to_string(), 30.0);
+        mem.insert("screensketch.exe".to_string(), 6.8);
+        let targets: &[(&str, &str, &[&str])] = &[(
+            "SnippingTool / ScreenClipping",
+            "Snipping Overlay → Native Rust Snip",
+            &["snippingtool.exe", "screenclippinghost.exe", "screensketch.exe"],
+        )];
+        let hosts = collapse_display_targets(targets, &mem);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].name, "SnippingTool / ScreenClipping");
+        assert!(hosts[0].running);
+        assert!((hosts[0].working_set_mb - 96.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prtsc_and_win_shift_s_trigger_snip_and_swallow() {
+        let mut st = HookState::default();
+
+        // Standalone PrtSc down triggers ACT_SNIP and swallows
+        assert_eq!(
+            classify_hotkey(&mut st, base_input(VK_SNAPSHOT.0, true)),
+            HotkeyDecision::SwallowWithAction(ACT_SNIP)
+        );
+        // Key auto-repeat while held swallows without re-posting ACT_SNIP
+        assert_eq!(
+            classify_hotkey(&mut st, base_input(VK_SNAPSHOT.0, true)),
+            HotkeyDecision::SwallowOnly
+        );
+        // Key up swallows and resets PRTSC_SWALLOWED
+        assert_eq!(
+            classify_hotkey(&mut st, base_input(VK_SNAPSHOT.0, false)),
+            HotkeyDecision::SwallowOnly
+        );
+        // Subsequent PrtSc down triggers ACT_SNIP again
+        assert_eq!(
+            classify_hotkey(&mut st, base_input(VK_SNAPSHOT.0, true)),
+            HotkeyDecision::SwallowWithAction(ACT_SNIP)
+        );
+        assert_eq!(
+            classify_hotkey(&mut st, base_input(VK_SNAPSHOT.0, false)),
+            HotkeyDecision::SwallowOnly
+        );
+
+        // Win+Shift+S swallows with mask and triggers ACT_SNIP
+        let mut lwin_dn = base_input(VK_LWIN.0, true);
+        lwin_dn.lwin_async = true;
+        assert_eq!(classify_hotkey(&mut st, lwin_dn), HotkeyDecision::PassThrough);
+
+        let mut shift_s = base_input(b'S' as u16, true);
+        shift_s.shift = true;
+        shift_s.lwin_async = true;
+        assert_eq!(
+            classify_hotkey(&mut st, shift_s),
+            HotkeyDecision::SwallowWithMaskAndAction(ACT_SNIP)
+        );
+        let lwin_up = base_input(VK_LWIN.0, false);
+        assert_eq!(classify_hotkey(&mut st, lwin_up), HotkeyDecision::PassThrough);
+    }
+
+    #[test]
+    fn win_prtsc_alt_prtsc_and_disabled_hook_passthrough() {
+        let mut st = HookState::default();
+
+        // Win+PrtSc must mark WIN_CHORD=true and pass through, so releasing Win won't open ACT_APPS
+        let mut lwin_dn = base_input(VK_LWIN.0, true);
+        lwin_dn.lwin_async = true;
+        assert_eq!(classify_hotkey(&mut st, lwin_dn), HotkeyDecision::PassThrough);
+
+        let mut win_prtsc = base_input(VK_SNAPSHOT.0, true);
+        win_prtsc.lwin_async = true;
+        assert_eq!(classify_hotkey(&mut st, win_prtsc), HotkeyDecision::PassThrough);
+        assert!(st.win_chord);
+        assert!(!st.prtsc_swallowed);
+
+        // Releasing PrtSc and LWin must both pass through without ACT_APPS
+        let mut prtsc_up = base_input(VK_SNAPSHOT.0, false);
+        prtsc_up.lwin_async = true;
+        assert_eq!(classify_hotkey(&mut st, prtsc_up), HotkeyDecision::PassThrough);
+        assert_eq!(
+            classify_hotkey(&mut st, base_input(VK_LWIN.0, false)),
+            HotkeyDecision::PassThrough
+        );
+
+        // Alt+PrtSc passes through
+        let mut alt_prtsc = base_input(VK_SNAPSHOT.0, true);
+        alt_prtsc.alt = true;
+        assert_eq!(classify_hotkey(&mut st, alt_prtsc), HotkeyDecision::PassThrough);
+        assert!(!st.prtsc_swallowed);
+
+        // Disabled hook passes through and resets any latched state
+        st.prtsc_swallowed = true;
+        st.lwin_down = true;
+        let mut disabled = base_input(VK_SNAPSHOT.0, true);
+        disabled.enable_hotkeys = false;
+        assert_eq!(classify_hotkey(&mut st, disabled), HotkeyDecision::PassThrough);
+        assert!(!st.prtsc_swallowed);
+        assert!(!st.lwin_down);
+    }
+
+    #[test]
+    fn policy_backup_merge_and_restore_preserves_existing_and_restores_snipping_keys() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "macdock_policy_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bp = tmp_dir.join("win_policy_backup.json");
+
+        // Simulate a legacy backup file that already recorded pre-MacDock TaskbarDa=1, BingSearchEnabled=1
+        // while the current registry already has MacDock's 0 values, plus SnippingTool original=1 and absent ScreenSketch keys.
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::write(
+            &bp,
+            r#"{
+  "TaskbarDa": 1,
+  "BingSearchEnabled": 1
+}"#,
+        )
+        .unwrap();
+
+        let mut store = InMemoryRegStore::new();
+        store.write_dword(
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced",
+            "TaskbarDa",
+            0,
+        );
+        store.write_dword(
+            r"Software\Microsoft\Windows\CurrentVersion\Search",
+            "BingSearchEnabled",
+            0,
+        );
+        store.write_dword(r"Control Panel\Keyboard", "PrintScreenKeyForSnippingEnabled", 1);
+
+        // Apply both groups; must merge missing keys without overwriting TaskbarDa=1 / BingSearchEnabled=1
+        apply_policies_with(&mut store, &bp, &[PolicyGroup::Takeover, PolicyGroup::Guardian]);
+
+        assert_eq!(
+            store.read_dword(r"Control Panel\Keyboard", "PrintScreenKeyForSnippingEnabled"),
+            Some(0)
+        );
+        assert_eq!(
+            store.read_dword(
+                r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\Microsoft.ScreenSketch_8wekyb3d8bbwe",
+                "Disabled"
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            store.read_dword(
+                r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\Microsoft.ScreenSketch_8wekyb3d8bbwe",
+                "DisabledByUser"
+            ),
+            Some(1)
+        );
+
+        let merged: serde_json::Map<String, Value> =
+            serde_json::from_str(&std::fs::read_to_string(&bp).unwrap()).unwrap();
+        assert_eq!(merged.get("TaskbarDa"), Some(&json!(1)));
+        assert_eq!(merged.get("BingSearchEnabled"), Some(&json!(1)));
+        assert_eq!(merged.get("PrintScreenKeyForSnippingEnabled"), Some(&json!(1)));
+        assert_eq!(merged.get("ScreenSketchBgDisabled"), Some(&Value::Null));
+        assert_eq!(merged.get("ScreenSketchBgDisabledByUser"), Some(&Value::Null));
+
+        // Restore Takeover only: PrintScreenKeyForSnippingEnabled returns to 1, backup still retains Guardian keys
+        restore_policies_with(&mut store, &bp, &[PolicyGroup::Takeover]);
+        assert_eq!(
+            store.read_dword(r"Control Panel\Keyboard", "PrintScreenKeyForSnippingEnabled"),
+            Some(1)
+        );
+        assert!(bp.exists());
+        assert_eq!(
+            store.read_dword(
+                r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\Microsoft.ScreenSketch_8wekyb3d8bbwe",
+                "Disabled"
+            ),
+            Some(1)
+        );
+
+        // Restore Guardian: TaskbarDa & BingSearchEnabled return to 1, originally Null ScreenSketch values are deleted, backup file removed
+        restore_policies_with(&mut store, &bp, &[PolicyGroup::Guardian]);
+        assert_eq!(
+            store.read_dword(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "TaskbarDa"),
+            Some(1)
+        );
+        assert_eq!(
+            store.read_dword(r"Software\Microsoft\Windows\CurrentVersion\Search", "BingSearchEnabled"),
+            Some(1)
+        );
+        assert_eq!(
+            store.read_dword(
+                r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\Microsoft.ScreenSketch_8wekyb3d8bbwe",
+                "Disabled"
+            ),
+            None
+        );
+        assert_eq!(
+            store.read_dword(
+                r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications\Microsoft.ScreenSketch_8wekyb3d8bbwe",
+                "DisabledByUser"
+            ),
+            None
+        );
+        assert!(!bp.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

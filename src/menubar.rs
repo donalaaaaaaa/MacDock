@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
+use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
@@ -19,7 +19,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, TrackMouseEvent, 
 use windows::Win32::UI::Shell::{ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::gfx::{self, Font, Surface};
+use crate::gfx::{self, Font};
+use crate::gpu_ui::{self, FrameOpts, GpuDrawList, GpuSurface, PlateSpec, PlateStyle};
 use crate::menu::{self, Entry};
 use crate::shell::{self, Shell};
 use crate::{push, Ev};
@@ -36,9 +37,6 @@ const TIMER_TICK: usize = 1;
 const TIMER_DISPLAY: usize = 2;
 /// a new wallpaper has faded in: read the desktop again
 const TIMER_WALLPAPER: usize = 3;
-/// the solid-menu-bar crossfade (about 150 ms of 16 ms steps)
-const TIMER_SOLID: usize = 4;
-const SOLID_STEP: f32 = 16.0 / 150.0;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const VK_CONTROL: u8 = 0x11;
@@ -64,6 +62,7 @@ pub enum BarAct {
     ToggleAutoHide,
     Fullscreen,
     Option(BarOpt, bool),
+    MenuVisibility(bool, Vec<String>),
     Flyout(Extra, i32),
     OpenSettings,
 }
@@ -72,6 +71,7 @@ pub enum BarAct {
 pub enum BarOpt {
     BatteryPercent,
     TrayIcons,
+    HideMenus,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,14 +109,12 @@ enum Item {
     Clock,
 }
 
-const TIMER_LIGHT:usize=5;
 #[derive(Default)]
 struct BarLight {
-    base:Option<Pixmap>,
-    capsule:Option<(f32,f32)>,
-    pointer:(f32,f32),
-    down:bool,
-    ticking:bool,
+    capsule: Option<(f32, f32)>,
+    pointer: (f32, f32),
+    down: bool,
+    ticking: bool,
 }
 
 struct Slot {
@@ -486,6 +484,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_LBUTTONUP => push(Ev::Bar(BarEv::Up(x))),
         WM_RBUTTONUP => push(Ev::Bar(BarEv::RightUp(x))),
         WM_TIMER => push(Ev::Bar(BarEv::Timer(w.0))),
+        WM_PAINT => {
+            let _ = windows::Win32::Graphics::Gdi::ValidateRect(h, None);
+            return LRESULT(0);
+        }
+        WM_ERASEBKGND => return LRESULT(1),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_DISPLAYCHANGE => push(Ev::Bar(BarEv::Display)),
         WM_POWERBROADCAST if matches!(w.0, 7 | 18) => {
@@ -516,7 +519,7 @@ pub fn create_window() -> HWND {
         };
         RegisterClassW(&wc);
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             w!("MacDockMenuBar"), w!("Menu Bar"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None,
         )
         .unwrap()
@@ -605,6 +608,9 @@ impl AppMenu {
     }
 }
 fn bar_caption(name:&'static str)->&'static str {
+    bar_caption_str(name)
+}
+fn bar_caption_str(name: &str) -> &str {
     if crate::i18n::lang()==crate::i18n::Lang::ZhCn {
         match name {
             "History"=>"历史记录","Bookmarks"=>"书签","Tabs"=>"标签页",
@@ -638,7 +644,13 @@ pub struct MenuBar {
     over_app: bool,
     tray: bool,
     battery_pct: bool,
-    surface: Option<Surface>,
+    hide_menus: bool,
+    hidden_menus: Vec<String>,
+    gpu: Option<GpuSurface>,
+    draw_list: GpuDrawList,
+    tex_sizes: HashMap<u64, (u32, u32)>,
+    anim_clock: crate::anim::FrameClock,
+    solid_animating: bool,
     dark_text: bool, // the wallpaper behind the bar is bright, so the content is drawn black
     slots: Vec<Slot>,
     hover: Option<usize>,
@@ -671,7 +683,9 @@ impl MenuBar {
         watch_net();
         MenuBar {
             hwnd, shell: Shell::default(), dpi, screen_w: sw, screen_h: sh, appbar: false, hidden: false, over_app: false, tray, battery_pct,
-            surface: None, dark_text: false, slots: Vec::new(), light:BarLight::default(), hover: None, open: None, target: HWND::default(),
+            hide_menus: false, hidden_menus: Vec::new(),
+            gpu: None, draw_list: GpuDrawList::new(), tex_sizes: HashMap::new(), anim_clock: crate::anim::FrameClock::new(), solid_animating: false,
+            dark_text: false, slots: Vec::new(), light:BarLight::default(), hover: None, open: None, target: HWND::default(),
             profile: AppMenu::Generic, target_pid:0, app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), battery: b, net: n,
             tracking: false, dirty: true, auto_hide_dock: false,
             solid_opt: false, covered: false, solid_mix: 0.0, solid_dark: false, reduce_motion: false,
@@ -704,10 +718,13 @@ impl MenuBar {
     fn place(&mut self) {
         let (sw, sh, dpi) = crate::dock::primary_screen();
         (self.screen_w, self.screen_h, self.dpi) = (sw, sh, dpi);
+        let (pw, ph) = (self.px(sw).max(1) as u32, self.px(H).max(1) as u32);
         unsafe {
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, self.px(sw), self.px(H), SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, pw as i32, ph as i32, SWP_NOACTIVATE);
         }
-        self.surface = None;
+        if let Some(g) = self.gpu.as_mut() {
+            let _ = g.resize(pw, ph);
+        }
         self.dirty = true;
         if !self.hidden {
             self.reserve();
@@ -784,6 +801,11 @@ impl MenuBar {
             if on {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 let _ = KillTimer(self.hwnd, TIMER_TICK);
+                self.solid_animating = false;
+                self.end_light();
+                if let Some(g) = self.gpu.as_mut() {
+                    g.release_transient();
+                }
             } else {
                 SetTimer(self.hwnd, TIMER_TICK, 1000, None);
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -846,10 +868,6 @@ impl MenuBar {
 
     /// Clock every second; battery too; the network every 5 s.
     fn tick(&mut self) {
-        // The compositor owns the last presented frame. Recreate staging on demand.
-        if !self.tracking && self.open.is_none() && !self.light.ticking && !self.dirty {
-            self.surface=None;
-        }
         let c = clock_text();
         if c != self.clock {
             self.clock = c;
@@ -870,10 +888,10 @@ impl MenuBar {
     pub fn handle(&mut self, e: BarEv) -> Option<BarAct> {
         match e {
             BarEv::Down(x) => {
-                if self.light_slot(self.slot_at(x)).is_some(){
-                    self.light.down=true;
-                    self.hover=self.slot_at(x);
-                    self.paint_light();
+                if self.light_slot(self.slot_at(x)).is_some() {
+                    self.light.down = true;
+                    self.hover = self.slot_at(x);
+                    self.dirty = true;
                 }
             }
             BarEv::Move(x,y) => {
@@ -885,19 +903,21 @@ impl MenuBar {
                     self.tracking = true;
                 }
                 let h = self.slot_at(x);
-                let left=self.light_slot(h).is_some();
-                let was_left=self.light_slot(self.hover).is_some();
-                if h!=self.hover && (!left || !was_left) {self.dirty=true;}
-                self.hover=h;
+                let left = self.light_slot(h).is_some();
+                if h != self.hover || left {
+                    self.dirty = true;
+                }
+                self.hover = h;
                 if left {
-                    self.light.pointer=(x as f32/self.dpi as f32,y as f32/self.dpi as f32);
+                    self.light.pointer = (x as f32 / self.dpi as f32, y as f32 / self.dpi as f32);
                     if !self.light.ticking {
-                        self.light.ticking=unsafe{SetTimer(self.hwnd,TIMER_LIGHT,12,None)!=0};
-                        if !self.light.ticking {self.dirty=true;}
+                        self.anim_clock.reset();
                     }
-                } else {self.end_light();}
+                    self.light.ticking = true;
+                } else {
+                    self.end_light();
+                }
             }
-            BarEv::Timer(TIMER_LIGHT) => self.paint_light(),
             BarEv::Leave => {
                 self.end_light();
                 self.tracking = false;
@@ -907,7 +927,8 @@ impl MenuBar {
                 }
             }
             BarEv::Up(x) => {
-                self.light.down=false;
+                self.light.down = false;
+                self.dirty = true;
                 let i = self.slot_at(x)?;
                 return self.click(i);
             }
@@ -916,6 +937,7 @@ impl MenuBar {
                 match self.slots[i].item {
                     Item::Battery => shell::launch("ms-settings:batterysaver"),
                     Item::Net => shell::launch("ms-settings:network-wifi"),
+                    Item::Logo | Item::App | Item::Menu(_) => return self.show_menu_visibility_popup(i),
                     _ => {}
                 }
             }
@@ -931,7 +953,6 @@ impl MenuBar {
                 crate::gfx::forget_desktop();
                 self.load_frost();
             }
-            BarEv::Timer(TIMER_SOLID) => self.step_solid(),
             BarEv::Timer(_) => {}
             BarEv::Display => unsafe {
                 // let Windows settle (several messages arrive per change), then refit once
@@ -992,21 +1013,72 @@ impl MenuBar {
         }
         if self.reduce_motion {
             self.solid_mix = if on { 1.0 } else { 0.0 };
+            self.solid_animating = false;
             self.dirty = true;
         } else {
-            unsafe { SetTimer(self.hwnd, TIMER_SOLID, 16, None) };
+            if !self.solid_animating {
+                self.anim_clock.reset();
+            }
+            self.solid_animating = true;
+            self.dirty = true;
         }
     }
 
-    /// One frame of the crossfade; the timer stops once the bar has reached its state.
-    fn step_solid(&mut self) {
-        let target = if self.covered { 1.0 } else { 0.0 };
-        self.solid_mix = if self.solid_mix < target { (self.solid_mix + SOLID_STEP).min(target) } else { (self.solid_mix - SOLID_STEP).max(target) };
-        self.dirty = true;
-        if self.solid_mix == target {
-            unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_SOLID);
+    /// True while solid-bar crossfade or hover-capsule spotlight glide is active.
+    #[allow(dead_code)]
+    pub fn animating(&self) -> bool {
+        !self.hidden && (self.solid_animating || self.light.ticking)
+    }
+
+    /// Advance refresh-rate-independent animations (`anim::FrameClock` + `anim::exp_smooth`).
+    #[allow(dead_code)]
+    pub fn anim_tick(&mut self) {
+        if self.hidden {
+            self.solid_animating = false;
+            self.light.ticking = false;
+            return;
+        }
+        let dt = self.anim_clock.tick() as f32;
+        let mut changed = false;
+        if self.solid_animating {
+            let target = if self.covered { 1.0 } else { 0.0 };
+            if self.reduce_motion {
+                self.solid_mix = target;
+                self.solid_animating = false;
+            } else {
+                self.solid_mix = crate::anim::exp_smooth_f32(self.solid_mix, target, 26.0, dt);
+                if (self.solid_mix - target).abs() <= 0.002 {
+                    self.solid_mix = target;
+                    self.solid_animating = false;
+                }
             }
+            changed = true;
+        }
+        if self.light.ticking {
+            if let Some((tx, tw)) = self.light_slot(self.hover) {
+                let (cx, cw) = self.light.capsule.unwrap_or((tx, tw));
+                if self.reduce_motion || (tx - cx).abs() > 150.0 {
+                    self.light.capsule = Some((tx, tw));
+                    self.light.ticking = false;
+                } else {
+                    let nx = crate::anim::exp_smooth_f32(cx, tx, 42.0, dt);
+                    let nw = crate::anim::exp_smooth_f32(cw, tw, 42.0, dt);
+                    if (tx - nx).abs() + (tw - nw).abs() < 0.35 {
+                        self.light.capsule = Some((tx, tw));
+                        self.light.ticking = false;
+                    } else {
+                        self.light.capsule = Some((nx, nw));
+                    }
+                }
+                changed = true;
+            } else {
+                self.end_light();
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.render();
         }
     }
 
@@ -1020,6 +1092,7 @@ impl MenuBar {
         let f = match o {
             BarOpt::BatteryPercent => &mut self.battery_pct,
             BarOpt::TrayIcons => &mut self.tray,
+            BarOpt::HideMenus => &mut self.hide_menus,
         };
         if *f == on {
             return;
@@ -1027,6 +1100,86 @@ impl MenuBar {
         *f = on;
         self.dirty = true;
         self.render();
+    }
+
+    pub fn set_menu_visibility(&mut self, hide_all: bool, hidden: Vec<String>) {
+        if self.hide_menus == hide_all && self.hidden_menus == hidden {
+            return;
+        }
+        self.hide_menus = hide_all;
+        self.hidden_menus = hidden;
+        self.dirty = true;
+        self.render();
+    }
+
+    fn is_menu_hidden(&self, name: &str) -> bool {
+        self.hidden_menus.iter().any(|m| m.eq_ignore_ascii_case(name))
+    }
+
+    fn show_menu_visibility_popup(&mut self, i: usize) -> Option<BarAct> {
+        enum CtxAct {
+            HideOne(String),
+            ShowOne(String),
+            ToggleHideAll,
+            RestoreAll,
+        }
+        let item = self.slots.get(i)?.item;
+        let x_px = self.px(self.slots[i].x);
+        let mut entries = Vec::new();
+        let mut acts = Vec::new();
+        if let Item::Menu(name) = item {
+            let cap = bar_caption(name);
+            entries.push(Entry::named(crate::i18n::fmt!("Hide \"{cap}\"", "隐藏“{cap}”")));
+            acts.push(CtxAct::HideOne(name.to_string()));
+        }
+        entries.push(Entry::item("Hide app menus").checked(self.hide_menus));
+        acts.push(CtxAct::ToggleHideAll);
+        if !self.hidden_menus.is_empty() {
+            entries.push(Entry::Sep);
+            acts.push(CtxAct::ToggleHideAll); // placeholder aligned with Sep (never selectable)
+            for name in self.hidden_menus.clone() {
+                let cap = bar_caption_str(&name);
+                entries.push(Entry::named(crate::i18n::fmt!("Show \"{cap}\"", "显示“{cap}”")));
+                acts.push(CtxAct::ShowOne(name));
+            }
+        }
+        if self.hide_menus || !self.hidden_menus.is_empty() {
+            entries.push(Entry::Sep);
+            acts.push(CtxAct::ToggleHideAll); // placeholder for Sep
+            entries.push(Entry::item("Show all menus"));
+            acts.push(CtxAct::RestoreAll);
+        }
+        self.end_light();
+        self.open = Some(i);
+        self.dirty = true;
+        self.render();
+        let chosen = menu::popup(self.hwnd, &entries, menu::Anchor::Point(x_px, self.px(H) + 2), self.dpi);
+        self.open = None;
+        self.hover = None;
+        self.dirty = true;
+        let Some(row) = chosen else {
+            self.render();
+            return None;
+        };
+        match acts.into_iter().nth(row)? {
+            CtxAct::HideOne(name) => {
+                if !self.is_menu_hidden(&name) {
+                    self.hidden_menus.push(name);
+                }
+            }
+            CtxAct::ShowOne(name) => {
+                self.hidden_menus.retain(|m| !m.eq_ignore_ascii_case(&name));
+            }
+            CtxAct::ToggleHideAll => {
+                self.hide_menus = !self.hide_menus;
+            }
+            CtxAct::RestoreAll => {
+                self.hide_menus = false;
+                self.hidden_menus.clear();
+            }
+        }
+        self.render();
+        Some(BarAct::MenuVisibility(self.hide_menus, self.hidden_menus.clone()))
     }
 
     pub fn set_open_extra(&mut self, e: Option<Extra>) {
@@ -1245,6 +1398,7 @@ impl MenuBar {
             (Entry::Sep, Do::None),
             (Entry::item("Show Battery Percentage").checked(self.battery_pct), Do::Opt(BarOpt::BatteryPercent)),
             (Entry::item("Background apps button").checked(self.tray), Do::Opt(BarOpt::TrayIcons)),
+            (Entry::item("Hide app menus").checked(self.hide_menus), Do::Opt(BarOpt::HideMenus)),
             (Entry::Sep, Do::None),
             (Entry::item("Automatically Hide Dock").checked(self.auto_hide_dock), Do::AutoHide),
             (Entry::item("Open Dock at Login").checked(at_login()), Do::Login),
@@ -1367,6 +1521,7 @@ impl MenuBar {
                 let f = match o {
                     BarOpt::BatteryPercent => &mut self.battery_pct,
                     BarOpt::TrayIcons => &mut self.tray,
+                    BarOpt::HideMenus => &mut self.hide_menus,
                 };
                 *f = !*f;
                 let on = *f;
@@ -1434,12 +1589,22 @@ impl MenuBar {
     fn layout(&mut self) {
         let mut slots = Vec::new();
         let mut x = SIDE;
-        for it in [Item::Logo, Item::App, Item::Menu("File"), Item::Menu("Edit"), Item::Menu("View")].into_iter()
-            .chain(self.profile.titles().iter().copied().map(Item::Menu))
-            .chain([Item::Menu("Window"),Item::Menu("Help")]) {
+        let mut push_left = |it: Item| {
             let w = self.content_w(it) + PAD_X * 2.0;
             slots.push(Slot { item: it, x: x + GAP, w });
             x += w + GAP * 2.0;
+        };
+        push_left(Item::Logo);
+        push_left(Item::App);
+        if !self.hide_menus {
+            for name in ["File", "Edit", "View"].into_iter()
+                .chain(self.profile.titles().iter().copied())
+                .chain(["Window", "Help"])
+            {
+                if !self.is_menu_hidden(name) {
+                    push_left(Item::Menu(name));
+                }
+            }
         }
         let mut right = vec![];
         if self.tray {
@@ -1468,42 +1633,276 @@ impl MenuBar {
         Some((s.x as f32,s.w as f32))
     }
 
-    fn end_light(&mut self){
-        if self.light.ticking {unsafe{let _=KillTimer(self.hwnd,TIMER_LIGHT);}}
-        self.light=BarLight::default();
+    fn end_light(&mut self) {
+        self.light = BarLight::default();
     }
 
-    // A short-lived strip cache avoids relayout, font rasterization and shadow blur per move.
-    fn paint_light(&mut self) {
-        let Some((x,w))=self.light_slot(self.hover).filter(|_|!self.hidden && self.open.is_none()) else{
-            self.end_light();return
-        };
-        let Some((sf,bg))=self.surface.as_mut().zip(self.light.base.as_ref()) else{
-            self.end_light();self.dirty=true;return
-        };
-        let (a,b)=self.light.capsule.unwrap_or((x,w));
-        let snap=self.reduce_motion || (x-a).abs()>150. || !self.light.ticking || (x-a).abs()+(w-b).abs()<0.42;
-        let (u,v)=if snap {(x,w)}else{(a+(x-a)*0.47,b+(w-b)*0.47)};
-        self.light.capsule=Some((u,v));
-        if snap && self.light.ticking {
-            unsafe{let _=KillTimer(self.hwnd,TIMER_LIGHT);}
-            self.light.ticking=false;
+    fn ensure_tex_with(
+        surf: &mut GpuSurface,
+        tex_sizes: &mut HashMap<u64, (u32, u32)>,
+        key: u64,
+        build: impl FnOnce() -> Option<Pixmap>,
+    ) -> Option<(u32, u32)> {
+        if surf.has_texture(key) {
+            if let Some(&sz) = tex_sizes.get(&key) {
+                return Some(sz);
+            }
         }
-        sf.bytes().copy_from_slice(bg.data());
-        let d=self.dpi as f32;
-        let tf=Transform::from_scale(d,d);
-        let cut=if self.light.down {2.}else{0.};
-        let rect=(u+cut,2.+cut*0.5,v-cut*2.,H as f32-4.-cut);
-        let dark=!self.over_app && if self.solid_mix>=0.5 {!self.solid_dark}else{self.dark_text};
-        let mut pm=sf.pixmap();
-        if let Some(path)=gfx::rrect(rect.0,rect.1,rect.2,rect.3,13.) {
-            let mut ink=Paint{anti_alias:true,..Default::default()};
-            ink.set_color(if dark{Color::from_rgba8(28,17,10,31)}else{Color::from_rgba8(255,255,255,34)});
-            pm.fill_path(&path,&ink,FillRule::Winding,tf,None);
-            gfx::glass_light(&mut pm,tf,rect,13.,self.light.pointer,58.,
-                (220,237,255,if self.light.down{82}else{44}),168);
+        let pm = build()?;
+        let sz = (pm.width(), pm.height());
+        if !surf.ensure_texture(key, &pm, false) {
+            return None;
         }
-        sf.present(self.hwnd,0,0);
+        if tex_sizes.len() >= 512 {
+            tex_sizes.clear();
+        }
+        tex_sizes.insert(key, sz);
+        Some(sz)
+    }
+
+    fn push_text_quad(
+        surf: &mut GpuSurface,
+        dl: &mut GpuDrawList,
+        tex_sizes: &mut HashMap<u64, (u32, u32)>,
+        s: &str,
+        f: Font,
+        x: f32,
+        mid: f32,
+        dpi: f32,
+        text_dark: bool,
+    ) {
+        if s.is_empty() {
+            return;
+        }
+        let key = gpu_ui::text_tex_key(s, f.face, f.px, f.weight, (255, 255, 255)) ^ 0x4D42_5458;
+        let Some((tw, th)) = Self::ensure_tex_with(surf, tex_sizes, key, || gfx::smooth_text(s, f)) else {
+            return;
+        };
+        let px = x.round();
+        let py = (mid - th as f32 / 2.0).round();
+        if text_dark {
+            dl.push_textured_quad(key, px, py, tw as f32, th as f32, [0.0, 0.0, 0.0, 1.0], 0.0);
+        } else {
+            dl.push_textured_quad(key, px, py + (0.5 * dpi).max(1.0).round(), tw as f32, th as f32, [0.0, 0.0, 0.0, 0.42], 0.0);
+            dl.push_textured_quad(key, px, py, tw as f32, th as f32, [1.0, 1.0, 1.0, 1.0], 0.0);
+        }
+    }
+
+    fn build_gpu_frame(
+        &self,
+        surf: &mut GpuSurface,
+        dl: &mut GpuDrawList,
+        tex_sizes: &mut HashMap<u64, (u32, u32)>,
+        w: u32,
+        h: u32,
+    ) {
+        use std::hash::{Hash, Hasher};
+        dl.clear();
+        let dpi = self.dpi as f32;
+        let text_dark = !self.over_app && if self.solid_mix >= 0.5 { !self.solid_dark } else { self.dark_text };
+
+        // Pass 1: Analytical SolidBar / Clear plate crossfade
+        if self.over_app {
+            dl.push_plate(PlateSpec {
+                rect: [0.0, 0.0, w as f32, h as f32],
+                radius: 0.0,
+                dpi,
+                style: PlateStyle::SolidBar,
+                tint_rgba: gpu_ui::rgba8_f32((0x1E, 0x1C, 0x1C, 0xEB)),
+                solid_mix: 1.0,
+                alpha: 1.0,
+                ..Default::default()
+            });
+        } else {
+            let v = if self.solid_dark { 30 } else { 246 };
+            dl.push_plate(PlateSpec {
+                rect: [0.0, 0.0, w as f32, h as f32],
+                radius: 0.0,
+                dpi,
+                style: PlateStyle::SolidBar,
+                tint_rgba: gpu_ui::rgba8_f32((v, v, v, 255)),
+                solid_mix: self.solid_mix,
+                alpha: 1.0,
+                ..Default::default()
+            });
+        }
+
+        // Open highlight / Hover GlassLight gliding capsule
+        for (i, s) in self.slots.iter().enumerate() {
+            if self.open == Some(i) {
+                let col = if text_dark {
+                    gpu_ui::rgba8_f32((0, 0, 0, 0x29))
+                } else {
+                    gpu_ui::rgba8_f32((255, 255, 255, 0x52))
+                };
+                dl.push_rrect(s.x as f32 * dpi, 2.0 * dpi, s.w as f32 * dpi, (H as f32 - 4.0) * dpi, 13.0 * dpi, col);
+            }
+        }
+        if self.open.is_none() {
+            if let Some((tx, tw)) = self.light_slot(self.hover) {
+                let (u, v) = self.light.capsule.unwrap_or((tx, tw));
+                let cut = if self.light.down { 2.0 } else { 0.0 };
+                let rect = [(u + cut) * dpi, (2.0 + cut * 0.5) * dpi, (v - cut * 2.0) * dpi, (H as f32 - 4.0 - cut) * dpi];
+                let base_col = if text_dark {
+                    gpu_ui::rgba8_f32((10, 17, 28, 31))
+                } else {
+                    gpu_ui::rgba8_f32((255, 255, 255, 34))
+                };
+                dl.push_rrect(rect[0], rect[1], rect[2], rect[3], 13.0 * dpi, base_col);
+                dl.push_glass_light(
+                    rect,
+                    13.0 * dpi,
+                    [self.light.pointer.0 * dpi, self.light.pointer.1 * dpi],
+                    58.0 * dpi,
+                    gpu_ui::rgba8_f32((220, 237, 255, if self.light.down { 82 } else { 44 })),
+                    gpu_ui::rgba8_f32((220, 237, 255, 168)),
+                    1.15 * dpi,
+                );
+            }
+        }
+
+        // Foreground items
+        let sh_dy = if text_dark { 0.0 } else { (0.5 * dpi).max(1.0).round() };
+        let fg_col = if text_dark { [0.0, 0.0, 0.0, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
+        let sh_col = [0.0, 0.0, 0.0, 0.42];
+        let dpi_bits = (dpi * 100.0).round() as u32;
+
+        for s in &self.slots {
+            let cx = (s.x + PAD_X) as f32 * dpi;
+            let mid = H as f32 / 2.0 * dpi;
+            match s.item {
+                Item::Logo => {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (0x4C4F_474Fu64, dpi_bits).hash(&mut h);
+                    let key = h.finish();
+                    let lw = (16.0 * dpi).ceil().max(1.0) as u32;
+                    let lh = (19.0 * dpi).ceil().max(1.0) as u32;
+                    if let Some((tw, th)) = Self::ensure_tex_with(surf, tex_sizes, key, || {
+                        let mut pm = Pixmap::new(lw, lh)?;
+                        draw_logo(&mut pm, 0.0, 9.5 * dpi, dpi);
+                        Some(pm)
+                    }) {
+                        let px = cx.round();
+                        let py = (mid - 9.5 * dpi).round();
+                        if !text_dark {
+                            dl.push_textured_quad(key, px, py + sh_dy, tw as f32, th as f32, sh_col, 0.0);
+                        }
+                        dl.push_textured_quad(key, px, py, tw as f32, th as f32, fg_col, 0.0);
+                    }
+                }
+                Item::App => Self::push_text_quad(surf, dl, tex_sizes, self.display_app_name(), self.font(600), cx, mid, dpi, text_dark),
+                Item::Menu(m) => Self::push_text_quad(surf, dl, tex_sizes, bar_caption(m), self.font(500), cx, mid, dpi, text_dark),
+                Item::Chevron => {
+                    let passes: &[(f32, [f32; 4])] = if text_dark { &[(0.0, fg_col)] } else { &[(sh_dy, sh_col), (0.0, fg_col)] };
+                    for &(dy, col) in passes {
+                        let mut c = col;
+                        c[3] *= 245.0 / 255.0;
+                        dl.push_outline(cx + 0.8 * dpi, mid - 5.2 * dpi + dy, 16.4 * dpi, 10.4 * dpi, 5.2 * dpi, 1.45 * dpi, c);
+                        for dx in [5.2, 9.0, 12.8] {
+                            dl.push_circle(cx + dx * dpi, mid + dy, 1.05 * dpi, col);
+                        }
+                    }
+                }
+                Item::Battery => {
+                    let t = self.battery_text();
+                    Self::push_text_quad(surf, dl, tex_sizes, &t, self.font(400), cx, mid, dpi, text_dark);
+                    let gx = cx + if t.is_empty() { 0.0 } else { (self.text_w(&t, self.font(400)) as f32 + 6.0) * dpi };
+                    if let Some((pct, ac, charging)) = self.battery {
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        (0x4241_5431u64, pct, ac, charging, text_dark, dpi_bits).hash(&mut h);
+                        let key = h.finish();
+                        let bw = (28.0 * dpi).ceil().max(1.0) as u32;
+                        let bh = (15.0 * dpi).ceil().max(1.0) as u32;
+                        if let Some((tw, th)) = Self::ensure_tex_with(surf, tex_sizes, key, || {
+                            let mut pm = Pixmap::new(bw, bh)?;
+                            draw_battery(&mut pm, 1.0 * dpi, 1.25 * dpi, 26.0 * dpi, 12.5 * dpi, pct, ac, charging);
+                            if text_dark {
+                                for px in pm.pixels_mut() {
+                                    let (r, g, b) = (px.red(), px.green(), px.blue());
+                                    if r.max(g).max(b) - r.min(g).min(b) < 24 {
+                                        *px = tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, px.alpha()).unwrap();
+                                    }
+                                }
+                            }
+                            Some(pm)
+                        }) {
+                            let px = (gx - 1.0 * dpi).round();
+                            let py = (mid - 7.5 * dpi).round();
+                            if !text_dark {
+                                dl.push_textured_quad(key, px, py + sh_dy, tw as f32, th as f32, sh_col, 0.0);
+                            }
+                            dl.push_textured_quad(key, px, py, tw as f32, th as f32, [1.0, 1.0, 1.0, 1.0], 0.0);
+                        }
+                    }
+                }
+                Item::Net => {
+                    let net_code: u8 = match self.net {
+                        Net::Wifi(b) => b,
+                        Net::Wired => 10,
+                        Net::WifiLimited => 11,
+                        Net::WiredLimited => 12,
+                        Net::Off => 13,
+                    };
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    (0x4E45_5431u64, net_code, dpi_bits).hash(&mut h);
+                    let key = h.finish();
+                    let nw = (24.0 * dpi).ceil().max(1.0) as u32;
+                    let nh = (15.0 * dpi).ceil().max(1.0) as u32;
+                    let net = self.net;
+                    if let Some((tw, th)) = Self::ensure_tex_with(surf, tex_sizes, key, || {
+                        let mut pm = Pixmap::new(nw, nh)?;
+                        let nmid = nh as f32 * 0.5;
+                        match net {
+                            Net::Wired => draw_wired(&mut pm, 1.0 * dpi, nmid, dpi),
+                            Net::Wifi(b) => draw_wifi(&mut pm, 1.0 * dpi, nmid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi, b, false),
+                            Net::WifiLimited => {
+                                draw_wifi(&mut pm, 1.0 * dpi, nmid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi, 0, true);
+                                draw_bang(&mut pm, (1.0 + 17.0 + NET_BANG as f32 * 0.55) * dpi, nmid - 6.25 * dpi, 12.5 * dpi);
+                            }
+                            Net::WiredLimited => {
+                                draw_wired(&mut pm, 1.0 * dpi, nmid, dpi);
+                                draw_bang(&mut pm, (1.0 + 17.0 + NET_BANG as f32 * 0.55) * dpi, nmid - 6.25 * dpi, 12.5 * dpi);
+                            }
+                            Net::Off => draw_wifi_slashed(&mut pm, 1.0 * dpi, nmid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi),
+                        }
+                        Some(pm)
+                    }) {
+                        let px = (cx - 1.0 * dpi).round();
+                        let py = (mid - nh as f32 * 0.5).round();
+                        if !text_dark {
+                            dl.push_textured_quad(key, px, py + sh_dy, tw as f32, th as f32, sh_col, 0.0);
+                        }
+                        dl.push_textured_quad(key, px, py, tw as f32, th as f32, fg_col, 0.0);
+                    }
+                }
+                Item::Search => {
+                    let passes: &[(f32, [f32; 4])] = if text_dark { &[(0.0, fg_col)] } else { &[(sh_dy, sh_col), (0.0, fg_col)] };
+                    for &(dy, col) in passes {
+                        let r = 4.95 * dpi;
+                        let scx = cx + 6.0 * dpi;
+                        let scy = mid - 1.2 * dpi + dy;
+                        dl.push_outline(scx - r - 0.8 * dpi, scy - r - 0.8 * dpi, (r + 0.8 * dpi) * 2.0, (r + 0.8 * dpi) * 2.0, r + 0.8 * dpi, 1.65 * dpi, col);
+                        dl.push_line(cx + 9.7 * dpi, mid + 2.5 * dpi + dy, cx + 13.4 * dpi, mid + 6.2 * dpi + dy, 1.65 * dpi, col);
+                    }
+                }
+                Item::Apps => {
+                    let passes: &[(f32, [f32; 4])] = if text_dark { &[(0.0, fg_col)] } else { &[(sh_dy, sh_col), (0.0, fg_col)] };
+                    for &(dy, col) in passes {
+                        for i in 0..9 {
+                            dl.push_rrect(
+                                cx + (0.5 + (i % 3) as f32 * 5.5) * dpi,
+                                mid + ((i / 3) as f32 * 5.5 - 7.5) * dpi + dy,
+                                4.0 * dpi,
+                                4.0 * dpi,
+                                1.3 * dpi,
+                                col,
+                            );
+                        }
+                    }
+                }
+                Item::Clock => Self::push_text_quad(surf, dl, tex_sizes, &self.clock, self.font(500), cx, mid, dpi, text_dark),
+            }
+        }
     }
 
     pub fn render(&mut self) {
@@ -1513,134 +1912,21 @@ impl MenuBar {
         self.dirty = false;
         self.layout();
         let (w, h) = (self.px(self.screen_w).max(1) as u32, self.px(H).max(1) as u32);
-        if self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
-            self.surface = Surface::new(w, h);
+        if self.gpu.is_none() {
+            self.gpu = GpuSurface::new_with_tex_cap(self.hwnd, "MenuBar", 48).ok();
         }
-        let dpi = self.dpi as f32;
-        // the content colour: white over the wallpaper, or the opposite of the solid colour once it is mostly solid;
-        // always white on the dark strip over a full-screen app
-        let text_dark = !self.over_app && if self.solid_mix >= 0.5 { !self.solid_dark } else { self.dark_text };
-        let mut pm = Pixmap::new(w, h).unwrap();
-        // macOS 26: no bar at all, the content sits on the wallpaper. The bar's own pixels stay at alpha 1 so
-        // the whole strip still takes clicks; hover / open highlights go on that layer, under the content.
-        if self.over_app {
-            // over a full-screen app: a dark strip of its own, so the content reads whatever the app shows under it
-            // (it takes the place of the solid bar: poll_covered leaves that off there)
-            pm.fill(Color::from_rgba8(0x1E, 0x1C, 0x1C, 0xEB));
-        } else {
-            pm.fill(Color::from_rgba8(0, 0, 0, 1));
-            if self.solid_mix > 0.0 {
-                // a maximized window under the bar: a solid bar fades in over it, dark or light by the system theme
-                let v = if self.solid_dark { 30 } else { 246 };
-                pm.fill(Color::from_rgba8(v, v, v, (self.solid_mix * 255.0).round().max(1.0) as u8));
-            }
+        let Some(mut gpu) = self.gpu.take() else { return };
+        if gpu.resize(w, h).is_err() {
+            self.gpu = Some(gpu);
+            return;
         }
-        let mut content = Pixmap::new(w, h).unwrap();
-        for (i, s) in self.slots.iter().enumerate() {
-            let lit = if self.open == Some(i) { 0x52 } else { 0 };
-            if lit > 0 {
-                if let Some(p) = gfx::rrect(s.x as f32 * dpi, 2.0 * dpi, s.w as f32 * dpi, (H as f32 - 4.0) * dpi, 13.0 * dpi) {
-                    let mut paint = Paint::default();
-                    if text_dark {
-                        paint.set_color_rgba8(0, 0, 0, lit / 2);
-                    } else {
-                        paint.set_color_rgba8(255, 255, 255, lit);
-                    }
-                    paint.anti_alias = true;
-                    pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-                }
-            }
-            let cx = (s.x + PAD_X) as f32 * dpi; // content left
-            let mid = H as f32 / 2.0 * dpi;
-            match s.item {
-                Item::Logo => {
-                    draw_logo(&mut content, cx, mid, dpi);
-
-                }
-                Item::App => self.draw_text(&mut content, self.display_app_name(), self.font(600), cx, mid),
-                Item::Menu(m) => self.draw_text(&mut content, bar_caption(m), self.font(500), cx, mid),
-                Item::Chevron => {
-                    if let Some(path)=gfx::rrect(cx+0.8*dpi,mid-5.2*dpi,16.4*dpi,10.4*dpi,5.2*dpi) {
-                        content.stroke_path(&path,&white(245),&Stroke{width:1.45*dpi,..Default::default()},Transform::identity(),None);
-                    }
-                    for dx in [5.2,9.,12.8] {
-                        if let Some(dot)=PathBuilder::from_circle(cx+dx*dpi,mid,1.05*dpi) {
-                            content.fill_path(&dot,&white(255),FillRule::Winding,Transform::identity(),None);
-                        }
-                    }
-                }
-                Item::Battery => {
-                    let t = self.battery_text();
-                    self.draw_text(&mut content, &t, self.font(400), cx, mid);
-                    let gx = cx + if t.is_empty(){0.}else{(self.text_w(&t,self.font(400)) as f32+6.)*dpi};
-                    if let Some((pct, ac, charging)) = self.battery {
-                        draw_battery(&mut content, gx, mid - 6.25 * dpi, 26.0 * dpi, 12.5 * dpi, pct, ac, charging);
-                    }
-                }
-                Item::Net => match self.net {
-                    Net::Wired => draw_wired(&mut content,cx,mid,dpi),
-                    Net::Wifi(b) => draw_wifi(&mut content, cx, mid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi, b, false),
-                    Net::WifiLimited => {
-                        draw_wifi(&mut content, cx, mid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi, 0, true);
-                        draw_bang(&mut content, cx + (17.0 + NET_BANG as f32 * 0.55) * dpi, mid - 6.25 * dpi, 12.5 * dpi);
-                    }
-                    Net::WiredLimited => {
-                        draw_wired(&mut content,cx,mid,dpi);
-                        draw_bang(&mut content, cx + (17.0 + NET_BANG as f32 * 0.55) * dpi, mid - 6.25 * dpi, 12.5 * dpi);
-                    }
-                    Net::Off => draw_wifi_slashed(&mut content, cx, mid - 6.25 * dpi, 17.0 * dpi, 12.5 * dpi),
-                },
-                Item::Search => {
-                    let stroke = Stroke { width: 1.65*dpi, line_cap:LineCap::Round, ..Default::default() };
-                    if let Some(p) = PathBuilder::from_circle(cx+6.*dpi,mid-1.2*dpi,4.95*dpi) {
-                        content.stroke_path(&p,&white(255),&stroke,Transform::identity(),None);
-                    }
-                    let mut handle=PathBuilder::new();
-                    handle.move_to(cx+9.7*dpi,mid+2.5*dpi);
-                    handle.line_to(cx+13.4*dpi,mid+6.2*dpi);
-                    if let Some(p)=handle.finish() {
-                        content.stroke_path(&p,&white(255),&stroke,Transform::identity(),None);
-                    }
-                },
-                Item::Apps => {
-                    for i in 0..9 {
-                        if let Some(p)=gfx::rrect(cx+(0.5+(i%3) as f32*5.5)*dpi,mid+((i/3) as f32*5.5-7.5)*dpi,4.*dpi,4.*dpi,1.3*dpi) {
-                            content.fill_path(&p,&white(255),FillRule::Winding,Transform::identity(),None);
-                        }
-                    }
-                }
-                Item::Clock => self.draw_text(&mut content, &self.clock, self.font(500), cx, mid),
-            }
-        }
-        if text_dark {
-            // bright wallpaper: the white glyphs turn black (coloured ones, like a charging battery, stay)
-            for px in content.pixels_mut() {
-                let (r, g, b) = (px.red(), px.green(), px.blue());
-                if r.max(g).max(b) - r.min(g).min(b) < 24 {
-                    *px = tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, px.alpha()).unwrap();
-                }
-            }
-        } else {
-            // dark wallpaper: white content with a soft shadow, like macOS
-            let mut shadow = content.clone();
-            for px in shadow.pixels_mut() {
-                *px = tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, (px.alpha() as u16 * 110 / 255) as u8).unwrap();
-            }
-            gfx::blur(&mut shadow, 2.0 * dpi);
-            pm.draw_pixmap(0, (0.5 * dpi).round() as i32, shadow.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        }
-        pm.draw_pixmap(0, 0, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        if self.open.is_none() && self.light_slot(self.hover).is_some() && self.surface.is_some() {
-            self.light.base=Some(pm);
-            self.paint_light();
-            return
-        }
-        if let Some(sf) = self.surface.as_mut() {
-            // replace, not blend: the surface still holds the last frame
-            let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
-            sf.pixmap().draw_pixmap(0, 0, pm.as_ref(), &copy, Transform::identity(), None);
-            sf.present(self.hwnd, 0, 0);
-        }
+        let mut dl = std::mem::take(&mut self.draw_list);
+        let mut tex_sizes = std::mem::take(&mut self.tex_sizes);
+        self.build_gpu_frame(&mut gpu, &mut dl, &mut tex_sizes, w, h);
+        let _ = gpu.render(&mut dl, FrameOpts::default());
+        self.draw_list = dl;
+        self.tex_sizes = tex_sizes;
+        self.gpu = Some(gpu);
     }
 
     /// Look at the wallpaper's top strip: bright means black content, as macOS does.
@@ -1656,13 +1942,162 @@ impl MenuBar {
         }
         self.dirty = true;
     }
+}
 
-    fn draw_text(&self, pm: &mut Pixmap, s: &str, f: Font, x: f32, mid: f32) {
-        if let Some(t) = gfx::smooth_text(s, f) {
-            let y = (mid - t.height() as f32 / 2.0).round() as i32;
-            pm.draw_pixmap(x.round() as i32, y, t.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        }
+/// Render an offscreen GPU MenuBar sample to `out_dir/MenuBar.png` and return its telemetry.
+#[allow(dead_code)]
+pub fn render_offscreen_sample(out_dir: &std::path::Path) -> Result<gpu_ui::SurfaceTelemetry, String> {
+    let _ = std::fs::create_dir_all(out_dir);
+    let dpi = 1.5f64;
+    let screen_w = 1280.0f64;
+    let w = (screen_w * dpi).round() as u32;
+    let h = (H * dpi).round() as u32;
+    let mut bar = MenuBar {
+        hwnd: HWND::default(),
+        shell: Shell::default(),
+        dpi,
+        screen_w,
+        screen_h: 800.0,
+        appbar: false,
+        hidden: false,
+        over_app: false,
+        tray: true,
+        battery_pct: true,
+        hide_menus: false,
+        hidden_menus: Vec::new(),
+        gpu: None,
+        draw_list: GpuDrawList::new(),
+        tex_sizes: HashMap::new(),
+        anim_clock: crate::anim::FrameClock::new(),
+        solid_animating: false,
+        dark_text: false,
+        slots: Vec::new(),
+        light: BarLight::default(),
+        hover: Some(2),
+        open: None,
+        target: HWND::default(),
+        profile: AppMenu::Code,
+        target_pid: 0,
+        app_name: "Visual Studio Code".into(),
+        names: HashMap::new(),
+        clock: "Tue 25   10:42".into(),
+        battery: Some((88, true, true)),
+        net: Net::Wifi(3),
+        tracking: false,
+        dirty: true,
+        auto_hide_dock: false,
+        solid_opt: true,
+        covered: true,
+        solid_mix: 0.75,
+        solid_dark: true,
+        reduce_motion: false,
+    };
+    bar.layout();
+    if let Some(s) = bar.slots.get(2) {
+        bar.light.capsule = Some((s.x as f32, s.w as f32));
+        bar.light.pointer = ((s.x + s.w * 0.5) as f32, (H * 0.5) as f32);
     }
+    let mut surf = GpuSurface::new_offscreen("MenuBar", w, h).map_err(|e| format!("MenuBar offscreen init: {e}"))?;
+    let mut dl = GpuDrawList::new();
+    let mut tex_sizes = HashMap::new();
+    bar.build_gpu_frame(&mut surf, &mut dl, &mut tex_sizes, w, h);
+    let pm = surf.render_offscreen(&mut dl, FrameOpts::default(), w, h).map_err(|e| format!("MenuBar offscreen render: {e}"))?;
+    let png = out_dir.join("MenuBar.png");
+    if !GpuSurface::write_png(&pm, &png) {
+        return Err(format!("MenuBar write_png failed: {}", png.display()));
+    }
+    gpu_ui::snapshot_telemetry()
+        .into_iter()
+        .find(|t| t.name == "MenuBar")
+        .ok_or_else(|| "MenuBar telemetry missing".to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn menubar_animating_tracks_solid_crossfade_and_light_glide() {
+    let mut bar = MenuBar {
+        hwnd: HWND::default(),
+        shell: Shell::default(),
+        dpi: 1.0,
+        screen_w: 1280.0,
+        screen_h: 800.0,
+        appbar: false,
+        hidden: false,
+        over_app: false,
+        tray: true,
+        battery_pct: false,
+        hide_menus: false,
+        hidden_menus: Vec::new(),
+        gpu: None,
+        draw_list: GpuDrawList::new(),
+        tex_sizes: HashMap::new(),
+        anim_clock: crate::anim::FrameClock::new(),
+        solid_animating: false,
+        dark_text: false,
+        slots: Vec::new(),
+        light: BarLight::default(),
+        hover: None,
+        open: None,
+        target: HWND::default(),
+        profile: AppMenu::Generic,
+        target_pid: 0,
+        app_name: "Finder".into(),
+        names: HashMap::new(),
+        clock: "10:00".into(),
+        battery: None,
+        net: Net::Wifi(3),
+        tracking: false,
+        dirty: false,
+        auto_hide_dock: false,
+        solid_opt: true,
+        covered: false,
+        solid_mix: 0.0,
+        solid_dark: false,
+        reduce_motion: false,
+    };
+    assert!(!bar.animating());
+    bar.set_covered(true);
+    assert!(bar.animating());
+    assert!(bar.solid_animating);
+
+    // Reduce motion snaps immediately
+    bar.set_reduce_motion(true);
+    bar.set_covered(false);
+    assert!(!bar.animating());
+    assert_eq!(bar.solid_mix, 0.0);
+
+    // Individual and full app-menu hiding
+    bar.layout();
+    assert!(bar.slots.iter().any(|s| s.item == Item::Menu("Edit")));
+    assert!(bar.slots.iter().any(|s| s.item == Item::Menu("File")));
+
+    bar.hidden_menus = vec!["Edit".into()];
+    bar.layout();
+    assert!(!bar.slots.iter().any(|s| s.item == Item::Menu("Edit")));
+    assert!(bar.slots.iter().any(|s| s.item == Item::Menu("File")));
+    assert!(bar.slots.iter().any(|s| s.item == Item::Logo));
+    assert!(bar.slots.iter().any(|s| s.item == Item::App));
+
+    bar.hide_menus = true;
+    bar.layout();
+    assert!(!bar.slots.iter().any(|s| matches!(s.item, Item::Menu(_))));
+    assert!(bar.slots.iter().any(|s| s.item == Item::Logo));
+    assert!(bar.slots.iter().any(|s| s.item == Item::App));
+    assert!(bar.slots.iter().any(|s| s.item == Item::Net));
+    assert!(bar.slots.iter().any(|s| s.item == Item::Clock));
+}
+
+#[cfg(test)]
+#[test]
+fn menubar_offscreen_sample_renders_via_gpu() {
+    let dir = std::env::temp_dir().join(format!("macdock_menubar_sample_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let tel = render_offscreen_sample(&dir).expect("menubar::render_offscreen_sample");
+    assert_eq!(tel.name, "MenuBar");
+    assert_eq!(tel.backend, "d3d11_dcomp");
+    assert!(tel.frames_presented >= 1);
+    assert!(dir.join("MenuBar.png").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn menu_title(text: &str, name: &str) -> bool {

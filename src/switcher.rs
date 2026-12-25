@@ -4,29 +4,24 @@
 //! selects on hover and switches on click. A quick Alt+Tab tap switches to the previous app without ever
 //! showing the panel.
 //!
-//! Alt+` (the key under Esc) brings the next window of the app in front to the front, as Cmd+` does on a Mac; Alt+Shift+`
-//! goes back. The app's windows are the ones the switcher groups under one icon.
-//!
-//! Runs on its own thread, and the low-level keyboard hook (WH_KEYBOARD_LL) on another one that does nothing
-//! else, since it must answer within Windows' timeout. The hook only swallows keys and posts messages; the
-//! window's thread does the work.
-//! The glass is a one-time screen capture under the panel, blurred, through gfx::liquid_glass, with a dark veil.
-//! It is built on a thread of its own as soon as Alt+Tab is pressed, and icons come from a loader thread, so
-//! neither holds up the panel. The panel fades in and the selection glides between apps (both off with
-//! Reduce motion), frames paced to the display by a thread that waits on DwmFlush.
+//! Renders on `WS_EX_NOREDIRECTIONBITMAP` via `gpu_ui::GpuSurface` (`"Switcher"`, sharing the process-wide
+//! `gfx::d3d()` device across threads) with GPU separable blur, analytical frosted glass, mipmapped icons,
+//! and DwmFlush-paced smooth selection glide & fade-in.
 
+use std::cell::Cell as StdCell;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use tiny_skia::{Color, FillRule, Paint, Pixmap, PixmapMut, PixmapPaint, Transform};
+use tiny_skia::{Color, Pixmap};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, ValidateRect, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -36,7 +31,8 @@ use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config;
-use crate::gfx::{self, Font, Surface};
+use crate::gfx::{self, Font};
+use crate::gpu_ui::{self, FrameOpts, GpuDrawList, GpuSurface, PlateSpec, PlateStyle, SurfaceTelemetry};
 use crate::shell::{self, AppWindow, Shell};
 
 // DIPs
@@ -72,14 +68,17 @@ static ANIMATING: AtomicBool = AtomicBool::new(false); // the pacer thread posts
 static FRAME_QUEUED: AtomicBool = AtomicBool::new(false); // one WM_SW_FRAME at a time in the queue
 static LOADED: Mutex<Vec<(String, u32, Option<Pixmap>)>> = Mutex::new(Vec::new()); // (key, px, icon) from the loader
 
+thread_local! {
+    static PANEL_SCREEN: StdCell<Option<(i32, i32, i32, i32)>> = const { StdCell::new(None) };
+}
+
 struct App {
     key: String,
     name: String,
     wins: Vec<HWND>, // front first
-    icon: String, // the Icon drawn: the app's, shared by all its windows when listed per window
+    icon: String,    // the Icon drawn: the app's, shared by all its windows when listed per window
 }
 
-/// An app's name and icon, kept across Alt+Tabs.
 struct Icon {
     name: String,
     src: String,         // what the icon is loaded from: shell:AppsFolder\aumid or the exe
@@ -108,30 +107,27 @@ struct Switcher {
     s: f32,
     pos: (i32, i32),
     size: (u32, u32),
+    placed: ((i32, i32), (u32, u32)),
     cell: f32, // device px
-    glass: Option<Pixmap>,
-    glass_job: Option<mpsc::Receiver<Option<Pixmap>>>, // the glass being built since Alt+Tab was pressed
-    surface: Option<Surface>,
+    under_job: Option<mpsc::Receiver<Option<Pixmap>>>,
+    gpu: Option<GpuSurface>,
+    dl: GpuDrawList,
+    tag_seq: u64,
     label: Option<(String, u32, Option<Pixmap>)>, // the selected app's name: (app key, panel width, text)
     shown_at: Option<Instant>,                    // fading in since
     slide: Option<(f32, Instant)>,                // the selection gliding from this x since
-    vdm: Option<IVirtualDesktopManager>, // None if COM has no virtual desktops: every window is taken as on this one
-    mon: isize, // HMONITOR the switcher opens on, picked per Alt+Tab
-    this_screen: bool, // list only the windows on `mon`
-    per_window: bool, // one entry per window instead of one per app
-    vis: usize, // cells on the panel
-    first: usize, // index of the first cell on the panel: the others scroll
+    vdm: Option<IVirtualDesktopManager>,
+    mon: isize,
+    this_screen: bool,
+    per_window: bool,
+    vis: usize,
+    first: usize,
 }
 
-/// Whether a window is listed: on the current virtual desktop, and on the switcher's monitor when only
-/// this screen is wanted. Windows on other screens are left where they are; they are just not listed.
 fn listed(on_desktop: bool, mon: isize, this_screen: bool, want: isize) -> bool {
     on_desktop && (!this_screen || mon == want)
 }
 
-/// The monitor the switcher opens on: the foreground window's, else the cursor's. The desktop and the taskbars
-/// count as no window: the desktop spans every screen, so it would always pick the primary one even after a
-/// click on the second screen's empty desktop.
 fn target_monitor() -> isize {
     unsafe {
         let fg = GetForegroundWindow();
@@ -147,13 +143,15 @@ fn target_monitor() -> isize {
 fn is_shell(h: HWND) -> bool {
     let mut cls = [0u16; 64];
     let n = unsafe { GetClassNameW(h, &mut cls) } as usize;
-    matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+    matches!(
+        String::from_utf16_lossy(&cls[..n]).as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    )
 }
 
 fn monitor_of(h: HWND) -> isize {
     unsafe {
         if IsIconic(h).as_bool() {
-            // a minimized window's own rect sits at -32000: use the place it restores to
             let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
             if GetWindowPlacement(h, &mut wp).is_ok() {
                 return MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST).0 as isize;
@@ -163,15 +161,6 @@ fn monitor_of(h: HWND) -> isize {
     }
 }
 
-fn paint(rgb: (u8, u8, u8), a: u8) -> Paint<'static> {
-    let mut p = Paint::default();
-    p.set_color(Color::from_rgba8(rgb.2, rgb.1, rgb.0, a)); // BGRA surfaces
-    p.anti_alias = true;
-    p
-}
-
-/// The selected app's name for a panel this wide: at most 39 characters, then cut with an ellipsis
-/// until it fits `room` px. A name wider than the panel has nowhere to go, so it is shortened instead.
 fn fit_name(name: &str, font: Font, room: f32) -> (String, Option<Pixmap>) {
     let mut keep: Vec<char> = name.chars().take(39).collect();
     let mut text: String =
@@ -185,8 +174,6 @@ fn fit_name(name: &str, font: Font, room: f32) -> (String, Option<Pixmap>) {
     (text, t)
 }
 
-/// The x of the selected app's name: centred under its icon, kept `12 * s` inside the panel edges.
-/// `.max(left)` on the right edge keeps a name as wide as the panel from clamping with min > max.
 fn name_x(centre: f32, tw: f32, px: f32, pw: f32, s: f32) -> f32 {
     let left = px + 12.0 * s;
     (centre - tw / 2.0).clamp(left, (px + pw - 12.0 * s - tw).max(left))
@@ -204,45 +191,13 @@ fn ease_out(t: f32) -> f32 {
     gfx::reveal(t)
 }
 
-/// Shadow + frosted dark glass for a panel at `pos`, `size` (`panel` inside it): what is on screen there
-/// now, blurred hard, or plain dark glass without `capture` (or when the capture fails). Runs on its own
-/// thread from the moment Alt+Tab is pressed (see Switcher::spawn_glass).
-fn build_glass(pos: (i32, i32), size: (u32, u32), s: f32, panel: (f32, f32, f32, f32), capture: bool) -> Option<Pixmap> {
-    let (w, h) = size;
-    let under = match capture.then(|| gfx::capture_screen(pos.0, pos.1, w, h)).flatten() {
-        Some(mut p) => {
-            gfx::blur(&mut p, 30.0 * s);
-            p
-        }
-        None => {
-            let mut p = Pixmap::new(w, h)?;
-            p.fill(Color::from_rgba8(0x30, 0x30, 0x30, 0xFF));
-            p
-        }
-    };
-    let mut pm = Pixmap::new(w, h)?;
-    let (x, y, pw, ph) = panel;
-    let r = RADIUS * s;
-    if let Some(path) = gfx::rrect(x, y + 6.0 * s, pw, ph, r) {
-        if let Some((sh, ox, oy)) = gfx::shadow(&path, 18.0 * s, (0, 0, 0, 0x60)) {
-            pm.draw_pixmap(ox as i32, oy as i32, sh.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        }
-    }
-    let (g,gx,gy)=gfx::panel_glass(&under,x,y,pw,ph,r,12.*s)?;
-    pm.draw_pixmap(gx,gy,g.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
-    gfx::panel_sheen(&mut pm.as_mut(),x,y,pw,ph,r);
-    gfx::dock_edge(&mut pm.as_mut(),Transform::identity(),(x,y,pw,ph),r,1.);
-    Some(pm)
-}
-
-/// The thread that loads icons, so a new app (or a new icon size) never holds up Alt+Tab: a shell icon can
-/// take tens of ms, and one of an exe on a drive that went away much longer. Results go to LOADED.
 fn icon_loader() -> mpsc::Sender<IconJob> {
     let (tx, rx) = mpsc::channel::<IconJob>();
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         while let Ok(j) = rx.recv() {
-            let pm = shell::icon(&j.src, j.px).or_else(|| j.exe.as_deref().and_then(|e| shell::icon(e, j.px)))
+            let pm = shell::icon(&j.src, j.px)
+                .or_else(|| j.exe.as_deref().and_then(|e| shell::icon(e, j.px)))
                 .map(|p| crate::tile::native(p, j.px));
             LOADED.lock().unwrap_or_else(|e| e.into_inner()).push((j.key, j.px, pm));
             post(WM_SW_ICON, 0);
@@ -251,9 +206,6 @@ fn icon_loader() -> mpsc::Sender<IconJob> {
     tx
 }
 
-/// The animation clock: while ANIMATING, a thread that waits for each display frame (DwmFlush) and posts
-/// WM_SW_FRAME, one at a time. The switcher thread itself never blocks on the display, so keys, the mouse
-/// and its timers are seen between frames.
 fn pacer() -> &'static std::thread::Thread {
     static PACER: OnceLock<std::thread::Thread> = OnceLock::new();
     PACER.get_or_init(|| {
@@ -265,7 +217,6 @@ fn pacer() -> &'static std::thread::Thread {
                 std::thread::sleep(Duration::from_millis(8));
             }
             if ANIMATING.load(Ordering::Relaxed) && !FRAME_QUEUED.swap(true, Ordering::Relaxed) {
-                // a frame that could not be posted must not leave the flag set: later fades would stall
                 if unsafe { PostMessageW(Switcher::hwnd(), WM_SW_FRAME, WPARAM(0), LPARAM(0)) }.is_err() {
                     FRAME_QUEUED.store(false, Ordering::Relaxed);
                 }
@@ -281,7 +232,6 @@ impl Switcher {
         HWND(HWND_SW.load(Ordering::Relaxed) as *mut _)
     }
 
-    /// Whether the window belongs in this switcher. A COM error keeps the window: better one extra than none.
     fn lists(&self, h: HWND) -> bool {
         let on_desktop = match &self.vdm {
             Some(v) => unsafe { v.IsWindowOnCurrentVirtualDesktop(h) }.map_or(true, |b| b.as_bool()),
@@ -290,14 +240,11 @@ impl Switcher {
         listed(on_desktop, monitor_of(h), self.this_screen, self.mon)
     }
 
-    /// Running apps, most recently used first (the z-order), one entry per app. Icons are not loaded here:
-    /// [`want_icons`](Self::want_icons) asks the loader thread, so a new app never holds up Alt+Tab.
     fn collect(&mut self) {
         let wins: Vec<AppWindow> = self.shell.app_windows().into_iter().filter(|w| self.lists(w.hwnd)).collect();
         let mut apps: Vec<App> = Vec::new();
         for w in &wins {
             let key = app_key(w);
-            // per app (the default): a second window of an app joins the entry the first one made
             if !self.per_window {
                 if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
                     a.wins.push(w.hwnd);
@@ -310,7 +257,7 @@ impl Switcher {
                     name = crate::i18n::t("File Explorer").into();
                 } else if name.chars().next().is_some_and(|c| c.is_lowercase()) {
                     let mut c = name.chars();
-                    name = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default(); // exe stem "code" -> "Code"
+                    name = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
                 }
                 let src = match (&w.aumid, &w.exe) {
                     (Some(a), _) => format!("shell:AppsFolder\\{a}"),
@@ -320,8 +267,6 @@ impl Switcher {
                 Icon { name, src, exe: w.exe.clone(), pm: None, px: 0, asked: 0 }
             });
             if self.per_window {
-                // one entry per window, in Z-order: the title names it, the app's icon (shared by its windows)
-                // is what it draws. A window with no title is named after its app.
                 let title = w.title.trim();
                 let name = if title.is_empty() { ic.name.clone() } else { title.to_string() };
                 apps.push(App { key: format!("win:{}", w.hwnd.0 as isize), name, icon: key, wins: vec![w.hwnd] });
@@ -335,8 +280,6 @@ impl Switcher {
         self.apps = apps;
     }
 
-    /// Ask the loader thread for each listed app's icon not made at the current size yet. Until it comes
-    /// back, an icon of another size is drawn scaled, and an app with none gets a faint tile.
     fn want_icons(&mut self) {
         let px = self.icon_px;
         if px == 0 {
@@ -352,7 +295,6 @@ impl Switcher {
         }
     }
 
-    /// Take the icons the loader made; redraw if one of them is on the panel.
     fn icons_in(&mut self) {
         let got = std::mem::take(&mut *LOADED.lock().unwrap_or_else(|e| e.into_inner()));
         let mut seen = false;
@@ -361,7 +303,7 @@ impl Switcher {
             if pm.is_some() {
                 ic.pm = pm;
             }
-            ic.px = px; // a failed load is not asked again at this size; an older icon stays
+            ic.px = px;
             seen |= self.apps.iter().any(|a| a.icon == key);
         }
         if seen {
@@ -369,7 +311,6 @@ impl Switcher {
         }
     }
 
-    /// Size and centre the panel on the switcher's monitor.
     fn place(&mut self) {
         unsafe {
             let mon = HMONITOR(self.mon as *mut _);
@@ -381,16 +322,15 @@ impl Switcher {
             let r = mi.rcMonitor;
             let (mw, mh) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
             let max_w = mw - 2.0 * (MARGIN + 40.0) * s;
-            // a long list does not run off the screen: as many cells as fit are shown, the rest scroll into view
             let fit = ((max_w - 2.0 * PAD * s) / (40.0 * s)).floor().max(1.0);
             let n = (self.apps.len().max(1) as f32).min(fit);
             self.vis = n as usize;
             let mut cell = (ICON + 2.0 * CELL_PAD) * s;
             if 2.0 * PAD * s + n * cell > max_w {
-                cell = ((max_w - 2.0 * PAD * s) / n).max(40.0 * s); // many apps: smaller icons, like macOS
+                cell = ((max_w - 2.0 * PAD * s) / n).max(40.0 * s);
             }
             let icon_px = (cell - 2.0 * CELL_PAD * s * (cell / ((ICON + 2.0 * CELL_PAD) * s))).round().max(24.0) as u32;
-            self.icon_px = icon_px; // icons of the old size are drawn scaled until the new ones come
+            self.icon_px = icon_px;
             self.s = s;
             self.cell = cell;
             let pw = 2.0 * PAD * s + n * cell;
@@ -420,7 +360,6 @@ impl Switcher {
         })
     }
 
-    /// The selection square's x: gliding from where it was towards the selected cell.
     fn highlight_x(&self, now: Instant) -> f32 {
         let to = self.cell_origin(self.sel).0;
         match self.slide {
@@ -432,13 +371,13 @@ impl Switcher {
         }
     }
 
-    fn alpha(&self, now: Instant) -> u8 {
+    fn alpha_f(&self, now: Instant) -> f32 {
         match self.shown_at {
             Some(at) => {
                 let t = (now - at).as_secs_f32() * 1000.0 / FADE_MS;
-                if t >= 1.0 { 255 } else { (255.0 * (0.25 + 0.75 * ease_out(t))).round() as u8 }
+                if t >= 1.0 { 1.0 } else { (0.25 + 0.75 * ease_out(t)).clamp(0.0, 1.0) }
             }
-            None => 255,
+            None => 1.0,
         }
     }
 
@@ -447,9 +386,6 @@ impl Switcher {
         self.shown_at.is_some_and(|at| busy(at, FADE_MS)) || self.slide.is_some_and(|(_, at)| busy(at, SLIDE_MS))
     }
 
-    /// The selected app's name, made once per selection (and panel width) rather than every frame. With one
-    /// app the panel is barely wider than its icon, so a long name is cut to fit first: the room to place it
-    /// in must come out positive, and one that is not is a panic (`min > max`, 25 Nov 2026).
     fn ensure_label(&mut self) {
         let Some(a) = self.apps.get(self.sel) else {
             self.label = None;
@@ -464,70 +400,122 @@ impl Switcher {
         self.label = Some((a.key.clone(), self.size.0, t));
     }
 
-    /// Everything over the glass: the selection square, the icons, the selected app's name under the square.
-    fn draw(&self, pm: &mut PixmapMut, now: Instant) {
+    fn populate_draw_list(&mut self, now: Instant) {
         let s = self.s;
         let cell = self.cell;
         let inset = cell * CELL_PAD / (ICON + 2.0 * CELL_PAD);
         let target = cell - 2.0 * inset;
         let sx = self.highlight_x(now);
         let sy = self.cell_origin(self.sel).1;
-        if let Some(p) = gfx::rrect(sx + 2.0 * s, sy + 2.0 * s, cell - 4.0 * s, cell - 4.0 * s, 20.0 * s * cell / ((ICON + 2.0 * CELL_PAD) * s)) {
-            pm.fill_path(&p, &paint((222,238,255), 0x45), FillRule::Winding, Transform::identity(), None);
-            pm.stroke_path(&p,&paint((255,255,255),105),&tiny_skia::Stroke{width:s,..Default::default()},Transform::identity(),None);
-        }
+        let (px, py, pw, ph) = self.panel();
+
+        self.dl.clear();
+        self.dl.push_plate(PlateSpec {
+            rect: [px, py, pw, ph],
+            radius: RADIUS * s,
+            dpi: s,
+            style: PlateStyle::FrostedPanel,
+            bevel_band: 12.0 * s,
+            shadow_alpha: 0.38,
+            shadow_radius: 18.0 * s,
+            shadow_drop: 6.0 * s,
+            rim_alpha: 1.0,
+            ..Default::default()
+        });
+
+        let sel_r = 20.0 * s * cell / ((ICON + 2.0 * CELL_PAD) * s);
+        self.dl.push_rrect_outlined(
+            sx + 2.0 * s,
+            sy + 2.0 * s,
+            cell - 4.0 * s,
+            cell - 4.0 * s,
+            sel_r,
+            [222.0 / 255.0, 238.0 / 255.0, 1.0, 0x45 as f32 / 255.0],
+            s,
+            [1.0, 1.0, 1.0, 105.0 / 255.0],
+        );
+
+        let Some(mut gpu) = self.gpu.take() else { return };
         for (i, a) in self.apps.iter().enumerate().skip(self.first).take(self.vis) {
             let (cx, cy) = self.cell_origin(i);
             match self.icons.get(&a.icon).and_then(|ic| ic.pm.as_ref()) {
                 Some(ic) => {
-                    let proximity=(1.-((cx-sx)/cell).abs()).max(0.);
-                    let k = target*(0.94+0.12*proximity) / ic.width().max(ic.height()) as f32;
+                    let proximity = (1.0 - ((cx - sx) / cell).abs()).max(0.0);
+                    let k = target * (0.94 + 0.12 * proximity) / ic.width().max(ic.height()) as f32;
                     let (iw, ih) = (ic.width() as f32 * k, ic.height() as f32 * k);
                     let (x, y) = (cx + (cell - iw) / 2.0, cy + (cell - ih) / 2.0);
-                    if (k - 1.0).abs() < 0.02 {
-                        // made at this size: pixel for pixel, sharper and cheaper than a resample
-                        pm.draw_pixmap(x.round() as i32, y.round() as i32, ic.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-                    } else {
-                        let t = Transform::from_row(k, 0.0, 0.0, k, x, y);
-                        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
-                        pm.draw_pixmap(0, 0, ic.as_ref(), &paint, t, None);
+                    let ikey = gpu_ui::premul_pixmap_key(ic, 0x5A17_1C00 ^ i as u64);
+                    if gpu.ensure_texture(ikey, ic, true) {
+                        self.dl.push_textured_quad(ikey, x, y, iw, ih, [1.0; 4], 0.0);
                     }
                 }
                 None => {
-                    // still loading, or the app has no icon: a faint tile keeps its place
-                    if let Some(p) = gfx::rrect(cx + inset, cy + inset, target, target, target * 0.225) {
-                        pm.fill_path(&p, &paint((255, 255, 255), 0x18), FillRule::Winding, Transform::identity(), None);
-                    }
+                    self.dl.push_rrect(
+                        cx + inset,
+                        cy + inset,
+                        target,
+                        target,
+                        target * 0.225,
+                        [1.0, 1.0, 1.0, 0x18 as f32 / 255.0],
+                    );
                 }
             }
         }
+
         if let Some((_, _, Some(t))) = &self.label {
-            let (px, _, pw, _) = self.panel();
-            let x = name_x(sx + cell / 2.0, t.width() as f32, px, pw, s);
-            let y = sy + cell + (NAME_H * s - t.height() as f32) / 2.0;
-            pm.draw_pixmap(x.round() as i32, y.round() as i32, t.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            let tkey = gpu_ui::premul_pixmap_key(t, 0x5A17_7E00);
+            if gpu.ensure_texture(tkey, t, false) {
+                let x = name_x(sx + cell / 2.0, t.width() as f32, px, pw, s);
+                let y = sy + cell + (NAME_H * s - t.height() as f32) / 2.0;
+                self.dl.push_textured_quad(
+                    tkey,
+                    x.round(),
+                    y.round(),
+                    t.width() as f32,
+                    t.height() as f32,
+                    [1.0; 4],
+                    0.0,
+                );
+            }
         }
+        self.gpu = Some(gpu);
     }
 
-    /// One frame straight into the window's surface: the glass copied in, the rest drawn over it.
     fn render(&mut self) {
         if !self.shown {
             return;
         }
-        let Some(glass) = self.glass.as_ref() else { return };
-        if (glass.width(), glass.height()) != self.size {
-            return; // built for another layout; show() and quit_selected() rebuild it with the layout
+        if self.placed != (self.pos, self.size) {
+            self.placed = (self.pos, self.size);
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    self.pos.0,
+                    self.pos.1,
+                    self.size.0 as i32,
+                    self.size.1 as i32,
+                    SWP_NOACTIVATE,
+                );
+            }
+            let (px, py, pw, ph) = self.panel();
+            PANEL_SCREEN.with(|c| {
+                c.set(Some((
+                    self.pos.0 + px.floor() as i32,
+                    self.pos.1 + py.floor() as i32,
+                    self.pos.0 + (px + pw).ceil() as i32,
+                    self.pos.1 + (py + ph).ceil() as i32,
+                )));
+            });
         }
-        if self.surface.as_ref().is_none_or(|sf| (sf.w, sf.h) != self.size) {
-            self.surface = Surface::new(self.size.0, self.size.1);
-        }
-        let Some(mut sf) = self.surface.take() else { return };
-        sf.bytes().copy_from_slice(glass.data());
         self.ensure_label();
         let now = Instant::now();
-        self.draw(&mut sf.pixmap(), now);
-        sf.present_alpha(self.hwnd, self.pos.0, self.pos.1, self.alpha(now));
-        self.surface = Some(sf);
+        self.populate_draw_list(now);
+        let alpha = self.alpha_f(now);
+        if let Some(gpu) = self.gpu.as_mut() {
+            let _ = gpu.resize(self.size.0, self.size.1);
+            let _ = gpu.render(&mut self.dl, FrameOpts { opacity: alpha, ..Default::default() });
+        }
         if self.animating(now) {
             if !ANIMATING.swap(true, Ordering::Relaxed) {
                 pacer().unpark();
@@ -537,31 +525,41 @@ impl Switcher {
         }
     }
 
-    /// Start building the glass for the current layout on a thread of its own: by the time the panel shows
-    /// (SHOW_DELAY_MS later) it is ready, instead of the capture and blur (~40 ms) coming after the delay.
+    /// Start capturing screen pixels under the panel on a worker thread as soon as Alt+Tab is pressed.
     fn spawn_glass(&mut self) {
-        let (pos, size, s, panel) = (self.pos, self.size, self.s, self.panel());
+        let (pos, size) = (self.pos, self.size);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(build_glass(pos, size, s, panel, true));
+            let _ = tx.send(gfx::capture_screen(pos.0, pos.1, size.0, size.1));
         });
-        self.glass = None;
-        self.glass_job = Some(rx);
+        self.under_job = Some(rx);
     }
 
     fn show(&mut self, fade: bool) {
         if self.shown || self.apps.is_empty() {
             return;
         }
-        if self.glass.as_ref().is_none_or(|g| (g.width(), g.height()) != self.size) {
-            self.glass = match self.glass_job.take() {
-                Some(rx) => rx.recv_timeout(GLASS_WAIT).ok().flatten(),
-                None => build_glass(self.pos, self.size, self.s, self.panel(), true),
-            };
+        let under = self
+            .under_job
+            .take()
+            .and_then(|rx| rx.recv_timeout(GLASS_WAIT).ok().flatten())
+            .or_else(|| gfx::capture_screen(self.pos.0, self.pos.1, self.size.0, self.size.1))
+            .unwrap_or_else(|| {
+                let mut p = Pixmap::new(self.size.0.max(1), self.size.1.max(1)).unwrap();
+                p.fill(Color::from_rgba8(0x30, 0x30, 0x30, 0xFF));
+                p
+            });
+        if self.gpu.is_none() {
+            self.gpu = GpuSurface::new(self.hwnd, "Switcher").ok();
         }
-        if self.glass.as_ref().is_none_or(|g| (g.width(), g.height()) != self.size) {
-            self.glass = build_glass(self.pos, self.size, self.s, self.panel(), false);
+        if let Some(gpu) = self.gpu.as_mut() {
+            let _ = gpu.resize(self.size.0, self.size.1);
+            self.tag_seq = self.tag_seq.wrapping_add(1);
+            let _ = gpu.upload_backdrop(self.tag_seq, &under);
+            let _ = gpu.blur_backdrop(15.0 * self.s, true);
         }
+        drop(under);
+
         self.shown = true;
         self.shown_at = (fade && crate::flyout::motion()).then(Instant::now);
         self.slide = None;
@@ -572,8 +570,8 @@ impl Switcher {
     }
 
     fn end(&mut self) {
+        PANEL_SCREEN.with(|c| c.set(None));
         unsafe {
-            // a new Alt+Tab may already be waiting (the hook runs on its own thread): leave its session on
             let mut m = MSG::default();
             if !PeekMessageW(&mut m, self.hwnd, WM_SW_TAB, WM_SW_TAB, PM_NOREMOVE).as_bool() {
                 ACTIVE.store(false, Ordering::Relaxed);
@@ -585,11 +583,14 @@ impl Switcher {
             }
         }
         ANIMATING.store(false, Ordering::Relaxed);
-        FRAME_QUEUED.store(false, Ordering::Relaxed); // a frame still queued just draws nothing
+        FRAME_QUEUED.store(false, Ordering::Relaxed);
         self.shown = false;
-        self.glass = None;
-        self.glass_job = None;
-        self.surface = None;
+        self.placed = ((i32::MIN, i32::MIN), (0, 0));
+        self.under_job = None;
+        self.dl.clear();
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.release_transient();
+        }
         self.label = None;
         self.shown_at = None;
         self.slide = None;
@@ -597,7 +598,6 @@ impl Switcher {
     }
 
     fn start(&mut self, back: bool) {
-        // read per Alt+Tab, so the Settings switch applies to the next one
         self.this_screen = config::switcher_this_screen();
         self.per_window = config::switcher_per_window();
         self.first = 0;
@@ -613,7 +613,6 @@ impl Switcher {
         let n = self.apps.len();
         self.sel = if n == 1 { 0 } else if back { n - 1 } else { 1 };
         self.reveal();
-        // an unrelated key between Alt down and Alt up, or the foreground app opens its menu bar on Alt up
         dummy_key();
         unsafe {
             SetTimer(self.hwnd, TIMER_SHOW, SHOW_DELAY_MS, None);
@@ -621,7 +620,6 @@ impl Switcher {
         }
     }
 
-    /// Scroll the panel so the selected cell is on it: the first cell moves only as far as it has to.
     fn reveal(&mut self) {
         let n = self.apps.len();
         let vis = self.vis.min(n);
@@ -637,7 +635,6 @@ impl Switcher {
         }
     }
 
-    /// Select app `i`, the square gliding over from where it is now.
     fn select(&mut self, i: usize) {
         if i == self.sel || i >= self.apps.len() {
             return;
@@ -666,7 +663,6 @@ impl Switcher {
             crate::genie::restore_async(first, hidden);
             return;
         }
-        // Windows minimized one by one while others stay open are left alone.
         if wins.len() > 1 && wins.iter().all(|&h| unsafe { IsIconic(h).as_bool() }) {
             crate::genie::restore_all(front, &wins);
         } else {
@@ -674,9 +670,6 @@ impl Switcher {
         }
     }
 
-    /// Alt+`: the next window of the app in front comes to the front, in Z-order (the previous one with Shift). The
-    /// windows are grouped as the switcher groups them; minimized ones are skipped unless all of them are minimized.
-    /// Done here on the switcher thread, since the hook has to answer the key quickly.
     fn cycle_app_windows(&mut self, back: bool) {
         let fg = unsafe { GetForegroundWindow() };
         let wins: Vec<AppWindow> = self.shell.app_windows().into_iter().filter(|w| self.lists(w.hwnd)).collect();
@@ -689,12 +682,7 @@ impl Switcher {
         if n < 2 {
             return;
         }
-        // `cycle` is in Z-order with the window in front first. Forward brings up the one at the back of the app's
-        // windows (A B C -> C A B -> B C A), so each press reaches a window not seen yet; picking the second one
-        // would only swap the top two. Backwards brings up the second one and sends the front one behind the
-        // others, which undoes a forward step.
         let next = if back { cycle[1] } else { cycle[n - 1] };
-        // Alt is still down: the dummy key says it was used for a shortcut, so the app's menu bar stays shut on release
         dummy_key();
         shell::activate(next);
         if back {
@@ -734,12 +722,15 @@ fn key_input(vk: u16, up: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() },
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                ..Default::default()
+            },
         },
     }
 }
 
-/// VK 0xE8 is unassigned: it only tells the foreground app that Alt was used for a shortcut.
 fn dummy_key() {
     unsafe {
         SendInput(&[key_input(0xE8, false), key_input(0xE8, true)], size_of::<INPUT>() as i32);
@@ -763,7 +754,7 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
     let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
     let vk = k.vkCode as u16;
     if vk == 0xE8 && k.flags.0 & LLKHF_INJECTED.0 != 0 {
-        return CallNextHookEx(HHOOK::default(), code, wp, lp); // our own dummy key
+        return CallNextHookEx(HHOOK::default(), code, wp, lp);
     }
     let is_down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
     let alt = k.flags.0 & LLKHF_ALTDOWN.0 != 0 || down(VK_MENU.0 as i32);
@@ -778,7 +769,6 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
         }
         return LRESULT(1);
     }
-    // Alt+` (the key under Esc): this hook exists only while the switcher runs, and an Alt+Tab session keeps its keys
     if vk == VK_OEM_3.0 && alt && !active && BACKTICK.load(Ordering::Relaxed) && !down(VK_LWIN.0 as i32) && !down(VK_RWIN.0 as i32) {
         if is_down {
             post(WM_SW_CYCLE, down(VK_SHIFT.0 as i32) as usize);
@@ -818,6 +808,18 @@ unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(h, None);
+            return LRESULT(0);
+        }
+        WM_NCHITTEST => {
+            let (sx, sy) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+            let inside = PANEL_SCREEN.with(|c| {
+                c.get().is_some_and(|(l, t, r, b)| sx >= l && sx < r && sy >= t && sy < b)
+            });
+            return LRESULT(if inside { HTCLIENT as isize } else { HTTRANSPARENT as isize });
+        }
         WM_SW_TAB => {
             with(|s| if s.apps.is_empty() { s.start(wp.0 == 1) } else { s.step(wp.0 == 1) });
             return LRESULT(0);
@@ -827,7 +829,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_SW_MOVE => {
-            with(|s| match wp.0 {2=>s.select(0),3=>s.select(s.apps.len().saturating_sub(1)),_=>s.step(wp.0==0)});
+            with(|s| match wp.0 {
+                2 => s.select(0),
+                3 => s.select(s.apps.len().saturating_sub(1)),
+                _ => s.step(wp.0 == 0),
+            });
             return LRESULT(0);
         }
         WM_SW_COMMIT => {
@@ -910,22 +916,53 @@ pub fn start() {
         };
         RegisterClassW(&wc);
         let Ok(hwnd) = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-            w!("MacDockSwitcher"), w!("MacDock Switcher"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None,
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            w!("MacDockSwitcher"),
+            w!("MacDock Switcher"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            HWND::default(),
+            HMENU::default(),
+            hinst,
+            None,
         ) else {
             return;
         };
         HWND_SW.store(hwnd.0 as isize, Ordering::Relaxed);
         let vdm: Option<IVirtualDesktopManager> = CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL).ok();
         let sw = Switcher {
-            hwnd, shell: Shell::default(), icons: HashMap::new(), icon_px: 0, loader: None, apps: Vec::new(), sel: 0,
-            shown: false, s: 1.0, pos: (0, 0), size: (1, 1), cell: 1.0, glass: None, glass_job: None, surface: None,
-            label: None, shown_at: None, slide: None, vdm, mon: target_monitor(), this_screen: true,
-            per_window: false, vis: 0, first: 0,
+            hwnd,
+            shell: Shell::default(),
+            icons: HashMap::new(),
+            icon_px: 0,
+            loader: None,
+            apps: Vec::new(),
+            sel: 0,
+            shown: false,
+            s: 1.0,
+            pos: (0, 0),
+            size: (1, 1),
+            placed: ((i32::MIN, i32::MIN), (0, 0)),
+            cell: 1.0,
+            under_job: None,
+            gpu: GpuSurface::new(hwnd, "Switcher").ok(),
+            dl: GpuDrawList::new(),
+            tag_seq: 0,
+            label: None,
+            shown_at: None,
+            slide: None,
+            vdm,
+            mon: target_monitor(),
+            this_screen: true,
+            per_window: false,
+            vis: 0,
+            first: 0,
         };
         STATE.with(|st| *st.borrow_mut() = Some(sw));
         with(|s| {
-            // ask for the running apps' icons now, so the first Alt+Tab has them
             s.collect();
             s.place();
             s.want_icons();
@@ -940,10 +977,6 @@ pub fn start() {
     });
 }
 
-/// The keyboard hook on a thread of its own that does nothing else. Windows calls a low-level hook through
-/// its thread's message loop and passes the key on when the hook does not answer in time; while the switcher
-/// thread was busy (listing windows, loading icons, capturing the glass, switching apps) a quick second
-/// Alt+Tab reached Windows and opened its own switcher. Windows also drops a hook that keeps timing out.
 fn hook_thread() {
     std::thread::spawn(|| unsafe {
         let hinst = GetModuleHandleW(None).unwrap();
@@ -957,41 +990,123 @@ fn hook_thread() {
     });
 }
 
+/// Render a representative Switcher surface frame offscreen via D3D11 readback for `--verify-surfaces`.
+pub fn render_offscreen_sample(out_dir: &Path) -> Result<SurfaceTelemetry, String> {
+    let s = 1.5f32;
+    let cell = (ICON + 2.0 * CELL_PAD) * s;
+    let n = 4usize;
+    let pw = 2.0 * PAD * s + n as f32 * cell;
+    let ph = PAD * s + cell + NAME_H * s + PAD * s * 0.5;
+    let size = ((pw + 2.0 * MARGIN * s).ceil() as u32, (ph + 2.0 * MARGIN * s).ceil() as u32);
+    let mut icons = HashMap::new();
+    let colors = [
+        (46, 148, 255),
+        (52, 199, 89),
+        (255, 149, 0),
+        (175, 82, 222),
+    ];
+    let names = ["Code", "Finder", "Terminal", "Settings"];
+    let mut apps = Vec::new();
+    for (i, (&col, &nm)) in colors.iter().zip(names.iter()).enumerate() {
+        let mut pm = Pixmap::new(96, 96).ok_or("Switcher sample icon")?;
+        pm.fill(Color::from_rgba8(col.2, col.1, col.0, 255));
+        let key = format!("sample:{i}");
+        icons.insert(
+            key.clone(),
+            Icon { name: nm.into(), src: String::new(), exe: None, pm: Some(pm), px: 96, asked: 96 },
+        );
+        apps.push(App { key: key.clone(), name: nm.into(), wins: Vec::new(), icon: key });
+    }
+    let mut sw = Switcher {
+        hwnd: HWND::default(),
+        shell: Shell::default(),
+        icons,
+        icon_px: 96,
+        loader: None,
+        apps,
+        sel: 1,
+        shown: true,
+        s,
+        pos: (0, 0),
+        size,
+        placed: ((0, 0), size),
+        cell,
+        under_job: None,
+        gpu: Some(GpuSurface::new_offscreen("Switcher", size.0, size.1).map_err(|e| format!("Switcher offscreen init: {e}"))?),
+        dl: GpuDrawList::new(),
+        tag_seq: 1,
+        label: None,
+        shown_at: None,
+        slide: None,
+        vdm: None,
+        mon: 0,
+        this_screen: false,
+        per_window: false,
+        vis: n,
+        first: 0,
+    };
+    let mut under = Pixmap::new(size.0, size.1).ok_or("Switcher sample under")?;
+    under.fill(Color::from_rgba8(54, 62, 82, 255));
+    if let Some(gpu) = sw.gpu.as_mut() {
+        let _ = gpu.upload_backdrop(1, &under);
+        let _ = gpu.blur_backdrop(15.0 * s, true);
+    }
+    sw.ensure_label();
+    sw.populate_draw_list(Instant::now());
+    let pm = sw
+        .gpu
+        .as_mut()
+        .unwrap()
+        .render_offscreen(&mut sw.dl, FrameOpts::default(), size.0, size.1)
+        .map_err(|e| format!("Switcher offscreen render: {e}"))?;
+    if !GpuSurface::write_png(&pm, &out_dir.join("Switcher.png")) {
+        return Err("Switcher write_png failed".into());
+    }
+    gpu_ui::snapshot_telemetry()
+        .into_iter()
+        .find(|t| t.name == "Switcher")
+        .ok_or_else(|| "Switcher telemetry missing".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn listed_keeps_current_desktop_and_optionally_this_screen() {
-        // this screen only: a window on the other monitor is out, even on the current desktop
         assert!(listed(true, 1, true, 1));
         assert!(!listed(true, 2, true, 1));
-        // all screens: the other monitor's windows are listed
         assert!(listed(true, 2, false, 1));
-        // another virtual desktop is out whatever the monitor
         assert!(!listed(false, 1, true, 1));
         assert!(!listed(false, 2, false, 1));
     }
 
-    // 125% display scale, the laptop screen: the panel inset is 40 DIPs and the name sits 12 DIPs in
     const S: f32 = 1.25;
     const PX: f32 = 40.0 * S;
 
     #[test]
     fn name_x_keeps_a_long_name_inside_a_one_app_panel() {
-        // the 25 Nov 2026 crash: one app comes to a 185 px panel, its name to 165 px, and
-        // `clamp(px + 12s, px + pw - 12s - tw)` was `clamp(65.0, 55.0)`
         let pw = 185.0;
         assert_eq!(name_x(PX + 16.0 * S + 72.5, 165.0, PX, pw, S), 65.0);
-        // a name wider than the whole panel lands on the left inset instead of panicking
         assert_eq!(name_x(PX + 100.0, 300.0, PX, pw, S), 65.0);
     }
 
     #[test]
     fn name_x_centres_a_short_name_and_stops_at_both_edges() {
         let pw = 500.0;
-        assert_eq!(name_x(PX + 100.0, 100.0, PX, pw, S), PX + 50.0); // room to centre: untouched
-        assert_eq!(name_x(PX + 20.0, 100.0, PX, pw, S), 65.0); // hugging the left edge
-        assert_eq!(name_x(PX + 460.0, 100.0, PX, pw, S), 435.0); // hugging the right edge
+        assert_eq!(name_x(PX + 100.0, 100.0, PX, pw, S), PX + 50.0);
+        assert_eq!(name_x(PX + 20.0, 100.0, PX, pw, S), 65.0);
+        assert_eq!(name_x(PX + 460.0, 100.0, PX, pw, S), 435.0);
+    }
+
+    #[test]
+    fn switcher_offscreen_gpu_render_succeeds() {
+        let dir = std::env::temp_dir().join(format!("macdock_switcher_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let tele = render_offscreen_sample(&dir).expect("switcher render_offscreen_sample");
+        assert_eq!(tele.backend, "d3d11_dcomp");
+        assert!(tele.frames_presented >= 1);
+        assert!(dir.join("Switcher.png").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -145,7 +145,7 @@ impl Content for TrayFly {
         true
     }
     fn blur_dip(&self) -> f32 {
-        4.6
+        15.0
     }
 
     fn opened(&mut self, hwnd: isize) {

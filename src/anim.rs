@@ -9,6 +9,20 @@
 //! - Velocity-preserving interruption when goals change mid-flight.
 //! - Precomputable per-frame coefficients (`SpringCoeff`) so 20+ dock icons share one `exp`/`sin`/`cos`.
 
+/// Maximum spring integration step (50 ms) so window activation stalls never cause sudden jumps,
+/// while 30–360 Hz frame intervals pass through unclamped for exact rate invariance.
+pub const MAX_DT: f64 = 0.05;
+
+/// Clamp a frame delta `dt` in seconds for smooth, stall-resistant animation on 60–360 Hz displays.
+#[inline]
+pub fn clamp_dt(dt: f64) -> f64 {
+    if !dt.is_finite() || dt <= 0.0 {
+        0.0
+    } else {
+        dt.min(MAX_DT)
+    }
+}
+
 /// Damped harmonic oscillator parameters.
 #[derive(Clone, Copy, Debug)]
 pub struct SpringSpec {
@@ -34,6 +48,7 @@ impl SpringSpec {
     /// Precompute exact transition matrix coefficients for frame delta `dt`.
     #[inline]
     pub fn coeff(self, dt: f64, instant: bool) -> SpringCoeff {
+        let dt = clamp_dt(dt);
         if instant || dt <= 0.0 || self.omega <= 0.0 {
             return SpringCoeff {
                 px: if instant { 0.0 } else { 1.0 },
@@ -180,6 +195,61 @@ pub const DOT: SpringSpec = SpringSpec::new(28.0, 1.0, 0.002, 0.05);
 pub const LENS_TRACK: SpringSpec = SpringSpec::new(62.0, 0.95, 0.08, 1.5);
 /// Drag pendulum tilt (radians) responding to horizontal drag velocity.
 pub const DRAG_TILT: SpringSpec = SpringSpec::new(30.0, 0.72, 0.0005, 0.02);
+/// Critically damped smooth scroll spring for Launchpad / Control Center / Notifications / Picker.
+#[allow(dead_code)]
+pub const SCROLL: SpringSpec = SpringSpec::new(42.0, 1.0, 0.15, 1.5);
+/// Menu bar hover capsule glide (`glass_light` pill).
+#[allow(dead_code)]
+pub const PILL_GLIDE: SpringSpec = SpringSpec::new(48.0, 0.94, 0.05, 1.0);
+/// Menu bar solid-fill / OSD opacity crossfade.
+#[allow(dead_code)]
+pub const CROSSFADE: SpringSpec = SpringSpec::new(26.0, 1.0, 0.002, 0.02);
+
+/// Refresh-rate-independent frame delta clock clamped for 60–360 Hz displays.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub struct FrameClock {
+    last: Option<std::time::Instant>,
+}
+
+#[allow(dead_code)]
+impl FrameClock {
+    pub const fn new() -> Self {
+        Self { last: None }
+    }
+
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+
+    /// Measure elapsed seconds since previous tick (clamped to `[1/1000, MAX_DT]`, defaulting to `1/120` on first tick).
+    pub fn tick(&mut self) -> f64 {
+        let now = std::time::Instant::now();
+        let dt = match self.last {
+            Some(prev) => now.saturating_duration_since(prev).as_secs_f64().clamp(0.001, MAX_DT),
+            None => 1.0 / 120.0,
+        };
+        self.last = Some(now);
+        dt
+    }
+}
+
+/// Refresh-rate-independent exponential smoothing (`1 - e^(-rate * dt)`).
+#[inline]
+pub fn exp_smooth(current: f64, target: f64, rate: f64, dt: f64) -> f64 {
+    let dt = clamp_dt(dt);
+    if dt <= 0.0 || rate <= 0.0 {
+        return current;
+    }
+    target + (current - target) * (-rate * dt).exp()
+}
+
+/// `f32` convenience wrapper for [`exp_smooth`].
+#[allow(dead_code)]
+#[inline]
+pub fn exp_smooth_f32(current: f32, target: f32, rate: f32, dt: f32) -> f32 {
+    exp_smooth(current as f64, target as f64, rate as f64, dt as f64) as f32
+}
 
 /// Ballistic launch bounce physics: returns `(height_ratio, squash_x, squash_y)`.
 /// Simulates parabolic gravity with a brief elastic squash on touchdown and smooth amplitude decay.
@@ -297,5 +367,32 @@ mod tests {
         assert!(h_apex1 > h_apex2 && h_apex2 > 0.1);
         assert_eq!(h_land, 0.0);
         assert!(sx > 1.0 && sy < 1.0);
+    }
+
+    #[test]
+    fn exp_smooth_and_scroll_are_refresh_rate_invariant() {
+        let mut exp_vals = Vec::new();
+        let mut scroll_vals = Vec::new();
+        for hz in [60, 120, 144, 240] {
+            let dt = 1.0 / hz as f64;
+            let mut v = 0.0;
+            let mut s = Spring::new(0.0);
+            let coeff = SCROLL.coeff(dt, false);
+            for _ in 0..(hz / 4) {
+                v = exp_smooth(v, 100.0, 14.0, dt);
+                s.step(100.0, coeff);
+            }
+            exp_vals.push(v);
+            scroll_vals.push(s.value);
+        }
+        for w in exp_vals.windows(2) {
+            assert!((w[0] - w[1]).abs() < 1e-11, "exp_smooth drift: {exp_vals:?}");
+        }
+        for w in scroll_vals.windows(2) {
+            assert!((w[0] - w[1]).abs() < 1e-11, "scroll drift: {scroll_vals:?}");
+        }
+        // Stall clamping keeps huge dt bounded
+        assert_eq!(clamp_dt(1.5), MAX_DT);
+        assert_eq!(clamp_dt(-0.1), 0.0);
     }
 }

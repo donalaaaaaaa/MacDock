@@ -1667,15 +1667,15 @@ pub fn clear_glass(
             let mut g = (lum + (g0 - lum) * sat).clamp(0.0, af);
             let mut r = (lum + (r0 - lum) * sat).clamp(0.0, af);
             if light {
-                // Airy luminous light glass (~40% translucent crystal frost keeps dark underlying text from poking through)
-                let glaze = 0.40 + 0.06 * top_kiss;
+                // Crisp luminous frosted light glass (~70% crystal frost stops dark underlying text bleeding through)
+                let glaze = 0.70 + 0.08 * top_kiss;
                 let keep = 1.0 - glaze;
                 b = b * keep + af * glaze;
                 g = g * keep + af * glaze;
                 r = r * keep + af * glaze;
             } else {
-                // Airy dark/photo glass: keeps ~80% optical clarity while giving crisp contrast for white text
-                let veil = 0.20;
+                // Airy dark/photo glass: keeps ~76% optical clarity while giving crisp contrast for white text
+                let veil = 0.24;
                 let keep = 1.0 - veil;
                 let lift = top_kiss * 0.075 * af;
                 b = (b * keep + (30.0 / 255.0) * af * veil + lift).clamp(0.0, af);
@@ -2130,14 +2130,19 @@ fn lens_impl(
     Some((out, x0, y0))
 }
 
-thread_local! {
-    static D3D: std::cell::RefCell<Option<(windows::Win32::Graphics::Direct3D11::ID3D11Device, windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext)>> =
-        const { std::cell::RefCell::new(None) };
-}
+static D3D_DEV: std::sync::LazyLock<
+    std::sync::Mutex<
+        Option<(
+            windows::Win32::Graphics::Direct3D11::ID3D11Device,
+            windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+        )>,
+    >,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
-/// The UI thread's D3D11 device (GPU genie). Each device costs the Intel iGPU driver ~50 MB and ~50 worker
-/// threads; live glass capture used to share this one, until a capture stuck holding its lock froze the dock
-/// (4 Dec 2026), so capture has its own (backdrop::capture_device). Recreated after a device loss.
+static D3D_CTX_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+/// Drop unused thread-local text/shadow caches when transient surfaces close.
 pub fn release_idle_caches() {
     RR_SHADOW.with(|slot| { slot.borrow_mut().take(); });
     RENDERED.with(|slot| {
@@ -2148,19 +2153,46 @@ pub fn release_idle_caches() {
     });
 }
 
+/// Process-wide shared D3D11 device + immediate context for all UI surfaces (`DockGpu`, `Genie`, `GpuSurface`,
+/// `Picker`, `Switcher`). Live capture (`backdrop::capture_device`) keeps its own `new_d3d()` device so a
+/// blocking `Close()` never stalls UI rendering. Automatically recovers after device loss.
 pub fn d3d() -> Option<(windows::Win32::Graphics::Direct3D11::ID3D11Device, windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext)> {
-    D3D.with(|c| {
-        let mut c = c.borrow_mut();
-        if let Some((dev, _)) = c.as_ref() {
-            if unsafe { dev.GetDeviceRemovedReason() }.is_err() {
-                *c = None;
-            }
+    let mut slot = D3D_DEV.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((dev, _)) = slot.as_ref() {
+        if unsafe { dev.GetDeviceRemovedReason() }.is_err() {
+            *slot = None;
         }
-        if c.is_none() {
-            *c = Some(new_d3d()?);
-        }
-        c.clone()
-    })
+    }
+    if slot.is_none() {
+        *slot = Some(new_d3d()?);
+    }
+    slot.clone()
+}
+
+/// Convenience accessor for the process-wide shared `ID3D11Device`.
+#[allow(dead_code)]
+pub fn d3d_device() -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> {
+    d3d().map(|(dev, _)| dev)
+}
+
+/// Clear the cached process-wide D3D11 device after `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DEVICE_RESET`
+/// so the next `d3d()` or `with_d3d()` call recreates it cleanly.
+pub fn reset_d3d() {
+    let mut slot = D3D_DEV.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = None;
+}
+
+/// Execute a closure with serialized access to the process-wide D3D11 device and immediate context.
+/// Prevents multi-thread immediate-context pipeline interleaving between main UI, `Picker`, and `Switcher`.
+pub fn with_d3d<R>(
+    f: impl FnOnce(
+        &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    ) -> R,
+) -> Option<R> {
+    let _ctx_guard = D3D_CTX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (dev, ctx) = d3d()?;
+    Some(f(&dev, &ctx))
 }
 
 #[cfg(test)]
@@ -2224,4 +2256,22 @@ pub fn new_d3d() -> Option<(windows::Win32::Graphics::Direct3D11::ID3D11Device, 
         let _ = unsafe { mt.SetMultithreadProtected(true) };
     }
     Some((dev, ctx))
+}
+
+#[cfg(test)]
+mod d3d_shared_tests {
+    use super::*;
+    use windows::core::Interface;
+
+    #[test]
+    fn shared_d3d_returns_single_device_across_threads() {
+        let (dev_main, _) = d3d().expect("D3D11 device");
+        let main_ptr = dev_main.as_raw() as usize;
+        let worker_ptr = std::thread::spawn(|| {
+            with_d3d(|dev, _ctx| dev.as_raw() as usize).expect("with_d3d on worker thread")
+        })
+        .join()
+        .unwrap();
+        assert_eq!(main_ptr, worker_ptr);
+    }
 }

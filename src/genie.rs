@@ -383,7 +383,7 @@ impl Genie {
     }
 
     fn ensure_gpu(&mut self) -> Option<&mut Gpu> {
-        if self.gpu.is_none() {
+        if self.gpu.as_ref().is_none_or(|g| !g.is_healthy()) {
             self.gpu = Gpu::new().ok();
         }
         self.gpu.as_mut()
@@ -505,8 +505,64 @@ impl Genie {
         let rows = shape_toward(a.win.grow(margin), a.icon, a.progress, a.pour);
         let alpha = (1.0 - ((a.progress - 0.84) / 0.16).clamp(0.0, 1.0)) as f32;
 
+        if self.gpu.as_ref().is_some_and(|g| !g.is_healthy()) {
+            self.gpu = Gpu::new().ok();
+            if let Some(gpu) = self.gpu.as_mut() {
+                if gpu
+                    .set_area(
+                        area.x.floor() as i32,
+                        area.y.floor() as i32,
+                        area.w.ceil().max(1.0) as u32,
+                        area.h.ceil().max(1.0) as u32,
+                    )
+                    .is_ok()
+                {
+                    unsafe {
+                        let _ = ShowWindow(gpu.hwnd, SW_SHOWNOACTIVATE);
+                        let _ = SetWindowPos(gpu.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                }
+            }
+        }
+
         if let Some(gpu) = self.gpu.as_mut() {
-            let _ = gpu.draw_many(&[(&a.img, &rows, a.look)], (area.x.floor(), area.y.floor()), alpha, a.pour.vertical());
+            if gpu
+                .draw_many(&[(&a.img, &rows, a.look)], (area.x.floor(), area.y.floor()), alpha, a.pour.vertical())
+                .is_err()
+                && !gpu.is_healthy()
+            {
+                self.gpu = Gpu::new().ok();
+                if let Some(new_gpu) = self.gpu.as_mut() {
+                    if new_gpu
+                        .set_area(
+                            area.x.floor() as i32,
+                            area.y.floor() as i32,
+                            area.w.ceil().max(1.0) as u32,
+                            area.h.ceil().max(1.0) as u32,
+                        )
+                        .is_ok()
+                    {
+                        let _ = new_gpu.draw_many(
+                            &[(&a.img, &rows, a.look)],
+                            (area.x.floor(), area.y.floor()),
+                            alpha,
+                            a.pour.vertical(),
+                        );
+                        unsafe {
+                            let _ = ShowWindow(new_gpu.hwnd, SW_SHOWNOACTIVATE);
+                            let _ = SetWindowPos(
+                                new_gpu.hwnd,
+                                HWND_TOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         let done = (a.minimizing && a.progress >= 1.0) || (!a.minimizing && a.progress <= 0.0);

@@ -518,7 +518,7 @@ impl crate::flyout::Content for Center {
         true
     }
     fn blur_dip(&self) -> f32 {
-        4.4
+        15.0
     }
     fn opened(&mut self, h: isize) {
         self.hwnd = h;

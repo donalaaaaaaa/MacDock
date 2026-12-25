@@ -1,23 +1,24 @@
-//! Pure-Rust Zero-Idle-Memory Interactive Screen Region Capture (`src/snip.rs`).
+//! Pure-Rust GPU-Accelerated Interactive Screen Region Capture (`src/snip.rs`).
 //!
 //! Replaces heavy WinUI3 `ms-screenclip:` / `ScreenClippingHost.exe` + `SnippingTool.exe` (~150 MB)
 //! with an instant native virtual-screen capture overlay:
-//! - Captures all monitors 1:1 native pixels into a single GDI DIB `Surface` (`SRCCOPY | CAPTUREBLT`).
-//! - Renders via an opaque non-layered `WS_POPUP` window with dirty-rect `BitBlt` (locked 144 Hz, zero flicker).
-//! - Copies 24bpp bottom-up `CF_DIB` synchronously to Windows clipboard on release + encodes lossless PNG
-//!   via WIC (`IWICImagingFactory`) on a short background thread into `Pictures\Screenshots`.
-//! - Releases 100% of screen buffers immediately on exit (0 bytes idle RAM).
+//! - Captures all monitors 1:1 native pixels into a single CPU `raw` DIB (`SRCCOPY | CAPTUREBLT`).
+//! - Uploads `raw` once via `GpuSurface::upload_tiled_bgra(...)` (supporting multi-monitor virtual
+//!   screens larger than `max_texture_dim()` via GPU tiles) onto `WS_EX_NOREDIRECTIONBITMAP`.
+//! - Renders dimmed backdrop + 1:1 selection via `push_snip_quad` + white selection border +
+//!   floating GPU dimension/hint pill at full display refresh rate (zero duplicate CPU `frame` DIB
+//!   and zero CPU `dim_copy`/`restore_dim_rect` pixel loops).
+//! - Copies 24bpp bottom-up `CF_DIB` silently to Windows clipboard on release (zero toast emitted)
+//!   + encodes lossless PNG via WIC on a short background thread into `Pictures\Screenshots`.
+//! - Releases 100% of CPU & GPU buffers immediately on close.
 
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use tiny_skia::{Color, FillRule, Paint, PixmapPaint, Stroke, Transform};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GlobalFree, GENERIC_WRITE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, EndPaint, GetDC, InvalidateRect, ReleaseDC, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
-    PAINTSTRUCT, SRCCOPY,
-};
+use windows::Win32::Foundation::{GlobalFree, GENERIC_WRITE, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BitBlt, GetDC, ReleaseDC, ValidateRect, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, SRCCOPY};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGRA,
     IWICImagingFactory, WICBitmapEncoderNoCache,
@@ -37,8 +38,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::{self, Font, Surface};
+use crate::gpu_ui::{self, FrameOpts, GpuDrawList, GpuSurface, SurfaceTelemetry};
 
-const DIM_NUM: u32 = 136; // ~53% brightness dimmed backdrop outside the bright selection box
+const DIM_FACTOR: f32 = 136.0 / 256.0; // ~53% brightness dimmed backdrop outside the bright selection box
 
 #[derive(Clone, Copy, Debug)]
 pub enum SnipEv {
@@ -175,7 +177,7 @@ fn unique_png_path() -> PathBuf {
 }
 
 /// Encode top-down 24bpp BGR pixels to a lossless PNG file using Windows Imaging Component (WIC).
-pub fn save_png_wic(path: &std::path::Path, w: u32, h: u32, bgr: &[u8]) -> bool {
+pub fn save_png_wic(path: &Path, w: u32, h: u32, bgr: &[u8]) -> bool {
     if w == 0 || h == 0 || bgr.len() < (w as usize * h as usize * 3) {
         return false;
     }
@@ -222,33 +224,19 @@ pub fn save_png_wic(path: &std::path::Path, w: u32, h: u32, bgr: &[u8]) -> bool 
     }
 }
 
-/// Active frame DC stored only while `SnipOverlay` is open so `WM_PAINT` does direct dirty-rect `BitBlt`.
-static ACTIVE_DC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-
 unsafe extern "system" fn snip_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let pt = || ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(h, None);
+            return LRESULT(0);
+        }
         WM_SETCURSOR => {
             if let Ok(cur) = LoadCursorW(None, IDC_CROSS) {
                 SetCursor(cur);
             }
             return LRESULT(1);
-        }
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(h, &mut ps);
-            let src_dc = windows::Win32::Graphics::Gdi::HDC(ACTIVE_DC.load(std::sync::atomic::Ordering::Acquire) as _);
-            if !src_dc.0.is_null() {
-                let r = ps.rcPaint;
-                let bw = r.right - r.left;
-                let bh = r.bottom - r.top;
-                if bw > 0 && bh > 0 {
-                    let _ = BitBlt(hdc, r.left, r.top, bw, bh, src_dc, r.left, r.top, SRCCOPY);
-                }
-            }
-            let _ = EndPaint(h, &ps);
-            return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             let (x, y) = pt();
@@ -291,12 +279,50 @@ pub struct SnipOverlay {
     vw: u32,
     vh: u32,
     raw: Surface,
-    frame: Surface,
+    gpu: GpuSurface,
+    last_gpu_gen: u64,
+    dl: GpuDrawList,
+    tiles: Vec<(u64, f32, f32, f32, f32)>,
+    hint_key: Option<(u64, f32, f32)>,
+    show_hint: bool,
     anchor: Option<(i32, i32)>,
     current: (i32, i32),
-    prev_dirty: Option<RECT>,
-    hint_rect: Option<RECT>,
     prev_fg: HWND,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnipResult {
+    pub copied: bool,
+    pub toast_emitted: bool,
+}
+
+/// Complete screenshot capture silently: copy 24bpp `CF_DIB` to clipboard and
+/// optionally spawn the background WIC PNG saver without emitting any toast notification.
+pub fn finish_capture_with<F>(
+    w: u32,
+    h: u32,
+    bgr: Vec<u8>,
+    copy_fn: F,
+    save_png: bool,
+) -> SnipResult
+where
+    F: FnOnce(&[u8]) -> bool,
+{
+    let Some(dib) = build_cf_dib_24bpp(w, h, &bgr) else {
+        return SnipResult { copied: false, toast_emitted: false };
+    };
+    let copied = copy_fn(&dib);
+    if save_png {
+        let _ = std::thread::Builder::new().name("snip-png-save".into()).spawn(move || {
+            let path = unique_png_path();
+            let _ = save_png_wic(&path, w, h, &bgr);
+        });
+    }
+    SnipResult { copied, toast_emitted: false }
+}
+
+pub fn finish_capture(w: u32, h: u32, bgr: Vec<u8>) -> SnipResult {
+    finish_capture_with(w, h, bgr, copy_dib_to_clipboard, true)
 }
 
 impl SnipOverlay {
@@ -318,13 +344,9 @@ impl SnipOverlay {
             if !ok {
                 return None;
             }
-            // Ensure opaque alpha on raw pixels
             for px in raw.bytes().chunks_exact_mut(4) {
                 px[3] = 255;
             }
-
-            let mut frame = Surface::new(vw, vh)?;
-            dim_copy(raw.bytes(), frame.bytes());
 
             let hinst = GetModuleHandleW(None).ok()?;
             let class = w!("MacDockSnip");
@@ -337,7 +359,7 @@ impl SnipOverlay {
             };
             RegisterClassW(&wc);
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class,
                 w!("MacDock Snip"),
                 WS_POPUP,
@@ -352,6 +374,27 @@ impl SnipOverlay {
             )
             .ok()?;
 
+            let mut gpu = match GpuSurface::new(hwnd, "Snip") {
+                Ok(g) => g,
+                Err(_) => {
+                    let _ = DestroyWindow(hwnd);
+                    return None;
+                }
+            };
+            if gpu.resize(vw, vh).is_err() {
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
+            let tile_max = gpu.max_texture_dim();
+            let tiles = gpu.upload_tiled_bgra(0x5A19_0001, vw, vh, raw.bytes(), tile_max);
+            if tiles.is_empty() {
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
+
+            let hint_key = Self::build_hint_key(&mut gpu);
+            let last_gpu_gen = gpu.generation();
+
             let mut overlay = Self {
                 hwnd,
                 vx,
@@ -359,132 +402,88 @@ impl SnipOverlay {
                 vw,
                 vh,
                 raw,
-                frame,
+                gpu,
+                last_gpu_gen,
+                dl: GpuDrawList::new(),
+                tiles,
+                hint_key,
+                show_hint: true,
                 anchor: None,
                 current: (0, 0),
-                prev_dirty: None,
-                hint_rect: None,
                 prev_fg,
             };
-            overlay.draw_initial_hint();
-            ACTIVE_DC.store(overlay.frame.dc().0 as isize, std::sync::atomic::Ordering::Release);
+            overlay.render();
             let _ = ShowWindow(hwnd, SW_SHOW);
             crate::shell::focus_window(hwnd);
             let _ = SetFocus(hwnd);
-            let _ = InvalidateRect(hwnd, None, false);
             Some(overlay)
         }
     }
 
-    fn draw_initial_hint(&mut self) {
-        let (work, scale) = crate::display::cursor_work_area();
+    fn build_hint_key(gpu: &mut GpuSurface) -> Option<(u64, f32, f32)> {
+        let (_, scale) = crate::display::cursor_work_area();
         let s = scale as f32;
         let label = crate::i18n::t("Drag to select · Enter full screen · Esc cancel");
         let font = Font { face: gfx::ui_face(), px: (13.0 * s * 2.0).round() as i32, weight: 500 };
-        let Some(txt) = gfx::panel_text(label, font, (250, 252, 255)) else { return };
-        let pill_w = (txt.width() as f32 / s + 30.0).ceil();
-        let pill_h = 34.0f32;
-        let lx = ((work.left + work.right) / 2 - self.vx) as f32 - pill_w * s * 0.5;
-        let ly = (work.top - self.vy) as f32 + 26.0 * s;
-        let rect = RECT {
-            left: (lx.floor() as i32 - 8).max(0),
-            top: (ly.floor() as i32 - 8).max(0),
-            right: ((lx + pill_w * s).ceil() as i32 + 8).min(self.vw as i32),
-            bottom: ((ly + pill_h * s).ceil() as i32 + 8).min(self.vh as i32),
-        };
-        {
-            let mut pm = self.frame.pixmap();
-            if let Some(path) = gfx::rrect(lx, ly, pill_w * s, pill_h * s, pill_h * s * 0.5) {
-                let mut fill = Paint::default();
-                fill.anti_alias = true;
-                fill.set_color(Color::from_rgba8(32, 26, 22, 212));
-                pm.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
-                let mut rim = Paint::default();
-                rim.anti_alias = true;
-                rim.set_color(Color::from_rgba8(255, 255, 255, 86));
-                pm.stroke_path(&path, &rim, &Stroke { width: (1.0 * s).max(1.0), ..Default::default() }, Transform::identity(), None);
-            }
-            let tx = (lx + (pill_w * s - txt.width() as f32) * 0.5).round() as i32;
-            let ty = (ly + (pill_h * s - txt.height() as f32) * 0.5).round() as i32;
-            pm.draw_pixmap(tx, ty, txt.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        }
-        self.hint_rect = Some(rect);
+        gfx::panel_text(label, font, (250, 252, 255)).and_then(|pm| {
+            let key = gpu_ui::text_tex_key(label, font.face, font.px, font.weight, (250, 252, 255)) ^ 0x5A19_1000;
+            gpu.ensure_texture(key, &pm, false)
+                .then_some((key, pm.width() as f32, pm.height() as f32))
+        })
     }
 
-    fn restore_dim_rect(&mut self, r: RECT) {
-        let x0 = r.left.clamp(0, self.vw as i32) as usize;
-        let y0 = r.top.clamp(0, self.vh as i32) as usize;
-        let x1 = r.right.clamp(x0 as i32, self.vw as i32) as usize;
-        let y1 = r.bottom.clamp(y0 as i32, self.vh as i32) as usize;
-        let stride = self.vw as usize * 4;
-        let src = self.raw.bytes();
-        let dst = self.frame.bytes();
-        for y in y0..y1 {
-            let row = y * stride;
-            for x in x0..x1 {
-                let o = row + x * 4;
-                dst[o] = ((src[o] as u32 * DIM_NUM) >> 8) as u8;
-                dst[o + 1] = ((src[o + 1] as u32 * DIM_NUM) >> 8) as u8;
-                dst[o + 2] = ((src[o + 2] as u32 * DIM_NUM) >> 8) as u8;
-                dst[o + 3] = 255;
-            }
+    fn sync_gpu_gen(&mut self) {
+        let gen = self.gpu.generation();
+        if gen != self.last_gpu_gen {
+            let tile_max = self.gpu.max_texture_dim();
+            self.tiles = self.gpu.upload_tiled_bgra(0x5A19_0001, self.vw, self.vh, self.raw.bytes(), tile_max);
+            self.hint_key = Self::build_hint_key(&mut self.gpu);
+            self.last_gpu_gen = gen;
         }
     }
 
-    fn copy_bright_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
-        let (x0, y0) = (x0.clamp(0, self.vw as i32) as usize, y0.clamp(0, self.vh as i32) as usize);
-        let (x1, y1) = (x1.clamp(x0 as i32, self.vw as i32) as usize, y1.clamp(y0 as i32, self.vh as i32) as usize);
-        let stride = self.vw as usize * 4;
-        let span = (x1 - x0) * 4;
-        if span == 0 {
-            return;
-        }
-        let src = self.raw.bytes();
-        let dst = self.frame.bytes();
-        for y in y0..y1 {
-            let o = y * stride + x0 * 4;
-            dst[o..o + span].copy_from_slice(&src[o..o + span]);
-        }
-    }
-
-    fn update_selection(&mut self, cur: (i32, i32)) {
-        self.current = cur;
-        let Some((ax, ay)) = self.anchor else { return };
-        let (x0, y0, x1, y1) = normalize_selection(ax, ay, cur.0, cur.1, self.vw as i32, self.vh as i32);
-
-        // Erase initial hint once user starts dragging
-        let mut dirty = self.prev_dirty;
-        if let Some(hr) = self.hint_rect.take() {
-            self.restore_dim_rect(hr);
-            dirty = Some(union_rect_opt(dirty, hr));
-        }
-        if let Some(prev) = self.prev_dirty {
-            self.restore_dim_rect(prev);
+    fn build_draw_list(&mut self) -> FrameOpts {
+        self.dl.clear();
+        for &(key, x, y, w, h) in &self.tiles {
+            self.dl.push_snip_quad(key, x, y, w, h, DIM_FACTOR);
         }
 
-        let (sw, sh) = (x1 - x0, y1 - y0);
-        let mut cur_bounds = RECT {
-            left: (x0 - 4).max(0),
-            top: (y0 - 4).max(0),
-            right: (x1 + 4).min(self.vw as i32),
-            bottom: (y1 + 4).min(self.vh as i32),
-        };
-        if sw >= 1 && sh >= 1 {
-            self.copy_bright_rect(x0, y0, x1, y1);
-            let scale = crate::display::at_point(POINT { x: self.vx + cur.0, y: self.vy + cur.1 }).scale as f32;
-            // Draw crisp white selection border + subtle corner handles
-            {
-                let mut pm = self.frame.pixmap();
-                if let Some(path) = gfx::rrect(x0 as f32, y0 as f32, sw as f32, sh as f32, 0.0) {
-                    let mut border = Paint::default();
-                    border.set_color(Color::from_rgba8(255, 255, 255, 245));
-                    pm.stroke_path(&path, &border, &Stroke { width: (1.5 * scale).max(1.5), ..Default::default() }, Transform::identity(), None);
-                }
-                // Dimension badge pill (e.g. "640 × 360")
+        let mut snip_rect = [0.0f32; 4];
+        if let Some((ax, ay)) = self.anchor {
+            let (x0, y0, x1, y1) = normalize_selection(ax, ay, self.current.0, self.current.1, self.vw as i32, self.vh as i32);
+            let (sw, sh) = (x1 - x0, y1 - y0);
+            if sw >= 1 && sh >= 1 {
+                snip_rect = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
+                let scale = crate::display::at_point(POINT {
+                    x: self.vx + self.current.0,
+                    y: self.vy + self.current.1,
+                })
+                .scale as f32;
+                let border_w = (1.5 * scale).max(1.5);
+                self.dl.push_outline(
+                    x0 as f32,
+                    y0 as f32,
+                    sw as f32,
+                    sh as f32,
+                    0.0,
+                    border_w,
+                    [1.0, 1.0, 1.0, 245.0 / 255.0],
+                );
+
+                // Floating GPU dimension pill (e.g. "640 × 360")
                 let badge = format!("{sw} × {sh}");
                 let font = Font { face: gfx::ui_face(), px: (12.0 * scale * 2.0).round() as i32, weight: 600 };
-                if let Some(txt) = gfx::panel_text(&badge, font, (252, 253, 255)) {
-                    let bw = (txt.width() as f32 + 18.0 * scale).ceil();
+                let badge_key = gpu_ui::text_tex_key(&badge, font.face, font.px, font.weight, (252, 253, 255)) ^ 0x5A19_2000;
+                if !self.gpu.has_texture(badge_key) {
+                    if let Some(txt) = gfx::panel_text(&badge, font, (252, 253, 255)) {
+                        self.gpu.ensure_texture(badge_key, &txt, false);
+                    }
+                }
+                if self.gpu.has_texture(badge_key) {
+                    let (mw, mh) = gfx::measure(&badge, font);
+                    let tw = mw as f32 * 0.5;
+                    let th = mh as f32 * 0.5;
+                    let bw = (tw + 18.0 * scale).ceil();
                     let bh = (24.0 * scale).ceil();
                     let bx = (x0 as f32).clamp(6.0, (self.vw as f32 - bw - 6.0).max(6.0));
                     let by = if y0 as f32 >= bh + 10.0 * scale {
@@ -492,34 +491,72 @@ impl SnipOverlay {
                     } else {
                         (y0 as f32 + 8.0 * scale).min((self.vh as f32 - bh - 6.0).max(6.0))
                     };
-                    if let Some(pill) = gfx::rrect(bx, by, bw, bh, bh * 0.5) {
-                        let mut bg = Paint::default();
-                        bg.anti_alias = true;
-                        bg.set_color(Color::from_rgba8(28, 22, 18, 215));
-                        pm.fill_path(&pill, &bg, FillRule::Winding, Transform::identity(), None);
-                        let mut rim = Paint::default();
-                        rim.anti_alias = true;
-                        rim.set_color(Color::from_rgba8(255, 255, 255, 92));
-                        pm.stroke_path(&pill, &rim, &Stroke { width: 1.0, ..Default::default() }, Transform::identity(), None);
-                    }
-                    let tx = (bx + (bw - txt.width() as f32) * 0.5).round() as i32;
-                    let ty = (by + (bh - txt.height() as f32) * 0.5).round() as i32;
-                    pm.draw_pixmap(tx, ty, txt.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-                    let badge_rect = RECT {
-                        left: (bx.floor() as i32 - 3).max(0),
-                        top: (by.floor() as i32 - 3).max(0),
-                        right: ((bx + bw).ceil() as i32 + 3).min(self.vw as i32),
-                        bottom: ((by + bh).ceil() as i32 + 3).min(self.vh as i32),
-                    };
-                    cur_bounds = union_rect(cur_bounds, badge_rect);
+                    self.dl.push_rrect_outlined(
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        bh * 0.5,
+                        [28.0 / 255.0, 22.0 / 255.0, 18.0 / 255.0, 215.0 / 255.0],
+                        1.0,
+                        [1.0, 1.0, 1.0, 92.0 / 255.0],
+                    );
+                    let tx = (bx + (bw - tw) * 0.5).round();
+                    let ty = (by + (bh - th) * 0.5).round();
+                    self.dl.push_textured_quad(badge_key, tx, ty, tw, th, [1.0; 4], 0.0);
                 }
             }
+        } else if self.show_hint {
+            if let Some((key, tw, th)) = self.hint_key {
+                let (work, scale) = crate::display::cursor_work_area();
+                let s = scale as f32;
+                let pill_w = (tw / s + 30.0).ceil() * s;
+                let pill_h = 34.0 * s;
+                let lx = ((work.left + work.right) / 2 - self.vx) as f32 - pill_w * 0.5;
+                let ly = (work.top - self.vy) as f32 + 26.0 * s;
+                self.dl.push_rrect_outlined(
+                    lx,
+                    ly,
+                    pill_w,
+                    pill_h,
+                    pill_h * 0.5,
+                    [32.0 / 255.0, 26.0 / 255.0, 22.0 / 255.0, 212.0 / 255.0],
+                    (1.0 * s).max(1.0),
+                    [1.0, 1.0, 1.0, 86.0 / 255.0],
+                );
+                self.dl.push_textured_quad(
+                    key,
+                    (lx + (pill_w - tw) * 0.5).round(),
+                    (ly + (pill_h - th) * 0.5).round(),
+                    tw,
+                    th,
+                    [1.0; 4],
+                    0.0,
+                );
+            }
         }
-        self.prev_dirty = Some(cur_bounds);
-        let inv = union_rect_opt(dirty, cur_bounds);
-        unsafe {
-            let _ = InvalidateRect(self.hwnd, Some(&inv), false);
+
+        FrameOpts {
+            snip_rect,
+            ..Default::default()
         }
+    }
+
+    fn render(&mut self) {
+        self.sync_gpu_gen();
+        let opts = self.build_draw_list();
+        let _ = self.gpu.render(&mut self.dl, opts);
+        if self.gpu.generation() != self.last_gpu_gen {
+            self.sync_gpu_gen();
+            let opts = self.build_draw_list();
+            let _ = self.gpu.render(&mut self.dl, opts);
+        }
+    }
+
+    fn update_selection(&mut self, cur: (i32, i32)) {
+        self.current = cur;
+        self.show_hint = false;
+        self.render();
     }
 
     fn extract_bgr(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) -> Option<(u32, u32, Vec<u8>)> {
@@ -569,12 +606,7 @@ impl SnipOverlay {
                     return (SnipOutcome::Finished, Some(crop));
                 }
                 // Tiny accidental click: reset selection cleanly and stay ready
-                if let Some(prev) = self.prev_dirty.take() {
-                    self.restore_dim_rect(prev);
-                    unsafe {
-                        let _ = InvalidateRect(self.hwnd, Some(&prev), false);
-                    }
-                }
+                self.render();
                 (SnipOutcome::KeepOpen, None)
             }
             SnipEv::Key(0x1B) | SnipEv::Cancel => (SnipOutcome::Finished, None),
@@ -601,7 +633,7 @@ impl SnipOverlay {
     }
 
     pub fn close(mut self, crop: Option<(u32, u32, Vec<u8>)>) {
-        ACTIVE_DC.store(0, std::sync::atomic::Ordering::Release);
+        self.gpu.release_transient();
         let hwnd = self.hwnd;
         let prev = self.prev_fg;
         self.hwnd = HWND::default();
@@ -610,7 +642,7 @@ impl SnipOverlay {
                 let _ = DestroyWindow(hwnd);
             }
         }
-        // Release full-screen raw + frame surfaces IMMEDIATELY (0 bytes idle RAM!)
+        // Release CPU raw buffer & GPU surface IMMEDIATELY before saving/copying!
         drop(self);
         let _ = crate::win_takeover::trim_self_working_set();
         if !prev.0.is_null() {
@@ -621,41 +653,105 @@ impl SnipOverlay {
             }
         }
         if let Some((w, h, bgr)) = crop {
-            let copied = build_cf_dib_24bpp(w, h, &bgr).is_some_and(|dib| copy_dib_to_clipboard(&dib));
-            let _ = std::thread::Builder::new().name("snip-png-save".into()).spawn(move || {
-                let path = unique_png_path();
-                let _ = save_png_wic(&path, w, h, &bgr);
-            });
-            if copied {
-                crate::osd::show_toast(crate::i18n::t("Screenshot copied to clipboard"));
-            }
+            let _ = finish_capture(w, h, bgr);
         }
     }
 }
 
-fn dim_copy(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        d[0] = ((s[0] as u32 * DIM_NUM) >> 8) as u8;
-        d[1] = ((s[1] as u32 * DIM_NUM) >> 8) as u8;
-        d[2] = ((s[2] as u32 * DIM_NUM) >> 8) as u8;
-        d[3] = 255;
+fn build_sample_snip_scene(gpu: &mut GpuSurface, dl: &mut GpuDrawList, w: u32, h: u32, sel: [f32; 4]) -> FrameOpts {
+    let mut raw = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let o = (y * w as usize + x) * 4;
+            raw[o] = ((x * 200) / w.max(1) as usize + 35) as u8;
+            raw[o + 1] = ((y * 170) / h.max(1) as usize + 45) as u8;
+            raw[o + 2] = 160;
+            raw[o + 3] = 255;
+        }
+    }
+    let tiles = gpu.upload_tiled_bgra(0x5A19_9999, w, h, &raw, gpu.max_texture_dim());
+    dl.clear();
+    for (key, tx, ty, tw, th) in tiles {
+        dl.push_snip_quad(key, tx, ty, tw, th, DIM_FACTOR);
+    }
+    let sw = (sel[2] - sel[0]).max(1.0);
+    let sh = (sel[3] - sel[1]).max(1.0);
+    dl.push_outline(sel[0], sel[1], sw, sh, 0.0, 2.0, [1.0, 1.0, 1.0, 0.96]);
+    let badge = format!("{} × {}", sw.round() as i32, sh.round() as i32);
+    let font = Font { face: gfx::ui_face(), px: 36, weight: 600 };
+    let bkey = gpu_ui::text_tex_key(&badge, font.face, font.px, font.weight, (252, 253, 255)) ^ 0x5A19_8888;
+    if !gpu.has_texture(bkey) {
+        if let Some(txt) = gfx::panel_text(&badge, font, (252, 253, 255)) {
+            gpu.ensure_texture(bkey, &txt, false);
+        }
+    }
+    if gpu.has_texture(bkey) {
+        let (mw, mh) = gfx::measure(&badge, font);
+        let (tw, th) = (mw as f32 * 0.5, mh as f32 * 0.5);
+        let bw = tw + 24.0;
+        let bh = 32.0;
+        let bx = sel[0];
+        let by = (sel[1] - bh - 8.0).max(8.0);
+        dl.push_rrect_outlined(bx, by, bw, bh, bh * 0.5, [0.11, 0.09, 0.07, 0.85], 1.0, [1.0, 1.0, 1.0, 0.36]);
+        dl.push_textured_quad(bkey, bx + (bw - tw) * 0.5, by + (bh - th) * 0.5, tw, th, [1.0; 4], 0.0);
+    }
+    FrameOpts {
+        snip_rect: sel,
+        ..Default::default()
     }
 }
 
-fn union_rect(a: RECT, b: RECT) -> RECT {
-    RECT {
-        left: a.left.min(b.left),
-        top: a.top.min(b.top),
-        right: a.right.max(b.right),
-        bottom: a.bottom.max(b.bottom),
+/// Render a representative Snip overlay frame offscreen via D3D11 readback for `--verify-surfaces`.
+pub fn render_offscreen_sample(out_dir: &Path) -> Result<SurfaceTelemetry, String> {
+    let (w, h) = (640u32, 400u32);
+    let mut gpu = GpuSurface::new_offscreen("Snip", w, h)
+        .map_err(|e| format!("Snip offscreen init: {e}"))?;
+    let mut dl = GpuDrawList::new();
+    let opts = build_sample_snip_scene(&mut gpu, &mut dl, w, h, [140.0, 90.0, 500.0, 310.0]);
+    let pm = gpu
+        .render_offscreen(&mut dl, opts, w, h)
+        .map_err(|e| format!("Snip offscreen render: {e}"))?;
+    if !GpuSurface::write_png(&pm, &out_dir.join("Snip.png")) {
+        return Err("Snip write_png failed".into());
     }
+    gpu_ui::snapshot_telemetry()
+        .into_iter()
+        .find(|t| t.name == "Snip")
+        .ok_or_else(|| "Snip telemetry missing".into())
 }
 
-fn union_rect_opt(a: Option<RECT>, b: RECT) -> RECT {
-    match a {
-        Some(r) => union_rect(r, b),
-        None => b,
+/// Render `frames` offscreen Snip drag frames for `--bench`.
+pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
+    let (w, h) = (1280u32, 720u32);
+    let mut gpu = GpuSurface::new_offscreen("Snip", w, h)
+        .map_err(|e| format!("Snip bench init: {e}"))?;
+    let mut raw = vec![160u8; w as usize * h as usize * 4];
+    for px in raw.chunks_exact_mut(4) {
+        px[3] = 255;
     }
+    let tiles = gpu.upload_tiled_bgra(0x5A19_7777, w, h, &raw, gpu.max_texture_dim());
+    let mut dl = GpuDrawList::new();
+    let mut times = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let frac = (i as f32 / frames.max(1) as f32).clamp(0.1, 1.0);
+        let x1 = 200.0 + 820.0 * frac;
+        let y1 = 120.0 + 460.0 * frac;
+        dl.clear();
+        for &(key, tx, ty, tw, th) in &tiles {
+            dl.push_snip_quad(key, tx, ty, tw, th, DIM_FACTOR);
+        }
+        dl.push_outline(200.0, 120.0, x1 - 200.0, y1 - 120.0, 0.0, 2.0, [1.0, 1.0, 1.0, 0.96]);
+        let opts = FrameOpts {
+            snip_rect: [200.0, 120.0, x1, y1],
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let _ = gpu
+            .render_offscreen(&mut dl, opts, w, h)
+            .map_err(|e| format!("Snip bench frame: {e}"))?;
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok(times)
 }
 
 #[cfg(test)]
@@ -706,5 +802,42 @@ mod tests {
         let decoded = crate::gfx::image_bytes(&bytes, 64).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (w, h));
         assert_eq!(&decoded.data()[..4], &[200, 120, 40, 255]);
+    }
+
+    #[test]
+    fn silent_snip_completion_copies_dib_without_toast() {
+        let (w, h) = (4u32, 3u32);
+        let bgr = vec![128u8; w as usize * h as usize * 3];
+        let mut saw_dib = false;
+        let res = finish_capture_with(
+            w,
+            h,
+            bgr,
+            |dib| {
+                saw_dib = dib.len() > 40;
+                true
+            },
+            false,
+        );
+        assert!(saw_dib);
+        assert_eq!(res, SnipResult { copied: true, toast_emitted: false });
+
+        // Failed clipboard copy or invalid dimensions also never emit a toast.
+        let fail_copy = finish_capture_with(2, 2, vec![0u8; 12], |_| false, false);
+        assert_eq!(fail_copy, SnipResult { copied: false, toast_emitted: false });
+
+        let empty_crop = finish_capture_with(0, 0, Vec::new(), |_| true, false);
+        assert_eq!(empty_crop, SnipResult { copied: false, toast_emitted: false });
+    }
+
+    #[test]
+    fn snip_offscreen_gpu_render_succeeds() {
+        let dir = std::env::temp_dir().join(format!("macdock_snip_gpu_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let tele = render_offscreen_sample(&dir).expect("snip render_offscreen_sample");
+        assert_eq!(tele.backend, "d3d11_dcomp");
+        assert!(tele.frames_presented >= 1);
+        assert!(dir.join("Snip.png").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -9,8 +9,10 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
+use std::path::Path;
+use std::time::Instant;
 
-use tiny_skia::Pixmap;
+use tiny_skia::{IntSize, Pixmap};
 use windows::core::{s, w, Interface};
 #[cfg(not(dock_embedded))]
 use windows::core::PCSTR;
@@ -88,7 +90,6 @@ struct CachedTex {
 pub struct DockGpu {
     vis_hwnd: HWND,
     dev: ID3D11Device,
-    ctx: ID3D11DeviceContext,
     swap: IDXGISwapChain1,
     dcomp: IDCompositionDevice,
     _target: IDCompositionTarget,
@@ -109,7 +110,8 @@ pub struct DockGpu {
     raster: ID3D11RasterizerState,
     blend: ID3D11BlendState,
 
-    // Backdrop texture (uploaded only when wallpaper or live window backdrop changes)
+    // Backdrop texture (persistent D3D11_USAGE_DEFAULT reused via UpdateSubresource when dimensions match)
+    backdrop_tex: Option<ID3D11Texture2D>,
     backdrop_srv: Option<ID3D11ShaderResourceView>,
     backdrop_size: (u32, u32),
     backdrop_tag: (u64, usize),
@@ -215,9 +217,7 @@ impl DockGpu {
     }
 
     unsafe fn build(vis_hwnd: HWND) -> windows::core::Result<Self> {
-        {
-            let (dev, ctx) = crate::gfx::d3d()
-                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        crate::gfx::with_d3d(|dev, _ctx| unsafe {
             let dxgi: IDXGIDevice = dev.cast()?;
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -232,7 +232,7 @@ impl DockGpu {
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 ..Default::default()
             };
-            let swap = factory.CreateSwapChainForComposition(&dev, &desc, None)?;
+            let swap = factory.CreateSwapChainForComposition(dev, &desc, None)?;
             let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
             let target = dcomp.CreateTargetForHwnd(vis_hwnd, true)?;
             let visual = dcomp.CreateVisual()?;
@@ -386,8 +386,7 @@ impl DockGpu {
 
             Ok(Self {
                 vis_hwnd,
-                dev,
-                ctx,
+                dev: dev.clone(),
                 swap,
                 dcomp,
                 _target: target,
@@ -405,6 +404,7 @@ impl DockGpu {
                 sampler: sampler.unwrap(),
                 raster: raster.unwrap(),
                 blend: blend.unwrap(),
+                backdrop_tex: None,
                 backdrop_srv: None,
                 backdrop_size: (0, 0),
                 backdrop_tag: (0, 0),
@@ -413,11 +413,15 @@ impl DockGpu {
                 verts: Vec::with_capacity(1024),
                 batches: Vec::with_capacity(64),
             })
-        }
+        })
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?
     }
 
     pub fn is_healthy(&self) -> bool {
-        unsafe { self.dev.GetDeviceRemovedReason().is_ok() }
+        unsafe {
+            self.dev.GetDeviceRemovedReason().is_ok()
+                && crate::gfx::d3d().is_some_and(|(d, _)| d.as_raw() == self.dev.as_raw())
+        }
     }
 
     pub fn set_bounds(&self, x: i32, y: i32, w: i32, h: i32, topmost: bool) {
@@ -446,21 +450,26 @@ impl DockGpu {
         if self.size == (w, h) && self.rtv.is_some() {
             return Ok(());
         }
-        unsafe {
-            self.ctx.OMSetRenderTargets(None, None);
+        crate::gfx::with_d3d(|dev, ctx| unsafe {
+            if dev.as_raw() != self.dev.as_raw() {
+                return Err(windows::core::Error::from(DXGI_ERROR_DEVICE_RESET));
+            }
+            ctx.OMSetRenderTargets(None, None);
             self.rtv = None;
             self.swap.ResizeBuffers(2, w, h, FMT, DXGI_SWAP_CHAIN_FLAG(0))?;
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             let mut rtv = None;
-            self.dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+            dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
             self.rtv = rtv;
             self.size = (w, h);
             self.dcomp.Commit()?;
-        }
-        Ok(())
+            Ok(())
+        })
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?
     }
 
-    /// Upload backdrop pixmap only when `(gen, ptr)` changes (never on every mouse move).
+    /// Upload backdrop pixmap only when `(gen, ptr)` changes, reusing persistent `D3D11_USAGE_DEFAULT`
+    /// texture via `UpdateSubresource` when dimensions match.
     pub fn sync_backdrop(&mut self, tag: (u64, usize), pm: &Pixmap) {
         if self.backdrop_tag == tag && self.backdrop_srv.is_some() && self.backdrop_size == (pm.width(), pm.height()) {
             return;
@@ -469,37 +478,47 @@ impl DockGpu {
         if w == 0 || h == 0 {
             return;
         }
-        unsafe {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: FMT,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_IMMUTABLE,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                ..Default::default()
-            };
-            let init = D3D11_SUBRESOURCE_DATA {
-                pSysMem: pm.data().as_ptr() as *const _,
-                SysMemPitch: w * 4,
-                ..Default::default()
-            };
-            let mut tex = None;
-            if self.dev.CreateTexture2D(&desc, Some(&init), Some(&mut tex)).is_ok() {
-                let mut srv = None;
-                if self.dev.CreateShaderResourceView(tex.as_ref().unwrap(), None, Some(&mut srv)).is_ok() {
-                    self.backdrop_srv = srv;
-                    self.backdrop_size = (w, h);
-                    self.backdrop_tag = tag;
-                }
+        let _ = crate::gfx::with_d3d(|dev, ctx| unsafe {
+            if dev.as_raw() != self.dev.as_raw() {
+                return;
             }
-        }
+            let reuse = self.backdrop_tex.is_some() && self.backdrop_srv.is_some() && self.backdrop_size == (w, h);
+            if !reuse {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: FMT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    ..Default::default()
+                };
+                let mut tex = None;
+                if dev.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
+                    return;
+                }
+                let tex = tex.unwrap();
+                let mut srv = None;
+                if dev.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_err() {
+                    return;
+                }
+                self.backdrop_tex = Some(tex);
+                self.backdrop_srv = srv;
+                self.backdrop_size = (w, h);
+            }
+            if let Some(tex) = &self.backdrop_tex {
+                ctx.UpdateSubresource(tex, 0, None, pm.data().as_ptr().cast(), w * 4, 0);
+                self.backdrop_tag = tag;
+            }
+        });
     }
 
     pub fn clear_backdrop(&mut self) {
+        self.backdrop_tex = None;
         self.backdrop_srv = None;
+        self.backdrop_size = (0, 0);
         self.backdrop_tag = (0, 0);
     }
 
@@ -524,7 +543,10 @@ impl DockGpu {
                 break;
             }
         }
-        unsafe {
+        crate::gfx::with_d3d(|dev, ctx| unsafe {
+            if dev.as_raw() != self.dev.as_raw() {
+                return false;
+            }
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
@@ -539,22 +561,23 @@ impl DockGpu {
                 ..Default::default()
             };
             let mut tex = None;
-            if self.dev.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
+            if dev.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
                 return false;
             }
             let tex = tex.unwrap();
-            self.ctx.UpdateSubresource(&tex, 0, None, pm.data().as_ptr() as *const _, w * 4, 0);
+            ctx.UpdateSubresource(&tex, 0, None, pm.data().as_ptr() as *const _, w * 4, 0);
             let mut srv = None;
-            if self.dev.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_err() {
+            if dev.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_err() {
                 return false;
             }
             let srv = srv.unwrap();
             if mipmap {
-                self.ctx.GenerateMips(&srv);
+                ctx.GenerateMips(&srv);
             }
             self.textures.insert(key, CachedTex { srv, w, h, last_used: self.frame_tick });
             true
-        }
+        })
+        .unwrap_or(false)
     }
 
     pub fn begin_frame(&mut self) {
@@ -652,13 +675,18 @@ impl DockGpu {
 
     /// Execute both GPU passes (supporting 1..N Clear Liquid Glass capsules in Pass 1) and flip DirectComposition.
     pub fn finish_and_present(&mut self, plates: &[PlateUniforms]) -> windows::core::Result<()> {
+        let t0 = Instant::now();
         let Some(rtv) = self.rtv.clone() else {
             return Ok(());
         };
         let win_size = [self.size.0 as f32, self.size.1 as f32];
         let has_backdrop = if self.backdrop_srv.is_some() { 1.0 } else { 0.0 };
 
-        unsafe {
+        let mut lost = false;
+        let res = crate::gfx::with_d3d(|dev, ctx| unsafe {
+            if dev.as_raw() != self.dev.as_raw() {
+                return Err(windows::core::Error::from(DXGI_ERROR_DEVICE_RESET));
+            }
             let vp = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -667,13 +695,13 @@ impl DockGpu {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
-            self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            self.ctx.RSSetViewports(Some(&[vp]));
-            self.ctx.RSSetState(&self.raster);
-            self.ctx.OMSetBlendState(&self.blend, None, u32::MAX);
-            self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
-            self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.RSSetState(&self.raster);
+            ctx.OMSetBlendState(&self.blend, None, u32::MAX);
+            ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
 
             // --- Pass 1: Liquid Glass Plate(s) (main Dock plate + optional left/right wing capsules) ---
             let mut plate_bound = false;
@@ -685,57 +713,57 @@ impl DockGpu {
                 plate.win_size = win_size;
                 plate.has_backdrop = has_backdrop;
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.ctx.Map(&self.plate_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+                ctx.Map(&self.plate_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
                 *(mapped.pData as *mut PlateUniforms) = plate;
-                self.ctx.Unmap(&self.plate_cb, 0);
+                ctx.Unmap(&self.plate_cb, 0);
 
                 if !plate_bound {
-                    self.ctx.IASetInputLayout(None);
-                    self.ctx.VSSetShader(&self.vs_plate, None);
-                    self.ctx.PSSetShader(&self.ps_plate, None);
-                    self.ctx.VSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
-                    self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
-                    self.ctx.PSSetShaderResources(0, Some(&[self.backdrop_srv.clone()]));
+                    ctx.IASetInputLayout(None);
+                    ctx.VSSetShader(&self.vs_plate, None);
+                    ctx.PSSetShader(&self.ps_plate, None);
+                    ctx.VSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
+                    ctx.PSSetConstantBuffers(0, Some(&[Some(self.plate_cb.clone())]));
+                    ctx.PSSetShaderResources(0, Some(&[self.backdrop_srv.clone()]));
                     plate_bound = true;
                 }
-                self.ctx.Draw(3, 0);
+                ctx.Draw(3, 0);
             }
 
             // --- Pass 2: Batched Icons, Contact Glows, Dots, Badges & Tooltip Pill ---
             if !self.verts.is_empty() {
                 let mut sm = D3D11_MAPPED_SUBRESOURCE::default();
-                self.ctx.Map(&self.sprite_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut sm))?;
+                ctx.Map(&self.sprite_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut sm))?;
                 *(sm.pData as *mut SpriteCB) = SpriteCB { win_size, pad: [0.0; 2] };
-                self.ctx.Unmap(&self.sprite_cb, 0);
+                ctx.Unmap(&self.sprite_cb, 0);
 
                 let mut vm = D3D11_MAPPED_SUBRESOURCE::default();
-                self.ctx.Map(&self.vbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut vm))?;
+                ctx.Map(&self.vbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut vm))?;
                 std::ptr::copy_nonoverlapping(
                     self.verts.as_ptr(),
                     vm.pData as *mut SpriteVertex,
                     self.verts.len(),
                 );
-                self.ctx.Unmap(&self.vbuf, 0);
+                ctx.Unmap(&self.vbuf, 0);
 
                 let stride = size_of::<SpriteVertex>() as u32;
                 let offset = 0u32;
-                self.ctx.IASetInputLayout(&self.layout);
-                self.ctx.IASetVertexBuffers(0, 1, Some(&Some(self.vbuf.clone())), Some(&stride), Some(&offset));
-                self.ctx.VSSetShader(&self.vs_sprite, None);
-                self.ctx.PSSetShader(&self.ps_sprite, None);
-                self.ctx.VSSetConstantBuffers(1, Some(&[Some(self.sprite_cb.clone())]));
-                self.ctx.PSSetConstantBuffers(1, Some(&[Some(self.sprite_cb.clone())]));
+                ctx.IASetInputLayout(&self.layout);
+                ctx.IASetVertexBuffers(0, 1, Some(&Some(self.vbuf.clone())), Some(&stride), Some(&offset));
+                ctx.VSSetShader(&self.vs_sprite, None);
+                ctx.PSSetShader(&self.ps_sprite, None);
+                ctx.VSSetConstantBuffers(1, Some(&[Some(self.sprite_cb.clone())]));
+                ctx.PSSetConstantBuffers(1, Some(&[Some(self.sprite_cb.clone())]));
 
                 for batch in &self.batches {
                     match *batch {
                         DrawBatch::Solid { start, count } => {
-                            self.ctx.PSSetShaderResources(0, Some(&[None]));
-                            self.ctx.Draw(count, start);
+                            ctx.PSSetShaderResources(0, Some(&[None]));
+                            ctx.Draw(count, start);
                         }
                         DrawBatch::Textured { key, start, count } => {
                             if let Some(t) = self.textures.get(&key) {
-                                self.ctx.PSSetShaderResources(0, Some(&[Some(t.srv.clone())]));
-                                self.ctx.Draw(count, start);
+                                ctx.PSSetShaderResources(0, Some(&[Some(t.srv.clone())]));
+                                ctx.Draw(count, start);
                             }
                         }
                     }
@@ -743,9 +771,24 @@ impl DockGpu {
             }
 
             // Unbind SRVs cleanly before presenting
-            self.ctx.PSSetShaderResources(0, Some(&[None]));
-            self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+            ctx.PSSetShaderResources(0, Some(&[None]));
+            match self.swap.Present(0, DXGI_PRESENT(0)).ok() {
+                Ok(()) => Ok(()),
+                Err(e) if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET => {
+                    lost = true;
+                    Err(e)
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+
+        if lost {
+            crate::gfx::reset_d3d();
         }
+        res?;
+        let cpu_us = t0.elapsed().as_micros() as u64;
+        crate::gpu_ui::record_telemetry("Dock", cpu_us, self.size, self.textures.len());
         Ok(())
     }
 
@@ -758,5 +801,264 @@ impl DockGpu {
                 break;
             }
         }
+    }
+}
+
+/// Render a representative Dock Clear Liquid Glass + icons frame via `dock.hlsl` offscreen readback.
+pub fn render_offscreen_sample(out_dir: &Path) -> Result<crate::gpu_ui::SurfaceTelemetry, String> {
+    let (w, h) = (760u32, 160u32);
+    let (pm, _) = render_offscreen_dock(w, h, 1)?;
+    if !crate::gpu_ui::GpuSurface::write_png(&pm, &out_dir.join("Dock.png")) {
+        return Err("Dock write_png failed".into());
+    }
+    crate::gpu_ui::snapshot_telemetry()
+        .into_iter()
+        .find(|t| t.name == "Dock")
+        .ok_or_else(|| "Dock telemetry missing".into())
+}
+
+/// Render `frames` offscreen Dock hover frames via `dock.hlsl` for `--bench`.
+pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
+    let (w, h) = (760u32, 160u32);
+    let (_, times) = render_offscreen_dock(w, h, frames)?;
+    Ok(times)
+}
+
+fn render_offscreen_dock(w: u32, h: u32, frames: usize) -> Result<(Pixmap, Vec<f64>), String> {
+    let mut gpu = DockGpu::new().map_err(|e| format!("DockGpu init: {e}"))?;
+    gpu.size = (w, h);
+
+    let mut bd = Pixmap::new(w, h).ok_or("Dock backdrop pixmap")?;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let o = (y * w as usize + x) * 4;
+            let d = bd.data_mut();
+            d[o] = (60 + (x * 140 / w as usize)) as u8;
+            d[o + 1] = (90 + (y * 100 / h as usize)) as u8;
+            d[o + 2] = 170;
+            d[o + 3] = 255;
+        }
+    }
+    gpu.sync_backdrop((1, 1), &bd);
+
+    let colors = [
+        (46, 148, 255),
+        (52, 199, 89),
+        (255, 149, 0),
+        (255, 59, 48),
+        (175, 82, 222),
+        (90, 200, 250),
+    ];
+    for (i, c) in colors.iter().enumerate() {
+        let mut ic = Pixmap::new(64, 64).ok_or("Dock icon pixmap")?;
+        ic.fill(tiny_skia::Color::from_rgba8(c.2, c.1, c.0, 255));
+        gpu.ensure_texture(100 + i, &ic, true);
+    }
+
+    let (rt_tex, rtv, staging) = unsafe {
+        let mut rt_tex = None;
+        gpu.dev
+            .CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: FMT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut rt_tex),
+            )
+            .map_err(|e| format!("Dock rt tex: {e}"))?;
+        let rt_tex = rt_tex.unwrap();
+        let mut rtv = None;
+        gpu.dev
+            .CreateRenderTargetView(&rt_tex, None, Some(&mut rtv))
+            .map_err(|e| format!("Dock rtv: {e}"))?;
+        let mut staging = None;
+        gpu.dev
+            .CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: FMT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_STAGING,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut staging),
+            )
+            .map_err(|e| format!("Dock staging: {e}"))?;
+        (rt_tex, rtv.unwrap(), staging.unwrap())
+    };
+
+    let mut times = Vec::with_capacity(frames);
+    let mut last_pm = None;
+    for f in 0..frames.max(1) {
+        let t0 = Instant::now();
+        let lens_x = 200.0 + (f as f32 / frames.max(1) as f32) * 360.0;
+        gpu.begin_frame();
+        for i in 0..colors.len() {
+            let ix = 160.0 + i as f32 * 76.0;
+            let dist = ((ix + 30.0) - lens_x).abs();
+            let boost = (1.0 - dist / 140.0).max(0.0);
+            let sz = 60.0 + 22.0 * boost;
+            let x = ix + (60.0 - sz) * 0.5;
+            let y = 112.0 - sz;
+            gpu.push_contact_glow(
+                x + sz * 0.5,
+                114.0,
+                sz * 0.45,
+                sz * 0.14,
+                [colors[i].0 as f32 / 255.0, colors[i].1 as f32 / 255.0, colors[i].2 as f32 / 255.0],
+                0.30,
+            );
+            gpu.push_texture(100 + i, x, y, sz, sz, 1.0, 0.0, 0.0);
+            if i % 2 == 0 {
+                gpu.push_rrect(x + sz * 0.5 - 3.0, 121.0, 6.0, 6.0, 3.0, [0.96, 0.96, 0.98, 0.92], 0.0, 0.0);
+            }
+        }
+        let plate = PlateUniforms {
+            win_size: [w as f32, h as f32],
+            plate_pos: [130.0, 46.0],
+            plate_size: [500.0, 86.0],
+            plate_radius: 26.0,
+            dpi: 1.5,
+            tint_rgba: [0.0; 4],
+            lens_pos: [lens_x, 86.0],
+            lens_power: 0.9,
+            plate_alpha: 1.0,
+            bd_xform: [0.0, 0.0, 1.0 / w as f32, 1.0 / h as f32],
+            has_backdrop: 1.0,
+            dark_mode: 1.0,
+            vertical: 0.0,
+            pad0: 0.0,
+        };
+        crate::gfx::with_d3d(|_dev, ctx| unsafe {
+            let win_size = [w as f32, h as f32];
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: win_size[0],
+                Height: win_size[1],
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.RSSetState(&gpu.raster);
+            ctx.OMSetBlendState(&gpu.blend, None, u32::MAX);
+            ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.PSSetSamplers(0, Some(&[Some(gpu.sampler.clone())]));
+
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&gpu.plate_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .map_err(|e| format!("Dock map plate_cb: {e}"))?;
+            *(mapped.pData as *mut PlateUniforms) = plate;
+            ctx.Unmap(&gpu.plate_cb, 0);
+            ctx.IASetInputLayout(None);
+            ctx.VSSetShader(&gpu.vs_plate, None);
+            ctx.PSSetShader(&gpu.ps_plate, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(gpu.plate_cb.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(gpu.plate_cb.clone())]));
+            ctx.PSSetShaderResources(0, Some(&[gpu.backdrop_srv.clone()]));
+            ctx.Draw(3, 0);
+
+            if !gpu.verts.is_empty() {
+                let mut sm = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&gpu.sprite_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut sm))
+                    .map_err(|e| format!("Dock map sprite_cb: {e}"))?;
+                *(sm.pData as *mut SpriteCB) = SpriteCB { win_size, pad: [0.0; 2] };
+                ctx.Unmap(&gpu.sprite_cb, 0);
+                let mut vm = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&gpu.vbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut vm))
+                    .map_err(|e| format!("Dock map vbuf: {e}"))?;
+                std::ptr::copy_nonoverlapping(gpu.verts.as_ptr(), vm.pData as *mut SpriteVertex, gpu.verts.len());
+                ctx.Unmap(&gpu.vbuf, 0);
+                let stride = size_of::<SpriteVertex>() as u32;
+                let offset = 0u32;
+                ctx.IASetInputLayout(&gpu.layout);
+                ctx.IASetVertexBuffers(0, 1, Some(&Some(gpu.vbuf.clone())), Some(&stride), Some(&offset));
+                ctx.VSSetShader(&gpu.vs_sprite, None);
+                ctx.PSSetShader(&gpu.ps_sprite, None);
+                ctx.VSSetConstantBuffers(1, Some(&[Some(gpu.sprite_cb.clone())]));
+                ctx.PSSetConstantBuffers(1, Some(&[Some(gpu.sprite_cb.clone())]));
+                for batch in &gpu.batches {
+                    match *batch {
+                        DrawBatch::Solid { start, count } => {
+                            ctx.PSSetShaderResources(0, Some(&[None]));
+                            ctx.Draw(count, start);
+                        }
+                        DrawBatch::Textured { key, start, count } => {
+                            if let Some(t) = gpu.textures.get(&key) {
+                                ctx.PSSetShaderResources(0, Some(&[Some(t.srv.clone())]));
+                                ctx.Draw(count, start);
+                            }
+                        }
+                    }
+                }
+            }
+            ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.OMSetRenderTargets(None, None);
+            ctx.CopyResource(&staging, &rt_tex);
+
+            if f + 1 == frames.max(1) {
+                let mut rm = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut rm))
+                    .map_err(|e| format!("Dock readback map: {e}"))?;
+                let row_bytes = w as usize * 4;
+                let mut out = vec![0u8; row_bytes * h as usize];
+                let src_base = rm.pData as *const u8;
+                let pitch = rm.RowPitch as usize;
+                for y in 0..h as usize {
+                    std::ptr::copy_nonoverlapping(src_base.add(y * pitch), out.as_mut_ptr().add(y * row_bytes), row_bytes);
+                }
+                ctx.Unmap(&staging, 0);
+                last_pm = IntSize::from_wh(w, h).and_then(|sz| Pixmap::from_vec(out, sz));
+            }
+            Ok::<(), String>(())
+        })
+        .ok_or_else(|| "Dock with_d3d unavailable".to_string())??;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        crate::gpu_ui::record_telemetry("Dock", elapsed_us, (w, h), gpu.textures.len());
+        times.push(elapsed_us as f64 / 1000.0);
+    }
+    let pm = last_pm.ok_or_else(|| "Dock readback pixmap failed".to_string())?;
+    Ok((pm, times))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dock_backdrop_reuses_texture_and_renders_offscreen_sample() {
+        let dir = std::env::temp_dir().join(format!("macdock_dock_gpu_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let tele = render_offscreen_sample(&dir).expect("dock render_offscreen_sample");
+        assert_eq!(tele.backend, "d3d11_dcomp");
+        assert!(tele.frames_presented >= 1);
+        assert!(dir.join("Dock.png").is_file());
+
+        let mut gpu = DockGpu::new().expect("DockGpu::new");
+        let mut bd = Pixmap::new(128, 64).unwrap();
+        bd.fill(tiny_skia::Color::from_rgba8(80, 120, 180, 255));
+        gpu.sync_backdrop((1, 100), &bd);
+        let raw_ptr = gpu.backdrop_tex.as_ref().map(|t| t.as_raw() as usize);
+        assert!(raw_ptr.is_some());
+        bd.fill(tiny_skia::Color::from_rgba8(90, 130, 190, 255));
+        gpu.sync_backdrop((2, 100), &bd);
+        assert_eq!(gpu.backdrop_tex.as_ref().map(|t| t.as_raw() as usize), raw_ptr);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

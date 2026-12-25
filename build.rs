@@ -53,13 +53,41 @@ fn compile_shaders() {
         }
     }
     println!("cargo:rustc-cfg=dock_embedded");
+
+    let ui_src = include_bytes!("src/gpu_ui.hlsl");
+    for (entry, profile, name) in [
+        (s!("vs_fs"), s!("vs_4_0"), "gpu_ui_fs.vs"),
+        (s!("ps_blur_x"), s!("ps_4_0"), "gpu_ui_blur_x.ps"),
+        (s!("ps_blur_y"), s!("ps_4_0"), "gpu_ui_blur_y.ps"),
+        (s!("vs_plate"), s!("vs_4_0"), "gpu_ui_plate.vs"),
+        (s!("ps_plate"), s!("ps_4_0"), "gpu_ui_plate.ps"),
+        (s!("vs_ui"), s!("vs_4_0"), "gpu_ui_prim.vs"),
+        (s!("ps_ui"), s!("ps_4_0"), "gpu_ui_prim.ps"),
+    ] {
+        unsafe {
+            let mut code = None;
+            let mut err = None;
+            if let Err(e) = D3DCompile(ui_src.as_ptr().cast(), ui_src.len(), None, None, None, entry, profile, 0, 0, &mut code, Some(&mut err)) {
+                let msg = err
+                    .map(|b| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned())
+                    .unwrap_or_default();
+                panic!("compile gpu_ui shader {name}: {e}: {msg}");
+            }
+            let blob = code.unwrap();
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            fs::write(out.join(name), bytes).expect("write gpu_ui shader");
+        }
+    }
+    println!("cargo:rustc-cfg=gpu_ui_embedded");
 }
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(genie_embedded)");
     println!("cargo:rustc-check-cfg=cfg(dock_embedded)");
+    println!("cargo:rustc-check-cfg=cfg(gpu_ui_embedded)");
     println!("cargo:rerun-if-changed=src/genie.hlsl");
     println!("cargo:rerun-if-changed=src/dock.hlsl");
+    println!("cargo:rerun-if-changed=src/gpu_ui.hlsl");
     #[cfg(windows)]
     compile_shaders();
     println!("cargo:rerun-if-changed=build.rs");

@@ -91,6 +91,8 @@ pub struct Config {
     pub window_dots: bool,
     pub click_cycles: bool,
     pub menu_bar_fullscreen: bool,
+    pub menu_bar_hide_menus: bool,
+    pub hidden_menus: Vec<String>,
     pub max_auto_pinned: usize,
     pub win_shell_takeover: bool,
     pub win_memory_guardian: bool,
@@ -150,6 +152,8 @@ impl Default for Config {
             window_dots: false,
             click_cycles: false,
             menu_bar_fullscreen: false,
+            menu_bar_hide_menus: false,
+            hidden_menus: Vec::new(),
             max_auto_pinned: DEFAULT_MAX_AUTO_PINNED,
             win_shell_takeover: true,
             win_memory_guardian: true,
@@ -269,6 +273,10 @@ impl Config {
         cfg.window_dots = get_bool(&m, "WindowDots", cfg.window_dots);
         cfg.click_cycles = get_bool(&m, "ClickCycles", cfg.click_cycles);
         cfg.menu_bar_fullscreen = get_bool(&m, "MenuBarFullscreen", cfg.menu_bar_fullscreen);
+        cfg.menu_bar_hide_menus = get_bool(&m, "MenuBarHideMenus", cfg.menu_bar_hide_menus);
+        if let Some(arr) = m.remove("HiddenMenus").and_then(|v| v.as_array().cloned()) {
+            cfg.hidden_menus = arr.into_iter().filter_map(|v| v.as_str().map(String::from)).collect();
+        }
         cfg.max_auto_pinned = m
             .get("MaxAutoPinned")
             .and_then(Value::as_u64)
@@ -294,7 +302,7 @@ impl Config {
             "SwitcherPerWindow", "AltBacktick", "GenieMs", "MagnifySpeed", "HideDelayMs", "HideSpeed",
             "ReduceMotion", "LiveGlass", "LaunchBounce", "AttentionRepeat", "DockTint", "DockTintColor",
             "DockTintStrength", "Language", "InterfaceFont", "FullscreenReveal", "WindowDots", "ClickCycles",
-            "MenuBarFullscreen", "MaxAutoPinned", "WinShellTakeover", "WinMemoryGuardian", "RustClipboard", "RustOsd",
+            "MenuBarFullscreen", "MenuBarHideMenus", "MaxAutoPinned", "WinShellTakeover", "WinMemoryGuardian", "RustClipboard", "RustOsd",
         ] {
             m.remove(k);
         }
@@ -352,6 +360,8 @@ impl Config {
             "WindowDots": self.window_dots,
             "ClickCycles": self.click_cycles,
             "MenuBarFullscreen": self.menu_bar_fullscreen,
+            "MenuBarHideMenus": self.menu_bar_hide_menus,
+            "HiddenMenus": self.hidden_menus,
             "MaxAutoPinned": self.max_auto_pinned,
             "WinShellTakeover": self.win_shell_takeover,
             "WinMemoryGuardian": self.win_memory_guardian,

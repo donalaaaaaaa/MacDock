@@ -4,9 +4,11 @@
 //! anti-aliased by 4x MSAA, whose resolve gives premultiplied coverage directly (the mesh is opaque).
 //! The window has no redirection bitmap: DWM composes our swap chain straight from the GPU.
 
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
-use tiny_skia::Pixmap;
+use tiny_skia::{IntSize, Pixmap};
 use windows::core::{s, w, Interface};
 #[cfg(not(genie_embedded))]
 use windows::core::PCSTR;
@@ -54,7 +56,6 @@ pub struct Look {
 pub struct Gpu {
     pub hwnd: HWND,
     dev: ID3D11Device,
-    ctx: ID3D11DeviceContext,
     swap: IDXGISwapChain1,
     _dcomp: IDCompositionDevice,
     _target: IDCompositionTarget,
@@ -107,93 +108,107 @@ impl Gpu {
 
     unsafe fn build(hwnd: HWND) -> windows::core::Result<Gpu> {
         // the process-wide device the glass backdrop uses too: a second one cost ~50 MB and ~50 driver threads
-        let (dev, ctx) = crate::gfx::d3d().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
-        let dxgi: IDXGIDevice = dev.cast()?;
-        let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: 8, Height: 8, Format: FMT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default()
-        };
-        let swap = factory.CreateSwapChainForComposition(&dev, &desc, None)?;
-        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-        let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-        let visual = dcomp.CreateVisual()?;
-        visual.SetContent(&swap)?;
-        target.SetRoot(&visual)?;
-        dcomp.Commit()?;
+        crate::gfx::with_d3d(|dev, _ctx| unsafe {
+            let dxgi: IDXGIDevice = dev.cast()?;
+            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 8, Height: 8, Format: FMT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT, BufferCount: 2, Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED, ..Default::default()
+            };
+            let swap = factory.CreateSwapChainForComposition(dev, &desc, None)?;
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            target.SetRoot(&visual)?;
+            dcomp.Commit()?;
 
-        #[cfg(genie_embedded)]
-        let (vsb,psb) = (include_bytes!(concat!(env!("OUT_DIR"),"/genie.vs")).as_slice(),
-                         include_bytes!(concat!(env!("OUT_DIR"),"/genie.ps")).as_slice());
-        #[cfg(not(genie_embedded))]
-        let (vsb,psb) = (compile(s!("vs"), s!("vs_4_0"))?,compile(s!("ps"), s!("ps_4_0"))?);
-        let mut vs = None;
-        dev.CreateVertexShader(&vsb, None, Some(&mut vs))?;
-        let mut ps = None;
-        dev.CreatePixelShader(&psb, None, Some(&mut ps))?;
-        let elems = [
-            D3D11_INPUT_ELEMENT_DESC { SemanticName: s!("POSITION"), Format: DXGI_FORMAT_R32G32_FLOAT, AlignedByteOffset: 0, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, ..Default::default() },
-            D3D11_INPUT_ELEMENT_DESC { SemanticName: s!("TEXCOORD"), Format: DXGI_FORMAT_R32G32_FLOAT, AlignedByteOffset: 8, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, ..Default::default() },
-        ];
-        let mut layout = None;
-        dev.CreateInputLayout(&elems, &vsb, Some(&mut layout))?;
-        let mut vbuf = None;
-        dev.CreateBuffer(
-            &D3D11_BUFFER_DESC {
-                ByteWidth: (crate::genie::ROWS as u32 + 1) * 2 * 16, Usage: D3D11_USAGE_DYNAMIC,
-                BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32, CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, ..Default::default()
-            },
-            None, Some(&mut vbuf),
-        )?;
-        let mut cbuf = None;
-        dev.CreateBuffer(
-            &D3D11_BUFFER_DESC {
-                ByteWidth: 48, Usage: D3D11_USAGE_DYNAMIC, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, ..Default::default()
-            },
-            None, Some(&mut cbuf),
-        )?;
-        let mut sampler = None;
-        dev.CreateSamplerState(
-            &D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default()
-            },
-            Some(&mut sampler),
-        )?;
-        let mut raster = None;
-        dev.CreateRasterizerState(
-            &D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, MultisampleEnable: true.into(), DepthClipEnable: true.into(), ..Default::default() },
-            Some(&mut raster),
-        )?;
-        // premultiplied "over": windows in front cover those behind, corners and shadows blend
-        let mut bd = D3D11_BLEND_DESC::default();
-        bd.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: true.into(), SrcBlend: D3D11_BLEND_ONE, DestBlend: D3D11_BLEND_INV_SRC_ALPHA, BlendOp: D3D11_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D11_BLEND_ONE, DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA, BlendOpAlpha: D3D11_BLEND_OP_ADD,
-            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-        };
-        let mut blend = None;
-        dev.CreateBlendState(&bd, Some(&mut blend))?;
-        Ok(Gpu {
-            hwnd, dev, ctx, swap, _dcomp: dcomp, _target: target, _visual: visual, vs: vs.unwrap(), ps: ps.unwrap(),
-            layout: layout.unwrap(), vbuf: vbuf.unwrap(), cbuf: cbuf.unwrap(), sampler: sampler.unwrap(), raster: raster.unwrap(),
-            blend: blend.unwrap(),
-            size: (8, 8), msaa: None, tex: Vec::new(),
+            #[cfg(genie_embedded)]
+            let (vsb,psb) = (include_bytes!(concat!(env!("OUT_DIR"),"/genie.vs")).as_slice(),
+                             include_bytes!(concat!(env!("OUT_DIR"),"/genie.ps")).as_slice());
+            #[cfg(not(genie_embedded))]
+            let (vsb,psb) = (compile(s!("vs"), s!("vs_4_0"))?,compile(s!("ps"), s!("ps_4_0"))?);
+            let mut vs = None;
+            dev.CreateVertexShader(&vsb, None, Some(&mut vs))?;
+            let mut ps = None;
+            dev.CreatePixelShader(&psb, None, Some(&mut ps))?;
+            let elems = [
+                D3D11_INPUT_ELEMENT_DESC { SemanticName: s!("POSITION"), Format: DXGI_FORMAT_R32G32_FLOAT, AlignedByteOffset: 0, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, ..Default::default() },
+                D3D11_INPUT_ELEMENT_DESC { SemanticName: s!("TEXCOORD"), Format: DXGI_FORMAT_R32G32_FLOAT, AlignedByteOffset: 8, InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA, ..Default::default() },
+            ];
+            let mut layout = None;
+            dev.CreateInputLayout(&elems, &vsb, Some(&mut layout))?;
+            let mut vbuf = None;
+            dev.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: (crate::genie::ROWS as u32 + 1) * 2 * 16, Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32, CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, ..Default::default()
+                },
+                None, Some(&mut vbuf),
+            )?;
+            let mut cbuf = None;
+            dev.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 48, Usage: D3D11_USAGE_DYNAMIC, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, ..Default::default()
+                },
+                None, Some(&mut cbuf),
+            )?;
+            let mut sampler = None;
+            dev.CreateSamplerState(
+                &D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default()
+                },
+                Some(&mut sampler),
+            )?;
+            let mut raster = None;
+            dev.CreateRasterizerState(
+                &D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, MultisampleEnable: true.into(), DepthClipEnable: true.into(), ..Default::default() },
+                Some(&mut raster),
+            )?;
+            // premultiplied "over": windows in front cover those behind, corners and shadows blend
+            let mut bd = D3D11_BLEND_DESC::default();
+            bd.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(), SrcBlend: D3D11_BLEND_ONE, DestBlend: D3D11_BLEND_INV_SRC_ALPHA, BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE, DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA, BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut blend = None;
+            dev.CreateBlendState(&bd, Some(&mut blend))?;
+            Ok(Gpu {
+                hwnd, dev: dev.clone(), swap, _dcomp: dcomp, _target: target, _visual: visual, vs: vs.unwrap(), ps: ps.unwrap(),
+                layout: layout.unwrap(), vbuf: vbuf.unwrap(), cbuf: cbuf.unwrap(), sampler: sampler.unwrap(), raster: raster.unwrap(),
+                blend: blend.unwrap(),
+                size: (8, 8), msaa: None, tex: Vec::new(),
+            })
         })
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?
+    }
+
+    pub fn is_healthy(&self) -> bool {
+        unsafe {
+            self.dev.GetDeviceRemovedReason().is_ok()
+                && crate::gfx::d3d().is_some_and(|(d, _)| d.as_raw() == self.dev.as_raw())
+        }
     }
 
     /// Place the window over `area` (screen pixels) and size the buffers to it.
     pub fn set_area(&mut self, x: i32, y: i32, w: u32, h: u32) -> windows::core::Result<()> {
         unsafe {
             SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w as i32, h as i32, SWP_NOACTIVATE)?;
-            if self.size != (w, h) || self.msaa.is_none() {
-                self.ctx.OMSetRenderTargets(None, None);
+        }
+        if self.size != (w, h) || self.msaa.is_none() {
+            crate::gfx::with_d3d(|dev, ctx| unsafe {
+                if dev.as_raw() != self.dev.as_raw() {
+                    return Err(windows::core::Error::from(DXGI_ERROR_DEVICE_RESET));
+                }
+                ctx.OMSetRenderTargets(None, None);
                 self.msaa = None;
                 self.swap.ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
                 let mut t = None;
-                self.dev.CreateTexture2D(
+                dev.CreateTexture2D(
                     &D3D11_TEXTURE2D_DESC {
                         Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: FMT,
                         SampleDesc: DXGI_SAMPLE_DESC { Count: SAMPLES, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
@@ -203,96 +218,100 @@ impl Gpu {
                 )?;
                 let t = t.unwrap();
                 let mut rtv = None;
-                self.dev.CreateRenderTargetView(&t, None, Some(&mut rtv))?;
+                dev.CreateRenderTargetView(&t, None, Some(&mut rtv))?;
                 self.msaa = Some((t, rtv.unwrap()));
                 self.size = (w, h);
-            }
+                Ok(())
+            })
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))??;
         }
         Ok(())
     }
 
     /// Upload the snapshot unless it is the one already on the GPU. Mipmapped, so the shrink into the icon
-    /// stays smooth instead of shimmering.
-    fn texture(&mut self, img: &Arc<Pixmap>) -> windows::core::Result<ID3D11ShaderResourceView> {
+    /// stays smooth instead of shimmering. Caller must hold `gfx::with_d3d`.
+    unsafe fn texture_locked(&mut self, dev: &ID3D11Device, ctx: &ID3D11DeviceContext, img: &Arc<Pixmap>) -> windows::core::Result<ID3D11ShaderResourceView> {
         let key = Arc::as_ptr(img) as usize;
         if let Some((_, srv)) = self.tex.iter().find(|(k, _)| *k == key) {
             return Ok(srv.clone());
         }
-        unsafe {
-            let (w, h) = (img.width(), img.height());
-            let mut t = None;
-            self.dev.CreateTexture2D(
-                &D3D11_TEXTURE2D_DESC {
-                    Width: w, Height: h, MipLevels: 0, ArraySize: 1, Format: FMT,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-                    MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32, ..Default::default()
-                },
-                None, Some(&mut t),
-            )?;
-            let t = t.unwrap();
-            self.ctx.UpdateSubresource(&t, 0, None, img.data().as_ptr() as _, w * 4, 0);
-            let mut srv = None;
-            self.dev.CreateShaderResourceView(&t, None, Some(&mut srv))?;
-            let srv = srv.unwrap();
-            self.ctx.GenerateMips(&srv);
-            self.tex.push((key, srv.clone()));
-            if self.tex.len() > 8 {
-                self.tex.remove(0);
-            }
-            Ok(srv)
+        let (w, h) = (img.width(), img.height());
+        let mut t = None;
+        dev.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: w, Height: h, MipLevels: 0, ArraySize: 1, Format: FMT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32, ..Default::default()
+            },
+            None, Some(&mut t),
+        )?;
+        let t = t.unwrap();
+        ctx.UpdateSubresource(&t, 0, None, img.data().as_ptr() as _, w * 4, 0);
+        let mut srv = None;
+        dev.CreateShaderResourceView(&t, None, Some(&mut srv))?;
+        let srv = srv.unwrap();
+        ctx.GenerateMips(&srv);
+        self.tex.push((key, srv.clone()));
+        if self.tex.len() > 8 {
+            self.tex.remove(0);
         }
+        Ok(srv)
     }
 
     /// Draw several meshes in one frame, the first at the back; each is (snapshot, rows, look) with rows as
     /// (left, right, y) in screen pixels around the window grown by `look.margin`; `origin` is the overlay's
     /// top-left. `alpha` fades them all.
     pub fn draw_many(&mut self, meshes: &[(&Arc<Pixmap>, &[(f64, f64, f64)], Look)], origin: (f64, f64), alpha: f32, vertical: bool) -> windows::core::Result<()> {
+        let t0 = Instant::now();
         let Some((msaa, rtv)) = self.msaa.clone() else { return Ok(()) };
-        // upload first: a new snapshot's mip generation runs on the same context
-        let mut single = None;
-        let mut multiple = Vec::new();
-        if let [(img,_,_)] = meshes {
-            single = Some(self.texture(img)?);
-        } else {
-            multiple.reserve(meshes.len());
-            for (img,_,_) in meshes { multiple.push(self.texture(img)?); }
-        }
-        let srvs = single.into_iter().chain(multiple);
-        unsafe {
+        let mut lost = false;
+        let res = crate::gfx::with_d3d(|dev, ctx| unsafe {
+            if dev.as_raw() != self.dev.as_raw() {
+                return Err(windows::core::Error::from(DXGI_ERROR_DEVICE_RESET));
+            }
+            // upload first: a new snapshot's mip generation runs on the same context
+            let mut single = None;
+            let mut multiple = Vec::new();
+            if let [(img,_,_)] = meshes {
+                single = Some(self.texture_locked(dev, ctx, img)?);
+            } else {
+                multiple.reserve(meshes.len());
+                for (img,_,_) in meshes { multiple.push(self.texture_locked(dev, ctx, img)?); }
+            }
+            let srvs = single.into_iter().chain(multiple);
+
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            self.ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
-            self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
-            self.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
-            self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            ctx.OMSetBlendState(&self.blend, None, 0xffff_ffff);
+            ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+            ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: self.size.0 as f32, Height: self.size.1 as f32, MaxDepth: 1.0, ..Default::default()
             }]));
-            self.ctx.RSSetState(&self.raster);
-            self.ctx.IASetInputLayout(&self.layout);
-            self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.RSSetState(&self.raster);
+            ctx.IASetInputLayout(&self.layout);
+            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             let (stride, offset) = (16u32, 0u32);
-            self.ctx.IASetVertexBuffers(0, 1, Some(&Some(self.vbuf.clone())), Some(&stride), Some(&offset));
-            self.ctx.VSSetShader(&self.vs, None);
-            self.ctx.VSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
-            self.ctx.PSSetShader(&self.ps, None);
-            self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
-            self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.IASetVertexBuffers(0, 1, Some(&Some(self.vbuf.clone())), Some(&stride), Some(&offset));
+            ctx.VSSetShader(&self.vs, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             for (&(_, rows, k), srv) in meshes.iter().zip(srvs) {
                 let n = rows.len() - 1;
-                self.ctx.Map(&self.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
+                ctx.Map(&self.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
                 *(m.pData as *mut [f32; 12]) = [
                     self.size.0 as f32, self.size.1 as f32, alpha.clamp(0.0, 1.0), k.radius,
                     k.w, k.h, k.sigma.max(0.01), k.shadow, k.drop, 0.0, 0.0, 0.0,
                 ];
-                self.ctx.Unmap(&self.cbuf, 0);
+                ctx.Unmap(&self.cbuf, 0);
                 // uv past 0..1 over the margin
                 let (mu, mv) = (k.margin / k.w.max(1.0), k.margin / k.h.max(1.0));
-                self.ctx.Map(&self.vbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
+                ctx.Map(&self.vbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))?;
                 let v = std::slice::from_raw_parts_mut(m.pData as *mut [f32; 4], rows.len() * 2);
                 for (i, &(a, b, c)) in rows.iter().enumerate() {
                     if vertical {
-                        // (top, bottom, x): the strip stands on the screen's X and the texture's
-                        // horizontal runs along it, so the shader's uv stays (across, down) the window
                         let tu = -mu + (1.0 + 2.0 * mu) * i as f32 / n as f32;
                         let x = (c - origin.0) as f32;
                         v[i * 2] = [x, (a - origin.1) as f32, tu, -mv];
@@ -303,14 +322,30 @@ impl Gpu {
                         v[i * 2 + 1] = [(b - origin.0) as f32, yy, 1.0 + mu, tv];
                     }
                 }
-                self.ctx.Unmap(&self.vbuf, 0);
-                self.ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
-                self.ctx.Draw((rows.len() * 2) as u32, 0);
+                ctx.Unmap(&self.vbuf, 0);
+                ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
+                ctx.Draw((rows.len() * 2) as u32, 0);
             }
+            ctx.PSSetShaderResources(0, Some(&[None]));
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            self.ctx.ResolveSubresource(&back, 0, &msaa, 0, FMT);
-            self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+            ctx.ResolveSubresource(&back, 0, &msaa, 0, FMT);
+            match self.swap.Present(0, DXGI_PRESENT(0)).ok() {
+                Ok(()) => Ok(()),
+                Err(e) if e.code() == DXGI_ERROR_DEVICE_REMOVED || e.code() == DXGI_ERROR_DEVICE_RESET => {
+                    lost = true;
+                    Err(e)
+                }
+                Err(e) => Err(e),
+            }
+        })
+        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+
+        if lost {
+            crate::gfx::reset_d3d();
         }
+        res?;
+        let cpu_us = t0.elapsed().as_micros() as u64;
+        crate::gpu_ui::record_telemetry("Genie", cpu_us, self.size, self.tex.len());
         Ok(())
     }
 
@@ -323,15 +358,19 @@ impl Gpu {
     /// animated window (a maximized one costs ~100 MB on an iGPU, where video memory is system RAM), and
     /// rebuilding them on the next animation takes a few milliseconds.
     pub fn release_buffers(&mut self) {
-        unsafe {
-            self.ctx.OMSetRenderTargets(None, None);
+        let _ = crate::gfx::with_d3d(|dev, ctx| unsafe {
+            if dev.as_raw() != self.dev.as_raw() {
+                self.msaa = None;
+                return;
+            }
+            ctx.OMSetRenderTargets(None, None);
             self.msaa = None;
-            self.ctx.ClearState();
-            self.ctx.Flush();
+            ctx.ClearState();
+            ctx.Flush();
             if self.swap.ResizeBuffers(0, 1, 1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).is_ok() {
                 self.size = (1, 1);
             }
-        }
+        });
     }
 }
 
@@ -340,5 +379,211 @@ impl Drop for Gpu {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+/// Render a representative Genie 48-row MSAA funnel frame via `genie.hlsl` offscreen readback.
+pub fn render_offscreen_sample(out_dir: &Path) -> Result<crate::gpu_ui::SurfaceTelemetry, String> {
+    let (w, h) = (480u32, 360u32);
+    let (pm, _) = render_offscreen_genie(w, h, 1)?;
+    if !crate::gpu_ui::GpuSurface::write_png(&pm, &out_dir.join("Genie.png")) {
+        return Err("Genie write_png failed".into());
+    }
+    crate::gpu_ui::snapshot_telemetry()
+        .into_iter()
+        .find(|t| t.name == "Genie")
+        .ok_or_else(|| "Genie telemetry missing".into())
+}
+
+/// Render `frames` offscreen Genie animation frames via `genie.hlsl` for `--bench`.
+pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
+    let (w, h) = (480u32, 360u32);
+    let (_, times) = render_offscreen_genie(w, h, frames)?;
+    Ok(times)
+}
+
+fn render_offscreen_genie(w: u32, h: u32, frames: usize) -> Result<(Pixmap, Vec<f64>), String> {
+    let mut gpu = Gpu::new().map_err(|e| format!("Genie Gpu init: {e}"))?;
+    gpu.set_area(0, 0, w, h).map_err(|e| format!("Genie set_area: {e}"))?;
+
+    let mut snap = Pixmap::new(320, 220).ok_or("Genie snap pixmap")?;
+    for y in 0..220usize {
+        for x in 0..320usize {
+            let o = (y * 320 + x) * 4;
+            let d = snap.data_mut();
+            d[o] = (230 - y as u8 / 2).max(40);
+            d[o + 1] = (90 + (x * 110 / 320)) as u8;
+            d[o + 2] = if y < 28 { 48 } else { 36 };
+            d[o + 3] = 255;
+        }
+    }
+    let img = Arc::new(snap);
+    let win = crate::genie::R { x: 80.0, y: 28.0, w: 320.0, h: 220.0 };
+    let icon = crate::genie::R { x: 210.0, y: 292.0, w: 60.0, h: 56.0 };
+    let margin = 20.0f32;
+    let look = Look { w: 320.0, h: 220.0, margin, radius: 12.0, sigma: 8.0, shadow: 0.34, drop: 5.0 };
+
+    let (srv, resolve_tex, staging) = crate::gfx::with_d3d(|dev, ctx| unsafe {
+        let srv = gpu
+            .texture_locked(dev, ctx, &img)
+            .map_err(|e| format!("Genie texture: {e}"))?;
+        let mut res = None;
+        dev.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: FMT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut res),
+        )
+        .map_err(|e| format!("Genie resolve tex: {e}"))?;
+        let mut st = None;
+        dev.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: FMT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut st),
+        )
+        .map_err(|e| format!("Genie staging tex: {e}"))?;
+        Ok::<_, String>((srv, res.unwrap(), st.unwrap()))
+    })
+    .ok_or_else(|| "Genie with_d3d unavailable".to_string())??;
+
+    let Some((msaa, rtv)) = gpu.msaa.clone() else {
+        return Err("Genie MSAA missing".into());
+    };
+    let mut times = Vec::with_capacity(frames);
+    let mut last_pm = None;
+
+    for f in 0..frames.max(1) {
+        let t0 = Instant::now();
+        let p = if frames == 1 {
+            0.42
+        } else {
+            (f as f64 / frames.max(1) as f64).clamp(0.05, 0.92)
+        };
+        let rows = crate::genie::shape_toward(
+            crate::genie::R {
+                x: win.x - margin as f64,
+                y: win.y - margin as f64,
+                w: win.w + margin as f64 * 2.0,
+                h: win.h + margin as f64 * 2.0,
+            },
+            icon,
+            p,
+            crate::genie::Pour::Down,
+        );
+        let n = rows.len() - 1;
+        crate::gfx::with_d3d(|_dev, ctx| unsafe {
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.OMSetBlendState(&gpu.blend, None, 0xffff_ffff);
+            ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: w as f32,
+                Height: h as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            ctx.RSSetState(&gpu.raster);
+            ctx.IASetInputLayout(&gpu.layout);
+            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            let (stride, offset) = (16u32, 0u32);
+            ctx.IASetVertexBuffers(0, 1, Some(&Some(gpu.vbuf.clone())), Some(&stride), Some(&offset));
+            ctx.VSSetShader(&gpu.vs, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(gpu.cbuf.clone())]));
+            ctx.PSSetShader(&gpu.ps, None);
+            ctx.PSSetConstantBuffers(0, Some(&[Some(gpu.cbuf.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(gpu.sampler.clone())]));
+
+            ctx.Map(&gpu.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))
+                .map_err(|e| format!("Genie cbuf map: {e}"))?;
+            *(m.pData as *mut [f32; 12]) = [
+                w as f32,
+                h as f32,
+                1.0,
+                look.radius,
+                look.w,
+                look.h,
+                look.sigma.max(0.01),
+                look.shadow,
+                look.drop,
+                0.0,
+                0.0,
+                0.0,
+            ];
+            ctx.Unmap(&gpu.cbuf, 0);
+
+            let (mu, mv) = (look.margin / look.w.max(1.0), look.margin / look.h.max(1.0));
+            ctx.Map(&gpu.vbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut m))
+                .map_err(|e| format!("Genie vbuf map: {e}"))?;
+            let v = std::slice::from_raw_parts_mut(m.pData as *mut [f32; 4], rows.len() * 2);
+            for (i, &(a, b, c)) in rows.iter().enumerate() {
+                let (yy, tv) = (c as f32, -mv + (1.0 + 2.0 * mv) * i as f32 / n as f32);
+                v[i * 2] = [a as f32, yy, -mu, tv];
+                v[i * 2 + 1] = [b as f32, yy, 1.0 + mu, tv];
+            }
+            ctx.Unmap(&gpu.vbuf, 0);
+            ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
+            ctx.Draw((rows.len() * 2) as u32, 0);
+            ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.OMSetRenderTargets(None, None);
+            ctx.ResolveSubresource(&resolve_tex, 0, &msaa, 0, FMT);
+            ctx.CopyResource(&staging, &resolve_tex);
+
+            if f + 1 == frames.max(1) {
+                let mut rm = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut rm))
+                    .map_err(|e| format!("Genie staging map: {e}"))?;
+                let row_bytes = w as usize * 4;
+                let mut out = vec![0u8; row_bytes * h as usize];
+                let src_base = rm.pData as *const u8;
+                let pitch = rm.RowPitch as usize;
+                for y in 0..h as usize {
+                    std::ptr::copy_nonoverlapping(src_base.add(y * pitch), out.as_mut_ptr().add(y * row_bytes), row_bytes);
+                }
+                ctx.Unmap(&staging, 0);
+                last_pm = IntSize::from_wh(w, h).and_then(|sz| Pixmap::from_vec(out, sz));
+            }
+            Ok::<(), String>(())
+        })
+        .ok_or_else(|| "Genie with_d3d unavailable".to_string())??;
+        let elapsed_us = t0.elapsed().as_micros() as u64;
+        crate::gpu_ui::record_telemetry("Genie", elapsed_us, (w, h), 1);
+        times.push(elapsed_us as f64 / 1000.0);
+    }
+    let pm = last_pm.ok_or_else(|| "Genie readback pixmap failed".to_string())?;
+    Ok((pm, times))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn genie_offscreen_gpu_render_succeeds() {
+        let dir = std::env::temp_dir().join(format!("macdock_genie_gpu_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let tele = render_offscreen_sample(&dir).expect("genie render_offscreen_sample");
+        assert_eq!(tele.backend, "d3d11_dcomp");
+        assert!(tele.frames_presented >= 1);
+        assert!(dir.join("Genie.png").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

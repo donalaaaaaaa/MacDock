@@ -3486,7 +3486,7 @@ impl Dock {
             let bd_cached = self.behind.as_ref().is_some_and(|c| c.0 == region && c.1 == self.backdrop_gen && c.2 == glass_id)
                 && self.backdrop.as_ref().filter(|_| self.cfg.live_glass).is_none_or(|b| b.region() == region);
             if !bd_cached {
-                self.behind = None;
+                let prev = self.behind.take();
                 if let Some(g) = &self.glass {
                     if self.wall_strip.as_ref().is_none_or(|w| w.0 != region || w.1 != glass_id) {
                         if let Some(mut strip) = Pixmap::new((region.right - region.left).max(1) as u32, (region.bottom - region.top).max(1) as u32) {
@@ -3509,7 +3509,16 @@ impl Dock {
                             self.wall_strip = Some((region, glass_id, strip));
                         }
                     }
-                    if let Some(mut comp) = self.wall_strip.as_ref().map(|w| w.2.clone()) {
+                    if let Some((_, _, strip)) = &self.wall_strip {
+                        let mut comp = match prev {
+                            Some((_, _, _, mut old_pm))
+                                if old_pm.width() == strip.width() && old_pm.height() == strip.height() =>
+                            {
+                                old_pm.data_mut().copy_from_slice(strip.data());
+                                old_pm
+                            }
+                            _ => strip.clone(),
+                        };
                         if let Some(bd) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
                             if region != bd.region() {
                                 bd.update(region);

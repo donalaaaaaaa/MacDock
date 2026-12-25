@@ -1,20 +1,20 @@
-//! Pure-Rust Apple macOS 26 Tahoe Clear Liquid Glass Alert Modal.
+//! Pure-Rust Apple macOS 26 Tahoe Clear Liquid Glass Alert Modal (`src/alert.rs`).
 //!
-//! Replaces all legacy Win32 `MessageBoxW` dialogs across MacDock with a non-blocking,
-//! adaptive light/dark Clear Liquid Glass sheet that drops 100% of its pixel buffers on close
-//! (0 bytes of graphics memory when idle) and works safely from any thread via `alert::post`.
+//! Renders on `WS_EX_NOREDIRECTIONBITMAP` via `gpu_ui::GpuSurface` (`"Alert"`) with GPU
+//! separable backdrop blur, analytical Clear Liquid Glass card refraction, GPU reveal zoom/opacity
+//! at full display refresh rate, `HTTRANSPARENT` outside card bounds, and zero idle VRAM on close.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
-use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LinearGradient, Paint, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Point,
-    SpreadMode, Stroke, Transform,
-};
+use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapMut, Stroke, Transform};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -22,7 +22,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::gfx::{self, Font, Surface};
+use crate::gfx::{self, Font};
+use crate::gpu_ui::{self, FrameOpts, GpuDrawList, GpuSurface, PlateSpec, PlateStyle, SurfaceTelemetry};
 
 pub const WM_ALERT_WAKE: u32 = WM_APP + 78;
 
@@ -34,6 +35,10 @@ const BTN_GAP: f32 = 10.0;
 const IN_MS: f32 = 155.0;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+thread_local! {
+    static ACTIVE_CARD_SCREEN: Cell<Option<(i32, i32, i32, i32)>> = const { Cell::new(None) };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlertIcon {
@@ -214,28 +219,15 @@ pub fn confirm_empty_trash() {
     });
 }
 
+#[inline]
+fn rgba(r: u8, g: u8, b: u8, a: u8) -> [f32; 4] {
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0]
+}
+
 /// Premultiplied BGRA helper (`tiny_skia` stores BGRA bytes in this Windows DIB codebase).
 #[inline]
 fn bgra(r: u8, g: u8, b: u8, a: u8) -> Color {
     Color::from_rgba8(b, g, r, a)
-}
-
-fn fill_rrect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color, tf: Transform) {
-    if let Some(p) = gfx::rrect(x, y, w, h, r) {
-        let mut paint = Paint::default();
-        paint.set_color(c);
-        paint.anti_alias = true;
-        pm.fill_path(&p, &paint, FillRule::Winding, tf, None);
-    }
-}
-
-fn stroke_rrect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, c: Color, tf: Transform) {
-    if let Some(p) = gfx::rrect(x, y, w, h, r) {
-        let mut paint = Paint::default();
-        paint.set_color(c);
-        paint.anti_alias = true;
-        pm.stroke_path(&p, &paint, &Stroke { width, ..Default::default() }, tf, None);
-    }
 }
 
 fn wrap_lines(text: &str, font: Font, max_px: i32) -> Vec<String> {
@@ -275,7 +267,9 @@ fn wrap_lines(text: &str, font: Font, max_px: i32) -> Vec<String> {
     lines
 }
 
+#[cfg(test)]
 fn build_glass_base(under: &Pixmap, pw: u32, ph: u32, card_w: f32, card_h: f32, s: f32, light: bool) -> Option<Pixmap> {
+    use tiny_skia::PixmapPaint;
     let mut pm = Pixmap::new(pw, ph)?;
     let (gx, gy, gw, gh, r) = (MARGIN * s, MARGIN * s, card_w * s, card_h * s, CARD_R * s);
     let sh_col = if light { (15, 23, 42, 54) } else { (0, 0, 0, 128) };
@@ -293,12 +287,25 @@ fn build_glass_base(under: &Pixmap, pw: u32, ph: u32, card_w: f32, card_h: f32, 
         s,
         light,
     );
+    let _ = PixmapPaint::default();
     Some(pm)
 }
 
 unsafe extern "system" fn alert_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let pt = || ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(h, None);
+            return LRESULT(0);
+        }
+        WM_NCHITTEST => {
+            let (sx, sy) = pt();
+            let inside = ACTIVE_CARD_SCREEN.with(|c| {
+                c.get().is_some_and(|(l, t, r, b)| sx >= l && sx < r && sy >= t && sy < b)
+            });
+            return LRESULT(if inside { HTCLIENT as isize } else { HTTRANSPARENT as isize });
+        }
         WM_MOUSEMOVE => {
             let (x, y) = pt();
             crate::push(crate::Ev::Alert(AlertEv::Move(x, y)));
@@ -346,7 +353,7 @@ fn create_window() -> Option<HWND> {
         };
         RegisterClassW(&wc);
         CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class,
             w!("MacDock Alert"),
             WS_POPUP,
@@ -369,16 +376,34 @@ pub enum AlertOutcome {
     Confirm,
 }
 
+#[derive(Clone, Copy)]
+struct TexRef {
+    key: u64,
+    w: f32,
+    h: f32,
+}
+
+struct CachedLabels {
+    icon: Option<TexRef>,
+    title: Option<TexRef>,
+    body: Vec<Option<TexRef>>,
+    cancel: Option<TexRef>,
+    confirm: Option<TexRef>,
+}
+
 pub struct Alert {
     pub hwnd: HWND,
     req: AlertReq,
     dpi: f32,
-    pos: (i32, i32),
+    size_px: (u32, u32),
     card_h: f32,
     light: bool,
-    glass_base: Pixmap,
-    surface: Surface,
+    under: Pixmap,
     body_lines: Vec<String>,
+    gpu: GpuSurface,
+    last_gpu_gen: u64,
+    dl: GpuDrawList,
+    labels: CachedLabels,
     /// Button DIP rectangles inside the window: index 0 = cancel (if dual), index 1 = confirm.
     btn_rects: [(f32, f32, f32, f32); 2],
     focused: usize, // 0 = cancel, 1 = confirm
@@ -387,9 +412,63 @@ pub struct Alert {
     pressed: Option<usize>,
     prev_fg: HWND,
     born: Instant,
-    last_anim: Instant,
     tracking: bool,
     motion: bool,
+}
+
+fn cache_text_tex(gpu: &mut GpuSurface, text: &str, font: Font, rgb: (u8, u8, u8), salt: u64) -> Option<TexRef> {
+    if text.is_empty() {
+        return None;
+    }
+    let key = gpu_ui::text_tex_key(text, font.face, font.px, font.weight, rgb) ^ salt;
+    let pm = gfx::panel_text(text, font, rgb)?;
+    let (w, h) = (pm.width() as f32, pm.height() as f32);
+    if gpu.ensure_texture(key, &pm, false) {
+        Some(TexRef { key, w, h })
+    } else {
+        None
+    }
+}
+
+fn build_labels(gpu: &mut GpuSurface, req: &AlertReq, body_lines: &[String], s: f32, light: bool) -> CachedLabels {
+    let icon_sz = (46.0 * s).ceil().max(32.0) as u32;
+    let glyph_rgb = match req.icon {
+        AlertIcon::Lock => if light { (0, 108, 224) } else { (130, 200, 255) },
+        AlertIcon::Power | AlertIcon::Quit | AlertIcon::Trash => if light { (218, 38, 30) } else { (255, 128, 120) },
+        AlertIcon::Warning => if light { (194, 110, 0) } else { (255, 206, 104) },
+    };
+    let icon_key = 0xA1E7_0000_0000_0000u64
+        | ((req.icon as u64) << 24)
+        | ((light as u64) << 20)
+        | ((s * 100.0).round() as u64);
+    let icon = Pixmap::new(icon_sz, icon_sz).and_then(|mut pm| {
+        let half = icon_sz as f32 * 0.5 / s;
+        draw_alert_icon(&mut pm.as_mut(), half, half, req.icon, bgra(glyph_rgb.0, glyph_rgb.1, glyph_rgb.2, 250), s);
+        gpu.ensure_texture(icon_key, &pm, false).then_some(TexRef {
+            key: icon_key,
+            w: icon_sz as f32,
+            h: icon_sz as f32,
+        })
+    });
+
+    let pri_rgb = if light { (18, 23, 33) } else { (250, 252, 255) };
+    let sec_rgb = if light { (56, 66, 84) } else { (220, 230, 246) };
+    let title_font = Font { face: gfx::ui_face(), px: (15.5 * s * 2.0).round() as i32, weight: 700 };
+    let body_font = Font { face: gfx::ui_face(), px: (12.5 * s * 2.0).round() as i32, weight: 400 };
+    let btn_font = Font { face: gfx::ui_face(), px: (13.0 * s * 2.0).round() as i32, weight: 600 };
+
+    let title = cache_text_tex(gpu, &req.title, title_font, pri_rgb, 0xA1E7_0001);
+    let body = body_lines
+        .iter()
+        .enumerate()
+        .map(|(i, line)| cache_text_tex(gpu, line, body_font, sec_rgb, 0xA1E7_0100 + i as u64))
+        .collect();
+    let cancel = req
+        .cancel_label
+        .as_deref()
+        .and_then(|lbl| cache_text_tex(gpu, lbl, btn_font, pri_rgb, 0xA1E7_0002));
+    let confirm = cache_text_tex(gpu, &req.confirm_label, btn_font, (255, 255, 255), 0xA1E7_0003);
+    CachedLabels { icon, title, body, cancel, confirm }
 }
 
 impl Alert {
@@ -411,12 +490,11 @@ impl Alert {
         let win_x = work.left + ((work.right - work.left) - pw as i32) / 2;
         let win_y = work.top + (((work.bottom - work.top) as f32 * 0.45) as i32 - ph as i32 / 2).max(16);
 
-        let mut under = gfx::capture_screen(win_x, win_y, pw, ph).unwrap_or_else(|| {
+        let under = gfx::capture_screen(win_x, win_y, pw, ph).unwrap_or_else(|| {
             let mut p = Pixmap::new(pw, ph).unwrap();
             p.fill(Color::from_rgba8(44, 44, 48, 255));
             p
         });
-        gfx::blur_clamped(&mut under, 8.5 * s);
         let pad_px = (MARGIN * s).round() as i32;
         let luma = gfx::backdrop_luma(
             &under,
@@ -426,11 +504,28 @@ impl Alert {
             (ph as i32 - 2 * pad_px).max(1),
         );
         let light = luma > 0.54;
-        let glass_base = build_glass_base(&under, pw, ph, CARD_W, card_h, s, light)?;
-        drop(under); // Drop temporary capture immediately
 
-        let surface = Surface::new(pw, ph)?;
         let hwnd = create_window()?;
+        let mut gpu = match GpuSurface::new(hwnd, "Alert") {
+            Ok(g) => g,
+            Err(_) => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return None;
+            }
+        };
+        if gpu.resize(pw, ph).is_err() {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return None;
+        }
+        let _ = gpu.upload_backdrop(1, &under);
+        let _ = gpu.blur_backdrop(8.5 * s, true);
+
+        let labels = build_labels(&mut gpu, &req, &body_lines, s, light);
+        let last_gpu_gen = gpu.generation();
 
         let btn_y = MARGIN + card_h - 20.0 - BTN_H;
         let inner_w = CARD_W - 40.0;
@@ -444,17 +539,29 @@ impl Alert {
             [(0.0, 0.0, 0.0, 0.0), (MARGIN + 20.0, btn_y, inner_w, BTN_H)]
         };
 
+        ACTIVE_CARD_SCREEN.with(|c| {
+            c.set(Some((
+                win_x + (MARGIN * s).floor() as i32,
+                win_y + (MARGIN * s).floor() as i32,
+                win_x + ((MARGIN + CARD_W) * s).ceil() as i32,
+                win_y + ((MARGIN + card_h) * s).ceil() as i32,
+            )));
+        });
+
         let focused = if req.cancel_label.is_some() && !req.default_confirm { 0 } else { 1 };
         let mut alert = Self {
             hwnd,
             req,
             dpi: s,
-            pos: (win_x, win_y),
+            size_px: (pw, ph),
             card_h,
             light,
-            glass_base,
-            surface,
+            under,
             body_lines,
+            gpu,
+            last_gpu_gen,
+            dl: GpuDrawList::new(),
+            labels,
             btn_rects,
             focused,
             kb_nav: false,
@@ -462,10 +569,12 @@ impl Alert {
             pressed: None,
             prev_fg,
             born: Instant::now(),
-            last_anim: Instant::now(),
             tracking: false,
             motion,
         };
+        unsafe {
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, win_x, win_y, pw as i32, ph as i32, SWP_NOACTIVATE);
+        }
         alert.render();
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -480,10 +589,6 @@ impl Alert {
     }
 
     pub fn anim_tick(&mut self) {
-        if self.last_anim.elapsed() < std::time::Duration::from_millis(10) {
-            return;
-        }
-        self.last_anim = Instant::now();
         self.render();
     }
 
@@ -578,6 +683,8 @@ impl Alert {
     }
 
     pub fn close(mut self, execute: bool) {
+        ACTIVE_CARD_SCREEN.with(|c| c.set(None));
+        self.gpu.release_transient();
         let on_confirm = if execute { self.req.on_confirm.take() } else { None };
         let prev = self.prev_fg;
         let hwnd = self.hwnd;
@@ -587,7 +694,6 @@ impl Alert {
                 let _ = DestroyWindow(hwnd);
             }
         }
-        // Release Surface & glass_base BEFORE running the callback (0 bytes idle memory)
         drop(self);
         let _ = crate::win_takeover::trim_self_working_set();
         if !execute && !prev.0.is_null() {
@@ -602,153 +708,201 @@ impl Alert {
         }
     }
 
-    fn render(&mut self) {
-        let (pw, ph) = (self.glass_base.width(), self.glass_base.height());
-        let Some(mut composed) = Pixmap::new(pw, ph) else { return };
-        composed.data_mut().copy_from_slice(self.glass_base.data());
-        self.paint_foreground(&mut composed.as_mut());
+    fn sync_gpu_gen(&mut self) {
+        let gen = self.gpu.generation();
+        if gen != self.last_gpu_gen {
+            let _ = self.gpu.upload_backdrop(1, &self.under);
+            let _ = self.gpu.blur_backdrop(8.5 * self.dpi, true);
+            self.labels = build_labels(&mut self.gpu, &self.req, &self.body_lines, self.dpi, self.light);
+            self.last_gpu_gen = gen;
+        }
+    }
 
+    fn build_draw_list(&mut self) {
+        build_alert_draw_list(
+            &mut self.dl,
+            self.dpi,
+            self.card_h,
+            self.light,
+            self.req.icon,
+            self.req.tone,
+            self.req.cancel_label.is_some(),
+            self.btn_rects,
+            self.hover,
+            self.pressed,
+            self.kb_nav,
+            self.focused,
+            &self.labels,
+        );
+    }
+
+    fn render(&mut self) {
+        self.sync_gpu_gen();
+        self.build_draw_list();
         let t = if self.motion {
             (self.born.elapsed().as_secs_f32() * 1000.0 / IN_MS).min(1.0)
         } else {
             1.0
         };
-        if t >= 1.0 {
-            self.surface.bytes().copy_from_slice(composed.data());
+        let (pw, ph) = self.size_px;
+        let opts = if t >= 1.0 {
+            FrameOpts::default()
         } else {
             let e = gfx::reveal(t);
-            let z = 0.94 + 0.06 * e;
-            let cx = pw as f32 * 0.5;
-            let cy = ph as f32 * 0.5;
-            let mut dst = self.surface.pixmap();
-            dst.fill(Color::TRANSPARENT);
-            let paint = PixmapPaint {
+            FrameOpts {
+                anchor: [pw as f32 * 0.5, ph as f32 * 0.5],
+                scale: 0.94 + 0.06 * e,
                 opacity: e,
-                quality: tiny_skia::FilterQuality::Bilinear,
                 ..Default::default()
-            };
-            dst.draw_pixmap(
-                0,
-                0,
-                composed.as_ref(),
-                &paint,
-                Transform::from_row(z, 0.0, 0.0, z, cx - cx * z, cy - cy * z),
-                None,
-            );
+            }
+        };
+        let _ = self.gpu.render(&mut self.dl, opts);
+        if self.gpu.generation() != self.last_gpu_gen {
+            self.sync_gpu_gen();
+            self.build_draw_list();
+            let _ = self.gpu.render(&mut self.dl, opts);
         }
-        self.surface.present(self.hwnd, self.pos.0, self.pos.1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_alert_draw_list(
+    dl: &mut GpuDrawList,
+    s: f32,
+    card_h: f32,
+    light: bool,
+    icon: AlertIcon,
+    tone: AlertTone,
+    has_cancel: bool,
+    btn_rects: [(f32, f32, f32, f32); 2],
+    hover: Option<usize>,
+    pressed: Option<usize>,
+    kb_nav: bool,
+    focused: usize,
+    labels: &CachedLabels,
+) {
+    let (gx, gy, gw, gh, r) = (MARGIN * s, MARGIN * s, CARD_W * s, card_h * s, CARD_R * s);
+    let band = (gw.min(gh) * 0.14).clamp(7.0 * s, 11.5 * s);
+
+    dl.clear();
+    dl.push_plate(PlateSpec {
+        rect: [gx, gy, gw, gh],
+        radius: r,
+        dpi: s,
+        style: if light { PlateStyle::ClearLight } else { PlateStyle::ClearDark },
+        bevel_band: band,
+        shadow_alpha: if light { 0.21 } else { 0.50 },
+        shadow_radius: 15.0 * s,
+        shadow_drop: 7.0 * s,
+        rim_alpha: 1.0,
+        ..Default::default()
+    });
+
+    let cx = (MARGIN + CARD_W * 0.5) * s;
+
+    // 1. Centered translucent circular icon badge
+    let badge_cy = (MARGIN + 20.0 + 23.0) * s;
+    let badge_r = 23.0 * s;
+    let badge_fill = match icon {
+        AlertIcon::Lock => rgba(10, 132, 255, if light { 34 } else { 76 }),
+        AlertIcon::Power | AlertIcon::Quit | AlertIcon::Trash => rgba(255, 59, 48, if light { 32 } else { 72 }),
+        AlertIcon::Warning => rgba(255, 159, 10, if light { 36 } else { 72 }),
+    };
+    let badge_rim = if light { rgba(15, 23, 42, 24) } else { rgba(255, 255, 255, 48) };
+    dl.push_rrect_outlined(
+        cx - badge_r,
+        badge_cy - badge_r,
+        badge_r * 2.0,
+        badge_r * 2.0,
+        badge_r,
+        badge_fill,
+        0.9,
+        badge_rim,
+    );
+    if let Some(ic) = labels.icon {
+        dl.push_textured_quad(ic.key, cx - ic.w * 0.5, badge_cy - ic.h * 0.5, ic.w, ic.h, [1.0; 4], 0.0);
     }
 
-    fn paint_foreground(&self, pm: &mut PixmapMut) {
-        let s = self.dpi;
-        let tf = Transform::from_scale(s, s);
-        let cx = MARGIN + CARD_W * 0.5;
-        let light = self.light;
+    // 2. Centered bold title
+    let title_y = (MARGIN + 20.0 + 46.0 + 14.0) * s;
+    if let Some(t) = labels.title {
+        dl.push_textured_quad(t.key, (cx - t.w * 0.5).round(), title_y.round(), t.w, t.h, [1.0; 4], 0.0);
+    }
 
-        // 1. Centered translucent circular icon badge
-        let badge_cy = MARGIN + 20.0 + 23.0;
-        let (badge_fill, glyph_rgb) = match self.req.icon {
-            AlertIcon::Lock => (bgra(10, 132, 255, if light { 34 } else { 76 }), if light { (0, 108, 224) } else { (130, 200, 255) }),
-            AlertIcon::Power | AlertIcon::Quit | AlertIcon::Trash => (
-                bgra(255, 59, 48, if light { 32 } else { 72 }),
-                if light { (218, 38, 30) } else { (255, 128, 120) },
-            ),
-            AlertIcon::Warning => (
-                bgra(255, 159, 10, if light { 36 } else { 72 }),
-                if light { (194, 110, 0) } else { (255, 206, 104) },
-            ),
+    // 3. Centered wrapped body
+    let body_top = title_y + 26.0 * s;
+    for (idx, line_tex) in labels.body.iter().enumerate() {
+        if let Some(t) = line_tex {
+            let tx = (cx - t.w * 0.5).round();
+            let ty = (body_top + idx as f32 * 18.0 * s).round();
+            dl.push_textured_quad(t.key, tx, ty, t.w, t.h, [1.0, 1.0, 1.0, 0.94], 0.0);
+        }
+    }
+
+    // 4. Pill action buttons (Cancel + Confirm)
+    if has_cancel {
+        let (bx, by, bw, bh) = btn_rects[0];
+        let (bx, by, bw, bh) = (bx * s, by * s, bw * s, bh * s);
+        let hot = hover == Some(0);
+        let down = pressed == Some(0);
+        let fill = match (light, down, hot) {
+            (true, true, _) => rgba(15, 23, 42, 42),
+            (true, false, true) => rgba(15, 23, 42, 26),
+            (true, false, false) => rgba(15, 23, 42, 16),
+            (false, true, _) => rgba(255, 255, 255, 64),
+            (false, false, true) => rgba(255, 255, 255, 44),
+            (false, false, false) => rgba(255, 255, 255, 28),
         };
-        fill_rrect(pm, cx - 23.0, badge_cy - 23.0, 46.0, 46.0, 23.0, badge_fill, tf);
-        let badge_rim = if light { bgra(15, 23, 42, 24) } else { bgra(255, 255, 255, 48) };
-        stroke_rrect(pm, cx - 23.0, badge_cy - 23.0, 46.0, 46.0, 23.0, 0.9 / s.max(1.0), badge_rim, tf);
-        draw_alert_icon(pm, cx, badge_cy, self.req.icon, bgra(glyph_rgb.0, glyph_rgb.1, glyph_rgb.2, 250), s);
-
-        // 2. Centered bold title (2x supersampled)
-        let pri_rgb = if light { (18, 23, 33) } else { (250, 252, 255) };
-        let sec_rgb = if light { (56, 66, 84) } else { (220, 230, 246) };
-        let title_font = Font { face: gfx::ui_face(), px: (15.5 * s * 2.0).round() as i32, weight: 700 };
-        let title_y = MARGIN + 20.0 + 46.0 + 14.0;
-        if let Some(img) = gfx::panel_text(&self.req.title, title_font, pri_rgb) {
-            let tx = (cx * s - img.width() as f32 * 0.5).round() as i32;
-            let ty = (title_y * s).round() as i32;
-            pm.draw_pixmap(tx, ty, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        let rim = if light { rgba(15, 23, 42, 34) } else { rgba(255, 255, 255, 58) };
+        dl.push_rrect_outlined(bx, by, bw, bh, bh * 0.5, fill, 0.9, rim);
+        if kb_nav && focused == 0 {
+            let ring = rgba(10, 132, 255, if light { 155 } else { 190 });
+            dl.push_outline(bx - 2.5 * s, by - 2.5 * s, bw + 5.0 * s, bh + 5.0 * s, bh * 0.5 + 2.5 * s, 1.7 * s, ring);
         }
-
-        // 3. Centered wrapped body
-        let body_font = Font { face: gfx::ui_face(), px: (12.5 * s * 2.0).round() as i32, weight: 400 };
-        let body_top = title_y + 26.0;
-        for (idx, line) in self.body_lines.iter().enumerate() {
-            if let Some(img) = gfx::panel_text(line, body_font, sec_rgb) {
-                let tx = (cx * s - img.width() as f32 * 0.5).round() as i32;
-                let ty = ((body_top + idx as f32 * 18.0) * s).round() as i32;
-                pm.draw_pixmap(tx, ty, img.as_ref(), &PixmapPaint { opacity: 0.94, ..Default::default() }, Transform::identity(), None);
-            }
+        if let Some(t) = labels.cancel {
+            dl.push_textured_quad(
+                t.key,
+                (bx + bw * 0.5 - t.w * 0.5).round(),
+                (by + bh * 0.5 - t.h * 0.5).round(),
+                t.w,
+                t.h,
+                [1.0; 4],
+                0.0,
+            );
         }
+    }
 
-        // 4. Pill action buttons (Cancel + Confirm)
-        let btn_font = Font { face: gfx::ui_face(), px: (13.0 * s * 2.0).round() as i32, weight: 600 };
-        if let Some(cancel_label) = &self.req.cancel_label {
-            let (bx, by, bw, bh) = self.btn_rects[0];
-            let hot = self.hover == Some(0);
-            let down = self.pressed == Some(0);
-            let fill = match (light, down, hot) {
-                (true, true, _) => bgra(15, 23, 42, 42),
-                (true, false, true) => bgra(15, 23, 42, 26),
-                (true, false, false) => bgra(15, 23, 42, 16),
-                (false, true, _) => bgra(255, 255, 255, 64),
-                (false, false, true) => bgra(255, 255, 255, 44),
-                (false, false, false) => bgra(255, 255, 255, 28),
-            };
-            fill_rrect(pm, bx, by, bw, bh, bh * 0.5, fill, tf);
-            let rim = if light { bgra(15, 23, 42, 34) } else { bgra(255, 255, 255, 58) };
-            stroke_rrect(pm, bx, by, bw, bh, bh * 0.5, 0.9 / s.max(1.0), rim, tf);
-            if self.kb_nav && self.focused == 0 {
-                let ring = bgra(10, 132, 255, if light { 155 } else { 190 });
-                stroke_rrect(pm, bx - 2.5, by - 2.5, bw + 5.0, bh + 5.0, bh * 0.5 + 2.5, 1.7, ring, tf);
-            }
-            if let Some(img) = gfx::panel_text(cancel_label, btn_font, pri_rgb) {
-                let tx = ((bx + bw * 0.5) * s - img.width() as f32 * 0.5).round() as i32;
-                let ty = ((by + bh * 0.5) * s - img.height() as f32 * 0.5).round() as i32;
-                pm.draw_pixmap(tx, ty, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-            }
-        }
-
-        // Primary / Destructive confirm pill
-        let (bx, by, bw, bh) = self.btn_rects[1];
-        let hot = self.hover == Some(1);
-        let down = self.pressed == Some(1);
-        let (top_c, bot_c) = match (self.req.tone, down, hot) {
-            (AlertTone::Primary, true, _) => (bgra(0, 102, 224, 245), bgra(0, 86, 200, 245)),
-            (AlertTone::Primary, false, true) => (bgra(28, 148, 255, 250), bgra(8, 122, 248, 250)),
-            (AlertTone::Primary, false, false) => (bgra(16, 138, 255, 242), bgra(0, 114, 242, 242)),
-            (AlertTone::Destructive, true, _) => (bgra(214, 42, 34, 245), bgra(190, 32, 26, 245)),
-            (AlertTone::Destructive, false, true) => (bgra(255, 82, 72, 250), bgra(236, 52, 44, 250)),
-            (AlertTone::Destructive, false, false) => (bgra(255, 68, 58, 242), bgra(228, 46, 38, 242)),
+    let (bx, by, bw, bh) = btn_rects[1];
+    let (bx, by, bw, bh) = (bx * s, by * s, bw * s, bh * s);
+    let hot = hover == Some(1);
+    let down = pressed == Some(1);
+    let (top_c, bot_c) = match (tone, down, hot) {
+        (AlertTone::Primary, true, _) => (rgba(0, 102, 224, 245), rgba(0, 86, 200, 245)),
+        (AlertTone::Primary, false, true) => (rgba(28, 148, 255, 250), rgba(8, 122, 248, 250)),
+        (AlertTone::Primary, false, false) => (rgba(16, 138, 255, 242), rgba(0, 114, 242, 242)),
+        (AlertTone::Destructive, true, _) => (rgba(214, 42, 34, 245), rgba(190, 32, 26, 245)),
+        (AlertTone::Destructive, false, true) => (rgba(255, 82, 72, 250), rgba(236, 52, 44, 250)),
+        (AlertTone::Destructive, false, false) => (rgba(255, 68, 58, 242), rgba(228, 46, 38, 242)),
+    };
+    dl.push_gradient_rrect(bx, by, bw, bh, bh * 0.5, [bx, by], [bx, by + bh], top_c, bot_c);
+    dl.push_outline(bx + 0.5 * s, by + 0.5 * s, bw - s, bh - s, bh * 0.5 - 0.5 * s, 0.85, rgba(255, 255, 255, 84));
+    if kb_nav && focused == 1 && has_cancel {
+        let ring = match tone {
+            AlertTone::Primary => rgba(10, 132, 255, 190),
+            AlertTone::Destructive => rgba(255, 69, 58, 190),
         };
-        if let Some(path) = gfx::rrect(bx, by, bw, bh, bh * 0.5) {
-            if let Some(shader) = LinearGradient::new(
-                Point::from_xy(bx, by),
-                Point::from_xy(bx, by + bh),
-                vec![GradientStop::new(0.0, top_c), GradientStop::new(1.0, bot_c)],
-                SpreadMode::Pad,
-                Transform::identity(),
-            ) {
-                pm.fill_path(&path, &Paint { shader, anti_alias: true, ..Default::default() }, FillRule::Winding, tf, None);
-            }
-        }
-        stroke_rrect(pm, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, bh * 0.5 - 0.5, 0.85 / s.max(1.0), bgra(255, 255, 255, 84), tf);
-        if self.kb_nav && self.focused == 1 && self.req.cancel_label.is_some() {
-            let ring = match self.req.tone {
-                AlertTone::Primary => bgra(10, 132, 255, 190),
-                AlertTone::Destructive => bgra(255, 69, 58, 190),
-            };
-            stroke_rrect(pm, bx - 2.5, by - 2.5, bw + 5.0, bh + 5.0, bh * 0.5 + 2.5, 1.7, ring, tf);
-        }
-        if let Some(img) = gfx::panel_text(&self.req.confirm_label, btn_font, (255, 255, 255)) {
-            let tx = ((bx + bw * 0.5) * s - img.width() as f32 * 0.5).round() as i32;
-            let ty = ((by + bh * 0.5) * s - img.height() as f32 * 0.5).round() as i32;
-            pm.draw_pixmap(tx, ty, img.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        }
+        dl.push_outline(bx - 2.5 * s, by - 2.5 * s, bw + 5.0 * s, bh + 5.0 * s, bh * 0.5 + 2.5 * s, 1.7 * s, ring);
+    }
+    if let Some(t) = labels.confirm {
+        dl.push_textured_quad(
+            t.key,
+            (bx + bw * 0.5 - t.w * 0.5).round(),
+            (by + bh * 0.5 - t.h * 0.5).round(),
+            t.w,
+            t.h,
+            [1.0; 4],
+            0.0,
+        );
     }
 }
 
@@ -883,6 +1037,126 @@ fn step_key(vk: u32, dual: bool, focused: &mut usize) -> KeyStep {
     }
 }
 
+/// Render a representative Alert Liquid Glass card offscreen via D3D11 readback for `--verify-surfaces`.
+pub fn render_offscreen_sample(out_dir: &Path) -> Result<SurfaceTelemetry, String> {
+    let s = 1.5f32;
+    let req = AlertReq {
+        icon: AlertIcon::Lock,
+        title: "Lock Screen".into(),
+        body: "Lock this PC now?".into(),
+        confirm_label: "Lock".into(),
+        cancel_label: Some("Cancel".into()),
+        tone: AlertTone::Primary,
+        default_confirm: false,
+        on_confirm: None,
+    };
+    let card_h = 186.0f32;
+    let pw = ((CARD_W + 2.0 * MARGIN) * s).ceil() as u32;
+    let ph = ((card_h + 2.0 * MARGIN) * s).ceil() as u32;
+    let mut gpu = GpuSurface::new_offscreen("Alert", pw, ph)
+        .map_err(|e| format!("Alert offscreen init: {e}"))?;
+    let mut under = Pixmap::new(pw, ph).ok_or("Alert offscreen pixmap")?;
+    under.fill(Color::from_rgba8(52, 64, 88, 255));
+    let _ = gpu.upload_backdrop(1, &under);
+    let _ = gpu.blur_backdrop(8.5 * s, true);
+    let labels = build_labels(&mut gpu, &req, &[req.body.clone()], s, false);
+    let btn_y = MARGIN + card_h - 20.0 - BTN_H;
+    let bw = (CARD_W - 40.0 - BTN_GAP) * 0.5;
+    let btn_rects = [
+        (MARGIN + 20.0, btn_y, bw, BTN_H),
+        (MARGIN + 20.0 + bw + BTN_GAP, btn_y, bw, BTN_H),
+    ];
+    let mut dl = GpuDrawList::new();
+    build_alert_draw_list(
+        &mut dl,
+        s,
+        card_h,
+        false,
+        req.icon,
+        req.tone,
+        true,
+        btn_rects,
+        Some(1),
+        None,
+        false,
+        0,
+        &labels,
+    );
+    let pm = gpu
+        .render_offscreen(&mut dl, FrameOpts::default(), pw, ph)
+        .map_err(|e| format!("Alert offscreen render: {e}"))?;
+    if !GpuSurface::write_png(&pm, &out_dir.join("Alert.png")) {
+        return Err("Alert write_png failed".into());
+    }
+    gpu_ui::snapshot_telemetry()
+        .into_iter()
+        .find(|t| t.name == "Alert")
+        .ok_or_else(|| "Alert telemetry missing".into())
+}
+
+/// Render `frames` offscreen Alert reveal-zoom frames for `--bench`.
+pub fn bench_offscreen_frames(frames: usize) -> Result<Vec<f64>, String> {
+    let s = 1.5f32;
+    let req = AlertReq {
+        icon: AlertIcon::Lock,
+        title: "Lock Screen".into(),
+        body: "Lock this PC now?".into(),
+        confirm_label: "Lock".into(),
+        cancel_label: Some("Cancel".into()),
+        tone: AlertTone::Primary,
+        default_confirm: false,
+        on_confirm: None,
+    };
+    let card_h = 186.0f32;
+    let pw = ((CARD_W + 2.0 * MARGIN) * s).ceil() as u32;
+    let ph = ((card_h + 2.0 * MARGIN) * s).ceil() as u32;
+    let mut gpu = GpuSurface::new_offscreen("Alert", pw, ph)
+        .map_err(|e| format!("Alert bench init: {e}"))?;
+    let mut under = Pixmap::new(pw, ph).ok_or("Alert bench pixmap")?;
+    under.fill(Color::from_rgba8(52, 64, 88, 255));
+    let _ = gpu.upload_backdrop(1, &under);
+    let _ = gpu.blur_backdrop(8.5 * s, true);
+    let labels = build_labels(&mut gpu, &req, &[req.body.clone()], s, false);
+    let btn_y = MARGIN + card_h - 20.0 - BTN_H;
+    let bw = (CARD_W - 40.0 - BTN_GAP) * 0.5;
+    let btn_rects = [
+        (MARGIN + 20.0, btn_y, bw, BTN_H),
+        (MARGIN + 20.0 + bw + BTN_GAP, btn_y, bw, BTN_H),
+    ];
+    let mut dl = GpuDrawList::new();
+    build_alert_draw_list(
+        &mut dl,
+        s,
+        card_h,
+        false,
+        req.icon,
+        req.tone,
+        true,
+        btn_rects,
+        None,
+        None,
+        false,
+        0,
+        &labels,
+    );
+    let mut times = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let e = gfx::reveal((i as f32 / frames.max(1) as f32).clamp(0.0, 1.0));
+        let opts = FrameOpts {
+            anchor: [pw as f32 * 0.5, ph as f32 * 0.5],
+            scale: 0.94 + 0.06 * e,
+            opacity: e,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let _ = gpu
+            .render_offscreen(&mut dl, opts, pw, ph)
+            .map_err(|err| format!("Alert bench frame: {err}"))?;
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok(times)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,5 +1186,16 @@ mod tests {
         let mut single_focus = 1usize;
         assert_eq!(step_key(0x0D, false, &mut single_focus), KeyStep::Confirm);
         assert_eq!(step_key(0x09, false, &mut single_focus), KeyStep::None);
+    }
+
+    #[test]
+    fn alert_offscreen_gpu_render_succeeds() {
+        let dir = std::env::temp_dir().join(format!("macdock_alert_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let tele = render_offscreen_sample(&dir).expect("alert render_offscreen_sample");
+        assert_eq!(tele.backend, "d3d11_dcomp");
+        assert!(tele.frames_presented >= 1);
+        assert!(dir.join("Alert.png").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
