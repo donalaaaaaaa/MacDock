@@ -5,6 +5,7 @@
 
 Texture2D    tex0       : register(t0);
 SamplerState smp_linear : register(s0);
+SamplerState smp_point  : register(s1);
 
 // ------------------------------------------------------------------ Shared Helpers
 
@@ -243,7 +244,8 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
         return float4(0.0, 0.0, 0.0, sh_a * p_opacity * cm);
     }
 
-    float band = max(bevel_band, 1.0);
+    // Razor-sharp Liquid Glass optical bevel: tight crystal rim without RGB chromatic blur
+    float band = clamp(bevel_band * 0.58, 3.5 * dpi, 6.5 * dpi);
     float depth_in = max(-d, 0.0);
     float e = saturate(1.0 - depth_in / band);
     float e2 = e * e;
@@ -253,11 +255,10 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
         ? normalize(q) * sign(p)
         : (q.x > q.y ? float2(sign(p.x), 0.0) : float2(0.0, sign(p.y)));
 
-    float pull = band * e2 * (0.98 - 0.325 * e);
+    float pull = band * e2 * (0.42 - 0.14 * e);
     float2 base_uv = (i.local_px - bd_xform.xy) * bd_xform.zw;
     float2 sample_uv = base_uv - n_grad * pull * bd_xform.zw;
-    float disp_px = clamp(band * 0.11, 0.9 * dpi, 2.2 * dpi) * (e2 * e);
-    float2 disp_uv = n_grad * disp_px * bd_xform.zw;
+    float2 disp_uv = float2(0.0, 0.0);
 
     float v = saturate((i.local_px.y - plate_pos.y) / plate_size.y);
     float top_kiss = pow(saturate(1.0 - v * 4.5), 2.0);
@@ -288,35 +289,35 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
         float spec = shine + ret * (light_mode ? 0.97 : 0.95);
 
         float3 bg = (has_backdrop > 0.5)
-            ? sample_glass_dispersed(sample_uv, disp_uv, e)
+            ? tex0.SampleLevel(smp_linear, saturate(sample_uv), 0.0).rgb
             : (light_mode ? float3(0.88, 0.90, 0.94) : float3(0.16, 0.17, 0.20));
 
         float lum = dot(bg, float3(0.2126, 0.7152, 0.0722));
-        float sat = light_mode ? 1.08 : 1.12;
+        float sat = light_mode ? 1.06 : 1.10;
         bg = saturate(lerp(float3(lum, lum, lum), bg, sat));
 
         if (light_mode) {
-            float glaze = 0.70 + 0.08 * top_kiss;
+            float glaze = 0.78 + 0.08 * top_kiss;
             bg = bg * (1.0 - glaze) + glaze;
         } else {
-            float veil = 0.24;
-            bg = saturate(bg * (1.0 - veil) + float3(16.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0) * veil + top_kiss * 0.075);
+            float veil = 0.30;
+            bg = saturate(bg * (1.0 - veil) + float3(16.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0) * veil + top_kiss * 0.08);
         }
         bg = lerp(bg, p_tint_rgba.rgb, p_tint_rgba.a);
         glass_rgb = saturate(bg * gain + float3(spec, spec * 0.995, spec * 0.985));
 
-        // Razor-thin directional Schlick-Fresnel glass rim
+        // 1-physical-pixel razor-sharp directional Schlick-Fresnel glass rim
         float u = saturate((i.local_px.x - plate_pos.x) / plate_size.x);
         float diag = saturate(1.0 - abs(0.55 - (u * 0.42 + v * 0.58)) * 1.7);
-        float inner_ring = exp(-abs(d + 0.75 * dpi) / (0.80 * dpi));
-        float outer_ring = exp(-abs(d + 0.35 * dpi) / (0.60 * dpi));
-        float fresnel = inner_ring * (0.20 + 0.68 * diag) * rim_alpha;
-        float3 rim_col = light_mode ? float3(1.0, 0.996, 0.99) : float3(1.0, 0.97, 0.94);
+        float inner_ring = exp(-pow((d + 0.65) / 0.55, 2.0));
+        float outer_ring = exp(-pow((d + 0.18) / 0.45, 2.0));
+        float fresnel = inner_ring * (0.28 + 0.68 * diag) * rim_alpha;
+        float3 rim_col = light_mode ? float3(1.0, 0.998, 0.995) : float3(1.0, 0.98, 0.96);
         glass_rgb = lerp(glass_rgb, rim_col, saturate(fresnel));
         if (light_mode) {
-            glass_rgb = lerp(glass_rgb, float3(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0), outer_ring * 0.09);
+            glass_rgb = lerp(glass_rgb, float3(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0), outer_ring * 0.13);
         } else {
-            glass_rgb *= (1.0 - outer_ring * 0.18);
+            glass_rgb *= (1.0 - outer_ring * 0.20);
         }
     } else {
         // Style 2: FrostedPanel (Launchpad / Spotlight / Menu dark glass)
@@ -342,12 +343,12 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
         float3 shoulder = max(bg - 0.70, 0.0) * max(1.0 - gain, 0.0) * 0.27;
         glass_rgb = saturate(bg * gain + float3(spec, spec * 0.99, spec * 0.97) - shoulder);
 
-        // Diagonal subtle panel sheen + edge rim
+        // Diagonal subtle panel sheen + crisp 1px glass hairline
         float u = saturate((i.local_px.x - plate_pos.x) / plate_size.x);
         float sheen_diag = saturate((u + v) * 0.5);
         glass_rgb = saturate(glass_rgb + float3(0.08, 0.09, 0.11) * pow(1.0 - sheen_diag, 2.2));
-        float ring = exp(-abs(d + 0.70 * dpi) / (0.85 * dpi)) * rim_alpha;
-        glass_rgb = saturate(glass_rgb + float3(0.95, 0.97, 1.0) * (ring * (0.28 + 0.52 * lit)));
+        float ring = exp(-pow((d + 0.65) / 0.55, 2.0)) * rim_alpha;
+        glass_rgb = saturate(glass_rgb + float3(0.95, 0.97, 1.0) * (ring * (0.32 + 0.52 * lit)));
     }
 
     // Optional cursor spotlight (glass_light) on plate
@@ -449,13 +450,36 @@ float4 ps_ui(UiVOut i) : SV_TARGET {
     }
 
     // Mode 6: SnipQuad (1:1 crisp pixels inside u_snip_rect, dimmed outside)
-    if (mode > 5.5) {
-        float4 t = tex0.SampleLevel(smp_linear, i.uv, 0.0);
+    if (mode > 5.5 && mode < 6.5) {
+        float4 t = tex0.SampleLevel(smp_point, i.uv, 0.0);
         bool inside_sel = u_snip_rect.z > u_snip_rect.x && u_snip_rect.w > u_snip_rect.y
             && i.local_px.x >= u_snip_rect.x && i.local_px.x < u_snip_rect.z
             && i.local_px.y >= u_snip_rect.y && i.local_px.y < u_snip_rect.w;
         float mult = inside_sel ? 1.0 : i.extra.y;
         return float4(t.rgb * mult * cm, cm);
+    }
+
+    // Mode 7: DirectWrite Gamma-Corrected Grayscale Text / Crisp Symbol Glyph (Point 1:1 when unzoomed)
+    if (mode > 6.5 && mode < 7.5) {
+        float4 t = (abs(u_scale - 1.0) < 0.001)
+            ? tex0.SampleLevel(smp_point, i.uv, 0.0)
+            : tex0.Sample(smp_linear, i.uv);
+        float cov = saturate(t.a);
+        float fg_luma = dot(i.color.rgb, float3(0.2126, 0.7152, 0.0722));
+        float cov_dark  = pow(cov, 1.40);
+        float cov_light = 1.0 - pow(1.0 - cov, 1.55);
+        float eff = lerp(cov_dark, cov_light, saturate(fg_luma)) * i.color.a * cm;
+        return float4(i.color.rgb * eff, eff);
+    }
+
+    // Mode 8: 1:1 Crisp Point-Sampled Premultiplied Texture (pixel-aligned icons & vector marks)
+    if (mode > 7.5) {
+        float4 t = (abs(u_scale - 1.0) < 0.001)
+            ? tex0.SampleLevel(smp_point, i.uv, 0.0)
+            : tex0.Sample(smp_linear, i.uv);
+        float a = t.a * i.color.a * cm;
+        float3 rgb = t.rgb * i.color.rgb * (i.color.a * cm);
+        return float4(rgb, a);
     }
 
     // Mode 1: Anti-aliased rounded-cap Line segment
@@ -524,4 +548,37 @@ float4 ps_ui(UiVOut i) : SV_TARGET {
     }
 
     return float4(premul * cm, out_a * cm);
+}
+
+// ------------------------------------------------------------------ Pass 2b: DirectWrite ClearType RGB Dual-Source Blending
+
+struct CtOut {
+    float4 src0 : SV_TARGET0;
+    float4 src1 : SV_TARGET1;
+};
+
+CtOut ps_ui_ct(UiVOut i) {
+    CtOut o;
+    o.src0 = float4(0.0, 0.0, 0.0, 0.0);
+    o.src1 = float4(0.0, 0.0, 0.0, 0.0);
+    if (u_opacity <= 0.001) {
+        return o;
+    }
+    float cm = clip_alpha(i.local_px, i.clip_rect, i.clip_fade) * u_opacity;
+    if (cm <= 0.001) {
+        return o;
+    }
+    float4 t = (abs(u_scale - 1.0) < 0.001)
+        ? tex0.SampleLevel(smp_point, i.uv, 0.0)
+        : tex0.Sample(smp_linear, i.uv);
+    float3 cov = saturate(t.rgb);
+    float3 fg = i.color.rgb;
+    float fg_luma = dot(fg, float3(0.2126, 0.7152, 0.0722));
+    float3 cov_dark  = pow(cov, 1.40);
+    float3 cov_light = 1.0 - pow(1.0 - cov, 1.55);
+    float3 eff = lerp(cov_dark, cov_light, saturate(fg_luma)) * (i.color.a * cm);
+    float eff_a = dot(eff, float3(0.2126, 0.7152, 0.0722));
+    o.src0 = float4(fg * eff, eff_a);
+    o.src1 = float4(eff, eff_a);
+    return o;
 }

@@ -63,6 +63,7 @@ fn compile_shaders() {
         (s!("ps_plate"), s!("ps_4_0"), "gpu_ui_plate.ps"),
         (s!("vs_ui"), s!("vs_4_0"), "gpu_ui_prim.vs"),
         (s!("ps_ui"), s!("ps_4_0"), "gpu_ui_prim.ps"),
+        (s!("ps_ui_ct"), s!("ps_4_0"), "gpu_ui_ct.ps"),
     ] {
         unsafe {
             let mut code = None;

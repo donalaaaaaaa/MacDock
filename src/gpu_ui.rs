@@ -298,6 +298,7 @@ enum DrawCmd {
     Plate { index: usize },
     Solid { start: u32, count: u32 },
     Textured { key: u64, start: u32, count: u32 },
+    ClearType { key: u64, start: u32, count: u32 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -668,6 +669,62 @@ impl GpuDrawList {
         self.push_textured_quad_uv(key, x, y, w, h, uvs, tint_rgba, dim);
     }
 
+    /// Push a 1:1 point-sampled premultiplied texture (pixel-aligned icons, vector marks, battery/Wi-Fi).
+    pub fn push_crisp_quad(&mut self, key: u64, x: f32, y: f32, w: f32, h: f32, tint_rgba: [f32; 4]) {
+        if w <= 0.1 || h <= 0.1 || tint_rgba[3] <= 0.001 {
+            return;
+        }
+        let [ox, oy] = self.offset();
+        let (x, y) = (x + ox, y + oy);
+        let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        self.push_quad_raw(corners, uvs, tint_rgba, [0.0; 4], [w, h, 0.0, 0.0], [[8.0, 0.0, 0.0, 0.0]; 4], Some(key));
+    }
+
+    /// Push DirectWrite gamma-corrected grayscale text or crisp icon glyph (uses `smp_point` when 1:1).
+    pub fn push_dwrite_gray_text(&mut self, key: u64, x: f32, y: f32, w: f32, h: f32, color_rgba: [f32; 4]) {
+        if w <= 0.1 || h <= 0.1 || color_rgba[3] <= 0.001 {
+            return;
+        }
+        let [ox, oy] = self.offset();
+        let (x, y) = (x + ox, y + oy);
+        let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        self.push_quad_raw(corners, uvs, color_rgba, [0.0; 4], [w, h, 0.0, 0.0], [[7.0, 0.0, 0.0, 0.0]; 4], Some(key));
+    }
+
+    /// Push DirectWrite ClearType RGB subpixel text (uses D3D11 Dual-Source Color Blending + `smp_point` when 1:1).
+    pub fn push_cleartype_text(&mut self, key: u64, x: f32, y: f32, w: f32, h: f32, color_rgba: [f32; 4]) {
+        if w <= 0.1 || h <= 0.1 || color_rgba[3] <= 0.001 {
+            return;
+        }
+        let [ox, oy] = self.offset();
+        let (x, y) = (x + ox, y + oy);
+        let (clip_rect, clip_fade) = self.clip();
+        if x + w <= clip_rect[0] || x >= clip_rect[2] || y + h <= clip_rect[1] || y >= clip_rect[3] {
+            return;
+        }
+        let corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let start = self.verts.len() as u32;
+        for idx in [0usize, 1, 2, 0, 2, 3] {
+            self.verts.push(UiVertex {
+                pos: corners[idx],
+                uv: uvs[idx],
+                color: color_rgba,
+                color2: [0.0; 4],
+                params: [w, h, 0.0, 0.0],
+                extra: [7.0, 0.0, 0.0, 0.0],
+                clip_rect,
+                clip_fade,
+            });
+        }
+        match self.cmds.last_mut() {
+            Some(DrawCmd::ClearType { key: k, count, .. }) if *k == key => *count += 6,
+            _ => self.cmds.push(DrawCmd::ClearType { key, start, count: 6 }),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn push_textured_quad_uv(
         &mut self,
@@ -973,14 +1030,17 @@ struct Pipeline {
     ps_plate: ID3D11PixelShader,
     vs_ui: ID3D11VertexShader,
     ps_ui: ID3D11PixelShader,
+    ps_ui_ct: ID3D11PixelShader,
     layout: ID3D11InputLayout,
     blur_cb: ID3D11Buffer,
     plate_cb: ID3D11Buffer,
     ui_cb: ID3D11Buffer,
     vbuf: Mutex<(ID3D11Buffer, usize)>,
     sampler: ID3D11SamplerState,
+    sampler_point: ID3D11SamplerState,
     raster: ID3D11RasterizerState,
     blend: ID3D11BlendState,
+    cleartype_blend: ID3D11BlendState,
     copy_blend: ID3D11BlendState,
 }
 
@@ -1036,8 +1096,8 @@ fn clear_thread_dcomp() {
 impl Pipeline {
     unsafe fn new(dev: &ID3D11Device) -> windows::core::Result<Self> {
         #[cfg(gpu_ui_embedded)]
-        let (fs_vs_b, bx_ps_b, by_ps_b, pl_vs_b, pl_ps_b, ui_vs_b, ui_ps_b): (
-            &[u8], &[u8], &[u8], &[u8], &[u8], &[u8], &[u8],
+        let (fs_vs_b, bx_ps_b, by_ps_b, pl_vs_b, pl_ps_b, ui_vs_b, ui_ps_b, ct_ps_b): (
+            &[u8], &[u8], &[u8], &[u8], &[u8], &[u8], &[u8], &[u8],
         ) = (
             include_bytes!(concat!(env!("OUT_DIR"), "/gpu_ui_fs.vs")),
             include_bytes!(concat!(env!("OUT_DIR"), "/gpu_ui_blur_x.ps")),
@@ -1046,9 +1106,10 @@ impl Pipeline {
             include_bytes!(concat!(env!("OUT_DIR"), "/gpu_ui_plate.ps")),
             include_bytes!(concat!(env!("OUT_DIR"), "/gpu_ui_prim.vs")),
             include_bytes!(concat!(env!("OUT_DIR"), "/gpu_ui_prim.ps")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/gpu_ui_ct.ps")),
         );
         #[cfg(not(gpu_ui_embedded))]
-        let (fs_vs_v, bx_ps_v, by_ps_v, pl_vs_v, pl_ps_v, ui_vs_v, ui_ps_v) = (
+        let (fs_vs_v, bx_ps_v, by_ps_v, pl_vs_v, pl_ps_v, ui_vs_v, ui_ps_v, ct_ps_v) = (
             compile(s!("vs_fs"), s!("vs_4_0"))?,
             compile(s!("ps_blur_x"), s!("ps_4_0"))?,
             compile(s!("ps_blur_y"), s!("ps_4_0"))?,
@@ -1056,16 +1117,17 @@ impl Pipeline {
             compile(s!("ps_plate"), s!("ps_4_0"))?,
             compile(s!("vs_ui"), s!("vs_4_0"))?,
             compile(s!("ps_ui"), s!("ps_4_0"))?,
+            compile(s!("ps_ui_ct"), s!("ps_4_0"))?,
         );
         #[cfg(not(gpu_ui_embedded))]
-        let (fs_vs_b, bx_ps_b, by_ps_b, pl_vs_b, pl_ps_b, ui_vs_b, ui_ps_b): (
-            &[u8], &[u8], &[u8], &[u8], &[u8], &[u8], &[u8],
+        let (fs_vs_b, bx_ps_b, by_ps_b, pl_vs_b, pl_ps_b, ui_vs_b, ui_ps_b, ct_ps_b): (
+            &[u8], &[u8], &[u8], &[u8], &[u8], &[u8], &[u8], &[u8],
         ) = (
-            &fs_vs_v, &bx_ps_v, &by_ps_v, &pl_vs_v, &pl_ps_v, &ui_vs_v, &ui_ps_v,
+            &fs_vs_v, &bx_ps_v, &by_ps_v, &pl_vs_v, &pl_ps_v, &ui_vs_v, &ui_ps_v, &ct_ps_v,
         );
 
-        let (mut vs_fs, mut ps_blur_x, mut ps_blur_y, mut vs_plate, mut ps_plate, mut vs_ui, mut ps_ui) =
-            (None, None, None, None, None, None, None);
+        let (mut vs_fs, mut ps_blur_x, mut ps_blur_y, mut vs_plate, mut ps_plate, mut vs_ui, mut ps_ui, mut ps_ui_ct) =
+            (None, None, None, None, None, None, None, None);
         dev.CreateVertexShader(fs_vs_b, None, Some(&mut vs_fs))?;
         dev.CreatePixelShader(bx_ps_b, None, Some(&mut ps_blur_x))?;
         dev.CreatePixelShader(by_ps_b, None, Some(&mut ps_blur_y))?;
@@ -1073,6 +1135,7 @@ impl Pipeline {
         dev.CreatePixelShader(pl_ps_b, None, Some(&mut ps_plate))?;
         dev.CreateVertexShader(ui_vs_b, None, Some(&mut vs_ui))?;
         dev.CreatePixelShader(ui_ps_b, None, Some(&mut ps_ui))?;
+        dev.CreatePixelShader(ct_ps_b, None, Some(&mut ps_ui_ct))?;
 
         let elems = [
             D3D11_INPUT_ELEMENT_DESC {
@@ -1165,15 +1228,29 @@ impl Pipeline {
         let mut sampler = None;
         dev.CreateSamplerState(
             &D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                Filter: D3D11_FILTER_ANISOTROPIC,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
                 AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
                 AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                MipLODBias: -0.4,
+                MipLODBias: -0.35,
+                MaxAnisotropy: 4,
                 MaxLOD: f32::MAX,
                 ..Default::default()
             },
             Some(&mut sampler),
+        )?;
+
+        let mut sampler_point = None;
+        dev.CreateSamplerState(
+            &D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            },
+            Some(&mut sampler_point),
         )?;
 
         let mut raster = None;
@@ -1201,6 +1278,20 @@ impl Pipeline {
         let mut blend = None;
         dev.CreateBlendState(&bd, Some(&mut blend))?;
 
+        let mut ctbd = D3D11_BLEND_DESC::default();
+        ctbd.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_INV_SRC1_COLOR,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_INV_SRC1_ALPHA,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut cleartype_blend = None;
+        dev.CreateBlendState(&ctbd, Some(&mut cleartype_blend))?;
+
         let mut cbd = D3D11_BLEND_DESC::default();
         cbd.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
             BlendEnable: false.into(),
@@ -1226,14 +1317,17 @@ impl Pipeline {
             ps_plate: ps_plate.unwrap(),
             vs_ui: vs_ui.unwrap(),
             ps_ui: ps_ui.unwrap(),
+            ps_ui_ct: ps_ui_ct.unwrap(),
             layout: layout.unwrap(),
             blur_cb,
             plate_cb,
             ui_cb,
             vbuf: Mutex::new((vbuf, INITIAL_VBUF_QUADS)),
             sampler: sampler.unwrap(),
+            sampler_point: sampler_point.unwrap(),
             raster: raster.unwrap(),
             blend: blend.unwrap(),
+            cleartype_blend: cleartype_blend.unwrap(),
             copy_blend: copy_blend.unwrap(),
         })
     }
@@ -2186,7 +2280,7 @@ unsafe fn execute_draw(
     ctx.OMSetBlendState(&pipe.blend, None, u32::MAX);
     ctx.ClearRenderTargetView(rtv, &opts.clear_color);
     ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    ctx.PSSetSamplers(0, Some(&[Some(pipe.sampler.clone())]));
+    ctx.PSSetSamplers(0, Some(&[Some(pipe.sampler.clone()), Some(pipe.sampler_point.clone())]));
 
     // Upload Pass 2 vertices once if any exist
     let mut active_vbuf: Option<ID3D11Buffer> = None;
@@ -2217,6 +2311,7 @@ unsafe fn execute_draw(
         None,
         Plate,
         Ui,
+        ClearType,
     }
     let mut bound = BoundPass::None;
     let mut bound_srv_key: Option<u64> = None;
@@ -2260,6 +2355,9 @@ unsafe fn execute_draw(
                 ctx.Unmap(&pipe.plate_cb, 0);
 
                 if bound != BoundPass::Plate {
+                    if bound == BoundPass::ClearType {
+                        ctx.OMSetBlendState(&pipe.blend, None, u32::MAX);
+                    }
                     ctx.IASetInputLayout(None);
                     ctx.VSSetShader(&pipe.vs_plate, None);
                     ctx.PSSetShader(&pipe.ps_plate, None);
@@ -2274,14 +2372,19 @@ unsafe fn execute_draw(
             DrawCmd::Solid { start, count } => {
                 if bound != BoundPass::Ui {
                     let Some(vb) = active_vbuf.as_ref() else { continue };
-                    let stride = size_of::<UiVertex>() as u32;
-                    let offset = 0u32;
-                    ctx.IASetInputLayout(&pipe.layout);
-                    ctx.IASetVertexBuffers(0, 1, Some(&Some(vb.clone())), Some(&stride), Some(&offset));
-                    ctx.VSSetShader(&pipe.vs_ui, None);
+                    if bound == BoundPass::ClearType {
+                        ctx.OMSetBlendState(&pipe.blend, None, u32::MAX);
+                    }
+                    if bound != BoundPass::ClearType {
+                        let stride = size_of::<UiVertex>() as u32;
+                        let offset = 0u32;
+                        ctx.IASetInputLayout(&pipe.layout);
+                        ctx.IASetVertexBuffers(0, 1, Some(&Some(vb.clone())), Some(&stride), Some(&offset));
+                        ctx.VSSetShader(&pipe.vs_ui, None);
+                        ctx.VSSetConstantBuffers(1, Some(&[Some(pipe.ui_cb.clone())]));
+                        ctx.PSSetConstantBuffers(1, Some(&[Some(pipe.ui_cb.clone())]));
+                    }
                     ctx.PSSetShader(&pipe.ps_ui, None);
-                    ctx.VSSetConstantBuffers(1, Some(&[Some(pipe.ui_cb.clone())]));
-                    ctx.PSSetConstantBuffers(1, Some(&[Some(pipe.ui_cb.clone())]));
                     bound = BoundPass::Ui;
                 }
                 if bound_srv_key.is_some() {
@@ -2296,14 +2399,19 @@ unsafe fn execute_draw(
                 };
                 if bound != BoundPass::Ui {
                     let Some(vb) = active_vbuf.as_ref() else { continue };
-                    let stride = size_of::<UiVertex>() as u32;
-                    let offset = 0u32;
-                    ctx.IASetInputLayout(&pipe.layout);
-                    ctx.IASetVertexBuffers(0, 1, Some(&Some(vb.clone())), Some(&stride), Some(&offset));
-                    ctx.VSSetShader(&pipe.vs_ui, None);
+                    if bound == BoundPass::ClearType {
+                        ctx.OMSetBlendState(&pipe.blend, None, u32::MAX);
+                    }
+                    if bound != BoundPass::ClearType {
+                        let stride = size_of::<UiVertex>() as u32;
+                        let offset = 0u32;
+                        ctx.IASetInputLayout(&pipe.layout);
+                        ctx.IASetVertexBuffers(0, 1, Some(&Some(vb.clone())), Some(&stride), Some(&offset));
+                        ctx.VSSetShader(&pipe.vs_ui, None);
+                        ctx.VSSetConstantBuffers(1, Some(&[Some(pipe.ui_cb.clone())]));
+                        ctx.PSSetConstantBuffers(1, Some(&[Some(pipe.ui_cb.clone())]));
+                    }
                     ctx.PSSetShader(&pipe.ps_ui, None);
-                    ctx.VSSetConstantBuffers(1, Some(&[Some(pipe.ui_cb.clone())]));
-                    ctx.PSSetConstantBuffers(1, Some(&[Some(pipe.ui_cb.clone())]));
                     bound = BoundPass::Ui;
                 }
                 if bound_srv_key != Some(key) {
@@ -2312,7 +2420,35 @@ unsafe fn execute_draw(
                 }
                 ctx.Draw(count, start);
             }
+            DrawCmd::ClearType { key, start, count } => {
+                let Some(srv) = tex_cache.get_srv(key) else {
+                    continue;
+                };
+                if bound != BoundPass::ClearType {
+                    let Some(vb) = active_vbuf.as_ref() else { continue };
+                    if bound != BoundPass::Ui {
+                        let stride = size_of::<UiVertex>() as u32;
+                        let offset = 0u32;
+                        ctx.IASetInputLayout(&pipe.layout);
+                        ctx.IASetVertexBuffers(0, 1, Some(&Some(vb.clone())), Some(&stride), Some(&offset));
+                        ctx.VSSetShader(&pipe.vs_ui, None);
+                        ctx.VSSetConstantBuffers(1, Some(&[Some(pipe.ui_cb.clone())]));
+                        ctx.PSSetConstantBuffers(1, Some(&[Some(pipe.ui_cb.clone())]));
+                    }
+                    ctx.PSSetShader(&pipe.ps_ui_ct, None);
+                    ctx.OMSetBlendState(&pipe.cleartype_blend, None, u32::MAX);
+                    bound = BoundPass::ClearType;
+                }
+                if bound_srv_key != Some(key) {
+                    ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
+                    bound_srv_key = Some(key);
+                }
+                ctx.Draw(count, start);
+            }
         }
+    }
+    if bound == BoundPass::ClearType {
+        ctx.OMSetBlendState(&pipe.blend, None, u32::MAX);
     }
 
     ctx.PSSetShaderResources(0, Some(&[None]));

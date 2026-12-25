@@ -1567,7 +1567,9 @@ impl MenuBar {
     }
 
     fn text_w(&self, s: &str, f: Font) -> f64 {
-        gfx::smooth_text_width(s, f) / self.dpi
+        crate::dwrite::measure_px(s, f)
+            .map(|(w, _)| w as f64 / self.dpi)
+            .unwrap_or_else(|| gfx::smooth_text_width(s, f) / self.dpi)
     }
 
     fn battery_text(&self) -> String {
@@ -1680,21 +1682,43 @@ impl MenuBar {
         mid: f32,
         dpi: f32,
         text_dark: bool,
+        solid_opaque: bool,
     ) {
         if s.is_empty() {
             return;
         }
-        let key = gpu_ui::text_tex_key(s, f.face, f.px, f.weight, (255, 255, 255)) ^ 0x4D42_5458;
-        let Some((tw, th)) = Self::ensure_tex_with(surf, tex_sizes, key, || gfx::smooth_text(s, f)) else {
+        let rf = gfx::resolve_font(s, f);
+        let key = gpu_ui::text_tex_key(s, rf.face, rf.px, rf.weight, (255, 255, 255)) ^ 0x4D42_4457;
+        let sz = if surf.has_texture(key) {
+            tex_sizes.get(&key).copied()
+        } else {
+            None
+        }
+        .or_else(|| {
+            let mask = crate::dwrite::rasterize(s, f, false)?;
+            if !surf.ensure_texture_rgba(key, mask.w, mask.h, &mask.bgra, false) {
+                return None;
+            }
+            if tex_sizes.len() >= 512 {
+                tex_sizes.clear();
+            }
+            tex_sizes.insert(key, (mask.w, mask.h));
+            Some((mask.w, mask.h))
+        });
+        let Some((tw, th)) = sz else {
             return;
         };
         let px = x.round();
         let py = (mid - th as f32 / 2.0).round();
-        if text_dark {
-            dl.push_textured_quad(key, px, py, tw as f32, th as f32, [0.0, 0.0, 0.0, 1.0], 0.0);
+        if solid_opaque {
+            // Opaque SolidBar / OverApp strip: true DirectWrite ClearType RGB subpixel sharpness!
+            let col = if text_dark { [0.0, 0.0, 0.0, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
+            dl.push_cleartype_text(key, px, py, tw as f32, th as f32, col);
+        } else if text_dark {
+            dl.push_dwrite_gray_text(key, px, py, tw as f32, th as f32, [0.0, 0.0, 0.0, 1.0]);
         } else {
-            dl.push_textured_quad(key, px, py + (0.5 * dpi).max(1.0).round(), tw as f32, th as f32, [0.0, 0.0, 0.0, 0.42], 0.0);
-            dl.push_textured_quad(key, px, py, tw as f32, th as f32, [1.0, 1.0, 1.0, 1.0], 0.0);
+            dl.push_dwrite_gray_text(key, px, py + (0.5 * dpi).max(1.0).round(), tw as f32, th as f32, [0.0, 0.0, 0.0, 0.30]);
+            dl.push_dwrite_gray_text(key, px, py, tw as f32, th as f32, [1.0, 1.0, 1.0, 1.0]);
         }
     }
 
@@ -1772,9 +1796,11 @@ impl MenuBar {
         }
 
         // Foreground items
-        let sh_dy = if text_dark { 0.0 } else { (0.5 * dpi).max(1.0).round() };
+        let solid_opaque = self.over_app || self.solid_mix >= 0.99;
+        let use_shadow = !text_dark && !solid_opaque && self.solid_mix < 0.5;
+        let sh_dy = if use_shadow { (0.5 * dpi).max(1.0).round() } else { 0.0 };
         let fg_col = if text_dark { [0.0, 0.0, 0.0, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
-        let sh_col = [0.0, 0.0, 0.0, 0.42];
+        let sh_col = [0.0, 0.0, 0.0, 0.30];
         let dpi_bits = (dpi * 100.0).round() as u32;
 
         for s in &self.slots {
@@ -1794,16 +1820,16 @@ impl MenuBar {
                     }) {
                         let px = cx.round();
                         let py = (mid - 9.5 * dpi).round();
-                        if !text_dark {
-                            dl.push_textured_quad(key, px, py + sh_dy, tw as f32, th as f32, sh_col, 0.0);
+                        if !text_dark && !solid_opaque {
+                            dl.push_crisp_quad(key, px, py + sh_dy, tw as f32, th as f32, sh_col);
                         }
-                        dl.push_textured_quad(key, px, py, tw as f32, th as f32, fg_col, 0.0);
+                        dl.push_crisp_quad(key, px, py, tw as f32, th as f32, fg_col);
                     }
                 }
-                Item::App => Self::push_text_quad(surf, dl, tex_sizes, self.display_app_name(), self.font(600), cx, mid, dpi, text_dark),
-                Item::Menu(m) => Self::push_text_quad(surf, dl, tex_sizes, bar_caption(m), self.font(500), cx, mid, dpi, text_dark),
+                Item::App => Self::push_text_quad(surf, dl, tex_sizes, self.display_app_name(), self.font(600), cx, mid, dpi, text_dark, solid_opaque),
+                Item::Menu(m) => Self::push_text_quad(surf, dl, tex_sizes, bar_caption(m), self.font(500), cx, mid, dpi, text_dark, solid_opaque),
                 Item::Chevron => {
-                    let passes: &[(f32, [f32; 4])] = if text_dark { &[(0.0, fg_col)] } else { &[(sh_dy, sh_col), (0.0, fg_col)] };
+                    let passes: &[(f32, [f32; 4])] = if text_dark || solid_opaque { &[(0.0, fg_col)] } else { &[(sh_dy, sh_col), (0.0, fg_col)] };
                     for &(dy, col) in passes {
                         let mut c = col;
                         c[3] *= 245.0 / 255.0;
@@ -1815,7 +1841,7 @@ impl MenuBar {
                 }
                 Item::Battery => {
                     let t = self.battery_text();
-                    Self::push_text_quad(surf, dl, tex_sizes, &t, self.font(400), cx, mid, dpi, text_dark);
+                    Self::push_text_quad(surf, dl, tex_sizes, &t, self.font(400), cx, mid, dpi, text_dark, solid_opaque);
                     let gx = cx + if t.is_empty() { 0.0 } else { (self.text_w(&t, self.font(400)) as f32 + 6.0) * dpi };
                     if let Some((pct, ac, charging)) = self.battery {
                         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1838,10 +1864,10 @@ impl MenuBar {
                         }) {
                             let px = (gx - 1.0 * dpi).round();
                             let py = (mid - 7.5 * dpi).round();
-                            if !text_dark {
-                                dl.push_textured_quad(key, px, py + sh_dy, tw as f32, th as f32, sh_col, 0.0);
+                            if !text_dark && !solid_opaque {
+                                dl.push_crisp_quad(key, px, py + sh_dy, tw as f32, th as f32, sh_col);
                             }
-                            dl.push_textured_quad(key, px, py, tw as f32, th as f32, [1.0, 1.0, 1.0, 1.0], 0.0);
+                            dl.push_crisp_quad(key, px, py, tw as f32, th as f32, [1.0, 1.0, 1.0, 1.0]);
                         }
                     }
                 }
@@ -1879,10 +1905,10 @@ impl MenuBar {
                     }) {
                         let px = (cx - 1.0 * dpi).round();
                         let py = (mid - nh as f32 * 0.5).round();
-                        if !text_dark {
-                            dl.push_textured_quad(key, px, py + sh_dy, tw as f32, th as f32, sh_col, 0.0);
+                        if !text_dark && !solid_opaque {
+                            dl.push_crisp_quad(key, px, py + sh_dy, tw as f32, th as f32, sh_col);
                         }
-                        dl.push_textured_quad(key, px, py, tw as f32, th as f32, fg_col, 0.0);
+                        dl.push_crisp_quad(key, px, py, tw as f32, th as f32, fg_col);
                     }
                 }
                 Item::Search => {
@@ -1910,7 +1936,7 @@ impl MenuBar {
                         }
                     }
                 }
-                Item::Clock => Self::push_text_quad(surf, dl, tex_sizes, &self.clock, self.font(500), cx, mid, dpi, text_dark),
+                Item::Clock => Self::push_text_quad(surf, dl, tex_sizes, &self.clock, self.font(500), cx, mid, dpi, text_dark, solid_opaque),
             }
         }
     }
@@ -1998,7 +2024,7 @@ pub fn render_offscreen_sample(out_dir: &std::path::Path) -> Result<gpu_ui::Surf
         auto_hide_dock: false,
         solid_opt: true,
         covered: true,
-        solid_mix: 0.75,
+        solid_mix: 1.0,
         solid_dark: true,
         reduce_motion: false,
     };

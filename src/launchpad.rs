@@ -164,7 +164,7 @@ pub(crate) fn trim_icons() {
 }
 
 pub(crate) static NOTIFY: AtomicIsize = AtomicIsize::new(0);
-pub(crate) const ICON_PX: u32 = 96;
+pub(crate) const ICON_PX: u32 = 128;
 pub(crate) const BLINK_MS: u128 = 530;
 pub(crate) const RESULTS_IN_MS: f32 = 200.0;
 

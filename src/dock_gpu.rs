@@ -348,11 +348,12 @@ impl DockGpu {
             let mut sampler = None;
             dev.CreateSamplerState(
                 &D3D11_SAMPLER_DESC {
-                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                    Filter: D3D11_FILTER_ANISOTROPIC,
                     AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
                     AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
                     AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                    MipLODBias: -0.5,
+                    MipLODBias: -0.4,
+                    MaxAnisotropy: 4,
                     MaxLOD: f32::MAX,
                     ..Default::default()
                 },

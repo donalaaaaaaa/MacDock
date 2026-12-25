@@ -297,13 +297,18 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
                 seed = None;
             }
         }
-        let check = gfx::smooth_text("✓", Font { face: gfx::ui_face(), px: (12.0 * dpi).round() as i32, weight: 400 });
-        let syms: Vec<Option<Pixmap>> = entries
+        let check = crate::dwrite::rasterize("✓", Font { face: gfx::ui_face(), px: (12.0 * dpi).round() as i32, weight: 500 }, true);
+        let syms: Vec<Option<(crate::dwrite::GlyphMask, [f32; 4])>> = entries
             .iter()
             .map(|e| match e {
                 Entry::Item { symbol: Some(s), danger, .. } => {
-                    let rgb = if *danger { (255, 132, 132) } else { (246, 248, 255) };
-                    gfx::panel_text(s, Font { face: "Segoe MDL2 Assets", px: (28.0 * dpi).round() as i32, weight: 400 }, rgb)
+                    let col = if *danger {
+                        gpu_ui::rgba8_f32((255, 132, 132, 255))
+                    } else {
+                        gpu_ui::rgba8_f32((246, 248, 255, 255))
+                    };
+                    crate::dwrite::rasterize(s, Font { face: "Segoe MDL2 Assets", px: (14.0 * dpi).round() as i32, weight: 400 }, true)
+                        .map(|m| (m, col))
                 }
                 _ => None,
             })
@@ -619,22 +624,26 @@ fn menu_glass_keeps_rounded_transparency_and_fallback() {
     }
 }
 
-type Labels=Vec<Option<(Pixmap,Option<Pixmap>)>>;
+type Labels = Vec<Option<(crate::dwrite::GlyphMask, [f32; 4], Option<crate::dwrite::GlyphMask>)>>;
 fn layout(entries:&[Entry],dpi:f64,from_bar:bool)->(Labels,Vec<(f64,f64,bool)>,f64,f64,f64) {
     let font = Font { face: gfx::ui_face(), px: (if from_bar {14.5} else {14.0} * dpi).round() as i32, weight: 500 };
-    let label=|s:&str|gfx::panel_text(s,Font{px:font.px*2,..font},(255,255,255));
-    // texts first: their widths size the panel
-    let mut texts: Vec<Option<(Pixmap, Option<Pixmap>)>> = Vec::new();
+    // texts first: their widths size the panel (DirectWrite native metrics & ClearType RGB masks)
+    let mut texts: Labels = Vec::new();
     let mut rows = Vec::new();
     let (mut y, mut text_w, mut gest_w) = (0.0, 0.0f64, 0.0f64);
     for e in entries {
         match e {
             Entry::Item { text, gesture, enabled, danger, .. } => {
-                let t = if *danger {gfx::panel_text(text,Font{px:font.px*2,..font},(255,132,132))}else{label(text)};
-                let g = if gesture.is_empty() { None } else { label(gesture) };
-                text_w = text_w.max((if matches!(e,Entry::Item{symbol:Some(_),..}) {12.} else {0.}) + t.as_ref().map(|p| p.width() as f64 / dpi).unwrap_or(0.0));
-                gest_w = gest_w.max(g.as_ref().map(|p| p.width() as f64 / dpi + 28.0).unwrap_or(0.0));
-                texts.push(t.map(|t| (t, g)));
+                let col = if *danger {
+                    gpu_ui::rgba8_f32((255, 132, 132, 255))
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                };
+                let t = crate::dwrite::rasterize(text, font, false);
+                let g = if gesture.is_empty() { None } else { crate::dwrite::rasterize(gesture, font, false) };
+                text_w = text_w.max((if matches!(e,Entry::Item{symbol:Some(_),..}) {12.} else {0.}) + t.as_ref().map(|p| p.w as f64 / dpi).unwrap_or(0.0));
+                gest_w = gest_w.max(g.as_ref().map(|p| p.w as f64 / dpi + 28.0).unwrap_or(0.0));
+                texts.push(t.map(|t| (t, col, g)));
                 rows.push((y, ITEM_H, *enabled));
                 y += ITEM_H;
             }
@@ -694,24 +703,24 @@ fn menu_tex_key(tag: u64, index: usize) -> u64 {
 
 fn upload_menu_textures(
     surf: &mut GpuSurface,
-    texts: &[Option<(Pixmap, Option<Pixmap>)>],
-    syms: &[Option<Pixmap>],
-    check: Option<&Pixmap>,
+    texts: &[Option<(crate::dwrite::GlyphMask, [f32; 4], Option<crate::dwrite::GlyphMask>)>],
+    syms: &[Option<(crate::dwrite::GlyphMask, [f32; 4])>],
+    check: Option<&crate::dwrite::GlyphMask>,
 ) {
     if let Some(c) = check {
-        surf.ensure_texture(0x4D4E_5543, c, false);
+        surf.ensure_texture_rgba(0x4D4E_5543, c.w, c.h, &c.bgra, false);
     }
     for (i, pair) in texts.iter().enumerate() {
-        if let Some((t, g)) = pair {
-            surf.ensure_texture(menu_tex_key(0x4D4E_5554, i), t, false);
+        if let Some((t, _, g)) = pair {
+            surf.ensure_texture_rgba(menu_tex_key(0x4D4E_5554, i), t.w, t.h, &t.bgra, false);
             if let Some(gp) = g {
-                surf.ensure_texture(menu_tex_key(0x4D4E_5547, i), gp, false);
+                surf.ensure_texture_rgba(menu_tex_key(0x4D4E_5547, i), gp.w, gp.h, &gp.bgra, false);
             }
         }
     }
     for (i, sym) in syms.iter().enumerate() {
-        if let Some(s) = sym {
-            surf.ensure_texture(menu_tex_key(0x4D4E_5553, i), s, false);
+        if let Some((s, _)) = sym {
+            surf.ensure_texture_rgba(menu_tex_key(0x4D4E_5553, i), s.w, s.h, &s.bgra, false);
         }
     }
 }
@@ -720,15 +729,15 @@ fn upload_menu_textures(
 fn build_menu_draw_list(
     dl: &mut GpuDrawList,
     entries: &[Entry],
-    texts: &[Option<(Pixmap, Option<Pixmap>)>],
-    syms: &[Option<Pixmap>],
+    texts: &[Option<(crate::dwrite::GlyphMask, [f32; 4], Option<crate::dwrite::GlyphMask>)>],
+    syms: &[Option<(crate::dwrite::GlyphMask, [f32; 4])>],
     hover: Option<usize>,
     pointer: Option<(i32, i32)>,
     cw: f64,
     wpx: u32,
     hpx: u32,
     dpi: f64,
-    check: Option<&Pixmap>,
+    check: Option<&crate::dwrite::GlyphMask>,
     has_backdrop: bool,
 ) {
     dl.clear();
@@ -812,41 +821,39 @@ fn build_menu_draw_list(
                         );
                     }
                 }
-                if let Some((t, g)) = &texts[i] {
-                    let ty = ((y as f64 + (ITEM_H - t.height() as f64 / dpi) / 2.0) * dpi).round() as f32;
+                if let Some((t, col, g)) = &texts[i] {
+                    let ty = ((y as f64 + (ITEM_H - t.h as f64 / dpi) / 2.0) * dpi).round() as f32;
                     let inset = if symbol.is_some() { 36.0 } else { 24.0 };
-                    if let Some(icon) = syms.get(i).and_then(|v| v.as_ref()) {
-                        let ix = ((left as f64 + 18.0) * dpi - icon.width() as f64 / 2.0).round() as f32;
-                        let iy = ((y as f64 + ITEM_H / 2.0) * dpi - icon.height() as f64 / 2.0).round() as f32;
-                        dl.push_textured_quad(menu_tex_key(0x4D4E_5553, i), ix, iy, icon.width() as f32, icon.height() as f32, [1.0, 1.0, 1.0, op], 0.0);
+                    if let Some((icon, icol)) = syms.get(i).and_then(|v| v.as_ref()) {
+                        let ix = ((left as f64 + 18.0) * dpi - icon.w as f64 / 2.0).round() as f32;
+                        let iy = ((y as f64 + ITEM_H / 2.0) * dpi - icon.h as f64 / 2.0).round() as f32;
+                        dl.push_dwrite_gray_text(menu_tex_key(0x4D4E_5553, i), ix, iy, icon.w as f32, icon.h as f32, [icol[0], icol[1], icol[2], icol[3] * op]);
                     }
-                    dl.push_textured_quad(
+                    dl.push_cleartype_text(
                         menu_tex_key(0x4D4E_5554, i),
                         ((left + inset) * s).round(),
                         ty,
-                        t.width() as f32,
-                        t.height() as f32,
-                        [1.0, 1.0, 1.0, op],
-                        0.0,
+                        t.w as f32,
+                        t.h as f32,
+                        [col[0], col[1], col[2], col[3] * op],
                     );
                     if let Some(gp) = g {
-                        let gx = ((left + cwf - 12.0) * s).round() - gp.width() as f32;
-                        let gop = op * if hover == Some(i) { 1.0 } else { 0.70 };
-                        dl.push_textured_quad(
+                        let gx = ((left + cwf - 12.0) * s).round() - gp.w as f32;
+                        let gop = op * if hover == Some(i) { 1.0 } else { 0.72 };
+                        dl.push_cleartype_text(
                             menu_tex_key(0x4D4E_5547, i),
                             gx,
                             ty,
-                            gp.width() as f32,
-                            gp.height() as f32,
+                            gp.w as f32,
+                            gp.h as f32,
                             [1.0, 1.0, 1.0, gop],
-                            0.0,
                         );
                     }
                     if *checked {
                         if let Some(c) = check {
-                            let cx = ((left + 6.0 + 9.0) * s).round() - c.width() as f32 / 2.0;
-                            let cy = ((y as f64 + ITEM_H / 2.0) * dpi).round() as f32 - c.height() as f32 / 2.0;
-                            dl.push_textured_quad(0x4D4E_5543, cx, cy, c.width() as f32, c.height() as f32, [1.0, 1.0, 1.0, op], 0.0);
+                            let cx = (((left + 6.0 + 9.0) * s) - c.w as f32 / 2.0).round();
+                            let cy = (((y as f64 + ITEM_H / 2.0) * dpi) - c.h as f64 / 2.0).round() as f32;
+                            dl.push_dwrite_gray_text(0x4D4E_5543, cx, cy, c.w as f32, c.h as f32, [1.0, 1.0, 1.0, op]);
                         }
                     }
                 }
@@ -887,8 +894,8 @@ pub fn render_offscreen_sample(out_dir: &std::path::Path) -> Result<gpu_ui::Surf
     surf.upload_backdrop(1, &bd);
     surf.blur_backdrop(18.0 * dpi as f32, false);
 
-    let check = gfx::smooth_text("✓", Font { face: gfx::ui_face(), px: (12.0 * dpi).round() as i32, weight: 400 });
-    let syms = vec![None; entries.len()];
+    let check = crate::dwrite::rasterize("✓", Font { face: gfx::ui_face(), px: (12.0 * dpi).round() as i32, weight: 500 }, true);
+    let syms: Vec<Option<(crate::dwrite::GlyphMask, [f32; 4])>> = vec![None; entries.len()];
     upload_menu_textures(&mut surf, &texts, &syms, check.as_ref());
 
     let mut dl = GpuDrawList::new();

@@ -861,23 +861,26 @@ impl Ui<'_> {
     }
 
     pub fn text_w(&self, s: &str, size: f32, weight: i32) -> f32 {
-        gfx::measure(s, self.font(size * 2.0, weight, false)).0 as f32 / (2.0 * self.fs)
+        let f = self.font(size, weight, false);
+        crate::dwrite::measure_px(s, f)
+            .map(|(w, _)| w / self.fs)
+            .unwrap_or_else(|| gfx::measure(s, self.font(size * 2.0, weight, false)).0 as f32 / (2.0 * self.fs))
     }
 
     /// Text with its line box's top at y; returns its width. `max_w` > 0 cuts it with an ellipsis.
-    /// Uses 2x supersampled `panel_text` rasterization for crisp CJK & Latin edges at every DPI.
+    /// Uses native DirectWrite + ClearType RGB subpixel rendering (with gamma correction) at every DPI.
     pub fn text(&mut self, x: f32, y: f32, s: &str, size: f32, weight: i32, c: (u8, u8, u8, u8), max_w: f32) -> f32 {
         let limit = (max_w > 0.0).then_some(max_w);
         self.smooth_label(s, size, weight, c, limit, |_, _| (x, y))
     }
 
-    /// Rasterize small app labels at double resolution, then average each 2x2 block.
+    /// Crisp DirectWrite label centred on `cx`.
     pub fn app_label(&mut self, cx: f32, y: f32, label: &str, size: f32, color: (u8, u8, u8, u8), max_w: f32) {
         self.smooth_label(label, size, 400, color, Some(max_w), |w, _| (cx - w / 2.0, y));
     }
 
     pub fn smooth_label_width(&self, label: &str, size: f32) -> f32 {
-        gfx::measure(label, self.font(size * 2.0, 400, false)).0 as f32 / (2.0 * self.s)
+        self.text_w(label, size, 400)
     }
 
     pub fn smooth_label_mid(&mut self, x: f32, cy: f32, label: &str, size: f32, color: (u8, u8, u8, u8), max_w: Option<f32>) -> f32 {
@@ -890,16 +893,21 @@ impl Ui<'_> {
     }
 
     fn smooth_label(&mut self, label: &str, size: f32, weight:i32, color: (u8, u8, u8, u8), max_w: Option<f32>, position: impl FnOnce(f32, f32) -> (f32, f32)) -> f32 {
-        let font = self.font(size * 2.0, weight, false);
+        let font = self.font(size, weight, false);
+        let measure_w = |txt: &str| -> f32 {
+            crate::dwrite::measure_px(txt, font)
+                .map(|(w, _)| w)
+                .unwrap_or_else(|| gfx::measure(txt, Font { px: font.px * 2, ..font }).0 as f32 * 0.5)
+        };
         let mut text = std::borrow::Cow::Borrowed(label);
         if let Some(max_w) = max_w {
-            let limit = (max_w * self.s * 2.0) as i32;
-            if gfx::measure(label, font).0 > limit {
-                if gfx::measure("…", font).0 > limit { return 0.0; }
+            let limit = max_w * self.s;
+            if measure_w(label) > limit {
+                if measure_w("…") > limit { return 0.0; }
                 let shortened = text.to_mut();
                 while shortened.pop().is_some() {
                     shortened.push('…');
-                    if gfx::measure(shortened, font).0 <= limit { break; }
+                    if measure_w(shortened) <= limit { break; }
                     shortened.pop();
                 }
             }
@@ -907,12 +915,13 @@ impl Ui<'_> {
         if text.is_empty() {
             return 0.0;
         }
-        let width = gfx::measure(&text, font).0 as f32 / (2.0 * self.s);
+        let width = measure_w(&text) / self.s;
         let s = self.s;
         let tint = self.rgba_norm(color);
         let layer_zoom = self.layer_zoom;
         if let UiTarget::Gpu { surf, dl } = &mut self.target {
-            let key = gpu_ui::text_tex_key(&text, font.face, font.px, font.weight, (255, 255, 255)) ^ 0x504E_4C54;
+            let rf = gfx::resolve_font(&text, font);
+            let key = gpu_ui::text_tex_key(&text, rf.face, rf.px, rf.weight, (255, 255, 255)) ^ 0x4457_4354;
             let dims = if surf.has_texture(key) {
                 TEX_SIZES.with(|m| m.borrow().get(&key).copied())
             } else {
@@ -921,25 +930,36 @@ impl Ui<'_> {
             let (tw, th) = match dims {
                 Some(d) => d,
                 None => {
-                    let Some(img) = gfx::panel_text(&text, font, (255, 255, 255)) else { return 0.0 };
-                    let (w, h) = (img.width(), img.height());
-                    if !surf.ensure_texture(key, &img, false) {
-                        return 0.0;
+                    if let Some(mask) = crate::dwrite::rasterize(&text, font, false) {
+                        if !surf.ensure_texture_rgba(key, mask.w, mask.h, &mask.bgra, false) {
+                            return 0.0;
+                        }
+                        record_tex_size(key, mask.w, mask.h);
+                        (mask.w, mask.h)
+                    } else {
+                        let Some(img) = gfx::panel_text(&text, Font { px: font.px * 2, ..font }, (255, 255, 255)) else { return 0.0 };
+                        let (w, h) = (img.width(), img.height());
+                        if !surf.ensure_texture(key, &img, false) {
+                            return 0.0;
+                        }
+                        record_tex_size(key, w, h);
+                        (w, h)
                     }
-                    record_tex_size(key, w, h);
-                    (w, h)
                 }
             };
             let (x, y) = position(width, th as f32 / s);
             if let Some((z, cx, cy)) = layer_zoom {
                 let (rx, ry, rw, rh) = (cx + (x - cx) * z, cy + (y - cy) * z, (tw as f32 / s) * z, (th as f32 / s) * z);
-                dl.push_textured_quad(key, rx * s, ry * s, rw * s, rh * s, tint, 0.0);
+                dl.push_dwrite_gray_text(key, rx * s, ry * s, rw * s, rh * s, tint);
             } else {
-                dl.push_textured_quad(key, (x * s).round(), (y * s).round(), tw as f32, th as f32, tint, 0.0);
+                dl.push_cleartype_text(key, (x * s).round(), (y * s).round(), tw as f32, th as f32, tint);
             }
             return width;
         }
-        let Some(img) = gfx::panel_text(&text,font,(color.0,color.1,color.2)) else {return 0.};
+        let img = crate::dwrite::rasterize(&text, font, true)
+            .and_then(|m| m.to_premul_pixmap((color.0, color.1, color.2)))
+            .or_else(|| gfx::panel_text(&text, Font { px: font.px * 2, ..font }, (color.0, color.1, color.2)));
+        let Some(img) = img else { return 0.0 };
         let (x,y)=position(width,img.height() as f32/self.s);
         let px=((self.ox+x)*self.s).round() as i32;
         let py=((self.oy+y)*self.s).round() as i32;
@@ -995,7 +1015,7 @@ impl Ui<'_> {
                 if self.layer_zoom.is_some() {
                     dl.push_textured_quad(key, rx * s, ry * s, rw * s, rh * s, tint, 0.0);
                 } else {
-                    dl.push_textured_quad(key, (rx * s).round(), (ry * s).round(), tw as f32, th as f32, tint, 0.0);
+                    dl.push_crisp_quad(key, (rx * s).round(), (ry * s).round(), tw as f32, th as f32, tint);
                 }
             }
             return;
@@ -1011,12 +1031,41 @@ impl Ui<'_> {
         }
     }
 
-    /// A Segoe Fluent Icons glyph centred on (cx, cy).
+    /// A Segoe Fluent Icons glyph centred on (cx, cy), rendered via high-precision DirectWrite grayscale.
     pub fn glyph(&mut self, cx: f32, cy: f32, g: char, size: f32, c: (u8, u8, u8, u8)) {
         let f = self.font(size, 400, true);
-        let s = g.to_string();
-        let (w, h) = gfx::measure(&s, f);
-        self.draw_text(cx - w as f32 / self.fs / 2.0, cy - h as f32 / self.fs / 2.0, &s, f, c);
+        let s_str = g.to_string();
+        let scale = self.s;
+        let tint = self.rgba_norm(c);
+        let layer_zoom = self.layer_zoom;
+        if let UiTarget::Gpu { surf, dl } = &mut self.target {
+            let key = gpu_ui::text_tex_key(&s_str, f.face, f.px, f.weight, (255, 255, 255)) ^ 0x4457_4943;
+            let dims = if surf.has_texture(key) {
+                TEX_SIZES.with(|m| m.borrow().get(&key).copied())
+            } else {
+                None
+            };
+            if let Some((tw, th)) = dims.or_else(|| {
+                let mask = crate::dwrite::rasterize(&s_str, f, true)?;
+                if !surf.ensure_texture_rgba(key, mask.w, mask.h, &mask.bgra, false) {
+                    return None;
+                }
+                record_tex_size(key, mask.w, mask.h);
+                Some((mask.w, mask.h))
+            }) {
+                let x = cx - tw as f32 / scale * 0.5;
+                let y = cy - th as f32 / scale * 0.5;
+                if let Some((z, zcx, zcy)) = layer_zoom {
+                    let (rx, ry, rw, rh) = (zcx + (x - zcx) * z, zcy + (y - zcy) * z, (tw as f32 / scale) * z, (th as f32 / scale) * z);
+                    dl.push_dwrite_gray_text(key, rx * scale, ry * scale, rw * scale, rh * scale, tint);
+                } else {
+                    dl.push_dwrite_gray_text(key, (x * scale).round(), (y * scale).round(), tw as f32, th as f32, tint);
+                }
+                return;
+            }
+        }
+        let (w, h) = gfx::measure(&s_str, f);
+        self.draw_text(cx - w as f32 / self.fs / 2.0, cy - h as f32 / self.fs / 2.0, &s_str, f, c);
     }
 
     fn draw_text(&mut self, x: f32, y: f32, s: &str, f: Font, c: (u8, u8, u8, u8)) -> f32 {
@@ -1066,12 +1115,34 @@ impl Ui<'_> {
     }
 
     /// An image (premultiplied BGRA) scaled into the box.
+    /// Uses crisp Lanczos-3 downscaling + 1:1 point sampling when unzoomed for razor-sharp icons.
     pub fn image(&mut self, img: &Pixmap, x: f32, y: f32, w: f32, h: f32) {
         let s = self.s;
         if let UiTarget::Gpu { .. } = self.target {
-            let key = gpu_ui::premul_pixmap_key(img, 0x494D_4730);
             let (rx, ry, rw, rh) = self.xform_rect(x, y, w, h);
             let alpha = self.layer_alpha;
+            let dw = (rw * s).round().max(1.0) as u32;
+            let dh = (rh * s).round().max(1.0) as u32;
+            if self.layer_zoom.is_none() && dw <= 256 && dh <= 256 {
+                let salt = 0x4C41_4E43u64 ^ ((dw as u64) << 16) ^ (dh as u64);
+                let key = gpu_ui::premul_pixmap_key(img, salt);
+                if let UiTarget::Gpu { surf, dl } = &mut self.target {
+                    let ready = if surf.has_texture(key) {
+                        true
+                    } else if img.width() == dw && img.height() == dh {
+                        surf.ensure_texture(key, img, false)
+                    } else if let Some(crisp) = gfx::resize_lanczos3(img, dw, dh) {
+                        surf.ensure_texture(key, &crisp, false)
+                    } else {
+                        surf.ensure_texture(key, img, true)
+                    };
+                    if ready {
+                        dl.push_crisp_quad(key, (rx * s).round(), (ry * s).round(), dw as f32, dh as f32, [1.0, 1.0, 1.0, alpha]);
+                    }
+                }
+                return;
+            }
+            let key = gpu_ui::premul_pixmap_key(img, 0x494D_4730);
             if let UiTarget::Gpu { surf, dl } = &mut self.target {
                 if surf.ensure_texture(key, img, true) {
                     dl.push_textured_quad(key, rx * s, ry * s, rw * s, rh * s, [1.0, 1.0, 1.0, alpha], 0.0);
@@ -1231,7 +1302,10 @@ impl Ui<'_> {
 
     /// Height of one text line at this size.
     pub fn line_h(&self, size: f32, weight: i32) -> f32 {
-        gfx::measure("Ag", self.font(size, weight, false)).1 as f32 / self.fs
+        let f = self.font(size, weight, false);
+        crate::dwrite::measure_px("Ag", f)
+            .map(|(_, h)| h / self.fs)
+            .unwrap_or_else(|| gfx::measure("Ag", f).1 as f32 / self.fs)
     }
 
     pub fn wrapped_lines(&self, s: &str, size: f32, weight: i32, max_w: f32) -> Vec<String> {
@@ -1293,7 +1367,7 @@ impl Ui<'_> {
                 if self.layer_zoom.is_some() {
                     dl.push_textured_quad(key, rx * s, ry * s, rw * s, rh * s, [1.0, 1.0, 1.0, alpha], 0.0);
                 } else {
-                    dl.push_textured_quad(key, (rx * s).round(), (ry * s).round(), tw as f32, th as f32, [1.0, 1.0, 1.0, alpha], 0.0);
+                    dl.push_crisp_quad(key, (rx * s).round(), (ry * s).round(), tw as f32, th as f32, [1.0, 1.0, 1.0, alpha]);
                 }
             }
             return;

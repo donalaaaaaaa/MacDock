@@ -41,11 +41,17 @@ pub fn native_sized(src: Pixmap, out: u32, size: Option<u8>) -> Pixmap {
         None => (0.84 / (0.42 + 0.58 * density)).min(0.99),
     };
     let scale = out as f32 * ratio / side;
-    let center = |a: u32, b: u32| (out as f32 - (a + b) as f32 * scale) * 0.5;
-    let tf = Transform::from_row(scale, 0., 0., scale, center(left, right), center(top, bottom));
+    let cw = (right - left).max(1);
+    let ch = (bottom - top).max(1);
+    let dw = (cw as f32 * scale).round().clamp(1.0, out as f32) as u32;
+    let dh = (ch as f32 * scale).round().clamp(1.0, out as f32) as u32;
+    let Some(mut crop) = Pixmap::new(cw, ch) else { return src };
+    crop.draw_pixmap(-(left as i32), -(top as i32), src.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    let Some(scaled) = crate::gfx::resize_lanczos3(&crop, dw, dh) else { return src };
     let Some(mut dst) = Pixmap::new(out, out) else { return src };
-    let paint = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
-    dst.draw_pixmap(0, 0, src.as_ref(), &paint, tf, None);
+    let ox = ((out as i32 - dw as i32) / 2).max(0);
+    let oy = ((out as i32 - dh as i32) / 2).max(0);
+    dst.draw_pixmap(ox, oy, scaled.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     dst
 }
 

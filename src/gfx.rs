@@ -685,13 +685,17 @@ pub fn load_fonts() {
 
 fn text_face(s: &str, mut f: Font) -> Font {
     if INTERFACE_FACE.load(std::sync::atomic::Ordering::Relaxed) != 0 || f.face != ui_face() { return f; }
-    if let Some(&(latin, _)) = PRIVATE_FONTS.get() {
-        if latin && s.is_ascii() { f.face = "Inter"; }
-        // Keep CJK text on Windows' natively hinted Microsoft YaHei UI (true Regular + Bold weights)
-        // instead of unhinted single-weight SourceHanSansCN-Regular.otf, which blurs at small sizes
-        // and clogs strokes under GDI synthetic bold.
+    let has_inter = PRIVATE_FONTS.get().is_some_and(|&(latin, _)| latin) || crate::dwrite::has_inter();
+    if has_inter && s.is_ascii() {
+        f.face = "Inter";
     }
     f
+}
+
+/// Resolve the actual font face used for `s` (Inter for ASCII, Microsoft YaHei UI for CJK,
+/// or the user's explicit interface font).
+pub fn resolve_font(s: &str, f: Font) -> Font {
+    text_face(s, f)
 }
 
 pub fn ui_face() -> &'static str {
@@ -712,6 +716,7 @@ const TEXT_PIX_MAX: usize = 320;
 pub fn clear_panel_text(){
     MEASURED.with(|m|m.borrow_mut().clear());
     RENDERED.with(|m|m.borrow_mut().clear());
+    crate::dwrite::clear_caches();
 }
 
 thread_local! {
@@ -759,6 +764,105 @@ unsafe fn make_font(f: Font) -> HFONT {
         (DEFAULT_PITCH.0 as u32) | (FF_DONTCARE.0 as u32),
         PCWSTR(face.as_ptr()),
     )
+}
+
+/// High-clarity separable Lanczos-3 resampler for premultiplied BGRA icons.
+/// Produces noticeably crisper icon edges than bilinear/box mipmaps at 150% DPI.
+pub fn resize_lanczos3(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pixmap> {
+    let (sw, sh) = (src.width() as usize, src.height() as usize);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return None;
+    }
+    if sw == dw && sh == dh {
+        return Some(src.clone());
+    }
+    const A: f32 = 3.0;
+    let lanczos = |x: f32| -> f32 {
+        let ax = x.abs();
+        if ax < 1e-6 {
+            1.0
+        } else if ax >= A {
+            0.0
+        } else {
+            let px = std::f32::consts::PI * ax;
+            (px.sin() / px) * ((px / A).sin() / (px / A))
+        }
+    };
+    let build_taps = |src_n: usize, dst_n: usize| -> Vec<(usize, Vec<f32>)> {
+        let scale = src_n as f32 / dst_n as f32;
+        let support = (A * scale.max(1.0)).ceil();
+        let inv_scale = 1.0 / scale.max(1.0);
+        (0..dst_n)
+            .map(|i| {
+                let center = (i as f32 + 0.5) * scale - 0.5;
+                let left = (center - support).floor().max(0.0) as usize;
+                let right = (center + support).ceil().min((src_n - 1) as f32) as usize;
+                let mut w = Vec::with_capacity(right - left + 1);
+                let mut sum = 0.0f32;
+                for s in left..=right {
+                    let v = lanczos((s as f32 - center) * inv_scale);
+                    w.push(v);
+                    sum += v;
+                }
+                let norm = if sum.abs() > 1e-6 { 1.0 / sum } else { 1.0 };
+                for v in &mut w {
+                    *v *= norm;
+                }
+                (left, w)
+            })
+            .collect()
+    };
+
+    let x_taps = build_taps(sw, dw);
+    let y_taps = build_taps(sh, dh);
+    let sdata = src.data();
+
+    // Horizontal pass into f32 premultiplied BGRA buffer
+    let mut tmp = vec![0.0f32; sh * dw * 4];
+    for y in 0..sh {
+        let srow = y * sw * 4;
+        let trow = y * dw * 4;
+        for (x, (left, weights)) in x_taps.iter().enumerate() {
+            let (mut b, mut g, mut r, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for (k, &w) in weights.iter().enumerate() {
+                let o = srow + (*left + k) * 4;
+                b += sdata[o] as f32 * w;
+                g += sdata[o + 1] as f32 * w;
+                r += sdata[o + 2] as f32 * w;
+                a += sdata[o + 3] as f32 * w;
+            }
+            let o = trow + x * 4;
+            tmp[o] = b;
+            tmp[o + 1] = g;
+            tmp[o + 2] = r;
+            tmp[o + 3] = a;
+        }
+    }
+
+    // Vertical pass into valid premultiplied u8 BGRA output
+    let mut out = vec![0u8; dh * dw * 4];
+    for (y, (top, weights)) in y_taps.iter().enumerate() {
+        let orow = y * dw * 4;
+        for x in 0..dw {
+            let (mut b, mut g, mut r, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for (k, &w) in weights.iter().enumerate() {
+                let o = ((*top + k) * dw + x) * 4;
+                b += tmp[o] * w;
+                g += tmp[o + 1] * w;
+                r += tmp[o + 2] * w;
+                a += tmp[o + 3] * w;
+            }
+            let au = a.round().clamp(0.0, 255.0) as u8;
+            let max_c = au as f32;
+            let o = orow + x * 4;
+            out[o] = b.round().clamp(0.0, max_c) as u8;
+            out[o + 1] = g.round().clamp(0.0, max_c) as u8;
+            out[o + 2] = r.round().clamp(0.0, max_c) as u8;
+            out[o + 3] = au;
+        }
+    }
+    Pixmap::from_vec(out, IntSize::from_wh(dst_w, dst_h)?)
 }
 
 /// Text in a colour (r, g, b) as a premultiplied BGRA pixmap, sized to the text's cell.

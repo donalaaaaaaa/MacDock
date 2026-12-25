@@ -16,6 +16,7 @@ mod dock;
 mod dock_gpu;
 mod dock_wings;
 mod dropfiles;
+mod dwrite;
 mod fly_cc;
 mod fly_settings;
 mod fly_sysmon;
