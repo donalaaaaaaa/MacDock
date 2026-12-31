@@ -13,6 +13,7 @@ path = "src/main.rs"
 macdock-glass = { path = "../../crates/macdock-glass" }
 macdock-ipc = { path = "../../crates/macdock-ipc" }
 macdock-telemetry = { path = "../../crates/macdock-telemetry" }
+tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
 windows-core = "0.58"
 
 [dependencies.windows]

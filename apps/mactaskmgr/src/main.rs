@@ -4,27 +4,36 @@
 //! Zero resident overhead when closed; shares `macdock-glass`, `macdock-ipc`, and `macdock-telemetry`.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use macdock_glass::display::Display;
+use macdock_glass::draw::hash_key;
 use macdock_glass::gpu::{GlassSurface, PlateParams, SharedBackdrop};
 use macdock_glass::text::DirectWriteCache;
 use macdock_glass::virtual_list::VirtualViewport;
 use macdock_glass::wallpaper;
 use macdock_ipc::pipe::{pipe_path, try_send, IpcCommand, PipeServer};
 use macdock_telemetry::control::{
-    is_elevated, launch_stock_taskmgr, open_process_location, query_process_path, relaunch_elevated,
-    set_efficiency_mode, terminate_process, ActionResult,
+    extract_exe_icon_bgra, is_elevated, launch_stock_taskmgr, open_process_location, query_process_path,
+    relaunch_elevated, set_efficiency_mode, terminate_process, trim_group_memory, trim_process_memory,
+    trim_system_memory, ActionResult,
 };
 use macdock_telemetry::gpu::{GpuSampler, GpuTelemetry};
-use macdock_telemetry::process::{ProcessEntry, SystemSampler, SystemSummary};
+use macdock_telemetry::process::{
+    group_processes, visible_window_pids, ProcessCategory, ProcessEntry, ProcessGroup, SystemSampler, SystemSummary,
+};
 use macdock_telemetry::services::{list_services, start_service, stop_service, ServiceEntry, ServiceState};
 use macdock_telemetry::startup::{list_startup_items, set_startup_enabled, StartupItem, StartupScope};
 use macdock_telemetry::HistoryRing;
+use tiny_skia::{IntSize, Pixmap};
 
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -33,12 +42,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect,
-    IsZoomed, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetTimer, ShowWindow,
-    TranslateMessage, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, MSG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOVE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    IsZoomed, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    SetTimer, ShowWindow, TranslateMessage, CS_DBLCLKS, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, MSG, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const TIMER_TELEMETRY: usize = 1;
@@ -87,6 +97,8 @@ enum HitId {
     Kpi(usize),
     SearchBox,
     ClearSearch,
+    ActCleanRam,
+    ActTrimSel,
     ActKill,
     ActEco,
     ActLocate,
@@ -95,6 +107,19 @@ enum HitId {
     ActStopSvc,
     ActElevate,
     ActStockTaskMgr,
+}
+
+#[derive(Clone, Debug)]
+enum ProcRow {
+    Section { category: ProcessCategory, group_count: usize },
+    Group { group_idx: usize },
+    Child { proc_idx: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProcSelection {
+    Group(String),
+    Pid(u32),
 }
 
 struct TaskMgrApp {
@@ -108,6 +133,7 @@ struct TaskMgrApp {
     height: u32,
 
     text: DirectWriteCache,
+    icon_cache: HashMap<String, Option<(u64, Arc<Pixmap>)>>,
     elevated: bool,
     tab: Tab,
     sort_col: SortCol,
@@ -120,7 +146,10 @@ struct TaskMgrApp {
     summary: SystemSummary,
     gpu_info: GpuTelemetry,
     processes: Vec<ProcessEntry>,
-    filtered_procs: Vec<usize>,
+    groups: Vec<ProcessGroup>,
+    rows: Vec<ProcRow>,
+    expanded_groups: HashSet<String>,
+
     startup_items: Vec<StartupItem>,
     filtered_startup: Vec<usize>,
     services: Vec<ServiceEntry>,
@@ -132,28 +161,35 @@ struct TaskMgrApp {
     io_hist: HistoryRing,
 
     viewport: VirtualViewport,
-    selected_pid: Option<u32>,
-    selected_pid_path: Option<(u32, Option<String>)>,
+    selection: Option<ProcSelection>,
+    selected_path_cache: Option<(u32, Option<String>)>,
     selected_startup: Option<String>,
     selected_service: Option<String>,
     hover_row: Option<usize>,
     hover_hit: Option<HitId>,
     tracking_mouse: bool,
 
-    // Interactive scrollbar drag state
     scrollbar_track: RectF,
     scrollbar_thumb: RectF,
     scrollbar_dragging: bool,
     scrollbar_drag_offset: f32,
 
     table_rect: RectF,
+    chevron_rects: Vec<(String, RectF)>,
     hit_spots: Vec<(HitId, RectF)>,
-    status_msg: Option<(String, bool, Instant)>, // (text, is_error, at)
+    status_msg: Option<(String, bool, Instant)>,
     _ipc_server: Option<PipeServer>,
 }
 
 thread_local! {
     static APP: RefCell<Option<TaskMgrApp>> = const { RefCell::new(None) };
+}
+
+fn str_hash(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }
 
 fn format_bytes_mb(b: u64) -> String {
@@ -244,9 +280,10 @@ impl TaskMgrApp {
             width: w,
             height: h,
             text: DirectWriteCache::with_capacity(512),
+            icon_cache: HashMap::with_capacity(128),
             elevated: is_elevated(),
             tab: Tab::Processes,
-            sort_col: SortCol::Cpu,
+            sort_col: SortCol::Memory,
             sort_desc: true,
             search: String::new(),
             search_focused: false,
@@ -255,7 +292,9 @@ impl TaskMgrApp {
             summary: SystemSummary::default(),
             gpu_info: GpuTelemetry::default(),
             processes: Vec::new(),
-            filtered_procs: Vec::new(),
+            groups: Vec::new(),
+            rows: Vec::new(),
+            expanded_groups: HashSet::new(),
             startup_items: Vec::new(),
             filtered_startup: Vec::new(),
             services: Vec::new(),
@@ -265,8 +304,8 @@ impl TaskMgrApp {
             gpu_hist: HistoryRing::new(60),
             io_hist: HistoryRing::new(60),
             viewport: VirtualViewport::new(0, 32.0 * dpi, 400.0),
-            selected_pid: None,
-            selected_pid_path: None,
+            selection: None,
+            selected_path_cache: None,
             selected_startup: None,
             selected_service: None,
             hover_row: None,
@@ -277,13 +316,13 @@ impl TaskMgrApp {
             scrollbar_dragging: false,
             scrollbar_drag_offset: 0.0,
             table_rect: RectF::default(),
+            chevron_rects: Vec::new(),
             hit_spots: Vec::new(),
             status_msg: None,
             _ipc_server: ipc_server,
         };
         app.refresh_wallpaper_backdrop(true);
         app.sample_telemetry();
-        // Seed initial RAM/GPU sparkline history to current steady value so first frame has no artificial cliff
         let ram_init = app.summary.ram_pct;
         let gpu_init = app.gpu_info.vram_pct;
         for _ in 0..59 {
@@ -292,12 +331,10 @@ impl TaskMgrApp {
         }
         app.startup_items = list_startup_items();
         app.services = list_services();
-        app.rebuild_filters();
+        app.rebuild_rows();
         Ok(app)
     }
 
-    /// Capture clean blurred desktop wallpaper ONCE per monitor (never self-captures MacTaskMgr!),
-    /// enabling silky 60fps real-time Liquid Glass optical refraction as the user drags the window.
     fn refresh_wallpaper_backdrop(&mut self, force: bool) {
         let mut wr = RECT::default();
         if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_ok() {
@@ -311,7 +348,7 @@ impl TaskMgrApp {
         }
         self.backdrop_monitor = mon_id;
         let mut strip = wallpaper::capture_bottom_band(disp.rect, disp.height_px() as u32);
-        let blur_r = (11.0 * self.dpi).round().max(8.0) as usize;
+        let blur_r = (12.0 * self.dpi).round().max(8.0) as usize;
         wallpaper::blur_pixmap_separable(&mut strip.pixmap, blur_r);
         self.dark_mode = strip.is_dark();
         self.backdrop = SharedBackdrop::upload(&strip).ok();
@@ -326,6 +363,8 @@ impl TaskMgrApp {
 
     fn sample_telemetry(&mut self) {
         let (sum, procs) = self.sampler.sample();
+        let vis_pids = visible_window_pids();
+        self.groups = group_processes(&procs, &vis_pids);
         self.summary = sum;
         self.processes = procs;
         self.gpu_info = self.gpu_sampler.sample();
@@ -336,43 +375,100 @@ impl TaskMgrApp {
         self.io_hist
             .push(self.summary.total_io_bytes_per_sec as f32 / (1024.0 * 1024.0));
 
-        self.rebuild_filters();
+        self.rebuild_rows();
     }
 
-    fn rebuild_filters(&mut self) {
+    fn rebuild_rows(&mut self) {
         let q = self.search.trim().to_ascii_lowercase();
-
-        self.filtered_procs.clear();
-        for (i, p) in self.processes.iter().enumerate() {
-            if q.is_empty()
-                || p.name.to_ascii_lowercase().contains(&q)
-                || p.pid.to_string().contains(&q)
-            {
-                self.filtered_procs.push(i);
-            }
-        }
         let col = self.sort_col;
         let desc = self.sort_desc;
-        let procs = &self.processes;
-        self.filtered_procs.sort_by(|&a, &b| {
-            let pa = &procs[a];
-            let pb = &procs[b];
-            let ord = match col {
-                SortCol::Name => pa.name.to_ascii_lowercase().cmp(&pb.name.to_ascii_lowercase()),
-                SortCol::Pid => pa.pid.cmp(&pb.pid),
-                SortCol::Cpu => pa
-                    .cpu_pct
-                    .partial_cmp(&pb.cpu_pct)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| pa.working_set_bytes.cmp(&pb.working_set_bytes)),
-                SortCol::Memory => pa.working_set_bytes.cmp(&pb.working_set_bytes),
-                SortCol::Io => pa.io_bytes_per_sec.cmp(&pb.io_bytes_per_sec),
-                SortCol::Threads => pa.threads.cmp(&pb.threads),
-            };
-            let ord = if desc { ord.reverse() } else { ord };
-            ord.then_with(|| pa.pid.cmp(&pb.pid))
+
+        // Filter matching groups (match group name, exe key, or any child PID)
+        let mut matched_indices: Vec<usize> = (0..self.groups.len())
+            .filter(|&gi| {
+                if q.is_empty() {
+                    return true;
+                }
+                let g = &self.groups[gi];
+                g.display_name.to_ascii_lowercase().contains(&q)
+                    || g.key.contains(&q)
+                    || g.member_indices
+                        .iter()
+                        .any(|&pi| self.processes[pi].pid.to_string().contains(&q))
+            })
+            .collect();
+
+        // Sort within each native Windows 11 category (Apps -> Background -> Windows)
+        let groups = &self.groups;
+        matched_indices.sort_by(|&a, &b| {
+            let ga = &groups[a];
+            let gb = &groups[b];
+            ga.category
+                .cmp(&gb.category)
+                .then_with(|| {
+                    let ord = match col {
+                        SortCol::Name => ga
+                            .display_name
+                            .to_ascii_lowercase()
+                            .cmp(&gb.display_name.to_ascii_lowercase()),
+                        SortCol::Pid => ga.primary_pid.cmp(&gb.primary_pid),
+                        SortCol::Cpu => ga
+                            .total_cpu_pct
+                            .partial_cmp(&gb.total_cpu_pct)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| ga.total_working_set_bytes.cmp(&gb.total_working_set_bytes)),
+                        SortCol::Memory => ga.total_working_set_bytes.cmp(&gb.total_working_set_bytes),
+                        SortCol::Io => ga.total_io_bytes_per_sec.cmp(&gb.total_io_bytes_per_sec),
+                        SortCol::Threads => ga.total_threads.cmp(&gb.total_threads),
+                    };
+                    if desc { ord.reverse() } else { ord }
+                })
+                .then_with(|| ga.key.cmp(&gb.key))
         });
 
+        self.rows.clear();
+        for cat in [ProcessCategory::App, ProcessCategory::Background, ProcessCategory::Windows] {
+            let cat_groups: Vec<usize> = matched_indices
+                .iter()
+                .copied()
+                .filter(|&gi| self.groups[gi].category == cat)
+                .collect();
+            if cat_groups.is_empty() {
+                continue;
+            }
+            self.rows.push(ProcRow::Section {
+                category: cat,
+                group_count: cat_groups.len(),
+            });
+            for gi in cat_groups {
+                self.rows.push(ProcRow::Group { group_idx: gi });
+                let g = &self.groups[gi];
+                if g.member_indices.len() > 1 && self.expanded_groups.contains(&g.key) {
+                    let mut children = g.member_indices.clone();
+                    let procs = &self.processes;
+                    children.sort_by(|&a, &b| {
+                        let pa = &procs[a];
+                        let pb = &procs[b];
+                        let ord = match col {
+                            SortCol::Name | SortCol::Pid => pa.pid.cmp(&pb.pid),
+                            SortCol::Cpu => pa
+                                .cpu_pct
+                                .partial_cmp(&pb.cpu_pct)
+                                .unwrap_or(std::cmp::Ordering::Equal),
+                            SortCol::Memory => pa.working_set_bytes.cmp(&pb.working_set_bytes),
+                            SortCol::Io => pa.io_bytes_per_sec.cmp(&pb.io_bytes_per_sec),
+                            SortCol::Threads => pa.threads.cmp(&pb.threads),
+                        };
+                        if desc { ord.reverse() } else { ord }
+                    });
+                    for pi in children {
+                        self.rows.push(ProcRow::Child { proc_idx: pi });
+                    }
+                }
+            }
+        }
+
+        // Startup
         self.filtered_startup.clear();
         for (i, s) in self.startup_items.iter().enumerate() {
             if q.is_empty()
@@ -383,6 +479,7 @@ impl TaskMgrApp {
             }
         }
 
+        // Services
         self.filtered_services.clear();
         for (i, s) in self.services.iter().enumerate() {
             if q.is_empty()
@@ -394,7 +491,7 @@ impl TaskMgrApp {
         }
 
         let count = match self.tab {
-            Tab::Processes => self.filtered_procs.len(),
+            Tab::Processes => self.rows.len(),
             Tab::Startup => self.filtered_startup.len(),
             Tab::Services => self.filtered_services.len(),
             Tab::Performance => 0,
@@ -403,11 +500,54 @@ impl TaskMgrApp {
         self.viewport.set_scroll(self.viewport.scroll_y);
     }
 
-    fn select_pid(&mut self, pid: u32) {
-        self.selected_pid = Some(pid);
-        let need_query = self.selected_pid_path.as_ref().map(|(p, _)| *p != pid).unwrap_or(true);
-        if need_query {
-            self.selected_pid_path = Some((pid, query_process_path(pid)));
+    fn group_icon(&mut self, key: &str, primary_pid: u32) -> Option<(u64, Arc<Pixmap>)> {
+        if let Some(cached) = self.icon_cache.get(key) {
+            return cached.clone();
+        }
+        if self.icon_cache.len() > 220 {
+            self.icon_cache.clear();
+        }
+        let icon = query_process_path(primary_pid).and_then(|path| {
+            let (w, h, bgra) = extract_exe_icon_bgra(&path)?;
+            let sz = IntSize::from_wh(w, h)?;
+            let pm = Pixmap::from_vec(bgra, sz)?;
+            let hkey = hash_key("tm_ico", &[str_hash(key), w as u64, h as u64]);
+            Some((hkey, Arc::new(pm)))
+        });
+        self.icon_cache.insert(key.to_string(), icon.clone());
+        icon
+    }
+
+    fn selected_primary_pid(&self) -> Option<u32> {
+        match self.selection.as_ref()? {
+            ProcSelection::Pid(pid) => Some(*pid),
+            ProcSelection::Group(key) => self
+                .groups
+                .iter()
+                .find(|g| &g.key == key)
+                .map(|g| g.primary_pid),
+        }
+    }
+
+    fn selected_target_pids(&self) -> Vec<u32> {
+        match self.selection.as_ref() {
+            Some(ProcSelection::Pid(pid)) => vec![*pid],
+            Some(ProcSelection::Group(key)) => self
+                .groups
+                .iter()
+                .find(|g| &g.key == key)
+                .map(|g| g.member_indices.iter().map(|&i| self.processes[i].pid).collect())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
+    fn update_selected_path_cache(&mut self) {
+        if let Some(pid) = self.selected_primary_pid() {
+            let need = self.selected_path_cache.as_ref().map(|(p, _)| *p != pid).unwrap_or(true);
+            if need {
+                self.selected_path_cache = Some((pid, query_process_path(pid)));
+            }
         }
     }
 
@@ -416,26 +556,18 @@ impl TaskMgrApp {
     }
 
     fn ink(&self) -> [u8; 3] {
-        if self.dark_mode { [248, 250, 255] } else { [16, 20, 28] }
+        if self.dark_mode { [246, 249, 255] } else { [18, 22, 30] }
     }
 
     fn muted(&self) -> [u8; 3] {
-        if self.dark_mode { [176, 186, 208] } else { [74, 84, 102] }
+        if self.dark_mode { [170, 180, 202] } else { [78, 88, 106] }
     }
 
-    fn subtle_fill(&self, alpha: f32) -> [f32; 4] {
+    fn subtle(&self, alpha: f32) -> [f32; 4] {
         if self.dark_mode {
             [1.0, 1.0, 1.0, alpha]
         } else {
             [0.05, 0.08, 0.14, alpha]
-        }
-    }
-
-    fn card_fill(&self, alpha: f32) -> [f32; 4] {
-        if self.dark_mode {
-            [0.08, 0.10, 0.15, alpha]
-        } else {
-            [1.0, 1.0, 1.0, alpha]
         }
     }
 
@@ -486,12 +618,13 @@ impl TaskMgrApp {
         if self
             .status_msg
             .as_ref()
-            .is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(4))
+            .is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(5))
         {
             self.status_msg = None;
         }
 
         self.hit_spots.clear();
+        self.chevron_rects.clear();
         self.surface.begin_frame();
 
         let (wx, wy) = self.surface.origin();
@@ -499,16 +632,19 @@ impl TaskMgrApp {
             Some(b) => (b.xform_for_window(wx, wy), 1.0),
             None => ([0.0, 0.0, 1.0, 1.0], 0.0),
         };
+        // Oversize plate slightly past window edges so glass.hlsl's outer specular rim NEVER paints a bright white frame;
+        // Windows 11 DWM DWMWCP_ROUND + DWMWA_COLOR_NONE provides crisp borderless rounded corners and native drop shadow.
+        let bleed = (28.0 * dpi).round();
         let plate = PlateParams {
             win_size: [w, h],
-            plate_pos: [0.0, 0.0],
-            plate_size: [w, h],
-            plate_radius: 12.0 * dpi,
+            plate_pos: [-bleed, -bleed],
+            plate_size: [w + bleed * 2.0, h + bleed * 2.0],
+            plate_radius: 0.0,
             dpi,
             tint_rgba: if self.dark_mode {
-                [0.05, 0.07, 0.12, 0.58]
+                [0.06, 0.08, 0.12, 0.68]
             } else {
-                [0.97, 0.98, 1.0, 0.60]
+                [0.97, 0.98, 1.0, 0.72]
             },
             lens_pos: [w * 0.5, 0.0],
             lens_power: 0.0,
@@ -516,8 +652,8 @@ impl TaskMgrApp {
             bd_xform,
             has_backdrop: has_bd,
             dark_mode: if self.dark_mode { 1.0 } else { 0.0 },
-            frost_strength: 0.36,
-            bevel_scale: 0.85,
+            frost_strength: 0.42,
+            bevel_scale: 0.35,
             shadow_scale: 0.0,
             shadow_alpha: 0.0,
             _plate_pad: [0.0, 0.0],
@@ -525,147 +661,84 @@ impl TaskMgrApp {
 
         let ink = self.ink();
         let muted = self.muted();
-        let pad = (16.0 * dpi).round();
-        let title_h = (52.0 * dpi).round();
-        let kpi_h = (68.0 * dpi).round();
-        let inspector_h = if self.tab == Tab::Processes { (28.0 * dpi).round() } else { 0.0 };
-        let footer_h = (48.0 * dpi).round();
+        let pad = (18.0 * dpi).round();
+        let title_h = (48.0 * dpi).round();
+        let kpi_h = (60.0 * dpi).round();
+        let footer_h = (46.0 * dpi).round();
 
         let font_xs = (10.5 * dpi).round() as u32;
         let font_sm = (11.5 * dpi).round() as u32;
         let font_md = (12.5 * dpi).round() as u32;
-        let font_lg = (14.5 * dpi).round() as u32;
-        let font_kpi = (18.5 * dpi).round() as u32;
+        let font_lg = (14.0 * dpi).round() as u32;
+        let font_kpi = (18.0 * dpi).round() as u32;
         let ico_sm = (12.5 * dpi).round() as u32;
-        let ico_md = (14.0 * dpi).round() as u32;
 
-        // Subtle inner top header glass band
-        self.surface.push_rrect(
+        // ---- 1. Open Borderless Titlebar (NO boxes wrapping text, NO green Admin badge)
+        let app_ico_w = self.draw_icon(
+            "\u{E9D9}",
+            (16.0 * dpi).round() as u32,
+            pad,
+            ((title_h - 16.0 * dpi) * 0.5).round(),
+            [72, 184, 255],
             1.0,
-            1.0,
-            w - 2.0,
-            title_h - 1.0,
-            11.0 * dpi,
-            self.card_fill(if self.dark_mode { 0.34 } else { 0.42 }),
-            0.0,
-            0.0,
         );
-        self.surface
-            .push_rrect(pad, title_h, w - pad * 2.0, 1.0, 0.0, self.subtle_fill(0.11), 0.0, 0.0);
+        let title_x = pad + app_ico_w + (8.0 * dpi).round();
+        let tw = self.draw_text("任务管理器", font_lg, 600, title_x, ((title_h - 18.0 * dpi) * 0.5).round(), ink, 1.0);
 
-        // ---- 1. Titlebar: App Icon Badge + Title + Role Pill + Segmented Tabs + Search + Window Controls
-        let badge_sz = (28.0 * dpi).round();
-        let badge_r = RectF {
-            x: pad,
-            y: ((title_h - badge_sz) * 0.5).round(),
-            w: badge_sz,
-            h: badge_sz,
-        };
-        self.surface.push_rrect(
-            badge_r.x,
-            badge_r.y,
-            badge_r.w,
-            badge_r.h,
-            8.0 * dpi,
-            [0.16, 0.56, 0.98, 0.90],
-            1.0,
-            0.35,
-        );
-        self.draw_icon_centered("\u{E9D9}", ico_md, badge_r, [255, 255, 255], 1.0);
-
-        let title_x = badge_r.x + badge_r.w + (9.0 * dpi).round();
-        let tw = self.draw_text("MacTaskMgr", font_lg, 600, title_x, ((title_h - 18.0 * dpi) * 0.5).round(), ink, 1.0);
-
-        // Elevation badge pill
-        let mut cursor_x = title_x + tw + (8.0 * dpi).round();
-        if self.elevated {
-            let pw = (50.0 * dpi).round();
-            let ph = (19.0 * dpi).round();
-            let pr = RectF { x: cursor_x, y: ((title_h - ph) * 0.5).round(), w: pw, h: ph };
-            self.surface.push_rrect(pr.x, pr.y, pr.w, pr.h, ph * 0.5, [0.14, 0.72, 0.46, 0.28], 1.0, 0.28);
-            if let Some(m) = self.text.get_or_rasterize("管理员", font_xs, 600) {
-                self.surface.push_text_ct(
-                    &m,
-                    pr.x + (pr.w - m.w as f32) * 0.5,
-                    pr.y + (pr.h - m.h as f32) * 0.5,
-                    [96, 232, 162],
-                    1.0,
-                );
-            }
-            cursor_x += pw + (12.0 * dpi).round();
-        } else {
-            cursor_x += (12.0 * dpi).round();
-        }
-
-        // Segmented Liquid Glass Tab Pill Container
+        // Open borderless tab strip with sleek bottom accent underline (NO outer box, NO solid fill box!)
         let tabs = [
             (Tab::Processes, "\u{E71D}", "进程"),
             (Tab::Performance, "\u{E9D9}", "性能"),
             (Tab::Startup, "\u{E7E8}", "启动"),
             (Tab::Services, "\u{E713}", "服务"),
         ];
-        let seg_pad = (3.0 * dpi).round();
-        let tab_w = (72.0 * dpi).round();
-        let tab_h = (28.0 * dpi).round();
-        let seg_w = tab_w * tabs.len() as f32 + seg_pad * 2.0 + (3.0 * dpi).round() * (tabs.len() as f32 - 1.0);
-        let seg_h = tab_h + seg_pad * 2.0;
-        let seg_y = ((title_h - seg_h) * 0.5).round();
-        self.surface.push_rrect(
-            cursor_x,
-            seg_y,
-            seg_w,
-            seg_h,
-            10.0 * dpi,
-            self.subtle_fill(if self.dark_mode { 0.08 } else { 0.07 }),
-            1.0,
-            0.14,
-        );
-
-        let mut tx = cursor_x + seg_pad;
+        let mut tx = title_x + tw + (26.0 * dpi).round();
+        let tab_w = (70.0 * dpi).round();
         for (t, icon, label) in tabs {
-            let r = RectF {
-                x: tx,
-                y: seg_y + seg_pad,
-                w: tab_w,
-                h: tab_h,
-            };
+            let r = RectF { x: tx, y: 0.0, w: tab_w, h: title_h };
             let active = self.tab == t;
             let hovered = self.hover_hit == Some(HitId::Tab(t));
-            if active {
+            if hovered && !active {
                 self.surface.push_rrect(
-                    r.x,
-                    r.y,
-                    r.w,
-                    r.h,
-                    8.0 * dpi,
-                    [0.18, 0.56, 0.98, 0.92],
-                    1.0,
-                    0.32,
+                    r.x + 2.0,
+                    (8.0 * dpi).round(),
+                    r.w - 4.0,
+                    r.h - (16.0 * dpi).round(),
+                    6.0 * dpi,
+                    self.subtle(0.08),
+                    0.0,
+                    0.0,
                 );
-            } else if hovered {
-                self.surface
-                    .push_rrect(r.x, r.y, r.w, r.h, 8.0 * dpi, self.subtle_fill(0.12), 0.0, 0.0);
             }
-            let col = if active { [255, 255, 255] } else { ink };
-            let ix = r.x + (12.0 * dpi).round();
-            let iy = r.y + ((r.h - ico_sm as f32) * 0.5).round();
-            let iw = self.draw_icon(icon, ico_sm, ix, iy, col, if active { 1.0 } else { 0.85 });
-            if let Some(m) = self.text.get_or_rasterize(label, font_md, if active { 600 } else { 500 }) {
-                self.surface.push_text_ct(
-                    &m,
-                    ix + iw + (6.0 * dpi).round(),
-                    r.y + (r.h - m.h as f32) * 0.5,
-                    col,
-                    1.0,
+            let col = if active { ink } else { muted };
+            let ic_col = if active { [72, 184, 255] } else { muted };
+            let ix = r.x + (10.0 * dpi).round();
+            let iw = self.draw_icon(icon, ico_sm, ix, ((title_h - ico_sm as f32) * 0.5).round(), ic_col, 1.0);
+            if let Some(m) = self.text.get_or_rasterize(label, font_md, if active { 600 } else { 400 }) {
+                self.surface
+                    .push_text_ct(&m, ix + iw + (6.0 * dpi).round(), ((title_h - m.h as f32) * 0.5).round(), col, 1.0);
+            }
+            if active {
+                let ul_w = (36.0 * dpi).round();
+                let ul_h = (2.5 * dpi).round().max(2.0);
+                self.surface.push_rrect(
+                    r.x + (r.w - ul_w) * 0.5,
+                    title_h - ul_h,
+                    ul_w,
+                    ul_h,
+                    ul_h * 0.5,
+                    [0.24, 0.72, 1.0, 1.0],
+                    0.0,
+                    0.0,
                 );
             }
             self.hit_spots.push((HitId::Tab(t), r));
-            tx += tab_w + (3.0 * dpi).round();
+            tx += tab_w + (4.0 * dpi).round();
         }
-        let tabs_end_x = cursor_x + seg_w;
+        let tabs_end_x = tx;
 
-        // Window Controls (Segoe Fluent Icons)
-        let btn_w = (34.0 * dpi).round();
+        // Window Controls (far right, borderless Fluent glyphs)
+        let btn_w = (36.0 * dpi).round();
         let btn_h = (28.0 * dpi).round();
         let btn_y = ((title_h - btn_h) * 0.5).round();
         let is_max = unsafe { IsZoomed(self.hwnd).as_bool() };
@@ -677,102 +750,100 @@ impl TaskMgrApp {
         ] {
             let r = RectF { x: bx, y: btn_y, w: btn_w, h: btn_h };
             let hov = self.hover_hit == Some(id);
-            let bg = if hov && danger {
-                [0.88, 0.22, 0.28, 0.92]
-            } else if hov {
-                self.subtle_fill(0.16)
-            } else {
-                [0.0, 0.0, 0.0, 0.0]
-            };
-            self.surface.push_rrect(r.x, r.y, r.w, r.h, 8.0 * dpi, bg, 0.0, 0.0);
+            if hov {
+                let bg = if danger {
+                    [0.86, 0.22, 0.28, 0.88]
+                } else {
+                    self.subtle(0.12)
+                };
+                self.surface.push_rrect(r.x, r.y, r.w, r.h, 6.0 * dpi, bg, 0.0, 0.0);
+            }
             let col = if hov && danger { [255, 255, 255] } else { ink };
-            self.draw_icon_centered(glyph, (11.5 * dpi).round() as u32, r, col, 0.95);
+            self.draw_icon_centered(glyph, (11.0 * dpi).round() as u32, r, col, 0.92);
             self.hit_spots.push((id, r));
-            bx -= btn_w + (4.0 * dpi).round();
+            bx -= btn_w + (2.0 * dpi).round();
         }
 
-        // Interactive Glass Search Pill (between tabs and window buttons)
+        // Open Underline Search Field (NO surrounding pill/box!)
         let avail_search = bx + btn_w - tabs_end_x - (24.0 * dpi).round();
-        let search_w = (230.0 * dpi).min(avail_search).round();
-        if search_w >= 110.0 * dpi {
+        let search_w = (220.0 * dpi).min(avail_search).round();
+        if search_w >= 100.0 * dpi {
             let sr = RectF {
-                x: bx + btn_w - search_w - (10.0 * dpi).round(),
-                y: ((title_h - (30.0 * dpi).round()) * 0.5).round(),
+                x: bx + btn_w - search_w - (14.0 * dpi).round(),
+                y: ((title_h - (28.0 * dpi).round()) * 0.5).round(),
                 w: search_w,
-                h: (30.0 * dpi).round(),
+                h: (28.0 * dpi).round(),
             };
             let focused = self.search_focused || !self.search.is_empty();
-            let sbg = self.card_fill(if self.dark_mode { 0.48 } else { 0.65 });
+            let line_col = if focused {
+                [0.24, 0.72, 1.0, 0.85]
+            } else {
+                self.subtle(0.18)
+            };
             self.surface.push_rrect(
                 sr.x,
-                sr.y,
+                sr.y + sr.h - 1.5,
                 sr.w,
-                sr.h,
-                15.0 * dpi,
-                sbg,
-                if focused { 1.4 } else { 1.0 },
-                if focused { 0.45 } else { 0.16 },
+                if focused { 1.5 } else { 1.0 },
+                0.0,
+                line_col,
+                0.0,
+                0.0,
             );
-            let ico_x = sr.x + (11.0 * dpi).round();
-            let ico_y = sr.y + ((sr.h - ico_sm as f32) * 0.5).round();
-            let iw = self.draw_icon("\u{E721}", ico_sm, ico_x, ico_y, muted, 0.9);
+            let iw = self.draw_icon("\u{E721}", ico_sm, sr.x + 2.0, sr.y + ((sr.h - ico_sm as f32) * 0.5).round(), muted, 0.88);
             let (s_txt, s_col) = if self.search.is_empty() {
-                ("搜索名称或 PID (Ctrl+F)".to_string(), muted)
+                ("筛选进程或 PID (Ctrl+F)".to_string(), muted)
             } else {
                 (truncate_str(&self.search, 18), ink)
             };
             if let Some(m) = self.text.get_or_rasterize(&s_txt, font_sm, 400) {
-                self.surface.push_text_ct(
-                    &m,
-                    ico_x + iw + (7.0 * dpi).round(),
-                    sr.y + (sr.h - m.h as f32) * 0.5,
-                    s_col,
-                    1.0,
-                );
+                self.surface
+                    .push_text_ct(&m, sr.x + iw + (8.0 * dpi).round(), sr.y + (sr.h - m.h as f32) * 0.5, s_col, 1.0);
             }
             self.hit_spots.push((HitId::SearchBox, sr));
             if !self.search.is_empty() {
                 let clr = RectF {
-                    x: sr.x + sr.w - (26.0 * dpi).round(),
+                    x: sr.x + sr.w - (22.0 * dpi).round(),
                     y: sr.y,
-                    w: (24.0 * dpi).round(),
+                    w: (22.0 * dpi).round(),
                     h: sr.h,
                 };
-                self.draw_icon_centered("\u{E711}", (10.0 * dpi).round() as u32, clr, muted, 0.95);
+                self.draw_icon_centered("\u{E711}", (10.0 * dpi).round() as u32, clr, muted, 0.9);
                 self.hit_spots.push((HitId::ClearSearch, clr));
             }
         }
 
-        // ---- 2. Elevated 4-KPI Summary Cards (with Fluent Icons, Live Values, Sparklines & Progress Bars)
-        let kpi_y = title_h + (10.0 * dpi).round();
-        let kpi_gap = (10.0 * dpi).round();
-        let kpi_w = ((w - pad * 2.0 - kpi_gap * 3.0) / 4.0).floor();
+        // Thin 1px horizontal divider below titlebar
+        self.surface
+            .push_rrect(pad, title_h, w - pad * 2.0, 1.0, 0.0, self.subtle(0.11), 0.0, 0.0);
+
+        // ---- 2. Open Borderless 4-Column KPI Strip (separated ONLY by subtle 1px vertical hairlines — NO boxes!)
+        let kpi_y = title_h + (6.0 * dpi).round();
+        let kpi_w = ((w - pad * 2.0) / 4.0).floor();
         let io_max = self.io_hist.max_val(10.0);
-        let kpi_cards = [
+        let kpi_cols = [
             (
                 "\u{E950}",
-                "CPU 负载",
+                "CPU",
                 format!("{:.1}%", self.summary.cpu_pct),
                 format!("{} 核 · {} 进程", self.summary.logical_cores, self.summary.process_count),
-                (self.summary.cpu_pct / 100.0).clamp(0.0, 1.0),
                 [0.24, 0.72, 1.0, 1.0],
-                [0.24, 0.72, 1.0, 0.22],
+                [0.24, 0.72, 1.0, 0.16],
                 [88, 198, 255],
                 self.cpu_hist.as_slice().to_vec(),
                 100.0f32,
             ),
             (
                 "\u{E964}",
-                "物理内存",
+                "内存",
                 format!("{:.0}%", self.summary.ram_pct),
                 format!(
                     "{} / {}",
                     format_bytes_gb(self.summary.ram_used_bytes),
                     format_bytes_gb(self.summary.ram_total_bytes)
                 ),
-                (self.summary.ram_pct / 100.0).clamp(0.0, 1.0),
                 [0.68, 0.48, 1.0, 1.0],
-                [0.68, 0.48, 1.0, 0.22],
+                [0.68, 0.48, 1.0, 0.16],
                 [186, 146, 255],
                 self.ram_hist.as_slice().to_vec(),
                 100.0f32,
@@ -786,9 +857,8 @@ impl TaskMgrApp {
                     format_bytes_gb(self.gpu_info.dedicated_used_bytes),
                     format_bytes_gb(self.gpu_info.dedicated_total_bytes)
                 ),
-                (self.gpu_info.vram_pct / 100.0).clamp(0.0, 1.0),
                 [0.18, 0.84, 0.56, 1.0],
-                [0.18, 0.84, 0.56, 0.22],
+                [0.18, 0.84, 0.56, 0.16],
                 [76, 226, 160],
                 self.gpu_hist.as_slice().to_vec(),
                 100.0f32,
@@ -798,90 +868,57 @@ impl TaskMgrApp {
                 "磁盘 I/O",
                 format_rate(self.summary.total_io_bytes_per_sec),
                 format!("{} 线程 · {}", self.summary.thread_count, format_uptime(self.summary.uptime_secs)),
-                ((self.summary.total_io_bytes_per_sec as f32 / (1024.0 * 1024.0)) / io_max).clamp(0.0, 1.0),
                 [1.0, 0.70, 0.24, 1.0],
-                [1.0, 0.70, 0.24, 0.22],
+                [1.0, 0.70, 0.24, 0.16],
                 [255, 192, 88],
                 self.io_hist.as_slice().to_vec(),
                 io_max,
             ),
         ];
 
-        for (idx, (icon, lbl, big, sub, frac, stroke, fill, accent_rgb, hist, max_v)) in kpi_cards.into_iter().enumerate() {
-            let rx = pad + idx as f32 * (kpi_w + kpi_gap);
+        for (idx, (icon, lbl, big, sub, stroke, fill, accent_rgb, hist, max_v)) in kpi_cols.into_iter().enumerate() {
+            let rx = pad + idx as f32 * kpi_w;
             let r = RectF { x: rx, y: kpi_y, w: kpi_w, h: kpi_h };
             let hov = self.hover_hit == Some(HitId::Kpi(idx));
-            let card_bg = self.card_fill(if self.dark_mode {
-                if hov { 0.58 } else { 0.44 }
-            } else {
-                if hov { 0.76 } else { 0.60 }
-            });
-            self.surface.push_rrect(
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                12.0 * dpi,
-                card_bg,
-                1.0,
-                if hov { 0.30 } else { 0.16 },
-            );
-
-            // Top row: icon + label
-            let lx = r.x + (12.0 * dpi).round();
-            let ly = r.y + (9.0 * dpi).round();
+            if hov {
+                self.surface
+                    .push_rrect(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0, 8.0 * dpi, self.subtle(0.06), 0.0, 0.0);
+            }
+            if idx > 0 {
+                self.surface
+                    .push_rrect(r.x, r.y + (10.0 * dpi).round(), 1.0, r.h - (20.0 * dpi).round(), 0.0, self.subtle(0.10), 0.0, 0.0);
+            }
+            let lx = r.x + if idx == 0 { 2.0 } else { (14.0 * dpi).round() };
+            let ly = r.y + (5.0 * dpi).round();
             let iw = self.draw_icon(icon, (11.5 * dpi).round() as u32, lx, ly + 1.0, accent_rgb, 1.0);
             self.draw_text(lbl, font_sm, 600, lx + iw + (6.0 * dpi).round(), ly, muted, 1.0);
+            self.draw_text(&big, font_kpi, 700, lx, r.y + (20.0 * dpi).round(), ink, 1.0);
+            self.draw_text(&sub, font_xs, 400, lx, r.y + (43.0 * dpi).round(), muted, 0.90);
 
-            // Large bold KPI readout + micro subtitle
-            self.draw_text(&big, font_kpi, 700, lx, r.y + (24.0 * dpi).round(), ink, 1.0);
-            self.draw_text(&sub, font_xs, 400, lx, r.y + (47.0 * dpi).round(), muted, 0.92);
-
-            // Right-side 60s sparkline + live glowing endpoint dot
-            let sp_w = (r.w * 0.40).min(96.0 * dpi);
-            if sp_w > 34.0 * dpi {
-                let sp_x = r.x + r.w - sp_w - (10.0 * dpi).round();
+            let sp_w = (r.w * 0.36).min(88.0 * dpi);
+            if sp_w > 32.0 * dpi {
+                let sp_x = r.x + r.w - sp_w - (14.0 * dpi).round();
                 let sp_y = r.y + (12.0 * dpi).round();
-                let sp_h = r.h - (28.0 * dpi).round();
+                let sp_h = r.h - (24.0 * dpi).round();
                 self.surface
-                    .push_sparkline(sp_x, sp_y, sp_w, sp_h, &hist, max_v, 1.8 * dpi, stroke, Some(fill));
-                if let Some(&last_v) = hist.last() {
-                    let ny = sp_y + sp_h * (1.0 - (last_v / max_v.max(1e-5)).clamp(0.0, 1.0));
-                    let dot = (5.0 * dpi).round();
-                    self.surface.push_rrect(sp_x + sp_w - dot * 0.5, ny - dot * 0.5, dot, dot, dot * 0.5, stroke, 0.0, 0.0);
-                }
+                    .push_sparkline(sp_x, sp_y, sp_w, sp_h, &hist, max_v, 1.6 * dpi, stroke, Some(fill));
             }
-
-            // Bottom subtle progress track
-            let bar_y = r.y + r.h - (5.0 * dpi).round();
-            let bar_w = r.w - (24.0 * dpi).round();
-            let bar_h = (2.5 * dpi).round().max(2.0);
-            self.surface
-                .push_rrect(lx, bar_y, bar_w, bar_h, bar_h * 0.5, self.subtle_fill(0.10), 0.0, 0.0);
-            let fill_w = (bar_w * frac).max(if frac > 0.005 { bar_h } else { 0.0 });
-            if fill_w > 0.5 {
-                self.surface
-                    .push_rrect(lx, bar_y, fill_w, bar_h, bar_h * 0.5, stroke, 0.0, 0.0);
-            }
-
             self.hit_spots.push((HitId::Kpi(idx), r));
         }
 
-        // ---- 3. Main Glass Content Panel
-        let body_y = kpi_y + kpi_h + (10.0 * dpi).round();
-        let body_h = (h - body_y - inspector_h - footer_h - (10.0 * dpi).round()).max(80.0);
-        let body_r = RectF { x: pad, y: body_y, w: w - pad * 2.0, h: body_h };
-        self.surface.push_rrect(
-            body_r.x,
-            body_r.y,
-            body_r.w,
-            body_r.h,
-            12.0 * dpi,
-            self.card_fill(if self.dark_mode { 0.42 } else { 0.56 }),
-            1.0,
-            0.16,
-        );
+        // Thin 1px horizontal divider between KPI strip and main content
+        let body_y = kpi_y + kpi_h + (6.0 * dpi).round();
+        self.surface
+            .push_rrect(pad, body_y, w - pad * 2.0, 1.0, 0.0, self.subtle(0.12), 0.0, 0.0);
 
+        // ---- 3. Open Borderless Content Area
+        let body_h = (h - body_y - footer_h - (2.0 * dpi).round()).max(80.0);
+        let body_r = RectF {
+            x: pad,
+            y: body_y + 1.0,
+            w: w - pad * 2.0,
+            h: body_h,
+        };
         match self.tab {
             Tab::Processes => self.render_processes_tab(body_r),
             Tab::Performance => self.render_performance_tab(body_r),
@@ -889,190 +926,127 @@ impl TaskMgrApp {
             Tab::Services => self.render_services_tab(body_r),
         }
 
-        // ---- 3b. Selected Process Inspector Strip (Processes tab)
-        if self.tab == Tab::Processes {
-            let iy = body_r.y + body_r.h + (6.0 * dpi).round();
-            let ir = RectF { x: pad, y: iy, w: w - pad * 2.0, h: inspector_h - (4.0 * dpi).round() };
-            self.surface.push_rrect(
-                ir.x,
-                ir.y,
-                ir.w,
-                ir.h,
-                7.0 * dpi,
-                self.card_fill(if self.dark_mode { 0.32 } else { 0.44 }),
-                1.0,
-                0.10,
-            );
-            let info_text = if let Some(pid) = self.selected_pid {
-                if let Some(p) = self.processes.iter().find(|p| p.pid == pid) {
-                    let path_s = self
-                        .selected_pid_path
-                        .as_ref()
-                        .and_then(|(id, pth)| (*id == pid).then(|| pth.as_deref()).flatten())
-                        .unwrap_or("系统保护进程 / 路径受限");
-                    format!(
-                        "已选: {} (PID {} · 父进程 {} · {} 句柄 · 私有提交 {})  ·  {}",
-                        p.name,
-                        p.pid,
-                        p.parent_pid,
-                        p.handles,
-                        format_bytes_mb(p.private_bytes),
-                        truncate_str(path_s, 68),
-                    )
-                } else {
-                    format!("PID {pid} 已退出")
-                }
-            } else if self.search.is_empty() {
-                format!(
-                    "共 {} 个进程 · 点击列头排序 · 方向键切换选中 · Ctrl+F 搜索 · Delete 结束任务",
-                    self.processes.len()
-                )
-            } else {
-                format!(
-                    "共 {} 个进程（匹配 {} 个） · Esc 清空筛选 · 方向键切换选中",
-                    self.processes.len(),
-                    self.filtered_procs.len()
-                )
-            };
-            self.draw_text(
-                &info_text,
-                font_xs,
-                400,
-                ir.x + (10.0 * dpi).round(),
-                ir.y + ((ir.h - 13.0 * dpi) * 0.5).round(),
-                muted,
-                0.96,
-            );
-        }
-
-        // ---- 4. Bottom Frosted Action Bar
-        let fy = h - footer_h + (8.0 * dpi).round();
+        // ---- 4. Open Borderless Bottom Action Toolbar (ZERO boxes around buttons!)
+        let foot_top = h - footer_h;
+        self.surface
+            .push_rrect(pad, foot_top, w - pad * 2.0, 1.0, 0.0, self.subtle(0.12), 0.0, 0.0);
+        let fy = foot_top + ((footer_h - (30.0 * dpi).round()) * 0.5).round();
         let bh = (30.0 * dpi).round();
         let mut ax = pad;
-        let mut push_btn = |this: &mut Self, id: HitId, icon: &str, label: &str, bw_dip: f32, tone: u8| {
-            let bw = (bw_dip * dpi).round();
+
+        let mut push_action = |this: &mut Self, id: HitId, icon: &str, label: &str, accent: [u8; 3]| {
+            let icon_w = (14.0 * dpi).round();
+            let text_w = this
+                .text
+                .get_or_rasterize(label, font_sm, 500)
+                .map(|m| m.w as f32)
+                .unwrap_or(52.0 * dpi);
+            let bw = icon_w + text_w + (20.0 * dpi).round();
             let r = RectF { x: ax, y: fy, w: bw, h: bh };
             let hov = this.hover_hit == Some(id);
-            let bg = match tone {
-                1 => {
-                    if hov { [0.90, 0.24, 0.30, 0.94] } else { [0.82, 0.22, 0.28, 0.72] }
-                }
-                2 => {
-                    if hov { [0.16, 0.72, 0.46, 0.85] } else { [0.14, 0.64, 0.42, 0.56] }
-                }
-                _ => {
-                    if hov {
-                        this.subtle_fill(0.18)
-                    } else {
-                        this.card_fill(if this.dark_mode { 0.48 } else { 0.64 })
-                    }
-                }
-            };
-            this.surface
-                .push_rrect(r.x, r.y, r.w, r.h, 9.0 * dpi, bg, 1.0, if tone > 0 { 0.28 } else { 0.16 });
-            let col = if tone > 0 { [255, 255, 255] } else { ink };
-            let ix = r.x + (11.0 * dpi).round();
-            let iw = this.draw_icon(icon, (12.0 * dpi).round() as u32, ix, r.y + ((r.h - 12.0 * dpi) * 0.5).round(), col, 1.0);
+            if hov {
+                this.surface
+                    .push_rrect(r.x, r.y, r.w, r.h, 7.0 * dpi, this.subtle(0.11), 0.0, 0.0);
+            }
+            let ix = r.x + (8.0 * dpi).round();
+            let iw = this.draw_icon(icon, (12.5 * dpi).round() as u32, ix, r.y + ((r.h - 12.5 * dpi) * 0.5).round(), accent, 1.0);
             if let Some(m) = this.text.get_or_rasterize(label, font_sm, 500) {
                 this.surface.push_text_ct(
                     &m,
                     ix + iw + (6.0 * dpi).round(),
                     r.y + (r.h - m.h as f32) * 0.5,
-                    col,
+                    if hov { ink } else { accent },
                     1.0,
                 );
             }
             this.hit_spots.push((id, r));
-            ax += bw + (8.0 * dpi).round();
+            ax += bw + (6.0 * dpi).round();
         };
 
+        // 1-Click RAM Cleanup is ALWAYS accessible on Processes & Performance tabs
         match self.tab {
             Tab::Processes => {
-                push_btn(self, HitId::ActKill, "\u{E711}", "结束任务", 92.0, 1);
-                push_btn(self, HitId::ActEco, "\u{E945}", "效能模式", 92.0, 0);
-                push_btn(self, HitId::ActLocate, "\u{E8DA}", "打开位置", 92.0, 0);
+                push_action(self, HitId::ActCleanRam, "\u{E74D}", "一键清理内存", [88, 226, 166]);
+                push_action(self, HitId::ActTrimSel, "\u{E945}", "释放选中内存", [112, 198, 255]);
+                push_action(self, HitId::ActKill, "\u{E711}", "结束任务", [255, 118, 118]);
+                push_action(self, HitId::ActEco, "\u{EA80}", "效能模式", ink);
+                push_action(self, HitId::ActLocate, "\u{E8DA}", "打开位置", ink);
+            }
+            Tab::Performance => {
+                push_action(self, HitId::ActCleanRam, "\u{E74D}", "一键清理内存", [88, 226, 166]);
             }
             Tab::Startup => {
-                push_btn(self, HitId::ActToggleStartup, "\u{E7E8}", "启用 / 禁用", 108.0, 0);
+                push_action(self, HitId::ActToggleStartup, "\u{E7E8}", "切换启用 / 禁用", ink);
             }
             Tab::Services => {
-                push_btn(self, HitId::ActStartSvc, "\u{E768}", "启动服务", 92.0, 2);
-                push_btn(self, HitId::ActStopSvc, "\u{E71A}", "停止服务", 92.0, 1);
+                push_action(self, HitId::ActStartSvc, "\u{E768}", "启动服务", [88, 226, 166]);
+                push_action(self, HitId::ActStopSvc, "\u{E71A}", "停止服务", [255, 118, 118]);
             }
-            Tab::Performance => {}
         }
 
-        if let Some((ref msg, is_err, _)) = self.status_msg {
-            let msg_copy = msg.clone();
-            let scol = if is_err { [255, 148, 138] } else { [112, 232, 168] };
-            self.draw_text(
-                &msg_copy,
-                font_sm,
-                500,
-                ax + (6.0 * dpi).round(),
-                fy + (7.0 * dpi).round(),
-                scol,
-                1.0,
-            );
+        // Right-aligned open actions: Elevate (if non-admin) + Stock TaskMgr
+        let mut right_x = w - pad;
+        let stock_lbl = "原生任务管理器";
+        let stock_tw = self
+            .text
+            .get_or_rasterize(stock_lbl, font_sm, 400)
+            .map(|m| m.w as f32)
+            .unwrap_or(84.0 * dpi);
+        let stock_w = stock_tw + (30.0 * dpi).round();
+        let stock_r = RectF { x: right_x - stock_w, y: fy, w: stock_w, h: bh };
+        if self.hover_hit == Some(HitId::ActStockTaskMgr) {
+            self.surface
+                .push_rrect(stock_r.x, stock_r.y, stock_r.w, stock_r.h, 7.0 * dpi, self.subtle(0.10), 0.0, 0.0);
         }
-
-        // Right-aligned buttons: Native TaskMgr + On-demand UAC Elevate
-        let stock_w = (124.0 * dpi).round();
-        let stock_r = RectF { x: w - pad - stock_w, y: fy, w: stock_w, h: bh };
-        let stock_hov = self.hover_hit == Some(HitId::ActStockTaskMgr);
-        self.surface.push_rrect(
-            stock_r.x,
-            stock_r.y,
-            stock_r.w,
-            stock_r.h,
-            9.0 * dpi,
-            if stock_hov {
-                self.subtle_fill(0.18)
-            } else {
-                self.card_fill(if self.dark_mode { 0.44 } else { 0.60 })
-            },
-            1.0,
-            0.16,
-        );
-        let sx = stock_r.x + (11.0 * dpi).round();
+        let sx = stock_r.x + (8.0 * dpi).round();
         let siw = self.draw_icon("\u{E9D9}", (12.0 * dpi).round() as u32, sx, stock_r.y + ((stock_r.h - 12.0 * dpi) * 0.5).round(), muted, 1.0);
-        if let Some(m) = self.text.get_or_rasterize("原生任务管理器", font_sm, 500) {
-            self.surface.push_text_ct(
-                &m,
-                sx + siw + (6.0 * dpi).round(),
-                stock_r.y + (stock_r.h - m.h as f32) * 0.5,
-                muted,
-                1.0,
-            );
+        if let Some(m) = self.text.get_or_rasterize(stock_lbl, font_sm, 400) {
+            self.surface
+                .push_text_ct(&m, sx + siw + (6.0 * dpi).round(), stock_r.y + (stock_r.h - m.h as f32) * 0.5, muted, 1.0);
         }
         self.hit_spots.push((HitId::ActStockTaskMgr, stock_r));
+        right_x = stock_r.x - (6.0 * dpi).round();
 
         if !self.elevated {
-            let ew = (114.0 * dpi).round();
-            let er = RectF { x: stock_r.x - ew - (8.0 * dpi).round(), y: fy, w: ew, h: bh };
-            let ehov = self.hover_hit == Some(HitId::ActElevate);
-            self.surface.push_rrect(
-                er.x,
-                er.y,
-                er.w,
-                er.h,
-                9.0 * dpi,
-                if ehov { [0.96, 0.64, 0.16, 0.92] } else { [0.92, 0.60, 0.14, 0.70] },
-                1.0,
-                0.28,
-            );
-            let ex = er.x + (11.0 * dpi).round();
-            let eiw = self.draw_icon("\u{E7EF}", (12.0 * dpi).round() as u32, ex, er.y + ((er.h - 12.0 * dpi) * 0.5).round(), [255, 255, 255], 1.0);
-            if let Some(m) = self.text.get_or_rasterize("以管理员运行", font_sm, 600) {
+            let e_lbl = "管理员提权";
+            let etw = self
+                .text
+                .get_or_rasterize(e_lbl, font_sm, 500)
+                .map(|m| m.w as f32)
+                .unwrap_or(68.0 * dpi);
+            let ew = etw + (30.0 * dpi).round();
+            let er = RectF { x: right_x - ew, y: fy, w: ew, h: bh };
+            if self.hover_hit == Some(HitId::ActElevate) {
+                self.surface
+                    .push_rrect(er.x, er.y, er.w, er.h, 7.0 * dpi, self.subtle(0.10), 0.0, 0.0);
+            }
+            let ex = er.x + (8.0 * dpi).round();
+            let eiw = self.draw_icon("\u{E7EF}", (12.0 * dpi).round() as u32, ex, er.y + ((er.h - 12.0 * dpi) * 0.5).round(), [255, 198, 92], 1.0);
+            if let Some(m) = self.text.get_or_rasterize(e_lbl, font_sm, 500) {
                 self.surface.push_text_ct(
                     &m,
                     ex + eiw + (6.0 * dpi).round(),
                     er.y + (er.h - m.h as f32) * 0.5,
-                    [255, 255, 255],
+                    [255, 198, 92],
                     1.0,
                 );
             }
             self.hit_spots.push((HitId::ActElevate, er));
+            right_x = er.x - (8.0 * dpi).round();
+        }
+
+        // Inline status message or selected process path right in the open middle gap
+        if right_x > ax + (40.0 * dpi) {
+            if let Some((ref msg, is_err, _)) = self.status_msg {
+                let msg_copy = truncate_str(msg, 44);
+                let scol = if is_err { [255, 138, 132] } else { [98, 232, 168] };
+                self.draw_text(&msg_copy, font_sm, 500, ax + (8.0 * dpi).round(), fy + (7.0 * dpi).round(), scol, 1.0);
+            } else if let Some(pid) = self.selected_primary_pid() {
+                if let Some((_, Some(ref pth))) = self.selected_path_cache.as_ref().filter(|(p, _)| *p == pid) {
+                    let s = truncate_str(pth, 42);
+                    self.draw_text(&s, font_xs, 400, ax + (8.0 * dpi).round(), fy + (8.0 * dpi).round(), muted, 0.85);
+                }
+            }
         }
 
         let _ = self.surface.present(&[plate], self.backdrop.as_ref());
@@ -1080,47 +1054,34 @@ impl TaskMgrApp {
 
     fn render_processes_tab(&mut self, body: RectF) {
         let dpi = self.dpi;
-        let hdr_h = (34.0 * dpi).round();
+        let hdr_h = (32.0 * dpi).round();
         let row_h = (30.0 * dpi).round();
         let sb_w = (12.0 * dpi).round();
-        let inner_w = body.w - sb_w - (8.0 * dpi).round();
+        let inner_w = body.w - sb_w;
 
         let cols = [
-            (SortCol::Name, "进程名称", 0.34, false),
-            (SortCol::Pid, "PID", 0.09, true),
-            (SortCol::Cpu, "CPU", 0.14, true),
-            (SortCol::Memory, "独占内存", 0.17, true),
-            (SortCol::Io, "磁盘 I/O", 0.15, true),
-            (SortCol::Threads, "线程", 0.11, true),
+            (SortCol::Name, "名称", 0.40, false),
+            (SortCol::Pid, "PID", 0.08, true),
+            (SortCol::Cpu, "CPU", 0.13, true),
+            (SortCol::Memory, "内存", 0.15, true),
+            (SortCol::Io, "磁盘", 0.14, true),
+            (SortCol::Threads, "线程", 0.10, true),
         ];
 
         let font_hdr = (11.5 * dpi).round() as u32;
+        let font_sec = (11.5 * dpi).round() as u32;
         let font_row = (12.0 * dpi).round() as u32;
         let ink = self.ink();
         let muted = self.muted();
 
-        // Frosted column header strip + subtle divider
-        self.surface.push_rrect(
-            body.x + 1.0,
-            body.y + 1.0,
-            body.w - 2.0,
-            hdr_h - 1.0,
-            11.0 * dpi,
-            self.subtle_fill(0.06),
-            0.0,
-            0.0,
-        );
-        self.surface
-            .push_rrect(body.x + 1.0, body.y + hdr_h, body.w - 2.0, 1.0, 0.0, self.subtle_fill(0.12), 0.0, 0.0);
-
-        let mut cx = body.x + (10.0 * dpi).round();
+        // Column headers (borderless on open glass + 1px bottom hairline)
+        let mut cx = body.x;
         for (col, label, frac, align_r) in cols {
             let cw = (inner_w * frac).floor();
             let hr = RectF { x: cx, y: body.y, w: cw, h: hdr_h };
-            let hov = self.hover_hit == Some(HitId::Sort(col));
-            if hov {
+            if self.hover_hit == Some(HitId::Sort(col)) {
                 self.surface
-                    .push_rrect(hr.x + 2.0, hr.y + 4.0, hr.w - 4.0, hr.h - 8.0, 6.0 * dpi, self.subtle_fill(0.10), 0.0, 0.0);
+                    .push_rrect(hr.x + 2.0, hr.y + 4.0, hr.w - 4.0, hr.h - 8.0, 5.0 * dpi, self.subtle(0.08), 0.0, 0.0);
             }
             let txt = if self.sort_col == col {
                 format!("{label} {}", if self.sort_desc { "▼" } else { "▲" })
@@ -1132,174 +1093,291 @@ impl TaskMgrApp {
             if align_r {
                 self.draw_text_right(&txt, font_hdr, 600, hr.x + hr.w - (10.0 * dpi).round(), hy, hcol, 1.0);
             } else {
-                self.draw_text(&txt, font_hdr, 600, hr.x + (8.0 * dpi).round(), hy, hcol, 1.0);
+                self.draw_text(&txt, font_hdr, 600, hr.x + (6.0 * dpi).round(), hy, hcol, 1.0);
             }
             self.hit_spots.push((HitId::Sort(col), hr));
             cx += cw;
         }
+        self.surface
+            .push_rrect(body.x, body.y + hdr_h, body.w, 1.0, 0.0, self.subtle(0.10), 0.0, 0.0);
 
-        // Virtualized rows area with hardware D3D11 scissor clip
         let list_r = RectF {
             x: body.x,
-            y: body.y + hdr_h + 1.0,
+            y: body.y + hdr_h + 2.0,
             w: body.w,
-            h: (body.h - hdr_h - (8.0 * dpi).round()).max(1.0),
+            h: (body.h - hdr_h - (6.0 * dpi).round()).max(1.0),
         };
         self.table_rect = list_r;
         self.viewport.row_height = row_h;
         self.viewport.viewport_height = list_r.h;
-        self.viewport.total_rows = self.filtered_procs.len();
+        self.viewport.total_rows = self.rows.len();
         self.viewport.set_scroll(self.viewport.scroll_y);
 
-        // Scale memory heat bar cleanly relative to system RAM (capped to 2 GB so normal apps visibly register)
-        let mem_heat_cap = (self.summary.ram_total_bytes / 8).clamp(512 * 1024 * 1024, 2 * 1024 * 1024 * 1024) as f32;
-
+        let mem_heat_cap = (self.summary.ram_total_bytes / 6).clamp(512 * 1024 * 1024, 3 * 1024 * 1024 * 1024) as f32;
         let vis = self.viewport.visible_rows();
+        let bar_h = (2.0 * dpi).round().max(2.0);
+        let rows_snapshot: Vec<ProcRow> = (vis.first..vis.end)
+            .filter_map(|i| self.rows.get(i).cloned())
+            .collect();
+
         self.surface.push_scissor(list_r.x, list_r.y, list_r.w, list_r.h);
-        for row_idx in vis.first..vis.end {
-            let Some(&pidx) = self.filtered_procs.get(row_idx) else { continue };
-            let p = self.processes[pidx].clone();
+        for (offset, row) in rows_snapshot.into_iter().enumerate() {
+            let row_idx = vis.first + offset;
             let ry = list_r.y + self.viewport.row_y(row_idx);
-            let selected = self.selected_pid == Some(p.pid);
-            let hovered = self.hover_row == Some(row_idx);
 
-            let row_bg = if selected {
-                [0.18, 0.56, 0.98, 0.42]
-            } else if hovered {
-                self.subtle_fill(0.11)
-            } else if row_idx % 2 == 1 {
-                self.subtle_fill(0.025)
-            } else {
-                [0.0, 0.0, 0.0, 0.0]
-            };
-            if row_bg[3] > 0.001 {
-                self.surface.push_rrect(
-                    list_r.x + (6.0 * dpi).round(),
-                    ry + 1.5,
-                    inner_w,
-                    row_h - 3.0,
-                    7.0 * dpi,
-                    row_bg,
-                    if selected { 1.0 } else { 0.0 },
-                    if selected { 0.34 } else { 0.0 },
-                );
+            match row {
+                ProcRow::Section { category, group_count } => {
+                    let sec_txt = format!("{} ({group_count})", category.label());
+                    let ty = ry + ((row_h - 14.0 * dpi) * 0.5).round();
+                    let accent = match category {
+                        ProcessCategory::App => [88, 198, 255],
+                        ProcessCategory::Background => muted,
+                        ProcessCategory::Windows => [166, 176, 198],
+                    };
+                    let sw = self.draw_text(&sec_txt, font_sec, 600, body.x + (6.0 * dpi).round(), ty, accent, 0.95);
+                    let lx = body.x + (14.0 * dpi).round() + sw;
+                    if lx < body.x + inner_w - (12.0 * dpi) {
+                        self.surface.push_rrect(
+                            lx,
+                            ry + (row_h * 0.5).round(),
+                            body.x + inner_w - lx - (8.0 * dpi).round(),
+                            1.0,
+                            0.0,
+                            self.subtle(0.08),
+                            0.0,
+                            0.0,
+                        );
+                    }
+                }
+                ProcRow::Group { group_idx } => {
+                    let Some(g) = self.groups.get(group_idx).cloned() else { continue };
+                    let selected = self.selection.as_ref() == Some(&ProcSelection::Group(g.key.clone()));
+                    let hovered = self.hover_row == Some(row_idx);
+                    if selected || hovered {
+                        let bg = if selected {
+                            [0.18, 0.56, 0.98, 0.30]
+                        } else {
+                            self.subtle(0.08)
+                        };
+                        self.surface
+                            .push_rrect(list_r.x, ry + 1.0, inner_w, row_h - 2.0, 6.0 * dpi, bg, 0.0, 0.0);
+                    }
+
+                    let mut rx = body.x;
+                    let ty = ry + ((row_h - 15.0 * dpi) * 0.5).round();
+                    let w0 = (inner_w * cols[0].2).floor();
+
+                    // Expand/collapse chevron for multi-process groups
+                    let chev_x = rx + (4.0 * dpi).round();
+                    let chev_w = (18.0 * dpi).round();
+                    if g.member_indices.len() > 1 {
+                        let expanded = self.expanded_groups.contains(&g.key);
+                        let cr = RectF { x: chev_x, y: ry, w: chev_w, h: row_h };
+                        self.draw_icon_centered(
+                            if expanded { "\u{E70D}" } else { "\u{E76C}" },
+                            (9.5 * dpi).round() as u32,
+                            cr,
+                            muted,
+                            0.92,
+                        );
+                        self.chevron_rects.push((g.key.clone(), cr));
+                    }
+
+                    // Real extracted 16x16 Windows app icon (or clean Fluent fallback)
+                    let ico_x = chev_x + chev_w + (2.0 * dpi).round();
+                    let ico_sz = (16.0 * dpi).round();
+                    let ico_y = ry + ((row_h - ico_sz) * 0.5).round();
+                    if let Some((ikey, pm)) = self.group_icon(&g.key, g.primary_pid) {
+                        self.surface.push_pixmap(ikey, &pm, ico_x, ico_y, ico_sz, ico_sz, 1.0, 0.0);
+                    } else {
+                        let fallback = match g.category {
+                            ProcessCategory::Windows => "\u{E713}",
+                            _ => "\u{E756}",
+                        };
+                        self.draw_icon(fallback, (13.0 * dpi).round() as u32, ico_x + 1.0, ico_y + 1.0, muted, 0.85);
+                    }
+
+                    let name_x = ico_x + ico_sz + (8.0 * dpi).round();
+                    let label = if g.member_indices.len() > 1 {
+                        format!("{} ({})", truncate_str(&g.display_name, 26), g.member_indices.len())
+                    } else {
+                        truncate_str(&g.display_name, 30)
+                    };
+                    self.draw_text(
+                        &label,
+                        font_row,
+                        if g.category == ProcessCategory::App || selected { 600 } else { 400 },
+                        name_x,
+                        ty,
+                        if selected { [255, 255, 255] } else { ink },
+                        1.0,
+                    );
+                    rx += w0;
+
+                    // PID (blank or primary when grouped with >1 children)
+                    let w1 = (inner_w * cols[1].2).floor();
+                    let pid_s = if g.member_indices.len() > 1 {
+                        format!("×{}", g.member_indices.len())
+                    } else {
+                        g.primary_pid.to_string()
+                    };
+                    self.draw_text_right(&pid_s, font_row, 400, rx + w1 - (10.0 * dpi).round(), ty, muted, 0.85);
+                    rx += w1;
+
+                    // CPU % + subtle bottom micro-bar
+                    let w2 = (inner_w * cols[2].2).floor();
+                    let bar_y = ry + row_h - (4.0 * dpi).round();
+                    if g.total_cpu_pct >= 0.4 {
+                        let bw = (w2 - 18.0 * dpi).max(20.0 * dpi);
+                        let fw = (bw * (g.total_cpu_pct / 60.0).clamp(0.06, 1.0)).max(bar_h);
+                        let col_b = if g.total_cpu_pct >= 25.0 {
+                            [0.98, 0.36, 0.36, 0.85]
+                        } else if g.total_cpu_pct >= 8.0 {
+                            [0.98, 0.72, 0.24, 0.82]
+                        } else {
+                            [0.24, 0.72, 1.0, 0.72]
+                        };
+                        self.surface.push_rrect(
+                            rx + w2 - (10.0 * dpi).round() - fw,
+                            bar_y,
+                            fw,
+                            bar_h,
+                            bar_h * 0.5,
+                            col_b,
+                            0.0,
+                            0.0,
+                        );
+                    }
+                    let cpu_col = if g.total_cpu_pct >= 25.0 {
+                        [255, 128, 118]
+                    } else if g.total_cpu_pct >= 8.0 {
+                        [255, 204, 102]
+                    } else {
+                        ink
+                    };
+                    self.draw_text_right(
+                        &format!("{:.1}%", g.total_cpu_pct),
+                        font_row,
+                        if g.total_cpu_pct >= 5.0 { 600 } else { 400 },
+                        rx + w2 - (10.0 * dpi).round(),
+                        ty,
+                        cpu_col,
+                        1.0,
+                    );
+                    rx += w2;
+
+                    // Memory + subtle bottom violet micro-bar
+                    let w3 = (inner_w * cols[3].2).floor();
+                    let m_frac = (g.total_working_set_bytes as f32 / mem_heat_cap).clamp(0.0, 1.0);
+                    if m_frac >= 0.03 {
+                        let bw = (w3 - 18.0 * dpi).max(24.0 * dpi);
+                        let fw = (bw * m_frac).max(bar_h);
+                        self.surface.push_rrect(
+                            rx + w3 - (10.0 * dpi).round() - fw,
+                            bar_y,
+                            fw,
+                            bar_h,
+                            bar_h * 0.5,
+                            [0.68, 0.48, 1.0, 0.78],
+                            0.0,
+                            0.0,
+                        );
+                    }
+                    self.draw_text_right(
+                        &format_bytes_mb(g.total_working_set_bytes),
+                        font_row,
+                        400,
+                        rx + w3 - (10.0 * dpi).round(),
+                        ty,
+                        ink,
+                        1.0,
+                    );
+                    rx += w3;
+
+                    // Disk I/O
+                    let w4 = (inner_w * cols[4].2).floor();
+                    let io_col = if g.total_io_bytes_per_sec >= 1024 * 1024 { [255, 198, 98] } else { muted };
+                    self.draw_text_right(
+                        &format_rate(g.total_io_bytes_per_sec),
+                        font_row,
+                        400,
+                        rx + w4 - (10.0 * dpi).round(),
+                        ty,
+                        io_col,
+                        1.0,
+                    );
+                    rx += w4;
+
+                    // Threads
+                    let w5 = (inner_w * cols[5].2).floor();
+                    self.draw_text_right(
+                        &g.total_threads.to_string(),
+                        font_row,
+                        400,
+                        rx + w5 - (10.0 * dpi).round(),
+                        ty,
+                        muted,
+                        0.9,
+                    );
+                }
+                ProcRow::Child { proc_idx, .. } => {
+                    let Some(p) = self.processes.get(proc_idx).cloned() else { continue };
+                    let selected = self.selection.as_ref() == Some(&ProcSelection::Pid(p.pid));
+                    let hovered = self.hover_row == Some(row_idx);
+                    if selected || hovered {
+                        let bg = if selected {
+                            [0.18, 0.56, 0.98, 0.28]
+                        } else {
+                            self.subtle(0.06)
+                        };
+                        self.surface
+                            .push_rrect(list_r.x + (18.0 * dpi).round(), ry + 1.0, inner_w - (18.0 * dpi).round(), row_h - 2.0, 5.0 * dpi, bg, 0.0, 0.0);
+                    }
+                    let mut rx = body.x;
+                    let ty = ry + ((row_h - 14.0 * dpi) * 0.5).round();
+                    let w0 = (inner_w * cols[0].2).floor();
+                    // Subtle tree guide line
+                    self.surface.push_rrect(
+                        rx + (26.0 * dpi).round(),
+                        ry,
+                        1.0,
+                        row_h,
+                        0.0,
+                        self.subtle(0.12),
+                        0.0,
+                        0.0,
+                    );
+                    self.draw_text(
+                        &format!("{}  (PID {})", truncate_str(&p.name, 26), p.pid),
+                        (11.5 * dpi).round() as u32,
+                        400,
+                        rx + (38.0 * dpi).round(),
+                        ty,
+                        if selected { [255, 255, 255] } else { muted },
+                        0.95,
+                    );
+                    rx += w0;
+
+                    let w1 = (inner_w * cols[1].2).floor();
+                    self.draw_text_right(&p.pid.to_string(), (11.5 * dpi).round() as u32, 400, rx + w1 - (10.0 * dpi).round(), ty, muted, 0.85);
+                    rx += w1;
+
+                    let w2 = (inner_w * cols[2].2).floor();
+                    self.draw_text_right(&format!("{:.1}%", p.cpu_pct), (11.5 * dpi).round() as u32, 400, rx + w2 - (10.0 * dpi).round(), ty, muted, 0.95);
+                    rx += w2;
+
+                    let w3 = (inner_w * cols[3].2).floor();
+                    self.draw_text_right(&format_bytes_mb(p.working_set_bytes), (11.5 * dpi).round() as u32, 400, rx + w3 - (10.0 * dpi).round(), ty, muted, 0.95);
+                    rx += w3;
+
+                    let w4 = (inner_w * cols[4].2).floor();
+                    self.draw_text_right(&format_rate(p.io_bytes_per_sec), (11.5 * dpi).round() as u32, 400, rx + w4 - (10.0 * dpi).round(), ty, muted, 0.85);
+                    rx += w4;
+
+                    let w5 = (inner_w * cols[5].2).floor();
+                    self.draw_text_right(&p.threads.to_string(), (11.5 * dpi).round() as u32, 400, rx + w5 - (10.0 * dpi).round(), ty, muted, 0.85);
+                }
             }
-
-            let mut rx = body.x + (10.0 * dpi).round();
-            let ty = ry + ((row_h - (15.0 * dpi)) * 0.5).round();
-
-            // Name + Activity status dot
-            let w0 = (inner_w * cols[0].2).floor();
-            let dot_sz = (6.0 * dpi).round();
-            let dot_col = if p.cpu_pct >= 20.0 {
-                [1.0, 0.42, 0.38, 0.95]
-            } else if p.cpu_pct >= 2.0 {
-                [0.24, 0.76, 1.0, 0.95]
-            } else if p.io_bytes_per_sec >= 512 * 1024 {
-                [1.0, 0.72, 0.24, 0.92]
-            } else {
-                self.subtle_fill(0.24)
-            };
-            self.surface.push_rrect(
-                rx + (6.0 * dpi).round(),
-                ry + (row_h - dot_sz) * 0.5,
-                dot_sz,
-                dot_sz,
-                dot_sz * 0.5,
-                dot_col,
-                0.0,
-                0.0,
-            );
-            let name_txt = truncate_str(&p.name, 32);
-            self.draw_text(
-                &name_txt,
-                font_row,
-                if selected { 600 } else { 400 },
-                rx + (18.0 * dpi).round(),
-                ty,
-                if selected { [255, 255, 255] } else { ink },
-                1.0,
-            );
-            rx += w0;
-
-            // PID
-            let w1 = (inner_w * cols[1].2).floor();
-            self.draw_text_right(&p.pid.to_string(), font_row, 400, rx + w1 - (10.0 * dpi).round(), ty, muted, 1.0);
-            rx += w1;
-
-            // CPU % with clean fixed-width bottom micro-bar (zero overlap behind digits)
-            let w2 = (inner_w * cols[2].2).floor();
-            let bar_w2 = (w2 - 20.0 * dpi).max(24.0 * dpi);
-            let bar_x2 = rx + w2 - (10.0 * dpi).round() - bar_w2;
-            let bar_y = ry + row_h - (5.0 * dpi).round();
-            let bar_h = (2.5 * dpi).round().max(2.0);
-            if p.cpu_pct >= 0.3 {
-                let frac = (p.cpu_pct / 60.0).clamp(0.05, 1.0);
-                let fill_w = (bar_w2 * frac).max(bar_h);
-                let hcol = if p.cpu_pct >= 30.0 {
-                    [0.98, 0.36, 0.36, 0.85]
-                } else if p.cpu_pct >= 10.0 {
-                    [0.98, 0.72, 0.24, 0.82]
-                } else {
-                    [0.24, 0.72, 1.0, 0.72]
-                };
-                self.surface
-                    .push_rrect(bar_x2, bar_y, bar_w2, bar_h, bar_h * 0.5, self.subtle_fill(0.09), 0.0, 0.0);
-                self.surface
-                    .push_rrect(bar_x2 + bar_w2 - fill_w, bar_y, fill_w, bar_h, bar_h * 0.5, hcol, 0.0, 0.0);
-            }
-            let cpu_col = if p.cpu_pct >= 25.0 {
-                [255, 128, 118]
-            } else if p.cpu_pct >= 8.0 {
-                [255, 204, 102]
-            } else {
-                ink
-            };
-            self.draw_text_right(
-                &format!("{:.1}%", p.cpu_pct),
-                font_row,
-                if p.cpu_pct >= 5.0 { 600 } else { 400 },
-                rx + w2 - (10.0 * dpi).round(),
-                ty - 1.0,
-                cpu_col,
-                1.0,
-            );
-            rx += w2;
-
-            // Memory with clean fixed-width bottom violet micro-bar (zero overlap behind "MB")
-            let w3 = (inner_w * cols[3].2).floor();
-            let m_frac = (p.working_set_bytes as f32 / mem_heat_cap).clamp(0.0, 1.0);
-            if m_frac >= 0.03 {
-                let bar_w3 = (w3 - 20.0 * dpi).max(28.0 * dpi);
-                let bar_x3 = rx + w3 - (10.0 * dpi).round() - bar_w3;
-                let fill_w = (bar_w3 * m_frac).max(bar_h);
-                self.surface
-                    .push_rrect(bar_x3, bar_y, bar_w3, bar_h, bar_h * 0.5, self.subtle_fill(0.09), 0.0, 0.0);
-                self.surface.push_rrect(
-                    bar_x3 + bar_w3 - fill_w,
-                    bar_y,
-                    fill_w,
-                    bar_h,
-                    bar_h * 0.5,
-                    [0.68, 0.48, 1.0, 0.78],
-                    0.0,
-                    0.0,
-                );
-            }
-            let mem_txt = format_bytes_mb(p.working_set_bytes);
-            self.draw_text_right(&mem_txt, font_row, 400, rx + w3 - (10.0 * dpi).round(), ty - 1.0, ink, 1.0);
-            rx += w3;
-
-            // Disk I/O
-            let w4 = (inner_w * cols[4].2).floor();
-            let io_txt = format_rate(p.io_bytes_per_sec);
-            let io_col = if p.io_bytes_per_sec >= 1024 * 1024 { [255, 198, 98] } else { muted };
-            self.draw_text_right(&io_txt, font_row, 400, rx + w4 - (10.0 * dpi).round(), ty, io_col, 1.0);
-            rx += w4;
-
-            // Threads
-            let w5 = (inner_w * cols[5].2).floor();
-            self.draw_text_right(&p.threads.to_string(), font_row, 400, rx + w5 - (10.0 * dpi).round(), ty, muted, 1.0);
         }
         self.surface.pop_scissor();
         self.render_scrollbar(list_r);
@@ -1307,9 +1385,9 @@ impl TaskMgrApp {
 
     fn render_performance_tab(&mut self, body: RectF) {
         let dpi = self.dpi;
-        let pad = (12.0 * dpi).round();
-        let gap = (12.0 * dpi).round();
-        let cw = ((body.w - pad * 2.0 - gap) * 0.5).floor();
+        let pad = (10.0 * dpi).round();
+        let gap = (20.0 * dpi).round();
+        let cw = ((body.w - gap) * 0.5).floor();
         let ch = ((body.h - pad * 2.0 - gap) * 0.5).floor();
         let ink = self.ink();
         let muted = self.muted();
@@ -1318,13 +1396,35 @@ impl TaskMgrApp {
         let font_axis = (10.0 * dpi).round() as u32;
         let io_max = self.io_hist.max_val(10.0);
 
-        let cards = [
+        // Open 2x2 quadrants separated by thin hairlines (no heavy box borders!)
+        self.surface.push_rrect(
+            body.x + cw + (gap * 0.5).round(),
+            body.y + pad,
+            1.0,
+            body.h - pad * 2.0,
+            0.0,
+            self.subtle(0.10),
+            0.0,
+            0.0,
+        );
+        self.surface.push_rrect(
+            body.x,
+            body.y + pad + ch + (gap * 0.5).round(),
+            body.w,
+            1.0,
+            0.0,
+            self.subtle(0.10),
+            0.0,
+            0.0,
+        );
+
+        let quads = [
             (
                 "\u{E950}",
                 "CPU 实时利用率",
                 format!("{:.1}%", self.summary.cpu_pct),
                 format!(
-                    "{} 逻辑核心 · {} 进程 · {} 线程 · {} 句柄",
+                    "{} 核心 · {} 进程 · {} 线程 · {} 句柄",
                     self.summary.logical_cores,
                     self.summary.process_count,
                     self.summary.thread_count,
@@ -1334,14 +1434,14 @@ impl TaskMgrApp {
                 "50%",
                 "0%",
                 [0.24, 0.72, 1.0, 1.0],
-                [0.24, 0.72, 1.0, 0.22],
+                [0.24, 0.72, 1.0, 0.20],
                 [88, 198, 255],
                 self.cpu_hist.as_slice().to_vec(),
                 100.0f32,
             ),
             (
                 "\u{E964}",
-                "物理内存 & 提交量",
+                "物理内存",
                 format!(
                     "{} / {} ({:.1}%)",
                     format_bytes_gb(self.summary.ram_used_bytes),
@@ -1349,7 +1449,7 @@ impl TaskMgrApp {
                     self.summary.ram_pct
                 ),
                 format!(
-                    "可用 {} · 系统已提交 {} / {}",
+                    "可用 {} · 提交 {} / {}",
                     format_bytes_gb(self.summary.ram_total_bytes.saturating_sub(self.summary.ram_used_bytes)),
                     format_bytes_gb(self.summary.commit_used_bytes),
                     format_bytes_gb(self.summary.commit_limit_bytes)
@@ -1358,14 +1458,14 @@ impl TaskMgrApp {
                 "50%",
                 "0%",
                 [0.68, 0.48, 1.0, 1.0],
-                [0.68, 0.48, 1.0, 0.22],
+                [0.68, 0.48, 1.0, 0.20],
                 [186, 146, 255],
                 self.ram_hist.as_slice().to_vec(),
                 100.0f32,
             ),
             (
                 "\u{E7F4}",
-                "GPU 硬件显存",
+                "GPU 显存",
                 format!(
                     "{} / {} ({:.1}%)",
                     format_bytes_gb(self.gpu_info.dedicated_used_bytes),
@@ -1373,7 +1473,7 @@ impl TaskMgrApp {
                     self.gpu_info.vram_pct
                 ),
                 format!(
-                    "{} · 共享显存已用 {}",
+                    "{} · 共享已用 {}",
                     truncate_str(&self.gpu_info.adapter_name, 34),
                     format_bytes_mb(self.gpu_info.shared_used_bytes)
                 ),
@@ -1381,17 +1481,17 @@ impl TaskMgrApp {
                 "50%",
                 "0%",
                 [0.18, 0.84, 0.56, 1.0],
-                [0.18, 0.84, 0.56, 0.22],
+                [0.18, 0.84, 0.56, 0.20],
                 [76, 226, 160],
                 self.gpu_hist.as_slice().to_vec(),
                 100.0f32,
             ),
             (
                 "\u{EDA2}",
-                "进程综合磁盘 / I/O 吞吐",
+                "磁盘 / I/O 吞吐",
                 format_rate(self.summary.total_io_bytes_per_sec),
                 format!(
-                    "60s 峰值 {:.1} MB/s · 系统已运行 {}",
+                    "60s 峰值 {:.1} MB/s · 已运行 {}",
                     self.io_hist.max_val(0.0),
                     format_uptime(self.summary.uptime_secs)
                 ),
@@ -1399,7 +1499,7 @@ impl TaskMgrApp {
                 "50%",
                 "0",
                 [1.0, 0.70, 0.24, 1.0],
-                [1.0, 0.70, 0.24, 0.22],
+                [1.0, 0.70, 0.24, 0.20],
                 [255, 192, 88],
                 self.io_hist.as_slice().to_vec(),
                 io_max,
@@ -1407,91 +1507,79 @@ impl TaskMgrApp {
         ];
 
         for (i, (icon, title, val, sub, y_top, y_mid, y_bot, stroke, fill, accent_rgb, hist, max_v)) in
-            cards.into_iter().enumerate()
+            quads.into_iter().enumerate()
         {
             let col = (i % 2) as f32;
             let row = (i / 2) as f32;
-            let x = body.x + pad + col * (cw + gap);
+            let x = body.x + col * (cw + gap);
             let y = body.y + pad + row * (ch + gap);
-            self.surface.push_rrect(
-                x,
-                y,
-                cw,
-                ch,
-                12.0 * dpi,
-                self.card_fill(if self.dark_mode { 0.44 } else { 0.62 }),
-                1.0,
-                0.16,
-            );
-            let lx = x + (14.0 * dpi).round();
-            let iw = self.draw_icon(icon, (13.0 * dpi).round() as u32, lx, y + (12.0 * dpi).round(), accent_rgb, 1.0);
-            self.draw_text(title, font_t, 600, lx + iw + (7.0 * dpi).round(), y + (10.0 * dpi).round(), ink, 1.0);
-            self.draw_text_right(&val, font_t, 700, x + cw - (14.0 * dpi).round(), y + (10.0 * dpi).round(), ink, 1.0);
-            self.draw_text(&sub, font_s, 400, lx, y + (32.0 * dpi).round(), muted, 0.94);
+            let iw = self.draw_icon(icon, (13.0 * dpi).round() as u32, x + 2.0, y + (4.0 * dpi).round(), accent_rgb, 1.0);
+            self.draw_text(title, font_t, 600, x + iw + (9.0 * dpi).round(), y + (2.0 * dpi).round(), ink, 1.0);
+            self.draw_text_right(&val, font_t, 700, x + cw - (4.0 * dpi).round(), y + (2.0 * dpi).round(), ink, 1.0);
+            self.draw_text(&sub, font_s, 400, x + 2.0, y + (24.0 * dpi).round(), muted, 0.92);
 
             let axis_w = (32.0 * dpi).round();
-            let gx = lx + axis_w;
-            let gy = y + (54.0 * dpi).round();
-            let gw = (cw - (28.0 * dpi).round() - axis_w).max(20.0);
-            let gh = (ch - (68.0 * dpi).round()).max(24.0);
+            let gx = x + axis_w;
+            let gy = y + (46.0 * dpi).round();
+            let gw = (cw - axis_w - (4.0 * dpi).round()).max(20.0);
+            let gh = (ch - (54.0 * dpi).round()).max(24.0);
 
             self.draw_text_right(y_top, font_axis, 400, gx - (6.0 * dpi).round(), gy - 2.0, muted, 0.78);
             self.draw_text_right(y_mid, font_axis, 400, gx - (6.0 * dpi).round(), gy + gh * 0.5 - (6.0 * dpi).round(), muted, 0.78);
             self.draw_text_right(y_bot, font_axis, 400, gx - (6.0 * dpi).round(), gy + gh - (11.0 * dpi).round(), muted, 0.78);
 
-            self.surface
-                .push_rrect(gx, gy, gw, gh, 9.0 * dpi, self.subtle_fill(0.05), 1.0, 0.12);
-            for frac in [0.25f32, 0.5, 0.75] {
+            for frac in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
                 let ly = (gy + gh * frac).round();
                 self.surface
-                    .push_rrect(gx + 1.0, ly, gw - 2.0, 1.0, 0.0, self.subtle_fill(0.09), 0.0, 0.0);
+                    .push_rrect(gx, ly, gw, 1.0, 0.0, self.subtle(if frac == 0.0 || frac == 1.0 { 0.14 } else { 0.07 }), 0.0, 0.0);
             }
-            self.surface.push_sparkline(
-                gx + 2.0,
-                gy + 2.0,
-                gw - 4.0,
-                gh - 4.0,
-                &hist,
-                max_v,
-                2.2 * dpi,
-                stroke,
-                Some(fill),
-            );
+            self.surface
+                .push_sparkline(gx, gy + 1.0, gw, gh - 2.0, &hist, max_v, 2.2 * dpi, stroke, Some(fill));
             if let Some(&last_v) = hist.last() {
-                let ny = (gy + 2.0) + (gh - 4.0) * (1.0 - (last_v / max_v.max(1e-5)).clamp(0.0, 1.0));
+                let ny = (gy + 1.0) + (gh - 2.0) * (1.0 - (last_v / max_v.max(1e-5)).clamp(0.0, 1.0));
                 let glow = (12.0 * dpi).round();
                 let dot = (6.0 * dpi).round();
-                let ex = gx + gw - 3.0;
                 self.surface
-                    .push_glow(ex - glow * 0.5, ny - glow * 0.5, glow, glow, stroke);
-                self.surface
-                    .push_rrect(ex - dot * 0.5, ny - dot * 0.5, dot, dot, dot * 0.5, [1.0, 1.0, 1.0, 1.0], 0.0, 0.0);
+                    .push_glow(gx + gw - glow * 0.5, ny - glow * 0.5, glow, glow, stroke);
+                self.surface.push_rrect(
+                    gx + gw - dot * 0.5,
+                    ny - dot * 0.5,
+                    dot,
+                    dot,
+                    dot * 0.5,
+                    [1.0, 1.0, 1.0, 1.0],
+                    0.0,
+                    0.0,
+                );
             }
         }
     }
 
     fn render_startup_tab(&mut self, body: RectF) {
         let dpi = self.dpi;
-        let hdr_h = (34.0 * dpi).round();
-        let row_h = (34.0 * dpi).round();
+        let hdr_h = (32.0 * dpi).round();
+        let row_h = (32.0 * dpi).round();
         let sb_w = (12.0 * dpi).round();
-        let inner_w = body.w - sb_w - (8.0 * dpi).round();
+        let inner_w = body.w - sb_w;
         let ink = self.ink();
         let muted = self.muted();
         let font_hdr = (11.5 * dpi).round() as u32;
         let font_row = (12.0 * dpi).round() as u32;
 
-        self.surface
-            .push_rrect(body.x + 1.0, body.y + 1.0, body.w - 2.0, hdr_h - 1.0, 11.0 * dpi, self.subtle_fill(0.06), 0.0, 0.0);
-        self.surface
-            .push_rrect(body.x + 1.0, body.y + hdr_h, body.w - 2.0, 1.0, 0.0, self.subtle_fill(0.12), 0.0, 0.0);
         let hy = body.y + ((hdr_h - 14.0 * dpi) * 0.5).round();
-        self.draw_text("启动项名称", font_hdr, 600, body.x + (16.0 * dpi).round(), hy, muted, 1.0);
+        self.draw_text("启动项名称", font_hdr, 600, body.x + (6.0 * dpi).round(), hy, muted, 1.0);
         self.draw_text("作用域", font_hdr, 600, body.x + (inner_w * 0.27).round(), hy, muted, 1.0);
         self.draw_text("状态", font_hdr, 600, body.x + (inner_w * 0.37).round(), hy, muted, 1.0);
-        self.draw_text("启动命令", font_hdr, 600, body.x + (inner_w * 0.49).round(), hy, muted, 1.0);
+        self.draw_text("启动命令", font_hdr, 600, body.x + (inner_w * 0.48).round(), hy, muted, 1.0);
+        self.surface
+            .push_rrect(body.x, body.y + hdr_h, body.w, 1.0, 0.0, self.subtle(0.10), 0.0, 0.0);
 
-        let list_r = RectF { x: body.x, y: body.y + hdr_h + 1.0, w: body.w, h: (body.h - hdr_h - 2.0).max(1.0) };
+        let list_r = RectF {
+            x: body.x,
+            y: body.y + hdr_h + 2.0,
+            w: body.w,
+            h: (body.h - hdr_h - (6.0 * dpi).round()).max(1.0),
+        };
         self.table_rect = list_r;
         self.viewport.row_height = row_h;
         self.viewport.viewport_height = list_r.h;
@@ -1506,42 +1594,29 @@ impl TaskMgrApp {
             let ry = list_r.y + self.viewport.row_y(row_idx);
             let selected = self.selected_startup.as_deref() == Some(item.name.as_str());
             let hovered = self.hover_row == Some(row_idx);
-            let bg = if selected {
-                [0.18, 0.56, 0.98, 0.42]
-            } else if hovered {
-                self.subtle_fill(0.11)
-            } else if row_idx % 2 == 1 {
-                self.subtle_fill(0.025)
-            } else {
-                [0.0, 0.0, 0.0, 0.0]
-            };
-            if bg[3] > 0.001 {
+            if selected || hovered {
+                let bg = if selected { [0.18, 0.56, 0.98, 0.30] } else { self.subtle(0.08) };
                 self.surface
-                    .push_rrect(list_r.x + (6.0 * dpi).round(), ry + 1.5, inner_w, row_h - 3.0, 7.0 * dpi, bg, 0.0, 0.0);
+                    .push_rrect(list_r.x, ry + 1.0, inner_w, row_h - 2.0, 6.0 * dpi, bg, 0.0, 0.0);
             }
             let ty = ry + ((row_h - 15.0 * dpi) * 0.5).round();
-            self.draw_text(&truncate_str(&item.name, 24), font_row, 500, body.x + (16.0 * dpi).round(), ty, ink, 1.0);
+            self.draw_text(&truncate_str(&item.name, 25), font_row, 500, body.x + (6.0 * dpi).round(), ty, ink, 1.0);
             let scope_s = match item.scope {
                 StartupScope::CurrentUser => "当前用户",
                 StartupScope::LocalMachine => "本机系统",
             };
             self.draw_text(scope_s, font_row, 400, body.x + (inner_w * 0.27).round(), ty, muted, 1.0);
-            // Status badge pill
-            let px = body.x + (inner_w * 0.37).round();
-            let pw = (54.0 * dpi).round();
-            let ph = (20.0 * dpi).round();
-            let py = ry + (row_h - ph) * 0.5;
-            let (pbg, st_s, st_col) = if item.enabled {
-                ([0.16, 0.76, 0.48, 0.22], "已启用", [96, 232, 162])
+            let dot_sz = (6.0 * dpi).round();
+            let sx = body.x + (inner_w * 0.37).round();
+            let (dot_col, st_s, st_col) = if item.enabled {
+                ([0.24, 0.86, 0.56, 1.0], "已启用", [96, 232, 162])
             } else {
-                ([0.86, 0.30, 0.34, 0.22], "已禁用", [244, 142, 146])
+                ([0.92, 0.42, 0.44, 0.9], "已禁用", [244, 142, 146])
             };
-            self.surface.push_rrect(px, py, pw, ph, ph * 0.5, pbg, 0.0, 0.0);
-            if let Some(m) = self.text.get_or_rasterize(st_s, (10.5 * dpi).round() as u32, 600) {
-                self.surface
-                    .push_text_ct(&m, px + (pw - m.w as f32) * 0.5, py + (ph - m.h as f32) * 0.5, st_col, 1.0);
-            }
-            self.draw_text(&truncate_str(&item.command, 56), (11.0 * dpi).round() as u32, 400, body.x + (inner_w * 0.49).round(), ty + 1.0, muted, 0.9);
+            self.surface
+                .push_rrect(sx, ry + (row_h - dot_sz) * 0.5, dot_sz, dot_sz, dot_sz * 0.5, dot_col, 0.0, 0.0);
+            self.draw_text(st_s, font_row, 500, sx + dot_sz + (6.0 * dpi).round(), ty, st_col, 1.0);
+            self.draw_text(&truncate_str(&item.command, 56), (11.0 * dpi).round() as u32, 400, body.x + (inner_w * 0.48).round(), ty + 1.0, muted, 0.9);
         }
         self.surface.pop_scissor();
         self.render_scrollbar(list_r);
@@ -1549,26 +1624,29 @@ impl TaskMgrApp {
 
     fn render_services_tab(&mut self, body: RectF) {
         let dpi = self.dpi;
-        let hdr_h = (34.0 * dpi).round();
+        let hdr_h = (32.0 * dpi).round();
         let row_h = (30.0 * dpi).round();
         let sb_w = (12.0 * dpi).round();
-        let inner_w = body.w - sb_w - (8.0 * dpi).round();
+        let inner_w = body.w - sb_w;
         let ink = self.ink();
         let muted = self.muted();
         let font_hdr = (11.5 * dpi).round() as u32;
         let font_row = (12.0 * dpi).round() as u32;
 
-        self.surface
-            .push_rrect(body.x + 1.0, body.y + 1.0, body.w - 2.0, hdr_h - 1.0, 11.0 * dpi, self.subtle_fill(0.06), 0.0, 0.0);
-        self.surface
-            .push_rrect(body.x + 1.0, body.y + hdr_h, body.w - 2.0, 1.0, 0.0, self.subtle_fill(0.12), 0.0, 0.0);
         let hy = body.y + ((hdr_h - 14.0 * dpi) * 0.5).round();
-        self.draw_text("服务名称", font_hdr, 600, body.x + (16.0 * dpi).round(), hy, muted, 1.0);
+        self.draw_text("服务名称", font_hdr, 600, body.x + (6.0 * dpi).round(), hy, muted, 1.0);
         self.draw_text("PID", font_hdr, 600, body.x + (inner_w * 0.27).round(), hy, muted, 1.0);
         self.draw_text("状态", font_hdr, 600, body.x + (inner_w * 0.36).round(), hy, muted, 1.0);
-        self.draw_text("显示描述", font_hdr, 600, body.x + (inner_w * 0.49).round(), hy, muted, 1.0);
+        self.draw_text("显示描述", font_hdr, 600, body.x + (inner_w * 0.48).round(), hy, muted, 1.0);
+        self.surface
+            .push_rrect(body.x, body.y + hdr_h, body.w, 1.0, 0.0, self.subtle(0.10), 0.0, 0.0);
 
-        let list_r = RectF { x: body.x, y: body.y + hdr_h + 1.0, w: body.w, h: (body.h - hdr_h - 2.0).max(1.0) };
+        let list_r = RectF {
+            x: body.x,
+            y: body.y + hdr_h + 2.0,
+            w: body.w,
+            h: (body.h - hdr_h - (6.0 * dpi).round()).max(1.0),
+        };
         self.table_rect = list_r;
         self.viewport.row_height = row_h;
         self.viewport.viewport_height = list_r.h;
@@ -1583,38 +1661,26 @@ impl TaskMgrApp {
             let ry = list_r.y + self.viewport.row_y(row_idx);
             let selected = self.selected_service.as_deref() == Some(svc.name.as_str());
             let hovered = self.hover_row == Some(row_idx);
-            let bg = if selected {
-                [0.18, 0.56, 0.98, 0.42]
-            } else if hovered {
-                self.subtle_fill(0.11)
-            } else if row_idx % 2 == 1 {
-                self.subtle_fill(0.025)
-            } else {
-                [0.0, 0.0, 0.0, 0.0]
-            };
-            if bg[3] > 0.001 {
+            if selected || hovered {
+                let bg = if selected { [0.18, 0.56, 0.98, 0.30] } else { self.subtle(0.08) };
                 self.surface
-                    .push_rrect(list_r.x + (6.0 * dpi).round(), ry + 1.5, inner_w, row_h - 3.0, 7.0 * dpi, bg, 0.0, 0.0);
+                    .push_rrect(list_r.x, ry + 1.0, inner_w, row_h - 2.0, 6.0 * dpi, bg, 0.0, 0.0);
             }
             let ty = ry + ((row_h - 15.0 * dpi) * 0.5).round();
-            self.draw_text(&truncate_str(&svc.name, 25), font_row, 500, body.x + (16.0 * dpi).round(), ty, ink, 1.0);
+            self.draw_text(&truncate_str(&svc.name, 26), font_row, 500, body.x + (6.0 * dpi).round(), ty, ink, 1.0);
             let pid_s = if svc.pid > 0 { svc.pid.to_string() } else { "—".to_string() };
             self.draw_text(&pid_s, font_row, 400, body.x + (inner_w * 0.27).round(), ty, muted, 1.0);
-            let px = body.x + (inner_w * 0.36).round();
-            let pw = (62.0 * dpi).round();
-            let ph = (20.0 * dpi).round();
-            let py = ry + (row_h - ph) * 0.5;
-            let (pbg, st_col) = match svc.state {
-                ServiceState::Running => ([0.16, 0.76, 0.48, 0.22], [96, 232, 162]),
-                ServiceState::Stopped => (self.subtle_fill(0.08), muted),
-                ServiceState::Paused | ServiceState::Pending => ([0.96, 0.68, 0.20, 0.22], [255, 204, 102]),
+            let dot_sz = (6.0 * dpi).round();
+            let sx = body.x + (inner_w * 0.36).round();
+            let (dot_col, st_col) = match svc.state {
+                ServiceState::Running => ([0.24, 0.86, 0.56, 1.0], [96, 232, 162]),
+                ServiceState::Stopped => (self.subtle(0.28), muted),
+                ServiceState::Paused | ServiceState::Pending => ([0.98, 0.72, 0.24, 1.0], [255, 204, 102]),
             };
-            self.surface.push_rrect(px, py, pw, ph, ph * 0.5, pbg, 0.0, 0.0);
-            if let Some(m) = self.text.get_or_rasterize(svc.state.label(), (10.5 * dpi).round() as u32, 600) {
-                self.surface
-                    .push_text_ct(&m, px + (pw - m.w as f32) * 0.5, py + (ph - m.h as f32) * 0.5, st_col, 1.0);
-            }
-            self.draw_text(&truncate_str(&svc.display_name, 46), (11.5 * dpi).round() as u32, 400, body.x + (inner_w * 0.49).round(), ty, muted, 0.92);
+            self.surface
+                .push_rrect(sx, ry + (row_h - dot_sz) * 0.5, dot_sz, dot_sz, dot_sz * 0.5, dot_col, 0.0, 0.0);
+            self.draw_text(svc.state.label(), font_row, 500, sx + dot_sz + (6.0 * dpi).round(), ty, st_col, 1.0);
+            self.draw_text(&truncate_str(&svc.display_name, 48), (11.5 * dpi).round() as u32, 400, body.x + (inner_w * 0.48).round(), ty, muted, 0.92);
         }
         self.surface.pop_scissor();
         self.render_scrollbar(list_r);
@@ -1622,10 +1688,10 @@ impl TaskMgrApp {
 
     fn render_scrollbar(&mut self, list_r: RectF) {
         let dpi = self.dpi;
-        let track_y = list_r.y + (5.0 * dpi).round();
-        let track_h = (list_r.h - (10.0 * dpi).round()).max(10.0);
-        let sw = (6.0 * dpi).round();
-        let sx = list_r.x + list_r.w - sw - (5.0 * dpi).round();
+        let track_y = list_r.y + (4.0 * dpi).round();
+        let track_h = (list_r.h - (8.0 * dpi).round()).max(10.0);
+        let sw = (5.0 * dpi).round();
+        let sx = list_r.x + list_r.w - sw - 2.0;
         self.scrollbar_track = RectF {
             x: sx - (4.0 * dpi).round(),
             y: track_y,
@@ -1639,46 +1705,137 @@ impl TaskMgrApp {
                 w: sw + (8.0 * dpi).round(),
                 h: th,
             };
-            let alpha = if self.scrollbar_dragging { 0.58 } else { 0.32 };
+            let alpha = if self.scrollbar_dragging { 0.54 } else { 0.28 };
             self.surface
-                .push_rrect(sx, track_y + ty, sw, th, sw * 0.5, self.subtle_fill(alpha), 0.0, 0.0);
+                .push_rrect(sx, track_y + ty, sw, th, sw * 0.5, self.subtle(alpha), 0.0, 0.0);
         } else {
             self.scrollbar_thumb = RectF::default();
         }
     }
 
-    fn trigger_kill_selected(&mut self) {
-        if let Some(pid) = self.selected_pid {
-            match terminate_process(pid) {
-                ActionResult::Ok => {
-                    self.set_status(format!("已结束进程 PID {pid}"), false);
-                    self.sample_telemetry();
-                }
-                ActionResult::AccessDenied => self.set_status("权限不足：请点击右下角「以管理员运行」后重试", true),
-                _ => self.set_status("结束进程失败", true),
+    fn trigger_clean_ram(&mut self) {
+        let (cnt, freed) = trim_system_memory(&self.processes);
+        self.sample_telemetry();
+        self.set_status(
+            format!("内存清理完成：已整理 {cnt} 个进程，释放 {}", format_bytes_mb(freed)),
+            false,
+        );
+    }
+
+    fn trigger_trim_selected(&mut self) {
+        let pids = self.selected_target_pids();
+        if pids.is_empty() {
+            self.set_status("请先选中一个应用或进程", true);
+            return;
+        }
+        let (cnt, freed) = if pids.len() == 1 {
+            match trim_process_memory(pids[0]) {
+                Some(b) => (1, b),
+                None => (0, 0),
             }
         } else {
-            self.set_status("请先选中一个进程", true);
+            trim_group_memory(&pids)
+        };
+        if cnt > 0 {
+            self.sample_telemetry();
+            self.set_status(format!("已释放 {cnt} 个进程的工作集：{}", format_bytes_mb(freed)), false);
+        } else {
+            self.set_status("权限不足：请点击「管理员提权」后重试", true);
+        }
+    }
+
+    fn trigger_kill_selected(&mut self) {
+        let pids = self.selected_target_pids();
+        if pids.is_empty() {
+            self.set_status("请先选中一个应用或进程", true);
+            return;
+        }
+        let mut ok_n = 0usize;
+        let mut denied = 0usize;
+        for pid in pids {
+            match terminate_process(pid) {
+                ActionResult::Ok => ok_n += 1,
+                ActionResult::AccessDenied => denied += 1,
+                _ => {}
+            }
+        }
+        if ok_n > 0 {
+            self.sample_telemetry();
+            self.set_status(format!("已结束 {ok_n} 个进程"), false);
+        } else if denied > 0 {
+            self.set_status("权限不足：请点击右下角「管理员提权」后重试", true);
+        } else {
+            self.set_status("结束任务失败", true);
         }
     }
 
     fn step_selection(&mut self, delta: isize) {
-        if self.tab != Tab::Processes || self.filtered_procs.is_empty() {
+        if self.tab != Tab::Processes || self.rows.is_empty() {
             return;
         }
-        let cur_idx = self
-            .selected_pid
-            .and_then(|pid| self.filtered_procs.iter().position(|&i| self.processes[i].pid == pid))
+        let cur = self
+            .rows
+            .iter()
+            .position(|r| match (r, &self.selection) {
+                (ProcRow::Group { group_idx }, Some(ProcSelection::Group(k))) => {
+                    self.groups.get(*group_idx).is_some_and(|g| &g.key == k)
+                }
+                (ProcRow::Child { proc_idx, .. }, Some(ProcSelection::Pid(pid))) => {
+                    self.processes.get(*proc_idx).is_some_and(|p| p.pid == *pid)
+                }
+                _ => false,
+            })
             .unwrap_or(0);
-        let next = (cur_idx as isize + delta).clamp(0, self.filtered_procs.len() as isize - 1) as usize;
-        let pid = self.processes[self.filtered_procs[next]].pid;
-        self.select_pid(pid);
+
+        let mut next = (cur as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize;
+        if matches!(self.rows.get(next), Some(ProcRow::Section { .. })) {
+            let step = if delta >= 0 { 1isize } else { -1isize };
+            next = (next as isize + step).clamp(0, self.rows.len() as isize - 1) as usize;
+        }
+        match self.rows.get(next) {
+            Some(ProcRow::Group { group_idx }) => {
+                if let Some(g) = self.groups.get(*group_idx) {
+                    self.selection = Some(ProcSelection::Group(g.key.clone()));
+                }
+            }
+            Some(ProcRow::Child { proc_idx, .. }) => {
+                if let Some(p) = self.processes.get(*proc_idx) {
+                    self.selection = Some(ProcSelection::Pid(p.pid));
+                }
+            }
+            _ => {}
+        }
+        self.update_selected_path_cache();
         self.viewport.ensure_row_visible(next);
         self.render();
     }
 
+    fn toggle_group_expand(&mut self, key: &str) {
+        if self.expanded_groups.contains(key) {
+            self.expanded_groups.remove(key);
+        } else {
+            self.expanded_groups.insert(key.to_string());
+        }
+        self.rebuild_rows();
+        self.render();
+    }
+
+    fn on_double_click(&mut self, x: f32, y: f32) {
+        if self.tab == Tab::Processes && self.table_rect.contains(x, y) {
+            if let Some(row_idx) = self.viewport.hit_test(y - self.table_rect.y) {
+                if let Some(ProcRow::Group { group_idx }) = self.rows.get(row_idx) {
+                    if let Some(g) = self.groups.get(*group_idx) {
+                        if g.member_indices.len() > 1 {
+                            let key = g.key.clone();
+                            self.toggle_group_expand(&key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn on_left_down(&mut self, x: f32, y: f32) {
-        // Scrollbar thumb or track interaction
         if self.tab != Tab::Performance && self.scrollbar_track.w > 0.0 && self.scrollbar_track.contains(x, y) {
             if self.scrollbar_thumb.h > 0.0 && self.scrollbar_thumb.contains(x, y) {
                 self.scrollbar_dragging = true;
@@ -1695,6 +1852,12 @@ impl TaskMgrApp {
                 self.render();
                 return;
             }
+        }
+
+        // Check group expand chevron hit first
+        if let Some((key, _)) = self.chevron_rects.iter().find(|(_, r)| r.contains(x, y)).cloned() {
+            self.toggle_group_expand(&key);
+            return;
         }
 
         let hit = self
@@ -1716,11 +1879,11 @@ impl TaskMgrApp {
                     } else if t == Tab::Services {
                         self.services = list_services();
                     }
-                    self.rebuild_filters();
+                    self.rebuild_rows();
                 }
                 HitId::Kpi(_) => {
                     self.tab = Tab::Performance;
-                    self.rebuild_filters();
+                    self.rebuild_rows();
                 }
                 HitId::WinMin => unsafe {
                     let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
@@ -1744,31 +1907,35 @@ impl TaskMgrApp {
                         self.sort_col = c;
                         self.sort_desc = c != SortCol::Name && c != SortCol::Pid;
                     }
-                    self.rebuild_filters();
+                    self.rebuild_rows();
                 }
                 HitId::ClearSearch => {
                     self.search.clear();
-                    self.rebuild_filters();
+                    self.rebuild_rows();
                 }
+                HitId::ActCleanRam => self.trigger_clean_ram(),
+                HitId::ActTrimSel => self.trigger_trim_selected(),
                 HitId::ActKill => self.trigger_kill_selected(),
                 HitId::ActEco => {
-                    if let Some(pid) = self.selected_pid {
-                        match set_efficiency_mode(pid, true) {
-                            ActionResult::Ok => self.set_status(format!("已为 PID {pid} 开启效能模式 (EcoQoS)"), false),
-                            ActionResult::AccessDenied => self.set_status("权限不足：请以管理员运行", true),
-                            _ => self.set_status("设置效能模式失败", true),
-                        }
+                    let pids = self.selected_target_pids();
+                    if pids.is_empty() {
+                        self.set_status("请先选中一个应用或进程", true);
                     } else {
-                        self.set_status("请先选中一个进程", true);
+                        let ok = pids.iter().filter(|&&p| set_efficiency_mode(p, true) == ActionResult::Ok).count();
+                        if ok > 0 {
+                            self.set_status(format!("已为 {ok} 个进程开启效能模式 (EcoQoS)"), false);
+                        } else {
+                            self.set_status("权限不足：请点击「管理员提权」后重试", true);
+                        }
                     }
                 }
                 HitId::ActLocate => {
-                    if let Some(pid) = self.selected_pid {
+                    if let Some(pid) = self.selected_primary_pid() {
                         if open_process_location(pid) != ActionResult::Ok {
                             self.set_status("无法读取该系统进程路径（可能需要管理员权限）", true);
                         }
                     } else {
-                        self.set_status("请先选中一个进程", true);
+                        self.set_status("请先选中一个应用或进程", true);
                     }
                 }
                 HitId::ActToggleStartup => {
@@ -1776,7 +1943,7 @@ impl TaskMgrApp {
                         if let Some(item) = self.startup_items.iter().find(|i| &i.name == name).cloned() {
                             if set_startup_enabled(&item, !item.enabled) {
                                 self.startup_items = list_startup_items();
-                                self.rebuild_filters();
+                                self.rebuild_rows();
                                 self.set_status(
                                     format!(
                                         "已{}启动项 {}",
@@ -1797,7 +1964,7 @@ impl TaskMgrApp {
                     if let Some(ref name) = self.selected_service.clone() {
                         if start_service(name) {
                             self.services = list_services();
-                            self.rebuild_filters();
+                            self.rebuild_rows();
                             self.set_status(format!("已请求启动服务 {name}"), false);
                         } else {
                             self.set_status("启动服务失败（需管理员权限）", true);
@@ -1808,7 +1975,7 @@ impl TaskMgrApp {
                     if let Some(ref name) = self.selected_service.clone() {
                         if stop_service(name) {
                             self.services = list_services();
-                            self.rebuild_filters();
+                            self.rebuild_rows();
                             self.set_status(format!("已请求停止服务 {name}"), false);
                         } else {
                             self.set_status("停止服务失败（需管理员权限）", true);
@@ -1830,16 +1997,25 @@ impl TaskMgrApp {
             return;
         }
 
-        // Table row selection
+        // Row selection
         if self.tab != Tab::Performance && self.table_rect.contains(x, y) {
             if let Some(row) = self.viewport.hit_test(y - self.table_rect.y) {
                 match self.tab {
-                    Tab::Processes => {
-                        if let Some(&idx) = self.filtered_procs.get(row) {
-                            let pid = self.processes[idx].pid;
-                            self.select_pid(pid);
+                    Tab::Processes => match self.rows.get(row) {
+                        Some(ProcRow::Group { group_idx }) => {
+                            if let Some(g) = self.groups.get(*group_idx) {
+                                self.selection = Some(ProcSelection::Group(g.key.clone()));
+                                self.update_selected_path_cache();
+                            }
                         }
-                    }
+                        Some(ProcRow::Child { proc_idx, .. }) => {
+                            if let Some(p) = self.processes.get(*proc_idx) {
+                                self.selection = Some(ProcSelection::Pid(p.pid));
+                                self.update_selected_path_cache();
+                            }
+                        }
+                        _ => {}
+                    },
                     Tab::Startup => {
                         if let Some(&idx) = self.filtered_startup.get(row) {
                             self.selected_startup = Some(self.startup_items[idx].name.clone());
@@ -1875,7 +2051,6 @@ impl TaskMgrApp {
             self.render();
             return;
         }
-
         if !self.tracking_mouse {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1918,39 +2093,23 @@ impl TaskMgrApp {
         let y = pt.y as f32;
         let w = self.width as f32;
         let h = self.height as f32;
-        let b = (7.0 * self.dpi).round();
+        let b = (6.0 * self.dpi).round();
 
         let left = x < b;
         let right = x >= w - b;
         let top = y < b;
         let bottom = y >= h - b;
 
-        if top && left {
-            return HTTOPLEFT as isize;
-        }
-        if top && right {
-            return HTTOPRIGHT as isize;
-        }
-        if bottom && left {
-            return HTBOTTOMLEFT as isize;
-        }
-        if bottom && right {
-            return HTBOTTOMRIGHT as isize;
-        }
-        if left {
-            return HTLEFT as isize;
-        }
-        if right {
-            return HTRIGHT as isize;
-        }
-        if top {
-            return HTTOP as isize;
-        }
-        if bottom {
-            return HTBOTTOM as isize;
-        }
+        if top && left { return HTTOPLEFT as isize; }
+        if top && right { return HTTOPRIGHT as isize; }
+        if bottom && left { return HTBOTTOMLEFT as isize; }
+        if bottom && right { return HTBOTTOMRIGHT as isize; }
+        if left { return HTLEFT as isize; }
+        if right { return HTRIGHT as isize; }
+        if top { return HTTOP as isize; }
+        if bottom { return HTBOTTOM as isize; }
 
-        let title_h = (52.0 * self.dpi).round();
+        let title_h = (48.0 * self.dpi).round();
         if y < title_h && !self.hit_spots.iter().any(|(_, r)| r.contains(x, y)) {
             return HTCAPTION as isize;
         }
@@ -1965,6 +2124,9 @@ fn lparam_xy(lp: LPARAM) -> (f32, f32) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCALCSIZE && wp.0 != 0 {
+        return LRESULT(0);
+    }
     if msg == WM_NCHITTEST {
         let sx = (lp.0 & 0xFFFF) as i16 as i32;
         let sy = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -2025,6 +2187,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (x, y) = lparam_xy(lp);
                 app.on_left_down(x, y);
             }
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = lparam_xy(lp);
+                app.on_double_click(x, y);
+            }
             WM_LBUTTONUP => {
                 app.on_left_up();
             }
@@ -2037,16 +2203,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(ch) = char::from_u32(wp.0 as u32) {
                     if ch == '\u{8}' {
                         app.search.pop();
-                        app.rebuild_filters();
+                        app.rebuild_rows();
                         app.render();
                     } else if ch == '\u{1b}' {
                         app.search.clear();
                         app.search_focused = false;
-                        app.rebuild_filters();
+                        app.rebuild_rows();
                         app.render();
                     } else if !ch.is_control() && app.search.chars().count() < 48 {
                         app.search.push(ch);
-                        app.rebuild_filters();
+                        app.rebuild_rows();
                         app.render();
                     }
                 }
@@ -2055,24 +2221,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 match wp.0 {
                     0x74 => {
-                        // F5
                         app.sample_telemetry();
                         app.startup_items = list_startup_items();
                         app.services = list_services();
-                        app.rebuild_filters();
+                        app.rebuild_rows();
                         app.render();
                     }
                     0x46 if ctrl => {
-                        // Ctrl+F
                         app.search_focused = true;
                         app.render();
                     }
-                    0x26 => app.step_selection(-1),  // Up
-                    0x28 => app.step_selection(1),   // Down
-                    0x21 => app.step_selection(-10), // PageUp
-                    0x22 => app.step_selection(10),  // PageDown
+                    0x26 => app.step_selection(-1),
+                    0x28 => app.step_selection(1),
+                    0x21 => app.step_selection(-10),
+                    0x22 => app.step_selection(10),
                     0x2E if !app.search_focused && app.tab == Tab::Processes => {
-                        // Delete
                         app.trigger_kill_selected();
                         app.render();
                     }
@@ -2105,10 +2268,13 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
 
     unsafe {
         let hinst = GetModuleHandleW(None)?;
+        let app_icon = LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default();
         let cls = w!("MacTaskMgrGlassWnd");
         let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
+            hIcon: app_icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: cls,
             ..Default::default()
@@ -2128,12 +2294,23 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
             hinst,
             None,
         )?;
+        if !app_icon.0.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(app_icon.0 as isize));
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(app_icon.0 as isize));
+        }
         let corner = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             &corner as *const _ as *const _,
             std::mem::size_of_val(&corner) as u32,
+        );
+        let no_border = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const _ as *const _,
+            std::mem::size_of_val(&no_border) as u32,
         );
         if visible {
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -2152,22 +2329,16 @@ fn run_smoke_test() -> i32 {
         let mut app = TaskMgrApp::new(hwnd, true).map_err(|e| format!("TaskMgrApp::new: {e}"))?;
         std::thread::sleep(Duration::from_millis(80));
         app.sample_telemetry();
-        if let Some(&first_idx) = app.filtered_procs.first() {
-            let pid = app.processes[first_idx].pid;
-            app.select_pid(pid);
-        }
         for tab in [Tab::Processes, Tab::Performance, Tab::Startup, Tab::Services] {
             app.tab = tab;
-            app.rebuild_filters();
+            app.rebuild_rows();
             app.render();
         }
         println!(
-            "SMOKE_OK mactaskmgr v2 procs={} cpu={:.1}% ram_gb={:.1} gpu='{}' vram_mb={:.0} startup={} services={}",
+            "SMOKE_OK mactaskmgr v3 procs={} groups={} rows={} startup={} services={}",
             app.processes.len(),
-            app.summary.cpu_pct,
-            app.summary.ram_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            app.gpu_info.adapter_name,
-            app.gpu_info.dedicated_used_bytes as f64 / (1024.0 * 1024.0),
+            app.groups.len(),
+            app.rows.len(),
             app.startup_items.len(),
             app.services.len(),
         );
@@ -2195,7 +2366,6 @@ fn main() {
         std::process::exit(run_smoke_test());
     }
 
-    // Single-instance check: if MacTaskMgr is already open, focus it in <5ms and exit.
     if try_send(&pipe_path("MacTaskMgr"), &IpcCommand::Activate, 120).is_ok() {
         return;
     }

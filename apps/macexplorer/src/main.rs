@@ -27,6 +27,9 @@ use macdock_ipc::pipe::{pipe_path, try_send, IpcCommand, PipeServer};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -37,14 +40,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetMessageW, GetWindowRect, IsZoomed, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, HMENU, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    GetClientRect, GetMessageW, GetWindowRect, IsZoomed, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS,
+    HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SIZE,
+    WM_SYSKEYDOWN, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 const WM_IPC_CMD: u32 = WM_APP + 1;
@@ -640,16 +644,17 @@ impl ExplorerApp {
             Some(b) => (b.xform_for_window(wx, wy), 1.0),
             None => ([0.0, 0.0, 1.0, 1.0], 0.0),
         };
+        let bleed = (28.0 * dpi).round();
         let plate = PlateParams {
             win_size: [w, h],
-            plate_pos: [0.0, 0.0],
-            plate_size: [w, h],
-            plate_radius: 14.0 * dpi,
+            plate_pos: [-bleed, -bleed],
+            plate_size: [w + bleed * 2.0, h + bleed * 2.0],
+            plate_radius: 0.0,
             dpi,
             tint_rgba: if self.dark_mode {
-                [0.05, 0.07, 0.11, 0.44]
+                [0.05, 0.07, 0.11, 0.62]
             } else {
-                [0.97, 0.98, 1.0, 0.44]
+                [0.97, 0.98, 1.0, 0.66]
             },
             lens_pos: [w * 0.5, 0.0],
             lens_power: 0.0,
@@ -657,8 +662,8 @@ impl ExplorerApp {
             bd_xform,
             has_backdrop: has_bd,
             dark_mode: if self.dark_mode { 1.0 } else { 0.0 },
-            frost_strength: 0.64,
-            bevel_scale: 0.68,
+            frost_strength: 0.44,
+            bevel_scale: 0.35,
             shadow_scale: 0.0,
             shadow_alpha: 0.0,
             _plate_pad: [0.0, 0.0],
@@ -2659,6 +2664,9 @@ fn lparam_xy(lp: LPARAM) -> (f32, f32) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCALCSIZE && wp.0 != 0 {
+        return LRESULT(0);
+    }
     if msg == WM_NCHITTEST {
         let sx = (lp.0 & 0xFFFF) as i16 as i32;
         let sy = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -2781,11 +2789,13 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
 
     unsafe {
         let hinst = GetModuleHandleW(None)?;
+        let app_icon = LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default();
         let cls = w!("MacExplorerGlassWnd");
         let wc = WNDCLASSW {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
+            hIcon: app_icon,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: cls,
             ..Default::default()
@@ -2805,6 +2815,24 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
             hinst,
             None,
         )?;
+        if !app_icon.0.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(app_icon.0 as isize));
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(app_icon.0 as isize));
+        }
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        let no_border = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const _ as *const _,
+            std::mem::size_of_val(&no_border) as u32,
+        );
         if visible {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);

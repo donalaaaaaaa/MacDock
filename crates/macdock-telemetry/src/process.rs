@@ -1,18 +1,22 @@
 //! Native `ntdll!NtQuerySystemInformation(SystemProcessInformation)` process & system sampler
 //! using a pre-allocated buffer for sub-0.5% CPU overhead at 1 Hz refresh.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::LazyLock;
 use std::time::Instant;
 
 use windows::core::{w, PCSTR};
-use windows::Win32::Foundation::FILETIME;
+use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::{
     GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+    GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+};
 
 const SYSTEM_PROCESS_INFORMATION: u32 = 5;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
@@ -344,6 +348,187 @@ impl SystemSampler {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProcessCategory {
+    App = 0,
+    Background = 1,
+    Windows = 2,
+}
+
+impl ProcessCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::App => "应用",
+            Self::Background => "后台进程",
+            Self::Windows => "Windows 进程",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProcessGroup {
+    pub key: String,
+    pub display_name: String,
+    pub category: ProcessCategory,
+    pub primary_pid: u32,
+    pub member_indices: Vec<usize>,
+    pub total_cpu_pct: f32,
+    pub total_working_set_bytes: u64,
+    pub total_io_bytes_per_sec: u64,
+    pub total_threads: u32,
+}
+
+/// Enumerate PIDs that currently own at least one visible top-level application window.
+pub fn visible_window_pids() -> HashSet<u32> {
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+            if (ex & WS_EX_TOOLWINDOW.0) == 0 && owner.0.is_null() {
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid > 4 {
+                    let set = &mut *(lp.0 as *mut HashSet<u32>);
+                    set.insert(pid);
+                }
+            }
+        }
+        BOOL(1)
+    }
+    let mut set = HashSet::with_capacity(64);
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut set as *mut _ as isize));
+    }
+    set
+}
+
+pub fn is_windows_system_process(name: &str, pid: u32) -> bool {
+    if pid <= 4 {
+        return true;
+    }
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "system"
+            | "registry"
+            | "memcompression"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "lsaiso.exe"
+            | "svchost.exe"
+            | "fontdrvhost.exe"
+            | "dwm.exe"
+            | "sihost.exe"
+            | "ctfmon.exe"
+            | "conhost.exe"
+            | "dllhost.exe"
+            | "taskhostw.exe"
+            | "runtimebroker.exe"
+            | "wmiprvse.exe"
+            | "wudfhost.exe"
+            | "searchhost.exe"
+            | "searchindexer.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+            | "shellhost.exe"
+            | "applicationframehost.exe"
+            | "securityhealthservice.exe"
+            | "securityhealthsystray.exe"
+            | "msmpeng.exe"
+            | "nissrv.exe"
+            | "audiodg.exe"
+            | "spoolsv.exe"
+            | "dashost.exe"
+            | "textinputhost.exe"
+            | "lockapp.exe"
+            | "widgetservice.exe"
+            | "widgets.exe"
+            | "systemsettings.exe"
+            | "sgrmbroker.exe"
+            | "unsecapp.exe"
+            | "smartscreen.exe"
+            | "mousocoreworker.exe"
+            | "tiworker.exe"
+            | "trustedinstaller.exe"
+            | "explorer.exe"
+            | "ntoskrnl.exe"
+            | "backgroundtaskhost.exe"
+            | "compattelrunner.exe"
+            | "phoneexperiencehost.exe"
+            | "crossdeviceresume.exe"
+            | "msedgewebview2.exe"
+    )
+}
+
+fn friendly_group_name(exe_name: &str) -> String {
+    let trimmed = exe_name
+        .strip_suffix(".exe")
+        .or_else(|| exe_name.strip_suffix(".EXE"))
+        .unwrap_or(exe_name);
+    match trimmed.to_ascii_lowercase().as_str() {
+        "explorer" => "Windows 资源管理器".to_string(),
+        "dwm" => "桌面窗口管理器 (dwm)".to_string(),
+        "svchost" => "服务主机 (svchost)".to_string(),
+        "msmpeng" => "Windows Defender".to_string(),
+        "searchhost" => "Windows 搜索".to_string(),
+        "taskmgr" => "原生任务管理器".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Group processes into native Windows 11 Task Manager 3-tier hierarchy (Apps / Background / Windows).
+pub fn group_processes(procs: &[ProcessEntry], visible_pids: &HashSet<u32>) -> Vec<ProcessGroup> {
+    let mut map: HashMap<String, usize> = HashMap::with_capacity(procs.len() / 2 + 16);
+    let mut groups: Vec<ProcessGroup> = Vec::with_capacity(procs.len() / 2 + 16);
+
+    for (idx, p) in procs.iter().enumerate() {
+        let key = p.name.to_ascii_lowercase();
+        let has_win = visible_pids.contains(&p.pid);
+        let is_win_os = is_windows_system_process(&p.name, p.pid);
+        let cat = if has_win && !key.eq("explorer.exe") && !key.eq("applicationframehost.exe") {
+            ProcessCategory::App
+        } else if is_win_os {
+            ProcessCategory::Windows
+        } else {
+            ProcessCategory::Background
+        };
+
+        if let Some(&gi) = map.get(&key) {
+            let g = &mut groups[gi];
+            g.member_indices.push(idx);
+            g.total_cpu_pct += p.cpu_pct;
+            g.total_working_set_bytes = g.total_working_set_bytes.saturating_add(p.working_set_bytes);
+            g.total_io_bytes_per_sec = g.total_io_bytes_per_sec.saturating_add(p.io_bytes_per_sec);
+            g.total_threads = g.total_threads.saturating_add(p.threads);
+            if cat < g.category {
+                g.category = cat;
+            }
+            if has_win {
+                g.primary_pid = p.pid;
+            }
+        } else {
+            let gi = groups.len();
+            map.insert(key.clone(), gi);
+            groups.push(ProcessGroup {
+                key,
+                display_name: friendly_group_name(&p.name),
+                category: cat,
+                primary_pid: p.pid,
+                member_indices: vec![idx],
+                total_cpu_pct: p.cpu_pct,
+                total_working_set_bytes: p.working_set_bytes,
+                total_io_bytes_per_sec: p.io_bytes_per_sec,
+                total_threads: p.threads,
+            });
+        }
+    }
+
+    groups
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +542,9 @@ mod tests {
         assert!(procs.len() >= 10, "expected live processes, got {}", procs.len());
         let me = std::process::id();
         assert!(procs.iter().any(|p| p.pid == me), "missing own pid {me}");
+        let vis = visible_window_pids();
+        let groups = group_processes(&procs, &vis);
+        assert!(!groups.is_empty());
+        assert!(groups.iter().any(|g| g.category == ProcessCategory::Windows));
     }
 }
