@@ -362,6 +362,7 @@ pub struct CoreState {
 
     pub backdrop: Option<BackdropImage>,
     pub flyout_backdrop: Option<BackdropImage>,
+    pub settings_backdrop: Option<BackdropImage>,
     pub wallpaper_sig: u64,
 
     pub open_flyout: OpenFlyout,
@@ -438,6 +439,7 @@ impl CoreState {
             geom,
             backdrop,
             flyout_backdrop: None,
+            settings_backdrop: None,
             wallpaper_sig,
             open_flyout: OpenFlyout::None,
             quick_page: QuickPage::Main,
@@ -494,6 +496,28 @@ impl CoreState {
             self.flyout_backdrop = Some(BackdropImage::from_strip(&strip));
         } else {
             self.flyout_backdrop = None;
+        }
+    }
+
+    pub fn settings_is_dark(&self) -> bool {
+        let auto_dark = self
+            .settings_backdrop
+            .as_ref()
+            .or(self.backdrop.as_ref())
+            .is_some_and(|b| b.is_dark);
+        self.cfg.glass.resolve_dark(auto_dark)
+    }
+
+    pub fn active_settings_backdrop(&self) -> Option<BackdropImage> {
+        self.settings_backdrop.clone().or_else(|| self.backdrop.clone())
+    }
+
+    pub fn capture_settings_live_backdrop(&mut self, rect: RECT) {
+        let blur_r = (14.0 * self.display.scale).round() as usize;
+        if let Some(strip) = crate::wallpaper::capture_live_rect(rect, blur_r) {
+            self.settings_backdrop = Some(BackdropImage::from_strip(&strip));
+        } else {
+            self.settings_backdrop = None;
         }
     }
 

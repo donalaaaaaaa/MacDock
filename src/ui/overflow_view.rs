@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{div, img, prelude::*, px, Context, Entity, MouseButton, RenderImage, Window};
+use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    GetCursorPos, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 use crate::core::{overflow_grid_metrics, SHADOW_PAD_DIP};
@@ -55,7 +56,7 @@ impl Render for OverflowView {
                 .collect()
         });
 
-        let (_, _, cols, _) = overflow_grid_metrics(entries.len());
+        let (plate_w_dip, plate_h_dip, cols, _) = overflow_grid_metrics(entries.len());
         let ws_entity = self.ws.clone();
 
         div()
@@ -63,8 +64,9 @@ impl Render for OverflowView {
             .p(px(SHADOW_PAD_DIP))
             .child(
                 div()
-                    .w_full()
-                    .h_full()
+                    .w(px(plate_w_dip))
+                    .h(px(plate_h_dip))
+                    .overflow_hidden()
                     .p(px(8.0))
                     .flex()
                     .flex_col()
@@ -104,7 +106,8 @@ impl Render for OverflowView {
                                             .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
                                                 let dbl = ev.click_count >= 2;
                                                 tray::with_icons(|icons| {
-                                                    if let Some(ic) = icons.and_then(|v| v.get(idx)) {
+                                                    if let Some(ic) = icons.and_then(|v| v.get_mut(idx)) {
+                                                        update_icon_place_near_cursor(ic);
                                                         if dbl {
                                                             tray::send_mouse(ic, WM_LBUTTONDBLCLK);
                                                         } else {
@@ -118,7 +121,8 @@ impl Render for OverflowView {
                                             })
                                             .on_mouse_down(MouseButton::Right, move |_, _, cx| {
                                                 tray::with_icons(|icons| {
-                                                    if let Some(ic) = icons.and_then(|v| v.get(idx)) {
+                                                    if let Some(ic) = icons.and_then(|v| v.get_mut(idx)) {
+                                                        update_icon_place_near_cursor(ic);
                                                         tray::send_mouse(ic, WM_RBUTTONDOWN);
                                                         tray::send_mouse(ic, WM_RBUTTONUP);
                                                     }
@@ -130,5 +134,17 @@ impl Render for OverflowView {
                             }))
                     }),
             )
+    }
+}
+
+fn update_icon_place_near_cursor(ic: &mut tray::TrayIcon) {
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+        ic.place = RECT {
+            left: pt.x - 16,
+            top: pt.y - 16,
+            right: pt.x + 16,
+            bottom: pt.y + 16,
+        };
     }
 }

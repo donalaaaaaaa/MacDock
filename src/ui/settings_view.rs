@@ -548,7 +548,7 @@ impl SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ws = self.ws.read(cx);
-        let theme = GlassTheme::new(ws.core.flyout_is_dark());
+        let theme = GlassTheme::new(ws.core.settings_is_dark());
         let active_tab = ws.core.settings_tab;
         let ws_close = self.ws.clone();
         let ws_tab = self.ws.clone();

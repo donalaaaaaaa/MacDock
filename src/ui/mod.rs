@@ -36,7 +36,8 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    DestroyWindow, GetCursorPos, PostQuitMessage, SetForegroundWindow, SetWindowPos, ShowWindowAsync, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
 };
 
 use crate::core::win_bridge::{BridgeEvent, WinBridge, CB_APPBAR};
@@ -67,27 +68,72 @@ struct ManagedWin {
 }
 
 impl ManagedWin {
+    /// Safely hide and destroy a GPUI window even when invoked re-entrantly from inside
+    /// that same window's own `on_mouse_down` handler (where GPUI holds an active window lease).
+    /// Hook and overlay registry cleanup is handled automatically on `WM_DESTROY`.
     fn destroy(self, cx: &mut App) {
-        set_pre_scene_hook(self.hwnd, None);
-        set_window_overlay_behavior(self.hwnd, None);
-        let _ = self.handle.update(cx, |_, window, _| {
-            window.remove_window();
-        });
+        let hwnd = self.hwnd;
+        let handle = self.handle;
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = ShowWindowAsync(hwnd, SW_HIDE);
+            }
+        }
+        if handle
+            .update(cx, |_, window, _| {
+                window.remove_window();
+            })
+            .is_err()
+        {
+            cx.spawn(async move |cx| {
+                cx.update(|cx| {
+                    if handle
+                        .update(cx, |_, window, _| {
+                            window.remove_window();
+                        })
+                        .is_err()
+                        && !hwnd.0.is_null()
+                    {
+                        set_pre_scene_hook(hwnd, None);
+                        set_window_overlay_behavior(hwnd, None);
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn set_visible(&mut self, show: bool) {
         if self.visible != show {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            if !self.hwnd.0.is_null() {
+                unsafe {
+                    let _ = ShowWindowAsync(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                }
             }
             self.visible = show;
         }
     }
 
     fn refresh(&self, cx: &mut App) {
-        let _ = self.handle.update(cx, |_, window, _| {
-            window.refresh();
-        });
+        let handle = self.handle;
+        if handle
+            .update(cx, |_, window, _| {
+                window.refresh();
+            })
+            .is_err()
+        {
+            cx.spawn(async move |cx| {
+                cx.update(|cx| {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.refresh();
+                    });
+                });
+            })
+            .detach();
+        }
     }
 }
 
@@ -128,6 +174,9 @@ pub fn window_hwnd(window: &Window) -> Option<HWND> {
 }
 
 fn place_window_px(hwnd: HWND, r: RECT, show: bool, activate: bool) {
+    if hwnd.0.is_null() {
+        return;
+    }
     let w = (r.right - r.left).max(1);
     let h = (r.bottom - r.top).max(1);
     let mut flags = SWP_NOACTIVATE;
@@ -139,7 +188,35 @@ fn place_window_px(hwnd: HWND, r: RECT, show: bool, activate: bool) {
     }
     unsafe {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), r.left, r.top, w, h, flags);
+        if activate {
+            let _ = SetForegroundWindow(hwnd);
+        }
     }
+}
+
+/// Dispatch `SetWindowPos` on the next UI-loop turn OUTSIDE any GPUI `AppCell` borrow so
+/// synchronous `WM_SIZE` / `WM_MOVE` callbacks always succeed in `window.bounds_changed(cx)`,
+/// then force a fresh paint at the new dimensions.
+fn place_window_px_deferred(
+    handle: AnyWindowHandle,
+    hwnd: HWND,
+    r: RECT,
+    show: bool,
+    activate: bool,
+    cx: &mut App,
+) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        place_window_px(hwnd, r, show, activate);
+        cx.update(|cx| {
+            let _ = handle.update(cx, |_, window, _| {
+                window.refresh();
+            });
+        });
+    })
+    .detach();
 }
 
 fn bounds_from_px(r: RECT, dpi: f32) -> Bounds<gpui::Pixels> {
@@ -249,7 +326,6 @@ impl WorkspaceState {
                             dock_hwnd_cap.set(hwnd);
                             set_pre_scene_hook(hwnd, Some(dock_glass_hook.make_hook()));
                             set_window_overlay_behavior(hwnd, Some(dock_ov_inner));
-                            place_window_px(hwnd, dock_win_r, true, false);
                         }
                         cx.new(|cx| DockView::new(ws_for_dock, cx))
                     },
@@ -303,7 +379,6 @@ impl WorkspaceState {
                             tray_hwnd_cap.set(hwnd);
                             set_pre_scene_hook(hwnd, Some(tray_glass_hook.make_hook()));
                             set_window_overlay_behavior(hwnd, Some(tray_ov_inner));
-                            place_window_px(hwnd, tray_win_r, true, false);
                         }
                         cx.new(|cx| TrayView::new(ws_for_tray, cx))
                     },
@@ -461,7 +536,7 @@ impl WorkspaceState {
                 dw.rect_px = d_win_r;
                 dw.plate_rect_px = d_plate_r;
                 set_window_overlay_behavior(dw.hwnd, Some(d_ov));
-                place_window_px(dw.hwnd, d_win_r, show, false);
+                place_window_px_deferred(dw.handle, dw.hwnd, d_win_r, show, false, cx);
             }
             dw.set_visible(show);
             dw.refresh(cx);
@@ -474,7 +549,7 @@ impl WorkspaceState {
                 tw.rect_px = t_win_r;
                 tw.plate_rect_px = t_plate_r;
                 set_window_overlay_behavior(tw.hwnd, Some(t_ov));
-                place_window_px(tw.hwnd, t_win_r, show, false);
+                place_window_px_deferred(tw.handle, tw.hwnd, t_win_r, show, false, cx);
             }
             tw.set_visible(show);
             tw.refresh(cx);
@@ -829,7 +904,25 @@ impl WorkspaceState {
         tray::stop();
         taskbar::restore(false);
         self.bridge = None;
+
+        // Sweep any remaining GPUI windows (including the currently-clicked window) on the next turn,
+        // then guarantee clean message-loop termination via both `cx.quit()` and `PostQuitMessage(0)`.
+        let remaining_windows = cx.windows();
         cx.quit();
+        cx.spawn(async move |_, cx| {
+            cx.update(|cx| {
+                for wh in remaining_windows {
+                    let _ = wh.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                }
+                cx.quit();
+            });
+            unsafe {
+                PostQuitMessage(0);
+            }
+        })
+        .detach();
     }
 
     // ---- Tooltip (On-demand destroy-on-close, click-through)
@@ -887,7 +980,7 @@ impl WorkspaceState {
             tw.glass.update(spec);
             tw.rect_px = win_r;
             tw.plate_rect_px = plate_r;
-            place_window_px(tw.hwnd, win_r, true, false);
+            place_window_px_deferred(tw.handle, tw.hwnd, win_r, true, false, cx);
             tw.refresh(cx);
             cx.notify();
             return;
@@ -929,7 +1022,6 @@ impl WorkspaceState {
                             hwnd_cap.set(hwnd);
                             set_pre_scene_hook(hwnd, Some(glass_hook.make_hook()));
                             set_window_overlay_behavior(hwnd, Some(ov_inner));
-                            place_window_px(hwnd, win_r, true, false);
                         }
                         cx.new(|cx| TooltipView::new(ws_view, cx))
                     },
@@ -1025,7 +1117,7 @@ impl WorkspaceState {
             wl.rect_px = win_r;
             wl.plate_rect_px = plate_r;
             set_window_overlay_behavior(wl.hwnd, Some(ov));
-            place_window_px(wl.hwnd, win_r, true, false);
+            place_window_px_deferred(wl.handle, wl.hwnd, win_r, true, false, cx);
             wl.refresh(cx);
             cx.notify();
             return;
@@ -1062,7 +1154,6 @@ impl WorkspaceState {
                             hwnd_cap.set(hwnd);
                             set_pre_scene_hook(hwnd, Some(glass_hook.make_hook()));
                             set_window_overlay_behavior(hwnd, Some(ov_inner));
-                            place_window_px(hwnd, win_r, true, false);
                         }
                         cx.new(|cx| WinListView::new(ws_view, cx))
                     },
@@ -1338,8 +1429,24 @@ impl WorkspaceState {
         let Some((win_r, _, _, _)) = self.compute_flyout_geometry() else {
             return;
         };
-        // Capture live behind-window desktop BEFORE the flyout opens!
-        self.core.capture_flyout_live_backdrop(win_r);
+        // Capture live behind-window desktop BEFORE the flyout opens.
+        // For TrayOverflow, capture a generous region above the status capsule so growing from
+        // 0 -> 8 -> 16 icons always refracts valid behind-window desktop pixels cleanly.
+        let capture_r = if target == OpenFlyout::TrayOverflow {
+            let dpi = self.core.display.scale;
+            let mon = self.core.display.rect;
+            let w_cap = (320.0 * dpi).round() as i32;
+            let h_cap = (320.0 * dpi).round() as i32;
+            RECT {
+                left: (self.core.geom.tray_rect.right - w_cap).max(mon.left),
+                top: (self.core.geom.tray_rect.top - h_cap).max(mon.top),
+                right: mon.right,
+                bottom: self.core.geom.tray_rect.bottom.min(mon.bottom),
+            }
+        } else {
+            win_r
+        };
+        self.core.capture_flyout_live_backdrop(capture_r);
         let Some((win_r, plate_r, plates, ov)) = self.compute_flyout_geometry() else {
             return;
         };
@@ -1383,7 +1490,6 @@ impl WorkspaceState {
                                 hwnd_cap.set(hwnd);
                                 set_pre_scene_hook(hwnd, Some(glass_hook.make_hook()));
                                 set_window_overlay_behavior(hwnd, Some(ov_inner));
-                                place_window_px(hwnd, win_r, true, false);
                             }
                             cx.new(|cx| OverflowView::new(ws_view, cx))
                         })
@@ -1398,7 +1504,6 @@ impl WorkspaceState {
                                 hwnd_cap.set(hwnd);
                                 set_pre_scene_hook(hwnd, Some(glass_hook.make_hook()));
                                 set_window_overlay_behavior(hwnd, Some(ov_inner));
-                                place_window_px(hwnd, win_r, true, false);
                             }
                             cx.new(|cx| StartMenuView::new(ws_view, cx))
                         })
@@ -1413,7 +1518,6 @@ impl WorkspaceState {
                                 hwnd_cap.set(hwnd);
                                 set_pre_scene_hook(hwnd, Some(glass_hook.make_hook()));
                                 set_window_overlay_behavior(hwnd, Some(ov_inner));
-                                place_window_px(hwnd, win_r, true, false);
                             }
                             cx.new(|cx| QuickView::new(ws_view, cx))
                         })
@@ -1428,7 +1532,6 @@ impl WorkspaceState {
                                 hwnd_cap.set(hwnd);
                                 set_pre_scene_hook(hwnd, Some(glass_hook.make_hook()));
                                 set_window_overlay_behavior(hwnd, Some(ov_inner));
-                                place_window_px(hwnd, win_r, true, false);
                             }
                             cx.new(|cx| NotifyCalView::new(ws_view, cx))
                         })
@@ -1455,6 +1558,14 @@ impl WorkspaceState {
                         if let Some(old) = ws.flyout_win.replace(mw) {
                             old.destroy(cx);
                         }
+                        // If tray icons or page state changed while `open_window` was awaiting,
+                        // immediately schedule a deferred relayout so size & glass stay locked 1:1.
+                        if ws
+                            .compute_flyout_geometry()
+                            .is_some_and(|(nr, npr, _, _)| nr != win_r || npr != plate_r)
+                        {
+                            ws.relayout_active_flyout(cx);
+                        }
                         cx.notify();
                     }
                 });
@@ -1473,11 +1584,14 @@ impl WorkspaceState {
             backdrop: self.core.active_flyout_backdrop(),
         };
         if let Some(ref mut fw) = self.flyout_win {
+            let geom_changed = fw.rect_px != win_r || fw.plate_rect_px != plate_r;
             fw.glass.update(spec);
             fw.rect_px = win_r;
             fw.plate_rect_px = plate_r;
             set_window_overlay_behavior(fw.hwnd, Some(ov));
-            place_window_px(fw.hwnd, win_r, true, false);
+            if geom_changed {
+                place_window_px_deferred(fw.handle, fw.hwnd, win_r, true, false, cx);
+            }
             fw.refresh(cx);
         }
         cx.notify();
@@ -1807,7 +1921,6 @@ impl WorkspaceState {
                             hwnd_cap.set(hwnd);
                             set_pre_scene_hook(hwnd, Some(glass_hook.make_hook()));
                             set_window_overlay_behavior(hwnd, Some(ov_inner));
-                            place_window_px(hwnd, win_r, true, false);
                         }
                         cx.new(|cx| ContextMenuView::new(ws_view, cx))
                     },
@@ -1853,8 +1966,11 @@ impl WorkspaceState {
 
     pub fn open_settings_window(&mut self, cx: &mut Context<Self>) {
         if let Some(ref sw) = self.settings_win {
-            place_window_px(sw.hwnd, sw.rect_px, true, true);
+            let handle = sw.handle;
+            let hwnd = sw.hwnd;
+            let rect = sw.rect_px;
             sw.refresh(cx);
+            place_window_px_deferred(handle, hwnd, rect, true, true, cx);
             return;
         }
         let dpi = self.core.display.scale;
@@ -1871,14 +1987,14 @@ impl WorkspaceState {
             bottom: top.max(mon.top + (16.0 * dpi) as i32) + h_px,
         };
         let win_r = padded_rect(plate_r, pad);
-        self.core.capture_flyout_live_backdrop(win_r);
+        self.core.capture_settings_live_backdrop(win_r);
 
         let plate = PlateParams::styled(
             [pad as f32, pad as f32],
             [w_px as f32, h_px as f32],
             20.0 * dpi,
             dpi,
-            self.core.flyout_is_dark(),
+            self.core.settings_is_dark(),
             true,
             self.core.cfg.glass,
             [0.0, 0.0],
@@ -1887,7 +2003,7 @@ impl WorkspaceState {
         let spec = GlassFrameSpec {
             win_origin: (win_r.left, win_r.top),
             plates: vec![plate],
-            backdrop: self.core.active_flyout_backdrop(),
+            backdrop: self.core.active_settings_backdrop(),
         };
         let ov = OverlayBehavior {
             no_activate: false,
@@ -1906,6 +2022,7 @@ impl WorkspaceState {
             let hwnd_slot = std::rc::Rc::new(std::cell::Cell::new(HWND::default()));
             let hwnd_cap = hwnd_slot.clone();
             let ws_view = ws_entity.clone();
+            let ws_on_close = ws_entity.clone();
             let task = cx.update(|cx| {
                 set_next_popup_overlay(Some(ov));
                 cx.open_window(
@@ -1915,7 +2032,7 @@ impl WorkspaceState {
                         focus: true,
                         show: true,
                         kind: WindowKind::PopUp,
-                        is_movable: true,
+                        is_movable: false,
                         is_resizable: false,
                         is_minimizable: false,
                         window_background: WindowBackgroundAppearance::Transparent,
@@ -1926,8 +2043,15 @@ impl WorkspaceState {
                             hwnd_cap.set(hwnd);
                             set_pre_scene_hook(hwnd, Some(glass_hook.make_hook()));
                             set_window_overlay_behavior(hwnd, Some(ov_inner));
-                            place_window_px(hwnd, win_r, true, true);
                         }
+                        let ws_close_cb = ws_on_close.clone();
+                        window.on_window_should_close(cx, move |_, cx| {
+                            ws_close_cb.update(cx, |ws, _| {
+                                ws.settings_win = None;
+                                ws.core.settings_backdrop = None;
+                            });
+                            true
+                        });
                         cx.new(|cx| SettingsView::new(ws_view, cx))
                     },
                 )
@@ -1949,6 +2073,7 @@ impl WorkspaceState {
                         if let Some(old) = ws.settings_win.replace(mw) {
                             old.destroy(cx);
                         }
+                        place_window_px_deferred(handle.into(), hwnd, win_r, true, true, cx);
                         cx.notify();
                     }
                 });
@@ -1970,7 +2095,7 @@ impl WorkspaceState {
             [w_px as f32, h_px as f32],
             20.0 * dpi,
             dpi,
-            self.core.flyout_is_dark(),
+            self.core.settings_is_dark(),
             true,
             self.core.cfg.glass,
             [0.0, 0.0],
@@ -1979,13 +2104,14 @@ impl WorkspaceState {
         sw.glass.update(GlassFrameSpec {
             win_origin: (sw.rect_px.left, sw.rect_px.top),
             plates: vec![plate],
-            backdrop: self.core.active_flyout_backdrop(),
+            backdrop: self.core.active_settings_backdrop(),
         });
         sw.refresh(cx);
     }
 
     pub fn close_settings_window(&mut self, cx: &mut Context<Self>) {
         self.settings_open_gen += 1;
+        self.core.settings_backdrop = None;
         if let Some(w) = self.settings_win.take() {
             w.destroy(cx);
         }
