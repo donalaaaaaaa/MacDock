@@ -2530,7 +2530,7 @@ impl App {
         match self.quick_page {
             QuickPage::Main => {
                 let wifi_sub = if self.sys_state.wifi_connected {
-                    truncate_chars(&self.sys_state.wifi_name, 8)
+                    truncate_chars(&self.sys_state.wifi_name, 10)
                 } else if self.sys_state.wifi_on {
                     "未连接".to_string()
                 } else {
@@ -2586,22 +2586,6 @@ impl App {
                                 0.0,
                             );
                         }
-                        // Hairline vertical divider between toggle and `>` sub-page trigger
-                        let div_h = (22.0 * dpi).round();
-                        self.quick_gpu.push_rrect(
-                            pad + sr.x,
-                            pad + sr.y + (sr.h - div_h) * 0.5,
-                            1.0,
-                            div_h,
-                            0.5,
-                            if *active {
-                                if dark { [1.0, 1.0, 1.0, 0.28] } else { [0.05, 0.20, 0.35, 0.18] }
-                            } else {
-                                sep_col
-                            },
-                            0.0,
-                            0.0,
-                        );
                         if let Some(cm) = self.text_cache.get_fluent_icon("\u{E76C}", (10.5 * dpi).round() as u32) {
                             let ccol = if *active || right_hov { ink } else { muted };
                             self.quick_gpu.push_text_ct(
@@ -2770,14 +2754,17 @@ impl App {
                     if active { 0.42 } else if dark { 0.18 } else { 0.14 }
                 };
 
-                // Header bar: [←] Title          [↻] [Toggle]
+                // Header bar: [← Title]          [↻] [Toggle]
                 let hdr_h = (44.0 * dpi).round();
-                let back_sz = (28.0 * dpi).round();
+                let back_h = (28.0 * dpi).round();
+                let hdr_title = if is_wifi { "Wi-Fi" } else { "蓝牙" };
+                let title_m = self.text_cache.get_or_rasterize(hdr_title, (13.5 * dpi).round() as u32, 600);
+                let back_w = (34.0 * dpi + title_m.as_ref().map(|m| m.w as f32).unwrap_or(40.0 * dpi)).round();
                 let back_r = RectF {
-                    x: px - 2.0 * dpi,
-                    y: (hdr_h - back_sz) * 0.5 + 2.0 * dpi,
-                    w: back_sz,
-                    h: back_sz,
+                    x: px - 4.0 * dpi,
+                    y: (hdr_h - back_h) * 0.5 + 2.0 * dpi,
+                    w: back_w,
+                    h: back_h,
                 };
                 self.quick_sub_spots.push((1, back_r));
                 if self.quick_hover_id == Some(1) {
@@ -2795,18 +2782,16 @@ impl App {
                 if let Some(bm) = self.text_cache.get_fluent_icon("\u{E72B}", (12.5 * dpi).round() as u32) {
                     self.quick_gpu.push_text_ct(
                         &bm,
-                        pad + back_r.x + (back_r.w - bm.w as f32) * 0.5,
+                        pad + back_r.x + 8.0 * dpi,
                         pad + back_r.y + (back_r.h - bm.h as f32) * 0.5,
                         ink,
                         1.0,
                     );
                 }
-
-                let hdr_title = if is_wifi { "Wi-Fi" } else { "蓝牙" };
-                if let Some(tm) = self.text_cache.get_or_rasterize(hdr_title, (13.5 * dpi).round() as u32, 600) {
+                if let Some(tm) = title_m {
                     self.quick_gpu.push_text_ct(
                         &tm,
-                        pad + back_r.x + back_r.w + 6.0 * dpi,
+                        pad + back_r.x + 26.0 * dpi,
                         pad + back_r.y + (back_r.h - tm.h as f32) * 0.5,
                         ink,
                         1.0,
@@ -5190,9 +5175,12 @@ impl App {
     fn open_quick_subpage(&mut self, page: QuickPage) {
         self.quick_page = page;
         self.quick_list_scroll = 0;
+        self.quick_cursor = None;
         self.quick_hover_id = None;
+        self.quick_tracking = false;
         self.quick_drag = QuickDrag::None;
         self.quick_status_msg = None;
+        self.prev_mouse_down = true;
         match page {
             QuickPage::Wifi => self.spawn_quick_wifi_scan(true),
             QuickPage::Bluetooth => self.spawn_quick_bt_scan(),
@@ -5316,6 +5304,50 @@ impl App {
     }
 
     fn on_quick_left_down(&mut self, x: f32, y: f32) {
+        // Mark mouse-down consumed inside Quick Control so click-outside auto-dismiss never misfires
+        self.prev_mouse_down = true;
+        if self.quick_page == QuickPage::Main {
+            if self.quick_bright_rect.contains(x, y) {
+                self.quick_drag = QuickDrag::Brightness;
+                unsafe {
+                    SetCapture(self.quick_hit.hwnd);
+                }
+                self.apply_brightness_from_x(x, true);
+                return;
+            }
+            if self.quick_vol_rect.contains(x, y) {
+                self.quick_drag = QuickDrag::Volume;
+                unsafe {
+                    SetCapture(self.quick_hit.hwnd);
+                }
+                self.apply_volume_from_x(x);
+            }
+        }
+    }
+
+    fn on_quick_left_up(&mut self, x: f32, y: f32) {
+        if self.quick_drag != QuickDrag::None {
+            let was = self.quick_drag;
+            self.quick_drag = QuickDrag::None;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if was == QuickDrag::Brightness {
+                if let Some(pct) = self.sys_state.brightness {
+                    self.commit_brightness(pct);
+                }
+            } else if was == QuickDrag::Volume {
+                self.commit_volume(self.sys_state.volume);
+            }
+            self.quick_tracking = false;
+            self.fly_dirty = true;
+            self.render_dirty(true);
+            return;
+        }
+        self.on_quick_click(x, y);
+    }
+
+    fn on_quick_click(&mut self, x: f32, y: f32) {
         if self.quick_page != QuickPage::Main {
             let hit = self
                 .quick_sub_spots
@@ -5464,22 +5496,6 @@ impl App {
             return;
         }
 
-        if self.quick_bright_rect.contains(x, y) {
-            self.quick_drag = QuickDrag::Brightness;
-            unsafe {
-                SetCapture(self.quick_hit.hwnd);
-            }
-            self.apply_brightness_from_x(x, true);
-            return;
-        }
-        if self.quick_vol_rect.contains(x, y) {
-            self.quick_drag = QuickDrag::Volume;
-            unsafe {
-                SetCapture(self.quick_hit.hwnd);
-            }
-            self.apply_volume_from_x(x);
-            return;
-        }
         if self.quick_mute_rect.contains(x, y) {
             let (vol, muted) = sysctl::toggle_mute();
             self.sys_state.volume = vol;
@@ -5555,26 +5571,6 @@ impl App {
                 self.render_dirty(true);
                 return;
             }
-        }
-    }
-
-    fn on_quick_left_up(&mut self) {
-        if self.quick_drag != QuickDrag::None {
-            let was = self.quick_drag;
-            self.quick_drag = QuickDrag::None;
-            unsafe {
-                let _ = ReleaseCapture();
-            }
-            if was == QuickDrag::Brightness {
-                if let Some(pct) = self.sys_state.brightness {
-                    self.commit_brightness(pct);
-                }
-            } else if was == QuickDrag::Volume {
-                self.commit_volume(self.sys_state.volume);
-            }
-            self.quick_tracking = false;
-            self.fly_dirty = true;
-            self.render_dirty(true);
         }
     }
 
@@ -5961,7 +5957,15 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
             let (x, y) = lparam_xy(lp);
             app.on_quick_left_down(x, y);
         }
-        (ROLE_QUICK, WM_LBUTTONUP) => app.on_quick_left_up(),
+        (ROLE_QUICK, WM_LBUTTONUP) => {
+            let (x, y) = lparam_xy(lp);
+            app.on_quick_left_up(x, y);
+        }
+        (ROLE_QUICK, WM_RBUTTONUP) => {
+            if app.quick_page != QuickPage::Main {
+                app.open_quick_subpage(QuickPage::Main);
+            }
+        }
         (ROLE_QUICK, WM_MOUSEWHEEL) => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
             app.on_quick_wheel(delta);
