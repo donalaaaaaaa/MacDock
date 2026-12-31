@@ -1,0 +1,1286 @@
+//! Pure-Rust virtualized Windows file system engine for MacExplorer:
+//! - Fast directory enumeration via `FindFirstFileExW` (`FIND_FIRST_EX_LARGE_FETCH`)
+//! - Virtual "此电脑 (This PC)" logical drive enumeration + disk space telemetry
+//! - Known-folder Quick Access resolution + Recycle Bin launch
+//! - Overlapped `ReadDirectoryChangesW` live folder watcher (zero leaked threads)
+//! - Pure-Rust zero-dependency ZIP central directory archive previewer
+//! - Real Windows file operations (`SHFileOperationW`, `ShellExecuteW`, `ShellExecuteExW`,
+//!   `SHOpenFolderAndSelectItems`, Terminal here, native Explorer fallback)
+
+use std::cmp::Ordering;
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_IO_PENDING, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, SYSTEMTIME, WAIT_OBJECT_0,
+    WPARAM,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FileTimeToLocalFileTime, FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic,
+    FindExSearchNameMatch, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
+    ReadDirectoryChangesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
+};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE};
+use windows::Win32::System::Time::FileTimeToSystemTime;
+use windows::Win32::UI::Shell::{
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Profile,
+    ILCreateFromPathW, ILFree, SHFileOperationW, SHGetKnownFolderPath, SHOpenFolderAndSelectItems, ShellExecuteExW,
+    ShellExecuteW, FOF_ALLOWUNDO, FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, FO_COPY, FO_DELETE, FO_MOVE,
+    KF_FLAG_DEFAULT, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
+
+/// Windows drive type constants (`GetDriveTypeW`).
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
+const DRIVE_CDROM: u32 = 5;
+const DRIVE_RAMDISK: u32 = 6;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Location {
+    ThisPc,
+    Dir(PathBuf),
+    ZipArchive(PathBuf),
+}
+
+impl Location {
+    pub fn title(&self) -> String {
+        match self {
+            Self::ThisPc => "此电脑".to_string(),
+            Self::Dir(p) => {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if !name.is_empty() {
+                        return name.to_string();
+                    }
+                }
+                let raw = p.to_string_lossy();
+                let trimmed = raw.trim_end_matches('\\');
+                if trimmed.len() == 2 && trimmed.ends_with(':') {
+                    format!("本地磁盘 ({trimmed})")
+                } else if trimmed.is_empty() {
+                    raw.to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            }
+            Self::ZipArchive(p) => {
+                let name = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("压缩包");
+                format!("{name} [预览]")
+            }
+        }
+    }
+
+    pub fn display_path(&self) -> String {
+        match self {
+            Self::ThisPc => "此电脑".to_string(),
+            Self::Dir(p) => p.to_string_lossy().to_string(),
+            Self::ZipArchive(p) => p.to_string_lossy().to_string(),
+        }
+    }
+
+    pub fn parent(&self) -> Option<Location> {
+        match self {
+            Self::ThisPc => None,
+            Self::ZipArchive(p) => Some(match p.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => Location::Dir(parent.to_path_buf()),
+                _ => Location::ThisPc,
+            }),
+            Self::Dir(p) => {
+                let cleaned = normalize_dir_path(p);
+                match cleaned.parent() {
+                    Some(parent) if parent != cleaned && !parent.as_os_str().is_empty() => {
+                        Some(Location::Dir(parent.to_path_buf()))
+                    }
+                    _ => Some(Location::ThisPc),
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Modified,
+    Type,
+    Size,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveKind {
+    Fixed,
+    Removable,
+    Network,
+    CdRom,
+    RamDisk,
+    Other,
+}
+
+impl DriveKind {
+    pub fn icon_glyph(self) -> &'static str {
+        match self {
+            Self::Fixed => "\u{EDA2}",     // HardDrive
+            Self::Removable => "\u{E88E}", // USB / Media
+            Self::Network => "\u{E968}",   // Network drive
+            Self::CdRom => "\u{E958}",     // Disc
+            Self::RamDisk => "\u{E964}",   // Memory chip
+            Self::Other => "\u{EDA2}",
+        }
+    }
+
+    pub fn default_label(self) -> &'static str {
+        match self {
+            Self::Fixed => "本地磁盘",
+            Self::Removable => "可移动磁盘",
+            Self::Network => "网络驱动器",
+            Self::CdRom => "光盘驱动器",
+            Self::RamDisk => "内存盘",
+            Self::Other => "驱动器",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DriveInfo {
+    pub root: String,
+    pub letter: String,
+    pub display_name: String,
+    pub fs_name: String,
+    pub kind: DriveKind,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub used_pct: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct QuickPlace {
+    pub label: String,
+    pub icon_glyph: &'static str,
+    pub accent: [u8; 3],
+    pub target: QuickTarget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuickTarget {
+    Location(Location),
+    RecycleBin,
+}
+
+#[derive(Clone, Debug)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_hidden: bool,
+    pub size: u64,
+    pub modified_filetime: u64,
+    pub modified_str: String,
+    pub type_label: String,
+    pub icon_glyph: &'static str,
+    pub icon_accent: [u8; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardMode {
+    Copy,
+    Cut,
+}
+
+#[derive(Clone, Debug)]
+pub struct FileClipboard {
+    pub mode: ClipboardMode,
+    pub paths: Vec<PathBuf>,
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn wide_zz_paths(paths: &[PathBuf]) -> Vec<u16> {
+    let mut out = Vec::new();
+    for p in paths {
+        out.extend(p.to_string_lossy().encode_utf16());
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+pub fn normalize_dir_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        return PathBuf::from(format!("{trimmed}\\"));
+    }
+    if trimmed.len() > 3 {
+        let stripped = trimmed.trim_end_matches(['\\', '/']);
+        if stripped.len() == 2 && stripped.as_bytes()[1] == b':' {
+            return PathBuf::from(format!("{stripped}\\"));
+        }
+        return PathBuf::from(stripped);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Parse user-entered path text into a `Location` (supports `%USERPROFILE%`, `~`, `此电脑`, drive letters, dirs, `.zip`).
+pub fn resolve_user_location(raw: &str) -> Option<Location> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("this pc") || trimmed == "此电脑" {
+        return Some(Location::ThisPc);
+    }
+    let expanded = if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        let home = std::env::var("USERPROFILE").ok()?;
+        if trimmed.len() == 1 {
+            home
+        } else {
+            format!("{home}{}", &trimmed[1..])
+        }
+    } else if trimmed.starts_with('%') && trimmed.len() > 2 {
+        if let Some(end) = trimmed[1..].find('%') {
+            let var = &trimmed[1..1 + end];
+            let rest = &trimmed[2 + end..];
+            let val = std::env::var(var).unwrap_or_default();
+            format!("{val}{rest}")
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let candidate = normalize_dir_path(Path::new(&expanded));
+    if candidate.is_dir() {
+        return Some(Location::Dir(candidate));
+    }
+    if candidate.is_file() {
+        if is_zip_path(&candidate) {
+            return Some(Location::ZipArchive(candidate));
+        }
+        if let Some(parent) = candidate.parent() {
+            if parent.is_dir() {
+                return Some(Location::Dir(parent.to_path_buf()));
+            }
+        }
+    }
+    None
+}
+
+pub fn is_zip_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+pub fn classify_file(is_dir: bool, ext_upper: &str) -> (&'static str, [u8; 3], String) {
+    if is_dir {
+        return ("\u{E8B7}", [246, 196, 83], "文件夹".to_string());
+    }
+    match ext_upper {
+        "PNG" | "JPG" | "JPEG" | "WEBP" | "GIF" | "BMP" | "SVG" | "ICO" | "TIF" | "TIFF" | "HEIC" | "AVIF" => {
+            ("\u{EB9F}", [86, 204, 242], format!("{ext_upper} 图像"))
+        }
+        "MP4" | "MKV" | "MOV" | "AVI" | "WEBM" | "WMV" | "FLV" | "M4V" => {
+            ("\u{E714}", [187, 134, 252], format!("{ext_upper} 视频"))
+        }
+        "MP3" | "FLAC" | "WAV" | "AAC" | "OGG" | "M4A" | "OPUS" | "WMA" => {
+            ("\u{E8D6}", [244, 143, 177], format!("{ext_upper} 音频"))
+        }
+        "ZIP" | "7Z" | "RAR" | "TAR" | "GZ" | "TGZ" | "BZ2" | "XZ" | "ISO" | "CAB" | "ZST" => {
+            ("\u{F012}", [192, 148, 255], format!("{ext_upper} 压缩包"))
+        }
+        "EXE" | "MSI" | "MSIX" | "BAT" | "CMD" | "PS1" | "COM" => {
+            ("\u{E756}", [100, 181, 246], "应用程序".to_string())
+        }
+        "DLL" | "SYS" | "DRV" | "OCX" => ("\u{E713}", [148, 163, 184], "系统库文件".to_string()),
+        "PDF" => ("\u{EA90}", [248, 113, 113], "PDF 文档".to_string()),
+        "DOC" | "DOCX" | "RTF" | "ODT" => ("\u{E8A5}", [96, 165, 250], "Word 文档".to_string()),
+        "XLS" | "XLSX" | "CSV" | "ODS" => ("\u{E9F9}", [74, 222, 128], "电子表格".to_string()),
+        "PPT" | "PPTX" | "ODP" => ("\u{E8A5}", [251, 146, 60], "演示文稿".to_string()),
+        "RS" | "PY" | "JS" | "TS" | "TSX" | "JSX" | "C" | "CPP" | "H" | "HPP" | "GO" | "JAVA" | "CS" | "KT"
+        | "SWIFT" | "HTML" | "CSS" | "SCSS" | "SQL" | "SH" | "HLSL" | "GLSL" | "NSS" => {
+            ("\u{E943}", [52, 211, 153], format!("{ext_upper} 代码"))
+        }
+        "JSON" | "TOML" | "YAML" | "YML" | "XML" | "INI" | "CFG" | "CONF" | "LOCK" => {
+            ("\u{E943}", [129, 140, 248], format!("{ext_upper} 配置"))
+        }
+        "MD" | "TXT" | "LOG" | "TEX" => ("\u{E8A5}", [203, 213, 225], format!("{ext_upper} 文档")),
+        "LNK" | "URL" => ("\u{E71B}", [56, 189, 248], "快捷方式".to_string()),
+        "" => ("\u{E7C3}", [186, 198, 216], "文件".to_string()),
+        _ => ("\u{E7C3}", [186, 198, 216], format!("{ext_upper} 文件")),
+    }
+}
+
+pub fn format_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", (b / KB).max(1.0))
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_drive_gb(bytes: u64) -> String {
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TB: f64 = GB * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.1} GB", b / GB)
+    } else {
+        format_size(bytes)
+    }
+}
+
+fn format_filetime(ft: FILETIME) -> (u64, String) {
+    let raw = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    if raw == 0 {
+        return (0, String::new());
+    }
+    unsafe {
+        let mut local_ft = FILETIME::default();
+        if FileTimeToLocalFileTime(&ft, &mut local_ft).is_ok() {
+            let mut st = SYSTEMTIME::default();
+            if FileTimeToSystemTime(&local_ft, &mut st).is_ok() {
+                return (
+                    raw,
+                    format!(
+                        "{:04}/{:02}/{:02} {:02}:{:02}",
+                        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute
+                    ),
+                );
+            }
+        }
+    }
+    (raw, String::new())
+}
+
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    unsafe {
+        let pw: PWSTR = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        if pw.0.is_null() {
+            return None;
+        }
+        let s = pw.to_string().ok();
+        CoTaskMemFree(Some(pw.0 as *const c_void));
+        s.map(PathBuf::from).filter(|p| p.is_dir())
+    }
+}
+
+pub fn quick_places() -> Vec<QuickPlace> {
+    let mut places = vec![QuickPlace {
+        label: "此电脑".to_string(),
+        icon_glyph: "\u{E7F4}",
+        accent: [96, 185, 255],
+        target: QuickTarget::Location(Location::ThisPc),
+    }];
+
+    let profile = known_folder(&FOLDERID_Profile)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
+
+    let candidates: [(&str, &'static str, [u8; 3], Option<PathBuf>); 5] = [
+        (
+            "桌面",
+            "\u{E8FC}",
+            [56, 189, 248],
+            known_folder(&FOLDERID_Desktop).or_else(|| profile.as_ref().map(|p| p.join("Desktop"))),
+        ),
+        (
+            "下载",
+            "\u{E896}",
+            [74, 222, 128],
+            known_folder(&FOLDERID_Downloads).or_else(|| profile.as_ref().map(|p| p.join("Downloads"))),
+        ),
+        (
+            "文档",
+            "\u{E8A5}",
+            [250, 204, 21],
+            known_folder(&FOLDERID_Documents).or_else(|| profile.as_ref().map(|p| p.join("Documents"))),
+        ),
+        (
+            "图片",
+            "\u{EB9F}",
+            [192, 132, 252],
+            known_folder(&FOLDERID_Pictures).or_else(|| profile.as_ref().map(|p| p.join("Pictures"))),
+        ),
+        ("用户目录", "\u{E77B}", [251, 146, 60], profile),
+    ];
+
+    for (label, glyph, accent, path_opt) in candidates {
+        if let Some(p) = path_opt {
+            if p.is_dir() {
+                places.push(QuickPlace {
+                    label: label.to_string(),
+                    icon_glyph: glyph,
+                    accent,
+                    target: QuickTarget::Location(Location::Dir(p)),
+                });
+            }
+        }
+    }
+
+    places.push(QuickPlace {
+        label: "回收站".to_string(),
+        icon_glyph: "\u{E74D}",
+        accent: [148, 163, 184],
+        target: QuickTarget::RecycleBin,
+    });
+
+    places
+}
+
+/// Enumerate logical Windows drives with volume label, filesystem, and free/total capacity.
+pub fn enumerate_drives() -> Vec<DriveInfo> {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) } as usize;
+    if len == 0 {
+        return Vec::new();
+    }
+    let slice = &buf[..len.min(buf.len())];
+    let mut drives = Vec::new();
+    for part in slice.split(|&c| c == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        let root = String::from_utf16_lossy(part);
+        let wroot = wide_z(&root);
+        let dtype = unsafe { GetDriveTypeW(PCWSTR(wroot.as_ptr())) };
+        let kind = match dtype {
+            DRIVE_FIXED => DriveKind::Fixed,
+            DRIVE_REMOVABLE => DriveKind::Removable,
+            DRIVE_REMOTE => DriveKind::Network,
+            DRIVE_CDROM => DriveKind::CdRom,
+            DRIVE_RAMDISK => DriveKind::RamDisk,
+            _ => DriveKind::Other,
+        };
+
+        let mut vol_buf = [0u16; 128];
+        let mut fs_buf = [0u16; 64];
+        let _ = unsafe {
+            GetVolumeInformationW(
+                PCWSTR(wroot.as_ptr()),
+                Some(&mut vol_buf),
+                None,
+                None,
+                None,
+                Some(&mut fs_buf),
+            )
+        };
+        let vlen = vol_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let flen = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let raw_label = String::from_utf16_lossy(&vol_buf[..vlen]).trim().to_string();
+        let fs_name = String::from_utf16_lossy(&fs_buf[..flen]).trim().to_string();
+
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        let _ = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wroot.as_ptr()),
+                Some(&mut avail),
+                Some(&mut total),
+                Some(&mut free),
+            )
+        };
+        let used = total.saturating_sub(free);
+        let used_pct = if total > 0 {
+            ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+
+        let letter = root.trim_end_matches('\\').to_string();
+        let label = if raw_label.is_empty() {
+            kind.default_label().to_string()
+        } else {
+            raw_label
+        };
+        let display_name = format!("{label} ({letter})");
+
+        drives.push(DriveInfo {
+            root,
+            letter,
+            display_name,
+            fs_name,
+            kind,
+            total_bytes: total,
+            free_bytes: free,
+            used_pct,
+        });
+    }
+    drives
+}
+
+/// Fast Win32 directory enumeration using `FindFirstFileExW` + `FIND_FIRST_EX_LARGE_FETCH`.
+pub fn enumerate_dir(dir: &Path) -> Result<Vec<FsEntry>, String> {
+    let clean = normalize_dir_path(dir);
+    let mut pattern = clean.to_string_lossy().to_string();
+    if !pattern.ends_with('\\') {
+        pattern.push('\\');
+    }
+    pattern.push('*');
+    let wpat = wide_z(&pattern);
+
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe {
+        FindFirstFileExW(
+            PCWSTR(wpat.as_ptr()),
+            FindExInfoBasic,
+            &mut data as *mut WIN32_FIND_DATAW as *mut c_void,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    }
+    .map_err(|e| format!("无法读取目录: {e}"))?;
+
+    let mut entries = Vec::with_capacity(64);
+    loop {
+        let name_len = data.cFileName.iter().position(|&c| c == 0).unwrap_or(data.cFileName.len());
+        let name = String::from_utf16_lossy(&data.cFileName[..name_len]);
+        if name != "." && name != ".." && !name.is_empty() {
+            let attrs = data.dwFileAttributes;
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let is_hidden = (attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0)) != 0;
+            let size = if is_dir {
+                0
+            } else {
+                ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64)
+            };
+            let (modified_filetime, modified_str) = format_filetime(data.ftLastWriteTime);
+            let path = clean.join(&name);
+            let ext_upper = if is_dir {
+                String::new()
+            } else {
+                Path::new(&name)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_uppercase())
+                    .unwrap_or_default()
+            };
+            let (icon_glyph, icon_accent, type_label) = classify_file(is_dir, &ext_upper);
+
+            entries.push(FsEntry {
+                name,
+                path,
+                is_dir,
+                is_hidden,
+                size,
+                modified_filetime,
+                modified_str,
+                type_label,
+                icon_glyph,
+                icon_accent,
+            });
+        }
+
+        if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+            break;
+        }
+    }
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    Ok(entries)
+}
+
+/// Pure-Rust zero-dependency ZIP central directory reader for instant archive preview.
+pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
+    let mut file = File::open(zip_path).map_err(|e| format!("无法打开压缩包: {e}"))?;
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    if file_len < 22 {
+        return Err("无效的 ZIP 文件".to_string());
+    }
+
+    let tail_len = file_len.min(65_557) as usize;
+    file.seek(SeekFrom::End(-(tail_len as i64)))
+        .map_err(|e| e.to_string())?;
+    let mut tail = vec![0u8; tail_len];
+    file.read_exact(&mut tail).map_err(|e| e.to_string())?;
+
+    // Locate End of Central Directory (PK\x05\x06) scanning backwards
+    let mut eocd_pos = None;
+    for i in (0..=tail_len.saturating_sub(22)).rev() {
+        if tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+            if i + 22 + comment_len == tail_len {
+                eocd_pos = Some(i);
+                break;
+            }
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| "未找到 ZIP 目录索引（可能为分卷或非标准格式）".to_string())?;
+    let cd_size = u32::from_le_bytes([tail[eocd + 12], tail[eocd + 13], tail[eocd + 14], tail[eocd + 15]]) as usize;
+    let cd_offset = u32::from_le_bytes([tail[eocd + 16], tail[eocd + 17], tail[eocd + 18], tail[eocd + 19]]) as u64;
+    if cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
+        return Err("ZIP64 压缩包暂请使用外部程序打开".to_string());
+    }
+    if cd_offset.saturating_add(cd_size as u64) > file_len || cd_size > 32 * 1024 * 1024 {
+        return Err("ZIP 目录索引越界".to_string());
+    }
+
+    file.seek(SeekFrom::Start(cd_offset)).map_err(|e| e.to_string())?;
+    let mut cd = vec![0u8; cd_size];
+    file.read_exact(&mut cd).map_err(|e| e.to_string())?;
+
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    while pos + 46 <= cd.len() {
+        if cd[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            break;
+        }
+        let mod_time = u16::from_le_bytes([cd[pos + 12], cd[pos + 13]]);
+        let mod_date = u16::from_le_bytes([cd[pos + 14], cd[pos + 15]]);
+        let comp_size = u32::from_le_bytes([cd[pos + 20], cd[pos + 21], cd[pos + 22], cd[pos + 23]]) as u64;
+        let uncomp_size = u32::from_le_bytes([cd[pos + 24], cd[pos + 25], cd[pos + 26], cd[pos + 27]]) as u64;
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        if pos + 46 + name_len > cd.len() {
+            break;
+        }
+        let raw_name = &cd[pos + 46..pos + 46 + name_len];
+        let name = String::from_utf8_lossy(raw_name).to_string();
+        let is_dir = name.ends_with('/') || name.ends_with('\\');
+        let clean_name = name.trim_end_matches(['/', '\\']).to_string();
+
+        let year = ((mod_date >> 9) & 0x7F) as u32 + 1980;
+        let month = ((mod_date >> 5) & 0x0F).clamp(1, 12) as u32;
+        let day = (mod_date & 0x1F).clamp(1, 31) as u32;
+        let hour = ((mod_time >> 11) & 0x1F).min(23) as u32;
+        let min = ((mod_time >> 5) & 0x3F).min(59) as u32;
+        let modified_str = format!("{year:04}/{month:02}/{day:02} {hour:02}:{min:02}");
+        let modified_filetime = ((mod_date as u64) << 16) | (mod_time as u64);
+
+        let ext_upper = if is_dir {
+            String::new()
+        } else {
+            Path::new(&clean_name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_default()
+        };
+        let (icon_glyph, icon_accent, mut type_label) = classify_file(is_dir, &ext_upper);
+        if !is_dir {
+            type_label = format!("{type_label} (压缩 {})", format_size(comp_size));
+        }
+
+        entries.push(FsEntry {
+            name: if clean_name.is_empty() { name } else { clean_name },
+            path: zip_path.to_path_buf(),
+            is_dir,
+            is_hidden: false,
+            size: uncomp_size,
+            modified_filetime,
+            modified_str,
+            type_label,
+            icon_glyph,
+            icon_accent,
+        });
+
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+
+    Ok(entries)
+}
+
+/// Filter & sort indices into `entries` (always keeping folders first!).
+pub fn filter_and_sort(
+    entries: &[FsEntry],
+    show_hidden: bool,
+    query: &str,
+    sort_key: SortKey,
+    sort_desc: bool,
+) -> Vec<usize> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            if !show_hidden && e.is_hidden {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            e.name.to_ascii_lowercase().contains(&q) || e.type_label.to_ascii_lowercase().contains(&q)
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    indices.sort_by(|&a, &b| {
+        let ea = &entries[a];
+        let eb = &entries[b];
+        // Always sort folders before files
+        match (ea.is_dir, eb.is_dir) {
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            _ => {}
+        }
+        let ord = match sort_key {
+            SortKey::Name => ea.name.to_ascii_lowercase().cmp(&eb.name.to_ascii_lowercase()),
+            SortKey::Modified => ea.modified_filetime.cmp(&eb.modified_filetime),
+            SortKey::Type => ea
+                .type_label
+                .to_ascii_lowercase()
+                .cmp(&eb.type_label.to_ascii_lowercase()),
+            SortKey::Size => ea.size.cmp(&eb.size),
+        };
+        let ord = if sort_desc { ord.reverse() } else { ord };
+        ord.then_with(|| ea.name.to_ascii_lowercase().cmp(&eb.name.to_ascii_lowercase()))
+    });
+
+    indices
+}
+
+/// Split a directory path into clickable breadcrumb segments `(label, Location)`.
+pub fn breadcrumbs(loc: &Location) -> Vec<(String, Location)> {
+    let mut crumbs = vec![("此电脑".to_string(), Location::ThisPc)];
+    match loc {
+        Location::ThisPc => {}
+        Location::Dir(p) => {
+            let clean = normalize_dir_path(p);
+            let mut acc = PathBuf::new();
+            for comp in clean.components() {
+                use std::path::Component;
+                match comp {
+                    Component::Prefix(pre) => {
+                        let s = pre.as_os_str().to_string_lossy().to_string();
+                        acc.push(format!("{s}\\"));
+                        crumbs.push((s, Location::Dir(acc.clone())));
+                    }
+                    Component::RootDir => {
+                        if acc.as_os_str().is_empty() {
+                            acc.push("\\");
+                        }
+                    }
+                    Component::Normal(seg) => {
+                        acc.push(seg);
+                        crumbs.push((seg.to_string_lossy().to_string(), Location::Dir(acc.clone())));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Location::ZipArchive(p) => {
+            if let Some(parent) = p.parent() {
+                crumbs = breadcrumbs(&Location::Dir(parent.to_path_buf()));
+            }
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("压缩包")
+                .to_string();
+            crumbs.push((name, Location::ZipArchive(p.clone())));
+        }
+    }
+    crumbs
+}
+
+/// Background live directory watcher using overlapped `ReadDirectoryChangesW` with clean instant cancellation.
+pub struct DirWatcher {
+    stop_flag: Arc<AtomicBool>,
+    stop_event: isize,
+    worker: Option<JoinHandle<()>>,
+    pub watched_dir: PathBuf,
+}
+
+impl DirWatcher {
+    pub fn start(dir: PathBuf, notify_hwnd: HWND, notify_msg: u32) -> Option<Self> {
+        let stop_event = unsafe { CreateEventW(None, true, false, None).ok()? };
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_flag_bg = stop_flag.clone();
+        let stop_ev_raw = stop_event.0 as isize;
+        let hwnd_raw = notify_hwnd.0 as isize;
+        let dir_bg = dir.clone();
+
+        let worker = thread::Builder::new()
+            .name("macexplorer-watch".into())
+            .spawn(move || unsafe {
+                let wdir = wide_z(&dir_bg.to_string_lossy());
+                let Ok(dir_h) = CreateFileW(
+                    PCWSTR(wdir.as_ptr()),
+                    FILE_LIST_DIRECTORY.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                    None,
+                ) else {
+                    return;
+                };
+                if dir_h == INVALID_HANDLE_VALUE || dir_h.0.is_null() {
+                    return;
+                }
+                let Ok(io_ev) = CreateEventW(None, true, false, None) else {
+                    let _ = CloseHandle(dir_h);
+                    return;
+                };
+
+                let mut buf = [0u8; 4096];
+                let stop_h = HANDLE(stop_ev_raw as *mut c_void);
+                let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE;
+
+                while !stop_flag_bg.load(AtomicOrdering::Acquire) {
+                    let _ = ResetEvent(io_ev);
+                    let mut ov = OVERLAPPED {
+                        hEvent: io_ev,
+                        ..Default::default()
+                    };
+                    let res = ReadDirectoryChangesW(
+                        dir_h,
+                        buf.as_mut_ptr() as *mut c_void,
+                        buf.len() as u32,
+                        false,
+                        filter,
+                        None,
+                        Some(&mut ov),
+                        None,
+                    );
+                    if let Err(e) = res {
+                        if e.code() != ERROR_IO_PENDING.to_hresult() {
+                            break;
+                        }
+                    }
+
+                    let handles = [stop_h, io_ev];
+                    let wait = WaitForMultipleObjects(&handles, false, INFINITE);
+                    if wait == WAIT_OBJECT_0 || stop_flag_bg.load(AtomicOrdering::Acquire) {
+                        let _ = CancelIoEx(dir_h, Some(&ov));
+                        break;
+                    }
+                    let mut bytes = 0u32;
+                    if GetOverlappedResult(dir_h, &ov, &mut bytes, false).is_ok() && bytes > 0 {
+                        let target = HWND(hwnd_raw as *mut c_void);
+                        if !target.0.is_null() {
+                            let _ = PostMessageW(target, notify_msg, WPARAM(0), LPARAM(0));
+                        }
+                        // Coalesce burst writes briefly
+                        thread::sleep(std::time::Duration::from_millis(120));
+                    }
+                }
+
+                let _ = CloseHandle(io_ev);
+                let _ = CloseHandle(dir_h);
+            })
+            .ok()?;
+
+        Some(Self {
+            stop_flag,
+            stop_event: stop_ev_raw,
+            worker: Some(worker),
+            watched_dir: dir,
+        })
+    }
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, AtomicOrdering::Release);
+        unsafe {
+            let h = HANDLE(self.stop_event as *mut c_void);
+            if !h.0.is_null() {
+                let _ = SetEvent(h);
+            }
+        }
+        if let Some(j) = self.worker.take() {
+            let _ = j.join();
+        }
+        unsafe {
+            let h = HANDLE(self.stop_event as *mut c_void);
+            if !h.0.is_null() {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Real Windows File & Shell Operations
+// =============================================================================
+
+pub fn open_with_shell(path: &Path) -> bool {
+    let verb = wide_z("open");
+    let target = wide_z(&path.to_string_lossy());
+    let dir = path
+        .parent()
+        .map(|p| wide_z(&p.to_string_lossy()))
+        .unwrap_or_else(|| vec![0]);
+    unsafe {
+        let h = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR(dir.as_ptr()),
+            SW_SHOWNORMAL,
+        );
+        h.0 as isize > 32
+    }
+}
+
+pub fn open_recycle_bin() {
+    let verb = wide_z("open");
+    let exe = wide_z("explorer.exe");
+    let args = wide_z("shell:RecycleBinFolder");
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(exe.as_ptr()),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+pub fn open_terminal_here(dir: &Path) {
+    let verb = wide_z("open");
+    let wt = wide_z("wt.exe");
+    let dir_s = dir.to_string_lossy();
+    let args = wide_z(&format!("-d \"{dir_s}\""));
+    let ok = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(wt.as_ptr()),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+        .0 as isize
+            > 32
+    };
+    if !ok {
+        let cmd = wide_z("cmd.exe");
+        let cargs = wide_z(&format!("/K cd /d \"{dir_s}\""));
+        unsafe {
+            let _ = ShellExecuteW(
+                HWND::default(),
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(cmd.as_ptr()),
+                PCWSTR(cargs.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+}
+
+/// Reveal a specific item in native Windows Explorer (`SHOpenFolderAndSelectItems`) or open a folder.
+pub fn open_in_native_explorer(target: Option<&Path>, fallback_dir: Option<&Path>) {
+    if let Some(item) = target {
+        let wpath = wide_z(&item.to_string_lossy());
+        unsafe {
+            let pidl = ILCreateFromPathW(PCWSTR(wpath.as_ptr()));
+            if !pidl.is_null() {
+                let ok = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
+                ILFree(Some(pidl));
+                if ok {
+                    return;
+                }
+            }
+        }
+    }
+    let verb = wide_z("open");
+    let exe = wide_z("explorer.exe");
+    let arg_str = fallback_dir
+        .or(target)
+        .map(|p| format!("\"{}\"", p.to_string_lossy()))
+        .unwrap_or_default();
+    let wargs = wide_z(&arg_str);
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(exe.as_ptr()),
+            if arg_str.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(wargs.as_ptr())
+            },
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Open the native Windows Properties sheet for a file or folder.
+pub fn show_properties(hwnd: HWND, path: &Path) -> bool {
+    let verb = wide_z("properties");
+    let target = wide_z(&path.to_string_lossy());
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(target.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut sei).is_ok() }
+}
+
+/// Delete files/folders safely to Recycle Bin (`allow_undo = true`) or permanently (`allow_undo = false`).
+pub fn delete_items(hwnd: HWND, paths: &[PathBuf], allow_undo: bool) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let from = wide_zz_paths(paths);
+    let flags = if allow_undo {
+        (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING).0 as u16
+    } else {
+        FOF_WANTNUKEWARNING.0 as u16
+    };
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd,
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: flags,
+        ..Default::default()
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc == 0 && !op.fAnyOperationsAborted.as_bool() {
+        Ok(())
+    } else if op.fAnyOperationsAborted.as_bool() {
+        Err("已取消删除操作".to_string())
+    } else {
+        Err(format!("删除失败 (错误码 {rc})"))
+    }
+}
+
+/// Copy or move files/folders into `dest_dir` via `SHFileOperationW` with Undo & collision auto-rename.
+pub fn paste_items(hwnd: HWND, clip: &FileClipboard, dest_dir: &Path) -> Result<(), String> {
+    if clip.paths.is_empty() {
+        return Ok(());
+    }
+    let from = wide_zz_paths(&clip.paths);
+    let to = wide_zz_paths(&[dest_dir.to_path_buf()]);
+    let func = match clip.mode {
+        ClipboardMode::Copy => FO_COPY,
+        ClipboardMode::Cut => FO_MOVE,
+    };
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd,
+        wFunc: func,
+        pFrom: PCWSTR(from.as_ptr()),
+        pTo: PCWSTR(to.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION).0 as u16,
+        ..Default::default()
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc == 0 && !op.fAnyOperationsAborted.as_bool() {
+        Ok(())
+    } else if op.fAnyOperationsAborted.as_bool() {
+        Err("已取消文件传输".to_string())
+    } else {
+        Err(format!("操作失败 (错误码 {rc})"))
+    }
+}
+
+/// Create a uniquely named new folder inside `dir` and return its path.
+pub fn create_new_folder(dir: &Path) -> Result<PathBuf, String> {
+    let base = "新建文件夹";
+    let first = dir.join(base);
+    if !first.exists() {
+        std::fs::create_dir(&first).map_err(|e| format!("创建文件夹失败: {e}"))?;
+        return Ok(first);
+    }
+    for n in 2..=999 {
+        let cand = dir.join(format!("{base} ({n})"));
+        if !cand.exists() {
+            std::fs::create_dir(&cand).map_err(|e| format!("创建文件夹失败: {e}"))?;
+            return Ok(cand);
+        }
+    }
+    Err("新建文件夹数量已达上限".to_string())
+}
+
+/// Rename a file or folder safely within its parent directory.
+pub fn rename_item(old_path: &Path, new_name: &str) -> Result<PathBuf, String> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+        || trimmed == "."
+        || trimmed == ".."
+    {
+        return Err("文件名包含非法字符或为空".to_string());
+    }
+    let parent = old_path.parent().ok_or_else(|| "无法重命名根目录".to_string())?;
+    let dest = parent.join(trimmed);
+    if dest == old_path {
+        return Ok(dest);
+    }
+    if dest.exists() {
+        return Err(format!("目标名称「{trimmed}」已存在"));
+    }
+    std::fs::rename(old_path, &dest).map_err(|e| format!("重命名失败: {e}"))?;
+    Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drives_and_userprofile_enumerate_cleanly() {
+        let drives = enumerate_drives();
+        assert!(!drives.is_empty(), "expected at least one logical drive");
+        assert!(drives.iter().any(|d| d.root.contains(':')));
+
+        let home = std::env::var("USERPROFILE").expect("USERPROFILE");
+        let entries = enumerate_dir(Path::new(&home)).expect("enumerate USERPROFILE");
+        assert!(!entries.is_empty(), "expected entries in USERPROFILE");
+    }
+
+    #[test]
+    fn filter_and_sort_keeps_folders_first_and_respects_hidden() {
+        let make = |name: &str, is_dir: bool, is_hidden: bool, size: u64| FsEntry {
+            name: name.into(),
+            path: PathBuf::from(name),
+            is_dir,
+            is_hidden,
+            size,
+            modified_filetime: size,
+            modified_str: String::new(),
+            type_label: if is_dir { "文件夹".into() } else { "文件".into() },
+            icon_glyph: "\u{E7C3}",
+            icon_accent: [200, 200, 200],
+        };
+        let list = vec![
+            make("zeta.txt", false, false, 500),
+            make("alpha_dir", true, false, 0),
+            make(".secret", false, true, 10),
+            make("beta.txt", false, false, 100),
+            make("gamma_dir", true, false, 0),
+        ];
+
+        let vis = filter_and_sort(&list, false, "", SortKey::Name, false);
+        let names: Vec<&str> = vis.iter().map(|&i| list[i].name.as_str()).collect();
+        assert_eq!(names, vec!["alpha_dir", "gamma_dir", "beta.txt", "zeta.txt"]);
+
+        let vis_desc = filter_and_sort(&list, true, "", SortKey::Size, true);
+        let names_desc: Vec<&str> = vis_desc.iter().map(|&i| list[i].name.as_str()).collect();
+        assert_eq!(names_desc[0], "alpha_dir");
+        assert_eq!(names_desc[1], "gamma_dir");
+        assert_eq!(names_desc[2], "zeta.txt");
+        assert_eq!(names_desc[4], ".secret");
+
+        let searched = filter_and_sort(&list, true, "ZET", SortKey::Name, false);
+        assert_eq!(searched.len(), 1);
+        assert_eq!(list[searched[0]].name, "zeta.txt");
+    }
+
+    #[test]
+    fn breadcrumbs_and_parent_navigation_work() {
+        let loc = Location::Dir(PathBuf::from(r"C:\Users\Demo"));
+        let crumbs = breadcrumbs(&loc);
+        assert_eq!(crumbs.len(), 4);
+        assert_eq!(crumbs[0].0, "此电脑");
+        assert_eq!(crumbs[1].0, "C:");
+        assert_eq!(crumbs[2].0, "Users");
+        assert_eq!(crumbs[3].0, "Demo");
+
+        assert_eq!(loc.parent(), Some(Location::Dir(PathBuf::from(r"C:\Users"))));
+        assert_eq!(
+            Location::Dir(PathBuf::from(r"C:\")).parent(),
+            Some(Location::ThisPc)
+        );
+        assert_eq!(Location::ThisPc.parent(), None);
+    }
+
+    #[test]
+    fn pure_rust_zip_preview_reads_minimal_valid_zip() {
+        // Construct a minimal stored (method 0) ZIP archive with 1 file "hello.txt" ("hi!")
+        let fname = b"hello.txt";
+        let payload = b"hi!";
+        let mut zip = Vec::new();
+        // Local file header (30 + fname + payload)
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&0u16.to_le_bytes()); // method=store
+        zip.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        zip.extend_from_slice(&((46u16 << 9) | (3u16 << 5) | 15u16).to_le_bytes()); // 2026-03-15
+        zip.extend_from_slice(&0u32.to_le_bytes()); // crc
+        zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(fname);
+        zip.extend_from_slice(payload);
+
+        let cd_offset = zip.len() as u32;
+        // Central directory header
+        zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&((46u16 << 9) | (3u16 << 5) | 15u16).to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra
+        zip.extend_from_slice(&0u16.to_le_bytes()); // comment
+        zip.extend_from_slice(&0u16.to_le_bytes()); // disk
+        zip.extend_from_slice(&0u16.to_le_bytes()); // int attr
+        zip.extend_from_slice(&0u32.to_le_bytes()); // ext attr
+        zip.extend_from_slice(&0u32.to_le_bytes()); // local hdr offset
+        zip.extend_from_slice(fname);
+
+        let cd_size = (zip.len() as u32) - cd_offset;
+        // EOCD
+        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let tmp = std::env::temp_dir().join(format!("macexplorer_zip_test_{}.zip", std::process::id()));
+        std::fs::write(&tmp, &zip).expect("write test zip");
+        let parsed = enumerate_zip_entries(&tmp).expect("parse test zip");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "hello.txt");
+        assert_eq!(parsed[0].size, 3);
+        assert_eq!(parsed[0].modified_str, "2026/03/15 00:00");
+    }
+}

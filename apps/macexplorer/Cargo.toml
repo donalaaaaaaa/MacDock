@@ -1,0 +1,35 @@
+[package]
+name = "macexplorer"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone on-demand Crystal Liquid Glass Windows 11 File Explorer for the MacDock suite"
+license = "MIT"
+
+[[bin]]
+name = "macexplorer"
+path = "src/main.rs"
+
+[dependencies]
+macdock-glass = { path = "../../crates/macdock-glass" }
+macdock-ipc = { path = "../../crates/macdock-ipc" }
+windows-core = "0.58"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+embed-manifest = "1.4"

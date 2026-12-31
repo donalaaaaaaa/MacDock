@@ -24,14 +24,16 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
     }
 
-    Write-Host "[2/5] Building release MacDock + MacTaskMgr binaries..." -ForegroundColor Yellow
-    cargo build --release -p winbar-a -p mactaskmgr
+    Write-Host "[2/5] Building release MacDock + MacTaskMgr + MacExplorer binaries..." -ForegroundColor Yellow
+    cargo build --release -p winbar-a -p mactaskmgr -p macexplorer
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 
     $RawExe = Join-Path $Root "target\release\winbar-a.exe"
     $TaskMgrExe = Join-Path $Root "target\release\mactaskmgr.exe"
+    $ExplorerExe = Join-Path $Root "target\release\macexplorer.exe"
     if (-not (Test-Path $RawExe)) { throw "Missing release binary: $RawExe" }
     if (-not (Test-Path $TaskMgrExe)) { throw "Missing release binary: $TaskMgrExe" }
+    if (-not (Test-Path $ExplorerExe)) { throw "Missing release binary: $ExplorerExe" }
 
     $DistDir = Join-Path $Root "dist"
     $PortableName = "MacDock-v$Version-portable"
@@ -45,6 +47,7 @@ try {
 
     Copy-Item $RawExe (Join-Path $PortableDir "MacDock.exe") -Force
     Copy-Item $TaskMgrExe (Join-Path $PortableDir "MacTaskMgr.exe") -Force
+    Copy-Item $ExplorerExe (Join-Path $PortableDir "MacExplorer.exe") -Force
     Set-Content -Path (Join-Path $PortableDir "portable.flag") -Value "portable=1" -Encoding Ascii
     Copy-Item (Join-Path $Root "nilesoft\*.nss") (Join-Path $PortableDir "nilesoft\") -Force
     Copy-Item (Join-Path $Root "docs\使用说明.md") (Join-Path $PortableDir "使用说明.md") -Force
