@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "installer"]
+default-members = ["."]
+
 [package]
 name = "winbar-a"
 version = "0.1.0"

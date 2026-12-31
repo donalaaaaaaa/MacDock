@@ -130,10 +130,7 @@ fn all_bars() -> Vec<HWND> {
 }
 
 fn state_backup_path() -> Option<std::path::PathBuf> {
-    let appdata = std::env::var_os("APPDATA")?;
-    let dir = std::path::PathBuf::from(appdata).join("WinBarA");
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join("taskbar_state.txt"))
+    Some(crate::config::data_dir()?.join("taskbar_state.txt"))
 }
 
 fn save_backup_once(state: isize) {

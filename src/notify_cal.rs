@@ -42,10 +42,7 @@ struct DismissStore {
 }
 
 fn store_path() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")?;
-    let dir = PathBuf::from(base).join("WinBarA");
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join("notifications_dismissed.json"))
+    Some(crate::config::data_dir()?.join("notifications_dismissed.json"))
 }
 
 impl DismissStore {

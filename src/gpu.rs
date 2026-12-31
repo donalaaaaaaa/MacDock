@@ -89,6 +89,9 @@ pub struct PlateParams {
     pub dark_mode: f32,
     pub frost_strength: f32,
     pub bevel_scale: f32,
+    pub shadow_scale: f32,
+    pub shadow_alpha: f32,
+    pub _plate_pad: [f32; 2],
 }
 
 #[repr(C)]

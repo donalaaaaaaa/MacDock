@@ -15,22 +15,30 @@
 - **全局桌面/资源管理器右键玻璃化预设**：[`nilesoft/`](nilesoft/) 目录内置配套的 Nilesoft Shell 通透暗玻璃配置（`shell.nss` / `theme.nss` / `modify.nss`）。
 - **安全兜底**：内置 panic hook、全局紧急恢复快捷键 `Ctrl + Alt + Shift + Q` 以及 `--restore` 参数，随时无损恢复原生 Windows 11 任务栏。
 
-## 构建与运行
+## 构建、打包与运行
 
 ```powershell
+# 一键构建便携版 ZIP + 原生安装/卸载包（输出到 dist/ 目录）
+.\scripts\build-release.ps1
+
 # 运行全部单元测试
 cargo test
 
-# 编译 Release 可执行文件
+# 仅编译主程序 Release
 cargo build --release
 
 # 无侵入冒烟自检
 .\target\release\winbar-a.exe --smoke-test
 
-# 启动（或一键恢复原生任务栏）
+# 启动（支持 --portable 便携模式 / --autostart-on / --autostart-off / --quit / --restore）
 .\target\release\winbar-a.exe
 .\target\release\winbar-a.exe --restore
 ```
+
+### 交付物说明（`dist/`）
+
+- **`MacDock-v0.1.0-portable.zip`（便携免安装版）**：解压后直接双击 `MacDock.exe`，同目录含 `portable.flag`，全部配置写入同目录 `data\`，不污染 `%APPDATA%`，附带一键 `恢复原生任务栏.cmd` 与 `nilesoft/` 预设。
+- **`MacDock-Setup-v0.1.0.exe`（原生安装/卸载包）**：单文件零依赖 Windows 安装向导（无需管理员权限，默认安装到 `%LOCALAPPDATA%\Programs\MacDock`），支持桌面/开始菜单快捷方式、开机自启、覆盖升级，并注册标准 Windows「应用和功能」一键卸载。
 
 ## 许可证
 

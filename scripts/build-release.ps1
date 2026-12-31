@@ -1,0 +1,86 @@
+﻿[CmdletBinding()]
+param(
+    [switch]$SkipTests,
+    [switch]$SkipSmokeTest
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $PSScriptRoot
+Push-Location $Root
+
+try {
+    $CargoToml = Get-Content (Join-Path $Root "Cargo.toml") -Raw
+    if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        $Version = "0.1.0"
+    }
+
+    Write-Host "=== MacDock v$Version Release Build ===" -ForegroundColor Cyan
+
+    if (-not $SkipTests) {
+        Write-Host "[1/5] Running unit tests..." -ForegroundColor Yellow
+        cargo test
+        if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+    }
+
+    Write-Host "[2/5] Building release MacDock binary..." -ForegroundColor Yellow
+    cargo build --release
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
+
+    $RawExe = Join-Path $Root "target\release\winbar-a.exe"
+    if (-not (Test-Path $RawExe)) { throw "Missing release binary: $RawExe" }
+
+    $DistDir = Join-Path $Root "dist"
+    $PortableName = "MacDock-v$Version-portable"
+    $PortableDir = Join-Path $DistDir $PortableName
+    $PortableZip = Join-Path $DistDir "$PortableName.zip"
+    $SetupOut = Join-Path $DistDir "MacDock-Setup-v$Version.exe"
+
+    Write-Host "[3/5] Staging Portable Edition ($PortableName)..." -ForegroundColor Yellow
+    if (Test-Path $PortableDir) { Remove-Item $PortableDir -Recurse -Force }
+    New-Item -ItemType Directory -Path (Join-Path $PortableDir "nilesoft") -Force | Out-Null
+
+    Copy-Item $RawExe (Join-Path $PortableDir "MacDock.exe") -Force
+    Set-Content -Path (Join-Path $PortableDir "portable.flag") -Value "portable=1" -Encoding Ascii
+    Copy-Item (Join-Path $Root "nilesoft\*.nss") (Join-Path $PortableDir "nilesoft\") -Force
+    Copy-Item (Join-Path $Root "docs\使用说明.md") (Join-Path $PortableDir "使用说明.md") -Force
+    Copy-Item (Join-Path $Root "LICENSE") (Join-Path $PortableDir "LICENSE") -Force
+
+    $RestoreCmd = "@echo off`r`nchcp 65001 >nul`r`n`"%~dp0MacDock.exe`" --restore`r`necho Windows 11 原生任务栏已恢复。`r`ntimeout /t 2 >nul`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $PortableDir "恢复原生任务栏.cmd"), $RestoreCmd, [System.Text.UTF8Encoding]::new($false))
+
+    if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
+    Compress-Archive -Path $PortableDir -DestinationPath $PortableZip -CompressionLevel Optimal -Force
+
+    Write-Host "[4/5] Building Native Windows Installer ($SetupOut)..." -ForegroundColor Yellow
+    $env:MACDOCK_PAYLOAD_EXE = $RawExe
+    cargo build --release -p macdock-setup
+    if ($LASTEXITCODE -ne 0) { throw "macdock-setup build failed" }
+
+    $SetupBuilt = Join-Path $Root "target\release\macdock-setup.exe"
+    Copy-Item $SetupBuilt $SetupOut -Force
+
+    if (-not $SkipSmokeTest) {
+        Write-Host "[5/5] Running portable & payload smoke test..." -ForegroundColor Yellow
+        $SmokeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("MacDock_Smoke_" + [guid]::NewGuid().ToString("N"))
+        try {
+            New-Item -ItemType Directory -Path $SmokeDir -Force | Out-Null
+            Copy-Item (Join-Path $PortableDir "MacDock.exe") $SmokeDir -Force
+            Copy-Item (Join-Path $PortableDir "portable.flag") $SmokeDir -Force
+            $smokeProc = Start-Process -FilePath (Join-Path $SmokeDir "MacDock.exe") -ArgumentList "--smoke-test" -Wait -PassThru
+            if ($smokeProc.ExitCode -ne 0) { throw "MacDock portable smoke-test failed (exit=$($smokeProc.ExitCode))" }
+            if (-not (Test-Path (Join-Path $SmokeDir "data\config.json"))) {
+                throw "Portable mode did not write config.json under local data\ directory"
+            }
+            Write-Host "      Portable smoke test & local data\config.json verified OK." -ForegroundColor DarkGreen
+        } finally {
+            if (Test-Path $SmokeDir) { Remove-Item $SmokeDir -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    Write-Host "`n=== Build Complete ===" -ForegroundColor Green
+    Get-Item $PortableZip, $SetupOut | Select-Object Name, @{N="SizeMB";E={[math]::Round($_.Length / 1MB, 2)}}, FullName | Format-Table -AutoSize
+} finally {
+    Pop-Location
+}

@@ -35,13 +35,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, LoadCursorW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, HMENU,
-    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SW_HIDE,
-    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    FindWindowW, GetCursorPos, GetMessageW, IsWindow, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, HMENU, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // ============================================================================
@@ -66,7 +67,9 @@ const TOOLTIP_DELAY_MS: u64 = 180;
 const WINLIST_DELAY_MS: u64 = 260;
 
 const SHADOW_PAD_DIP: f32 = 34.0;
-const DOCK_TOP_PAD_DIP: f32 = 56.0;
+const TOOLTIP_SHADOW_PAD_DIP: f32 = 18.0;
+const TOOLTIP_SHADOW_SCALE: f32 = 0.42;
+const TOOLTIP_SHADOW_ALPHA: f32 = 0.52;
 
 const TIMER_ANIM: usize = 1;
 const TIMER_POLL: usize = 2;
@@ -94,6 +97,7 @@ const CMD_SETTINGS: u32 = 201;
 const CMD_REFRESH: u32 = 202;
 const CMD_RESYNC_TASKBAR: u32 = 203;
 const CMD_NATIVE_WIN_N: u32 = 204;
+const CMD_TOGGLE_AUTOSTART: u32 = 205;
 const CMD_EXIT_RESTORE: u32 = 299;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -289,6 +293,32 @@ struct BarGeometry {
     pad_x_dip: f32,
 }
 
+/// Compute screen-space window geometry for the dedicated hover tooltip GlassSurface.
+/// Clamps to monitor edges (never to the narrow Dock width) and reserves symmetric
+/// `TOOLTIP_SHADOW_PAD_DIP` padding on all 4 sides so its ambient shadow never clips.
+fn compute_tooltip_window_rect(
+    mon: RECT,
+    dock_top: i32,
+    tip_cx_screen: f32,
+    pill_w: f32,
+    pill_h: f32,
+    dpi: f32,
+) -> (i32, i32, u32, u32, f32) {
+    let tip_pad = (TOOLTIP_SHADOW_PAD_DIP * dpi).round();
+    let edge = (8.0 * dpi).round();
+    let min_x = mon.left as f32 + edge;
+    let max_x = (mon.right as f32 - edge - pill_w).max(min_x);
+    let pill_x = (tip_cx_screen - pill_w * 0.5).round().clamp(min_x, max_x);
+    let pill_y = (dock_top as f32 - pill_h - 10.0 * dpi)
+        .round()
+        .max(mon.top as f32 + (4.0 * dpi).round());
+    let win_x = (pill_x - tip_pad).round() as i32;
+    let win_y = (pill_y - tip_pad).round() as i32;
+    let win_w = (pill_w + tip_pad * 2.0).round().max(1.0) as u32;
+    let win_h = (pill_h + tip_pad * 2.0).round().max(1.0) as u32;
+    (win_x, win_y, win_w, win_h, tip_pad)
+}
+
 fn compute_bar_geometry(mon: RECT, dpi: f32, dock_item_count: usize, tray_width_dip: f32) -> BarGeometry {
     let plate_h = (PLATE_H_DIP * dpi).round() as i32;
     let bottom_gap = (BOTTOM_GAP_DIP * dpi).round() as i32;
@@ -417,6 +447,8 @@ struct App {
     ctrl_hwnd: HWND,
     dock_hit: HitWindow,
     dock_gpu: gpu::GlassSurface,
+    tooltip_gpu: gpu::GlassSurface,
+    tooltip_cache_key: Option<(i32, i32, u32, u32, String, bool, u64)>,
     tray_hit: HitWindow,
     tray_gpu: gpu::GlassSurface,
     overflow_hit: HitWindow,
@@ -548,6 +580,7 @@ impl App {
             DragAcceptFiles(dock_hit.hwnd, true);
         }
         let dock_gpu = gpu::GlassSurface::new()?;
+        let tooltip_gpu = gpu::GlassSurface::new()?;
         let tray_hit = HitWindow::new(w!("WinBarATrayHit"), ROLE_TRAY)?;
         let tray_gpu = gpu::GlassSurface::new()?;
         let overflow_hit = HitWindow::new(w!("WinBarAOverflowHit"), ROLE_OVERFLOW)?;
@@ -600,6 +633,8 @@ impl App {
             ctrl_hwnd,
             dock_hit,
             dock_gpu,
+            tooltip_gpu,
+            tooltip_cache_key: None,
             tray_hit,
             tray_gpu,
             overflow_hit,
@@ -791,6 +826,7 @@ impl App {
         }
         self.dock_hit.hide();
         self.dock_gpu.hide();
+        self.hide_dock_tooltip();
         self.tray_hit.hide();
         self.tray_gpu.hide();
         tray::stop();
@@ -839,21 +875,23 @@ impl App {
 
         let show = show_windows && !self.fullscreen_hidden;
         let pad = (SHADOW_PAD_DIP * dpi).round() as i32;
-        let top_pad = (DOCK_TOP_PAD_DIP * dpi).round() as i32;
         let rad_i = self.geom.plate_radius_px.round() as i32;
 
-        // Dock hit & visual
+        // Dock hit & visual (uniform shadow padding on all 4 sides; hover tooltip uses its own dedicated surface)
         let dr = self.geom.dock_rect;
         let dw = (dr.right - dr.left).max(1);
         let dh = (dr.bottom - dr.top).max(1);
         self.dock_hit.place(dr.left, dr.top, dw, dh, rad_i, show);
         let _ = self.dock_gpu.place(
             dr.left - pad,
-            dr.top - top_pad,
+            dr.top - pad,
             (dw + pad * 2) as u32,
-            (dh + top_pad + pad) as u32,
+            (dh + pad * 2) as u32,
             show,
         );
+        if !show {
+            self.hide_dock_tooltip();
+        }
 
         // Right-corner Status Capsule (STRICT bottom-right original anchor!)
         let tr = self.geom.tray_rect;
@@ -1224,13 +1262,85 @@ impl App {
         self.dock_dirty = true;
     }
 
+    fn hide_dock_tooltip(&mut self) {
+        if self.tooltip_cache_key.is_some() {
+            self.tooltip_gpu.hide();
+            self.tooltip_cache_key = None;
+        }
+    }
+
+    fn update_dock_tooltip(&mut self, tooltip: Option<(f32, String)>) {
+        if self.fullscreen_hidden {
+            self.hide_dock_tooltip();
+            return;
+        }
+        let Some((tip_cx_screen, title)) = tooltip else {
+            self.hide_dock_tooltip();
+            return;
+        };
+
+        let dpi = self.display.scale;
+        let font_px = (12.0 * dpi).round() as u32;
+        let Some(mask) = self.text_cache.get_or_rasterize(&title, font_px, 500) else {
+            self.hide_dock_tooltip();
+            return;
+        };
+        let tw = mask.w as f32;
+        let th = mask.h as f32;
+        let pill_w = (tw + 18.0 * dpi).round();
+        let pill_h = (th + 8.0 * dpi).max(24.0 * dpi).round();
+        let (win_x, win_y, win_w, win_h, tip_pad) =
+            compute_tooltip_window_rect(self.display.rect, self.geom.dock_rect.top, tip_cx_screen, pill_w, pill_h, dpi);
+        let dark = self.is_dark_glass();
+        let cache_key = (win_x, win_y, win_w, win_h, title, dark, self.wallpaper_sig);
+        if self.tooltip_cache_key.as_ref() == Some(&cache_key) {
+            return;
+        }
+
+        if self.tooltip_gpu.place(win_x, win_y, win_w, win_h, true).is_err() {
+            self.hide_dock_tooltip();
+            return;
+        }
+        let (bd_xform, has_bd) = match self.backdrop.as_ref() {
+            Some(b) => (b.xform_for_window(win_x, win_y), 1.0),
+            None => ([0.0, 0.0, 1.0, 1.0], 0.0),
+        };
+        let plate = gpu::PlateParams {
+            win_size: [win_w as f32, win_h as f32],
+            plate_pos: [tip_pad, tip_pad],
+            plate_size: [pill_w, pill_h],
+            plate_radius: pill_h * 0.5,
+            dpi,
+            tint_rgba: [0.0, 0.0, 0.0, 0.0],
+            lens_pos: [tip_pad + pill_w * 0.5, tip_pad + pill_h * 0.5],
+            lens_power: 0.0,
+            plate_alpha: 1.0,
+            bd_xform,
+            has_backdrop: has_bd,
+            dark_mode: if dark { 1.0 } else { 0.0 },
+            frost_strength: 0.56,
+            bevel_scale: 0.72,
+            shadow_scale: TOOLTIP_SHADOW_SCALE,
+            shadow_alpha: TOOLTIP_SHADOW_ALPHA,
+            _plate_pad: [0.0, 0.0],
+        };
+        let ink = self.ink_rgb();
+        self.tooltip_gpu.begin_frame();
+        self.tooltip_gpu
+            .push_text_ct(&mask, tip_pad + (pill_w - tw) * 0.5, tip_pad + (pill_h - th) * 0.5, ink, 1.0);
+        let _ = self.tooltip_gpu.present(&[plate], self.backdrop.as_ref());
+        self.tooltip_cache_key = Some(cache_key);
+    }
+
     /// Synchronously dismiss any floating Dock hover tooltip ("开始" / app name pill) and wait
     /// for DWM composition before live BitBlt capture so no ghost pill can ever bleed into a flyout!
     fn flush_clear_dock_tooltip(&mut self) {
+        let had_tip = self.tooltip_cache_key.is_some();
         let had_hover = self.dock_hover_idx.is_some()
             || self.dock_start_hover_t > 0.01
             || self.items.iter().any(|it| it.hover_t > 0.01);
         self.dock_tooltip_suppressed = true;
+        self.hide_dock_tooltip();
         if had_hover {
             self.dock_hover_idx = None;
             self.dock_start_hover_t = 0.0;
@@ -1239,6 +1349,8 @@ impl App {
             }
             self.render_dock();
             self.dock_dirty = false;
+        }
+        if had_tip || had_hover {
             unsafe {
                 let _ = windows::Win32::Graphics::Dwm::DwmFlush();
                 let _ = windows::Win32::Graphics::Dwm::DwmFlush();
@@ -1550,6 +1662,7 @@ impl App {
             if fs {
                 self.close_flyout();
                 self.close_winlist();
+                self.hide_dock_tooltip();
                 taskbar::unreserve_bottom();
             } else {
                 let _ = taskbar::reserve_bottom(self.ctrl_hwnd, self.display.rect, self.geom.reserve_px, CB_APPBAR);
@@ -1781,14 +1894,12 @@ impl App {
     fn render_dock(&mut self) {
         let dpi = self.display.scale;
         let pad = (SHADOW_PAD_DIP * dpi).round();
-        let top_pad = (DOCK_TOP_PAD_DIP * dpi).round();
         let dr = self.geom.dock_rect;
         let pw = (dr.right - dr.left) as f32;
         let ph = (dr.bottom - dr.top) as f32;
         let (ww, wh) = self.dock_gpu.size();
         let (wx, wy) = self.dock_gpu.origin();
         let dark = self.is_dark_glass();
-        let ink = self.ink_rgb();
 
         let (bd_xform, has_bd) = match self.backdrop.as_ref() {
             Some(b) => (b.xform_for_window(wx, wy), 1.0),
@@ -1796,12 +1907,12 @@ impl App {
         };
         let lens_pos = self
             .dock_cursor
-            .map(|(cx, cy)| [pad + cx, top_pad + cy])
-            .unwrap_or([pad + pw * 0.5, top_pad + ph * 0.5]);
+            .map(|(cx, cy)| [pad + cx, pad + cy])
+            .unwrap_or([pad + pw * 0.5, pad + ph * 0.5]);
 
-        let mut plates = vec![gpu::PlateParams {
+        let plate = gpu::PlateParams {
             win_size: [ww as f32, wh as f32],
-            plate_pos: [pad, top_pad],
+            plate_pos: [pad, pad],
             plate_size: [pw, ph],
             plate_radius: self.geom.plate_radius_px,
             dpi,
@@ -1814,7 +1925,10 @@ impl App {
             dark_mode: if dark { 1.0 } else { 0.0 },
             frost_strength: 0.04,
             bevel_scale: 1.12,
-        }];
+            shadow_scale: 1.0,
+            shadow_alpha: 1.0,
+            _plate_pad: [0.0, 0.0],
+        };
 
         self.dock_gpu.begin_frame();
 
@@ -1823,7 +1937,7 @@ impl App {
         let gap_w = self.geom.gap_dip * dpi;
         let stride = slot_w + gap_w;
         let icon_base = self.geom.icon_dip * dpi;
-        let center_y = top_pad + ph * 0.5;
+        let center_y = pad + ph * 0.5;
 
         // 1. Start Button (locked leftmost)
         let start_scale = 1.0 + (HOVER_MAX_SCALE - 1.0) * self.dock_start_hover_t;
@@ -1868,7 +1982,7 @@ impl App {
 
         let mut tooltip: Option<(f32, String)> = None;
         if show_tip_ready && self.dock_hover_idx == Some(-1) {
-            tooltip = Some((s_cx, "开始".to_string()));
+            tooltip = Some((wx as f32 + s_cx, "开始".to_string()));
         }
 
         // 2. App Icons (non-dragged items shift smoothly to open the insertion slot while dragging)
@@ -1935,7 +2049,7 @@ impl App {
             // Running indicator: single pill for 1 window, dual-segment pill for 2+ windows
             if item.is_running() {
                 let dot_h = (3.0 * dpi).max(2.5);
-                let dot_y = top_pad + ph - dot_h - 3.5 * dpi;
+                let dot_y = pad + ph - dot_h - 3.5 * dpi;
                 let active_col = [0.055, 0.647, 0.914, 0.96];
                 let idle_col = if dark { [0.94, 0.96, 1.0, 0.68] } else { [0.12, 0.14, 0.19, 0.54] };
                 if item.windows.len() >= 2 {
@@ -1976,7 +2090,7 @@ impl App {
             }
 
             if show_tip_ready && self.dock_hover_idx == Some(idx as isize) && item.windows.len() < 2 {
-                tooltip = Some((ic_cx, item.name.clone()));
+                tooltip = Some((wx as f32 + ic_cx, item.name.clone()));
             }
         }
 
@@ -2003,38 +2117,10 @@ impl App {
             }
         }
 
-        // 3. Delayed Hover Name Pill (single-window / unrunning apps only)
-        if let Some((tip_cx, title)) = tooltip {
-            let font_px = (12.0 * dpi).round() as u32;
-            if let Some(mask) = self.text_cache.get_or_rasterize(&title, font_px, 500) {
-                let tw = mask.w as f32;
-                let th = mask.h as f32;
-                let pill_w = (tw + 18.0 * dpi).round();
-                let pill_h = (th + 8.0 * dpi).max(24.0 * dpi).round();
-                let pill_x = (tip_cx - pill_w * 0.5).round().clamp(6.0, (ww as f32 - pill_w - 6.0).max(6.0));
-                let pill_y = (top_pad - pill_h - 10.0 * dpi).round();
-                plates.push(gpu::PlateParams {
-                    win_size: [ww as f32, wh as f32],
-                    plate_pos: [pill_x, pill_y],
-                    plate_size: [pill_w, pill_h],
-                    plate_radius: pill_h * 0.5,
-                    dpi,
-                    tint_rgba: [0.0, 0.0, 0.0, 0.0],
-                    lens_pos: [pill_x + pill_w * 0.5, pill_y + pill_h * 0.5],
-                    lens_power: 0.0,
-                    plate_alpha: 1.0,
-                    bd_xform,
-                    has_backdrop: has_bd,
-                    dark_mode: if dark { 1.0 } else { 0.0 },
-                    frost_strength: 0.56,
-                    bevel_scale: 0.72,
-                });
-                self.dock_gpu
-                    .push_text_ct(&mask, pill_x + (pill_w - tw) * 0.5, pill_y + (pill_h - th) * 0.5, ink, 1.0);
-            }
-        }
+        let _ = self.dock_gpu.present(&[plate], self.backdrop.as_ref());
 
-        let _ = self.dock_gpu.present(&plates, self.backdrop.as_ref());
+        // 3. Delayed Hover Name Pill on its own dedicated GlassSurface (zero shadow clipping on any edge)
+        self.update_dock_tooltip(tooltip);
     }
 
     // ------------------------------------------------------------------------
@@ -2076,6 +2162,9 @@ impl App {
             dark_mode: if dark { 1.0 } else { 0.0 },
             frost_strength: 0.04,
             bevel_scale: 1.12,
+            shadow_scale: 1.0,
+            shadow_alpha: 1.0,
+            _plate_pad: [0.0, 0.0],
         };
 
         self.tray_gpu.begin_frame();
@@ -2238,6 +2327,9 @@ impl App {
             dark_mode: if dark { 1.0 } else { 0.0 },
             frost_strength: 0.14,
             bevel_scale: 0.65,
+            shadow_scale: 1.0,
+            shadow_alpha: 1.0,
+            _plate_pad: [0.0, 0.0],
         };
 
         self.overflow_gpu.begin_frame();
@@ -2358,6 +2450,9 @@ impl App {
             dark_mode: if dark { 1.0 } else { 0.0 },
             frost_strength: 0.14,
             bevel_scale: 0.65,
+            shadow_scale: 1.0,
+            shadow_alpha: 1.0,
+            _plate_pad: [0.0, 0.0],
         };
 
         self.quick_gpu.begin_frame();
@@ -2536,6 +2631,9 @@ impl App {
             dark_mode: if dark { 1.0 } else { 0.0 },
             frost_strength: 0.14,
             bevel_scale: 0.65,
+            shadow_scale: 1.0,
+            shadow_alpha: 1.0,
+            _plate_pad: [0.0, 0.0],
         };
 
         self.startmenu_gpu.begin_frame();
@@ -2753,6 +2851,9 @@ impl App {
             dark_mode: if dark { 1.0 } else { 0.0 },
             frost_strength: 0.14,
             bevel_scale: 0.65,
+            shadow_scale: 1.0,
+            shadow_alpha: 1.0,
+            _plate_pad: [0.0, 0.0],
         };
 
         self.winlist_gpu.begin_frame();
@@ -2892,6 +2993,9 @@ impl App {
             dark_mode: if dark { 1.0 } else { 0.0 },
             frost_strength: 0.14,
             bevel_scale: 0.65,
+            shadow_scale: 1.0,
+            shadow_alpha: 1.0,
+            _plate_pad: [0.0, 0.0],
         };
         let plate_bot = gpu::PlateParams {
             win_size: [ww as f32, wh as f32],
@@ -2908,6 +3012,9 @@ impl App {
             dark_mode: if dark { 1.0 } else { 0.0 },
             frost_strength: 0.14,
             bevel_scale: 0.65,
+            shadow_scale: 1.0,
+            shadow_alpha: 1.0,
+            _plate_pad: [0.0, 0.0],
         };
 
         self.notify_gpu.begin_frame();
@@ -3818,6 +3925,9 @@ impl App {
             }
             let _ = AppendMenuW(menu, MF_STRING, CMD_RESYNC_TASKBAR as usize, w!("重新同步 Win11 任务栏固定项"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH as usize, w!("刷新壁纸与图标"));
+            let auto_flags = MF_STRING | if config::is_autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, auto_flags, CMD_TOGGLE_AUTOSTART as usize, w!("开机自动启动"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT_RESTORE as usize, w!("退出并恢复原生任务栏"));
 
             let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.ctrl_hwnd);
@@ -3866,6 +3976,9 @@ impl App {
                     self.wallpaper_sig = 0;
                     self.icon_cache.clear();
                     self.poll_tick();
+                }
+                CMD_TOGGLE_AUTOSTART => {
+                    let _ = config::set_autostart_enabled(!config::is_autostart_enabled());
                 }
                 CMD_EXIT_RESTORE => {
                     self.shutdown();
@@ -4261,6 +4374,8 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS as usize, w!("打开 Windows 设置"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_RESYNC_TASKBAR as usize, w!("重新同步 Win11 任务栏固定项"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH as usize, w!("刷新壁纸与系统状态"));
+            let auto_flags = MF_STRING | if config::is_autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, auto_flags, CMD_TOGGLE_AUTOSTART as usize, w!("开机自动启动"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT_RESTORE as usize, w!("退出并恢复原生任务栏"));
             let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(self.ctrl_hwnd);
@@ -4283,6 +4398,9 @@ impl App {
                     self.wallpaper_sig = 0;
                     sysctl::spawn_full_refresh(self.sys_slot.clone());
                     self.poll_tick();
+                }
+                CMD_TOGGLE_AUTOSTART => {
+                    let _ = config::set_autostart_enabled(!config::is_autostart_enabled());
                 }
                 CMD_EXIT_RESTORE => {
                     self.shutdown();
@@ -4698,6 +4816,10 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
             app.shutdown();
             unsafe { PostQuitMessage(0) };
         }
+        (ROLE_CTRL, WM_CLOSE) => {
+            app.shutdown();
+            unsafe { PostQuitMessage(0) };
+        }
         (ROLE_CTRL, WM_DISPLAYCHANGE | WM_DPICHANGED) => {
             app.display = display::Display::primary();
             let band_h = ((760.0 * app.display.scale).round() as u32).min(app.display.height_px() as u32);
@@ -4875,6 +4997,8 @@ fn run_smoke_test() -> i32 {
             return Err("Right-corner capsule anchor mismatch".into());
         }
         app.render_dock();
+        app.update_dock_tooltip(Some((app.geom.dock_rect.right as f32, "DeepSeek Harness".to_string())));
+        app.hide_dock_tooltip();
         app.render_tray_capsule();
         // Also smoke-test live wpndatabase.db + dual-card notification/calendar + 2-col Win+X
         app.open_flyout = OpenFlyout::NotifyCalendar;
@@ -4924,9 +5048,48 @@ fn run_smoke_test() -> i32 {
     }
 }
 
+fn quit_running_instance() -> bool {
+    unsafe {
+        let Ok(hwnd) = FindWindowW(w!("WinBarACtrl"), None) else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < deadline {
+            if !IsWindow(hwnd).as_bool() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        !IsWindow(hwnd).as_bool()
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--portable") {
+        config::enable_portable_mode();
+    }
+    if args.iter().any(|a| a == "--quit") {
+        let stopped = quit_running_instance();
+        println!("WinBarA: quit signal sent (stopped={stopped}).");
+        return;
+    }
+    if args.iter().any(|a| a == "--autostart-on") {
+        let ok = config::set_autostart_enabled(true);
+        println!("WinBarA: autostart enabled={ok}.");
+        return;
+    }
+    if args.iter().any(|a| a == "--autostart-off") {
+        let ok = config::set_autostart_enabled(false);
+        println!("WinBarA: autostart disabled={ok}.");
+        return;
+    }
     if args.iter().any(|a| a == "--restore") {
+        let _ = quit_running_instance();
         tray::restore_on_panic();
         taskbar::restore(true);
         println!("WinBarA: native Windows taskbar restored.");
@@ -5030,6 +5193,37 @@ mod tests {
         assert_eq!(items, vec!["B", "C", "A", "D"]);
         reorder_vec(&mut items, 3, 1);
         assert_eq!(items, vec!["B", "D", "C", "A"]);
+    }
+
+    #[test]
+    fn tooltip_surface_reserves_full_shadow_padding_on_all_four_edges() {
+        let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        for &dpi in &[1.0f32, 1.25, 1.5, 2.0] {
+            let pill_w = (150.0 * dpi).round();
+            let pill_h = (24.0 * dpi).round();
+            let dock_top = mon.bottom - ((BOTTOM_GAP_DIP + PLATE_H_DIP) * dpi).round() as i32;
+            // Hover rightmost icon on a small dock with a wide title ("DeepSeek Harness")
+            let (wx, wy, ww, wh, tip_pad) =
+                compute_tooltip_window_rect(mon, dock_top, 1450.0, pill_w, pill_h, dpi);
+            let max_shadow_px = 30.0 * dpi * TOOLTIP_SHADOW_SCALE;
+            assert!(
+                tip_pad > max_shadow_px + 2.0 * dpi,
+                "dpi={dpi}: tip_pad={tip_pad} must exceed max_shadow_px={max_shadow_px}"
+            );
+            assert_eq!(ww as f32, pill_w + tip_pad * 2.0);
+            assert_eq!(wh as f32, pill_h + tip_pad * 2.0);
+            // Centered horizontally over the hovered icon even near the dock right edge
+            let pill_cx = wx as f32 + tip_pad + pill_w * 0.5;
+            assert!((pill_cx - 1450.0).abs() <= 1.0);
+            // Pill stays cleanly above dock_top with 10dp gap
+            let pill_bottom = wy as f32 + tip_pad + pill_h;
+            assert!((dock_top as f32 - pill_bottom - 10.0 * dpi).abs() <= 1.5);
+            // Even when icon is at far right monitor edge, window still keeps symmetric padding
+            let (rx, _, rww, _, rpad) =
+                compute_tooltip_window_rect(mon, dock_top, mon.right as f32 - 12.0, pill_w, pill_h, dpi);
+            assert_eq!(rww as f32, pill_w + rpad * 2.0);
+            assert!(rx as f32 + rpad + pill_w <= mon.right as f32);
+        }
     }
 
     #[test]

@@ -18,6 +18,9 @@ cbuffer PlateCB : register(b0) {
     float  dark_mode;     // 1.0 dark wallpaper/theme, 0.0 light wallpaper/theme
     float  frost_strength;// 0.0 = crystal clear, 1.0 = stronger flyout clarity veil
     float  bevel_scale;   // optical bevel intensity multiplier (1.0 default)
+    float  shadow_scale;  // shadow spread multiplier (1.0 default, smaller for compact pills)
+    float  shadow_alpha;  // shadow opacity multiplier (1.0 default, subtler for tooltips)
+    float2 _plate_pad;
 };
 
 Texture2D    tex0       : register(t0);
@@ -87,15 +90,23 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
     float d = sd_rrect(p, half_sz, r);
 
     // 1. Soft grounded ambient shadow outside the capsule
-    float2 sp = p - float2(0.0, 4.0 * d_scale);
-    float ds = sd_rrect(sp, half_sz, r);
-    float sh_far  = exp(-max(ds, 0.0) / (10.0 * d_scale)) * (dark_mode > 0.5 ? 0.36 : 0.22);
-    float sh_near = exp(-max(d,  0.0) / (2.6  * d_scale)) * (dark_mode > 0.5 ? 0.24 : 0.14);
-    float sh_fade = smoothstep(32.0 * d_scale, 14.0 * d_scale, d);
-    float shadow_a = saturate(sh_far + sh_near) * sh_fade * plate_alpha;
+    float sh_sc = max(shadow_scale, 0.0);
+    float sh_op = max(shadow_alpha, 0.0);
+    float sh_max_d = 30.0 * d_scale * sh_sc;
+    float sh_cutoff = max(sh_max_d + d_scale, 2.0 * d_scale);
 
-    if (d > 33.0 * d_scale) {
+    if (d > sh_cutoff) {
         return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    float shadow_a = 0.0;
+    if (sh_sc > 0.001 && sh_op > 0.001) {
+        float2 sp = p - float2(0.0, 4.0 * d_scale * sh_sc);
+        float ds = sd_rrect(sp, half_sz, r);
+        float sh_far  = exp(-max(ds, 0.0) / (10.0 * d_scale * sh_sc)) * (dark_mode > 0.5 ? 0.36 : 0.22);
+        float sh_near = exp(-max(d,  0.0) / (2.6  * d_scale * sh_sc)) * (dark_mode > 0.5 ? 0.24 : 0.14);
+        float sh_fade = 1.0 - smoothstep(10.0 * d_scale * sh_sc, sh_max_d, d);
+        shadow_a = saturate(sh_far + sh_near) * sh_fade * plate_alpha * sh_op;
     }
 
     float aa = max(fwidth(d), 0.75);
