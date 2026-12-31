@@ -4,7 +4,7 @@
 //! (native Windows 11 Start Menu) and all other `Win+*` shortcuts 100% native.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, LazyLock, Mutex};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -12,9 +12,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_N, VK_RWIN, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_APP,
-    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PM_NOREMOVE,
+    WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 pub const WM_GLOBAL_HOTKEY: u32 = WM_APP + 52;
@@ -136,8 +136,20 @@ fn send_mask_key() {
     }
 }
 
+static MASK_TX: LazyLock<mpsc::SyncSender<()>> = LazyLock::new(|| {
+    let (tx, rx) = mpsc::sync_channel::<()>(8);
+    let _ = std::thread::Builder::new()
+        .name("winbar-hotkey-mask".into())
+        .spawn(move || {
+            while rx.recv().is_ok() {
+                send_mask_key();
+            }
+        });
+    tx
+});
+
 unsafe extern "system" fn ll_kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code >= 0 && HOOK_ENABLED.load(Ordering::Relaxed) {
+    if code >= 0 && HOOK_ENABLED.load(Ordering::Relaxed) && lp.0 != 0 {
         let kb = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         // Ignore our own injected mask keys so we never recurse or interfere with programmatic shortcuts.
         if (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
@@ -154,7 +166,8 @@ unsafe extern "system" fn ll_kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
                     Decision::SwallowOnly => return LRESULT(1),
                     Decision::Trigger { action, mask_win } => {
                         if mask_win {
-                            send_mask_key();
+                            // Dispatch SendInput off the WH_KEYBOARD_LL callback to avoid 300ms hook eviction.
+                            let _ = MASK_TX.try_send(());
                         }
                         let target = HWND(TARGET_HWND.load(Ordering::Relaxed) as *mut _);
                         if !target.0.is_null() {
@@ -170,39 +183,57 @@ unsafe extern "system" fn ll_kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
 }
 
 pub fn set_enabled(enabled: bool) {
-    HOOK_ENABLED.store(enabled, Ordering::Relaxed);
+    let prev = HOOK_ENABLED.swap(enabled, Ordering::AcqRel);
+    if prev != enabled {
+        // Clear tracked modifier state across fullscreen/UAC transitions so Win never sticks down.
+        if let Ok(mut s) = STATE.lock() {
+            *s = KeyState::default();
+        }
+    }
 }
 
 pub fn start(ctrl_hwnd: HWND) {
-    TARGET_HWND.store(ctrl_hwnd.0 as isize, Ordering::Relaxed);
-    if HOOK_TID.load(Ordering::Relaxed) != 0 {
+    TARGET_HWND.store(ctrl_hwnd.0 as isize, Ordering::Release);
+    if HOOK_TID.load(Ordering::Acquire) != 0 {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let _ = LazyLock::force(&MASK_TX);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<u32>(1);
+    let spawned = std::thread::Builder::new()
         .name("winbar-hotkeys".into())
         .spawn(move || unsafe {
             let tid = windows::Win32::System::Threading::GetCurrentThreadId();
-            HOOK_TID.store(tid, Ordering::Relaxed);
+            let mut msg = MSG::default();
+            // Force Win32 message queue creation before publishing TID so an immediate stop() never drops WM_QUIT.
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
             let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_kbd_proc), None, 0) else {
-                HOOK_TID.store(0, Ordering::Relaxed);
+                let _ = ready_tx.send(0);
                 return;
             };
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            HOOK_TID.store(tid, Ordering::Release);
+            let _ = ready_tx.send(tid);
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             let _ = UnhookWindowsHookEx(hook);
-            HOOK_TID.store(0, Ordering::Relaxed);
+            HOOK_TID.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire).ok();
         });
+    if spawned.is_ok() {
+        let _ = ready_rx.recv_timeout(std::time::Duration::from_millis(250));
+    }
 }
 
 pub fn stop() {
-    let tid = HOOK_TID.swap(0, Ordering::Relaxed);
+    TARGET_HWND.store(0, Ordering::Release);
+    let tid = HOOK_TID.swap(0, Ordering::AcqRel);
     if tid != 0 {
         unsafe {
             let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
         }
+    }
+    if let Ok(mut s) = STATE.lock() {
+        *s = KeyState::default();
     }
 }
 

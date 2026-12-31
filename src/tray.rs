@@ -12,9 +12,9 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetCursorPos,
-    GetSystemMetrics, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SendMessageTimeoutW, SendNotifyMessageW, SetTimer, SetWindowPos, HICON, HWND_TOPMOST, SMTO_ABORTIFHUNG,
-    SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE, WM_COPYDATA, WM_TIMER, WNDCLASSW,
+    GetSystemMetrics, IsWindow, PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
+    SendNotifyMessageW, SetTimer, SetWindowPos, HICON, HWND_TOPMOST, SMTO_ABORTIFHUNG, SM_CXSMICON,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE, WM_COPYDATA, WM_TIMER, WM_USER, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -247,14 +247,17 @@ pub fn send_mouse(ic: &TrayIcon, mouse_msg: u32) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let target = HWND(ic.hwnd as usize as *mut _);
+        if ic.hwnd == 0 || ic.hwnd == 0xFFFF || !IsWindow(Some(target)).as_bool() || ic.callback < WM_USER {
+            return;
+        }
         let pid = crate::shell::window_pid(target);
         if pid != 0 {
             let _ = AllowSetForegroundWindow(pid);
         }
         let (wp, lp) = if ic.version >= 4 {
             (
-                ((pt.x & 0xFFFF) | ((pt.y & 0xFFFF) << 16)) as usize,
-                ((mouse_msg & 0xFFFF) | ((ic.uid & 0xFFFF) << 16)) as isize,
+                ((pt.x as u16 as usize) | ((pt.y as u16 as usize) << 16)),
+                ((mouse_msg as u16 as usize) | ((ic.uid as u16 as usize) << 16)) as isize,
             )
         } else {
             (ic.uid as usize, mouse_msg as isize)
@@ -295,6 +298,9 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
     let msg = u32_at(b, 4);
     let n = &b[8..];
     let (hwnd, uid, flags) = (u32_at(n, 4), u32_at(n, 8), u32_at(n, 12));
+    if hwnd == 0 || hwnd == 0xFFFF || !unsafe { IsWindow(Some(HWND(hwnd as usize as *mut _))) }.as_bool() {
+        return false;
+    }
     let guid = if (flags & 0x20) != 0 { guid_at(n, 936) } else { None };
     let pos = host.icons.iter().position(|i| match (guid, i.guid) {
         (Some(g), Some(ig)) => g == ig,
@@ -341,7 +347,10 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
                 ic.guid = guid;
             }
             if (flags & 1) != 0 {
-                ic.callback = u32_at(n, 16);
+                let cb = u32_at(n, 16);
+                if cb >= WM_USER {
+                    ic.callback = cb;
+                }
             }
             if (flags & 2) != 0 {
                 let hicon = u32_at(n, 20);
@@ -398,7 +407,7 @@ fn on_identify(host: &Host, b: &[u8]) -> isize {
         return 0;
     };
     let r = ic.place;
-    let mk = |x: i32, y: i32| ((x & 0xFFFF) | ((y & 0xFFFF) << 16)) as isize;
+    let mk = |x: i32, y: i32| ((x as u16 as usize) | ((y as u16 as usize) << 16)) as isize;
     match msg {
         1 => mk(r.left, r.top),
         2 => mk(r.right, r.bottom),
@@ -407,10 +416,14 @@ fn on_identify(host: &Host, b: &[u8]) -> isize {
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
+    std::panic::catch_unwind(|| match msg {
         WM_COPYDATA => {
+            if lp.0 == 0 {
+                return LRESULT(0);
+            }
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
-            let bytes = if cds.lpData.is_null() {
+            const MAX_COPYDATA_BYTES: u32 = 65_536;
+            let bytes = if cds.lpData.is_null() || cds.cbData == 0 || cds.cbData > MAX_COPYDATA_BYTES {
                 &[][..]
             } else {
                 std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
@@ -441,7 +454,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 }
             });
-            return res.unwrap_or(LRESULT(0));
+            res.unwrap_or(LRESULT(0))
         }
         WM_TIMER => {
             let now = Instant::now();
@@ -453,10 +466,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
             });
             let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            DefWindowProcW(h, msg, wp, lp)
         }
-        _ => {}
-    }
-    DefWindowProcW(h, msg, wp, lp)
+        _ => DefWindowProcW(h, msg, wp, lp),
+    })
+    .unwrap_or(LRESULT(0))
 }
 
 #[cfg(test)]

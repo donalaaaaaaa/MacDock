@@ -12,9 +12,6 @@ fn compile_shaders() {
     for (entry, profile, name) in [
         (s!("vs_plate"), s!("vs_4_0"), "glass_plate.vs"),
         (s!("ps_plate"), s!("ps_4_0"), "glass_plate.ps"),
-        (s!("vs_sprite"), s!("vs_4_0"), "glass_sprite.vs"),
-        (s!("ps_sprite"), s!("ps_4_0"), "glass_sprite.ps"),
-        (s!("ps_text_ct"), s!("ps_4_0"), "glass_text_ct.ps"),
     ] {
         unsafe {
             let mut code = None;

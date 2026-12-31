@@ -1,6 +1,12 @@
 # MacDock (`winbar-a`) — Windows 11 Crystal Liquid Glass Taskbar & Flyouts
 
-纯 Rust + Win32 + Direct3D 11 + DirectComposition + HLSL 原生重写的 Windows 11 底部液态透明玻璃任务栏套件，保留 Windows 11 原生工作流与右下角原位状态体验，无 WebView / Electron 依赖。
+纯 Rust + **GPUI 0.3.0** + **Pass-0 D3D11 `glass.hlsl` 同 SwapChain 混合合成层** + Win32 原生打造的 Windows 11 底部液态透明玻璃任务栏套件，保留 Windows 11 原生工作流与右下角原位状态体验，无 WebView / Electron 依赖。
+
+## 架构亮点（GPUI 0.3.0 混合合成引擎）
+
+- **单 HWND · 单 SwapChain 帧级原子液态玻璃**：基于最小补丁版 [`donalaaaaaaa/gpui`](https://github.com/donalaaaaaaa/gpui)（`macdock-glass-0.3`），在 GPUI `D3D11Renderer` 清屏之后、绘制 GPUI 原语之前注入 Pass-0 回调（[src/glass_pass.rs](src/glass_pass.rs)），使 `glass.hlsl` 实时窗后光学折射、边缘色散与光标透镜和上层 GPUI DirectWrite ClearType 控件在同一个 DirectComposition SwapChain 上零撕裂、零 1 帧滞后合成。
+- **按需销毁释放显存**：仅底部 Dock 与右下角状态胶囊 2 个窗口常驻；全部浮层（快捷控制、Win+X、通知农历、隐藏托盘、多窗预览、悬浮提示、右键菜单与偏好设置）关闭即销毁 GPUI 窗口与 SwapChain。
+- **新增 4 栏实时「MacDock 偏好设置 / 玻璃调参」窗口**：支持液态玻璃光学参数（磨砂度/边缘折射/不透明度/阴影/透镜/明暗模式）与 Dock 几何参数实时生效（原子持久化至 `config.json v3`，向下兼容 `v2`），并内置固定项管理、实时进程资源诊断与一键恢复原生任务栏。
 
 ## 核心特性
 

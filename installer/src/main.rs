@@ -389,6 +389,43 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
     Ok(())
 }
 
+fn is_safe_uninstall_dir(dir: &Path) -> bool {
+    let Ok(canon) = fs::canonicalize(dir) else {
+        return false;
+    };
+    // Refuse drive roots or shallow system/user folders (e.g. C:\, C:\Users\X, Desktop, Downloads).
+    if canon.components().count() < 3 {
+        return false;
+    }
+    let has_marker = canon.join("MacDock.exe").is_file()
+        || canon.join("Uninstall.exe").is_file()
+        || canon.join("恢复原生任务栏.cmd").is_file();
+    if !has_marker {
+        return false;
+    }
+    let forbidden = [
+        known_folder(&FOLDERID_Desktop),
+        known_folder(&FOLDERID_LocalAppData),
+        known_folder(&FOLDERID_Programs),
+        std::env::var_os("USERPROFILE").map(PathBuf::from),
+        std::env::var_os("SystemRoot").map(PathBuf::from),
+        std::env::var_os("ProgramFiles").map(PathBuf::from),
+    ];
+    for f in forbidden.into_iter().flatten() {
+        if let Ok(fc) = fs::canonicalize(f) {
+            if canon == fc {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn contains_cmd_metachars(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '"' | '&' | '|' | '^' | '%' | '!' | '<' | '>' | '\r' | '\n' | '\0'))
+}
+
 fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Result<(), String> {
     stop_running_macdock();
 
@@ -396,6 +433,13 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
         .or_else(read_existing_install_dir)
         .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
         .ok_or_else(|| "未找到已安装的 MacDock 目录".to_string())?;
+
+    if !is_safe_uninstall_dir(&install_dir) {
+        return Err(format!(
+            "拒绝卸载：目标目录 {} 未通过 MacDock 安装标记校验，已中止以保护用户文件。",
+            install_dir.display()
+        ));
+    }
 
     // Guarantee native Win11 taskbar is restored
     let exe_path = install_dir.join("MacDock.exe");
@@ -424,13 +468,17 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
         }
     }
 
-    // Delete installed payload files immediately
+    // Delete only known installed payload files (never blindly wipe unrelated user files!)
     let _ = fs::remove_file(install_dir.join("MacDock.exe"));
     let _ = fs::remove_file(install_dir.join("恢复原生任务栏.cmd"));
     let _ = fs::remove_file(install_dir.join("使用说明.md"));
-    let _ = fs::remove_dir_all(install_dir.join("nilesoft"));
+    let nilesoft_dir = install_dir.join("nilesoft");
+    for f in ["shell.nss", "theme.nss", "modify.nss", "archive.nss"] {
+        let _ = fs::remove_file(nilesoft_dir.join(f));
+    }
+    let _ = fs::remove_dir(&nilesoft_dir);
 
-    // Delete Uninstall.exe and install directory (self-delete via detached cmd if running from inside install_dir)
+    // Delete Uninstall.exe and remove install directory ONLY if empty (safe non-recursive rmdir)
     let uninst = install_dir.join("Uninstall.exe");
     let running_from_inside = std::env::current_exe()
         .ok()
@@ -439,19 +487,27 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
         .is_some_and(|(cur, dir)| cur.starts_with(&dir));
 
     if running_from_inside {
-        let dir_str = install_dir.to_string_lossy().replace('"', "");
-        let uninst_str = uninst.to_string_lossy().replace('"', "");
-        let raw = format!(
-            "/C ping 127.0.0.1 -n 3 >NUL & del /F /Q \"{uninst_str}\" >NUL 2>&1 & rmdir /S /Q \"{dir_str}\" >NUL 2>&1"
-        );
-        let _ = Command::new("cmd.exe")
-            .current_dir(std::env::temp_dir())
-            .raw_arg(raw)
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .spawn();
+        let dir_str = install_dir.to_string_lossy();
+        let uninst_str = uninst.to_string_lossy();
+        if !contains_cmd_metachars(&dir_str) && !contains_cmd_metachars(&uninst_str) {
+            let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let cmd_exe = PathBuf::from(&sys_root).join("System32").join("cmd.exe");
+            let ping_exe = PathBuf::from(&sys_root).join("System32").join("ping.exe");
+            let raw = format!(
+                "/C \"{}\" 127.0.0.1 -n 3 >NUL & del /F /Q \"{}\" >NUL 2>&1 & rmdir /Q \"{}\" >NUL 2>&1",
+                ping_exe.display(),
+                uninst_str,
+                dir_str
+            );
+            let _ = Command::new(cmd_exe)
+                .current_dir(std::env::temp_dir())
+                .raw_arg(raw)
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .spawn();
+        }
     } else {
         let _ = fs::remove_file(&uninst);
-        let _ = fs::remove_dir_all(&install_dir);
+        let _ = fs::remove_dir(&install_dir);
     }
 
     Ok(())

@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use windows::core::{s, w};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::Foundation::FreeLibrary;
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
@@ -149,12 +150,15 @@ impl SqliteApi {
     fn get() -> Option<&'static Self> {
         static API: OnceLock<Option<SqliteApi>> = OnceLock::new();
         API.get_or_init(|| unsafe {
-            let lib = LoadLibraryW(w!("winsqlite3.dll")).ok()?;
+            let lib = LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
             macro_rules! sym {
                 ($name:expr, $t:ty) => {
                     match GetProcAddress(lib, $name) {
                         Some(p) => std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(p),
-                        None => return None,
+                        None => {
+                            let _ = FreeLibrary(lib);
+                            return None;
+                        }
                     }
                 };
             }
@@ -477,11 +481,6 @@ impl FocusTimer {
         let m = secs / 60;
         let s = secs % 60;
         format!("{:02}:{:02}", m, s)
-    }
-
-    pub fn progress(&self) -> f32 {
-        let tot = self.total.as_secs_f32().max(1.0);
-        (1.0 - self.remaining.as_secs_f32() / tot).clamp(0.0, 1.0)
     }
 }
 

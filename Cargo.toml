@@ -14,6 +14,11 @@ name = "winbar-a"
 path = "src/main.rs"
 
 [dependencies]
+async-channel = "2.5"
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform_windows = { version = "0.3.0", default-features = false, features = ["d3d11"] }
+image = { version = "0.25", default-features = false }
+raw-window-handle = "0.6"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 serde_json = "1"
 windows-core = "0.62"
@@ -29,10 +34,7 @@ features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_DirectComposition",
-    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Imaging",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi",
@@ -51,6 +53,7 @@ features = [
     "Win32_System_Registry",
     "Win32_Security",
     "Win32_System_Power",
+    "Win32_System_ProcessStatus",
     "Win32_System_Shutdown",
     "Win32_System_DataExchange",
     "Win32_System_IO",
@@ -87,3 +90,8 @@ opt-level = 3
 lto = "thin"
 codegen-units = 2
 strip = true
+
+[patch.crates-io]
+gpui = { git = "https://github.com/donalaaaaaaa/gpui.git", rev = "2403fdf3ac12011a1addfb4272f04405c13cc403" }
+gpui_platform_windows = { git = "https://github.com/donalaaaaaaa/gpui.git", rev = "2403fdf3ac12011a1addfb4272f04405c13cc403" }
+gpui_renderer_d3d11 = { git = "https://github.com/donalaaaaaaa/gpui.git", rev = "2403fdf3ac12011a1addfb4272f04405c13cc403" }

@@ -600,10 +600,6 @@ pub fn resolve_target_identity(target: &str) -> AppIdentity {
     }
 }
 
-pub fn app_identity_key(target: &str) -> String {
-    resolve_target_identity(target).key
-}
-
 impl AppIdentity {
     pub fn matches_window(&self, w: &AppWindow) -> bool {
         if let (Some(ref a1), Some(ref a2)) = (&self.aumid, &w.aumid) {

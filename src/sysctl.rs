@@ -20,9 +20,9 @@ use windows::Win32::NetworkManagement::WiFi::{
     wlan_connection_mode_profile, wlan_interface_state_connected, wlan_notification_acm_scan_complete,
     wlan_notification_acm_scan_fail, WlanCloseHandle, WlanConnect, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory,
     WlanGetAvailableNetworkList, WlanOpenHandle, WlanRegisterNotification, WlanScan, DOT11_BSS_TYPE,
-    L2_NOTIFICATION_DATA, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
-    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM,
-    WLAN_NOTIFICATION_SOURCE_NONE,
+    L2_NOTIFICATION_DATA, WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED,
+    WLAN_AVAILABLE_NETWORK_HAS_PROFILE, WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS,
+    WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -32,7 +32,7 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::IO::DeviceIoControl;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE,
@@ -205,7 +205,9 @@ unsafe fn read_wlan_networks_on_handle(client: HANDLE, iface_guid: &GUID) -> Vec
     let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
     if rc == 0 && !net_ptr.is_null() {
         let count = (*net_ptr).dwNumberOfItems as usize;
-        let slice = std::slice::from_raw_parts((*net_ptr).Network.as_ptr(), count);
+        // Derive slice from field raw pointer (preserving full allocation provenance beyond [T; 1]).
+        let first_ptr = std::ptr::addr_of!((*net_ptr).Network) as *const WLAN_AVAILABLE_NETWORK;
+        let slice = std::slice::from_raw_parts(first_ptr, count);
         for n in slice {
             let len = (n.dot11Ssid.uSSIDLength as usize).min(n.dot11Ssid.ucSSID.len());
             if len == 0 {
@@ -303,27 +305,66 @@ pub fn scan_wifi_networks_progressive<F: FnMut(Vec<WifiNetwork>)>(
         }
     }
 
+    struct WlanScanGuard {
+        client: HANDLE,
+        reg_ok: bool,
+        waiter: Option<Arc<(Mutex<bool>, Condvar)>>,
+    }
+
+    impl Drop for WlanScanGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let mut safe_to_drop_waiter = true;
+                if self.reg_ok {
+                    let rc = WlanRegisterNotification(
+                        self.client,
+                        WLAN_NOTIFICATION_SOURCE_NONE,
+                        true,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                    if rc != 0 {
+                        // Never free the callback context if Windows refused to unregister.
+                        safe_to_drop_waiter = false;
+                    }
+                }
+                let _ = WlanCloseHandle(self.client, None);
+                if let Some(w) = self.waiter.take() {
+                    if !safe_to_drop_waiter {
+                        std::mem::forget(w);
+                    }
+                }
+            }
+        }
+    }
+
     unsafe {
         let mut neg_ver = 0u32;
         let mut client = HANDLE::default();
         if WlanOpenHandle(2, None, &mut neg_ver, &mut client) != 0 {
             return Vec::new();
         }
-        let Some((iface_guid, _)) = first_wlan_interface(client) else {
-            let _ = WlanCloseHandle(client, None);
+        let waiter = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut guard = WlanScanGuard {
+            client,
+            reg_ok: false,
+            waiter: Some(waiter.clone()),
+        };
+        let Some((iface_guid, _)) = first_wlan_interface(guard.client) else {
             return Vec::new();
         };
 
-        let mut best = read_wlan_networks_on_handle(client, &iface_guid);
+        let mut best = read_wlan_networks_on_handle(guard.client, &iface_guid);
         let initial_len = best.len();
         if !best.is_empty() {
             on_update(best.clone());
         }
 
-        let waiter = Box::new((Mutex::new(false), Condvar::new()));
-        let ctx_ptr = &*waiter as *const (Mutex<bool>, Condvar) as *const c_void;
-        let reg_ok = WlanRegisterNotification(
-            client,
+        let ctx_ptr = Arc::as_ptr(&waiter) as *const c_void;
+        guard.reg_ok = WlanRegisterNotification(
+            guard.client,
             WLAN_NOTIFICATION_SOURCE_ACM,
             true,
             Some(on_wlan_notif),
@@ -332,7 +373,7 @@ pub fn scan_wifi_networks_progressive<F: FnMut(Vec<WifiNetwork>)>(
             None,
         ) == 0;
 
-        let scan_ok = WlanScan(client, &iface_guid, None, None, None) == 0;
+        let scan_ok = WlanScan(guard.client, &iface_guid, None, None, None) == 0;
         if scan_ok {
             let started = std::time::Instant::now();
             let deadline = started + std::time::Duration::from_millis(timeout_ms);
@@ -344,7 +385,7 @@ pub fn scan_wifi_networks_progressive<F: FnMut(Vec<WifiNetwork>)>(
                 }
                 let step = rem.min(slice_ms);
                 let mut completed = false;
-                if reg_ok {
+                if guard.reg_ok {
                     if let Ok(done) = waiter.0.lock() {
                         if *done {
                             completed = true;
@@ -356,7 +397,7 @@ pub fn scan_wifi_networks_progressive<F: FnMut(Vec<WifiNetwork>)>(
                     std::thread::sleep(step);
                 }
 
-                let cur = read_wlan_networks_on_handle(client, &iface_guid);
+                let cur = read_wlan_networks_on_handle(guard.client, &iface_guid);
                 let changed = cur.len() != best.len()
                     || cur.iter().zip(best.iter()).any(|(a, b)| a.ssid != b.ssid || a.connected != b.connected);
                 if changed && !cur.is_empty() {
@@ -369,8 +410,6 @@ pub fn scan_wifi_networks_progressive<F: FnMut(Vec<WifiNetwork>)>(
                 if completed {
                     break;
                 }
-                // If Windows WLAN AutoConfig throttles a repeated WlanScan, scan_complete won't fire;
-                // exit promptly once we already have a populated neighbor list.
                 let elapsed = started.elapsed().as_millis() as u64;
                 if best.len() >= 2 && ((best.len() > initial_len && elapsed >= 650) || elapsed >= 850) {
                     break;
@@ -378,22 +417,8 @@ pub fn scan_wifi_networks_progressive<F: FnMut(Vec<WifiNetwork>)>(
             }
         }
 
-        if reg_ok {
-            // Unregister synchronously before dropping `waiter` so callback can never fire after return
-            let _ = WlanRegisterNotification(
-                client,
-                WLAN_NOTIFICATION_SOURCE_NONE,
-                true,
-                None,
-                None,
-                None,
-                None,
-            );
-        }
-        drop(waiter);
-
-        let final_list = read_wlan_networks_on_handle(client, &iface_guid);
-        let _ = WlanCloseHandle(client, None);
+        let final_list = read_wlan_networks_on_handle(guard.client, &iface_guid);
+        drop(guard);
         if !final_list.is_empty() {
             final_list
         } else {
@@ -470,10 +495,14 @@ pub fn read_radio_on(kind: RadioKind) -> Option<bool> {
 }
 
 pub fn set_radio_on(kind: RadioKind, on: bool) {
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     if let Some(r) = find_radio(kind) {
         let _ = r
             .SetStateAsync(if on { RadioState::On } else { RadioState::Off })
             .and_then(|o| o.join());
+    }
+    if com {
+        unsafe { CoUninitialize() };
     }
 }
 
@@ -933,28 +962,37 @@ const GUID_BALANCED: GUID = GUID::from_u128(0x00000000_0000_0000_0000_0000000000
 type GetOverlayFn = unsafe extern "system" fn(*mut GUID) -> u32;
 type SetOverlayFn = unsafe extern "system" fn(*const GUID) -> u32;
 
+struct PowrprofApi {
+    get: Option<GetOverlayFn>,
+    set: Option<SetOverlayFn>,
+}
+
+fn powrprof_api() -> &'static PowrprofApi {
+    static API: std::sync::OnceLock<PowrprofApi> = std::sync::OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let Ok(lib) = LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            return PowrprofApi { get: None, set: None };
+        };
+        let get = GetProcAddress(lib, PCSTR(b"PowerGetEffectiveOverlayScheme\0".as_ptr()))
+            .map(|fp| std::mem::transmute::<unsafe extern "system" fn() -> isize, GetOverlayFn>(fp));
+        let set = GetProcAddress(lib, PCSTR(b"PowerSetActiveOverlayScheme\0".as_ptr()))
+            .map(|fp| std::mem::transmute::<unsafe extern "system" fn() -> isize, SetOverlayFn>(fp));
+        PowrprofApi { get, set }
+    })
+}
+
 pub fn read_power_saver() -> bool {
-    unsafe {
-        let Ok(lib) = LoadLibraryW(w!("powrprof.dll")) else {
-            return false;
-        };
-        let Some(fp) = GetProcAddress(lib, PCSTR(b"PowerGetEffectiveOverlayScheme\0".as_ptr())) else {
-            return false;
-        };
-        let get_fn: GetOverlayFn = std::mem::transmute(fp);
-        let mut g = GUID::zeroed();
-        get_fn(&mut g) == 0 && g == GUID_BETTER_BATTERY
-    }
+    let Some(get_fn) = powrprof_api().get else {
+        return false;
+    };
+    let mut g = GUID::zeroed();
+    unsafe { get_fn(&mut g) == 0 && g == GUID_BETTER_BATTERY }
 }
 
 pub fn set_power_saver(on: bool) {
+    let Some(set_fn) = powrprof_api().set else { return };
+    let g = if on { GUID_BETTER_BATTERY } else { GUID_BALANCED };
     unsafe {
-        let Ok(lib) = LoadLibraryW(w!("powrprof.dll")) else { return };
-        let Some(fp) = GetProcAddress(lib, PCSTR(b"PowerSetActiveOverlayScheme\0".as_ptr())) else {
-            return;
-        };
-        let set_fn: SetOverlayFn = std::mem::transmute(fp);
-        let g = if on { GUID_BETTER_BATTERY } else { GUID_BALANCED };
         let _ = set_fn(&g);
     }
 }

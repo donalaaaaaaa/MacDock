@@ -1,20 +1,11 @@
 //! Crisp pixel-snapped vector icons + high-clarity separable Lanczos-3 icon resampler (premultiplied BGRA).
 
-use std::hash::{Hash, Hasher};
-
 use tiny_skia::{Color, FillRule, IntSize, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 fn rgba_to_bgra(pm: &mut Pixmap) {
     for p in pm.data_mut().chunks_exact_mut(4) {
         p.swap(0, 2);
     }
-}
-
-pub fn hash_key(tag: &str, parts: &[u64]) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    tag.hash(&mut h);
-    parts.hash(&mut h);
-    h.finish()
 }
 
 /// High-clarity separable Lanczos-3 resampler for premultiplied BGRA icons.
