@@ -181,80 +181,183 @@ pub fn start_logo(px: u32) -> Pixmap {
     pm
 }
 
-/// Crisp pixel-grid-aligned Windows 11 battery icon: slender razor-sharp outline,
-/// clean inner margin, vivid charging green core, and razor-sharp bolt.
+/// Crisp pixel-grid-aligned macOS / Liquid Glass battery icon:
+/// sleek translucent rounded capsule, D-shaped terminal nub, generous Apple semantic fill bar,
+/// and clean pure-white interior charging bolt (zero muddy halo).
 pub fn battery_icon(w: u32, h: u32, pct: u8, charging: bool, rgb: [u8; 3]) -> Pixmap {
     let w = w.max(24);
     let h = h.max(14);
     let mut pm = Pixmap::new(w, h).unwrap();
     let (fw, fh) = (w as f32, h as f32);
 
-    // Snap stroke width and coordinates onto pixel centers so borders never smear
-    let sw = if fh >= 18.0 { 1.5 } else { 1.2 };
-    let cap_w = (fw * 0.085).round().max(2.0);
-    let cap_gap = 1.0;
-    let bx = 1.5;
-    let by = (fh * 0.14).round() + 0.5;
+    let light_ink = (rgb[0] as u32 + rgb[1] as u32 + rgb[2] as u32) > 380;
+    let sw = if fh >= 18.0 { 1.25 } else { 1.1 };
+    let cap_w = (fw * 0.068).round().clamp(2.0, 2.6);
+    let cap_gap = 1.2;
+    let bx = 1.0;
+    let by = (fh * 0.08).round() + 0.5;
     let bw = (fw - cap_w - cap_gap - bx - 1.0).floor();
-    let bh = (fh - by * 2.0).floor().max(8.0);
-    let br = (bh * 0.24).clamp(2.0, 4.0);
+    let bh = (fh - by * 2.0).floor().max(11.0);
+    let br = (bh * 0.34).clamp(3.0, 5.2);
 
-    stroke_rrect(&mut pm, bx, by, bw, bh, br, sw, Color::from_rgba8(rgb[0], rgb[1], rgb[2], 240));
-
-    // Positive battery cap
-    let cap_h = (bh * 0.40).round().max(4.0);
-    let cap_y = by + ((bh - cap_h) * 0.5).round();
+    // Subtle frosted empty-track interior
+    let track_a = if light_ink { 30 } else { 16 };
     fill_rrect(
         &mut pm,
-        bx + bw + cap_gap + 0.5,
-        cap_y,
-        cap_w,
-        cap_h,
-        1.2,
-        Color::from_rgba8(rgb[0], rgb[1], rgb[2], 225),
+        bx + 0.5,
+        by + 0.5,
+        bw - 1.0,
+        bh - 1.0,
+        (br - 0.5).max(1.8),
+        Color::from_rgba8(rgb[0], rgb[1], rgb[2], track_a),
     );
+    // Crisp outer capsule border
+    let border_a = if light_ink { 210 } else { 155 };
+    stroke_rrect(&mut pm, bx, by, bw, bh, br, sw, Color::from_rgba8(rgb[0], rgb[1], rgb[2], border_a));
 
-    // Inner charge fill with crisp 2px breathing gap from outline
-    let inset = (sw + 1.2).ceil();
-    let fx = (bx + inset).round();
-    let fy = (by + inset).round();
+    // Classic right-side D-shaped positive terminal nub
+    let cap_h = (bh * 0.40).round().max(4.0);
+    let cap_y = by + ((bh - cap_h) * 0.5).round();
+    let cap_x = bx + bw + cap_gap;
+    let mut cpb = PathBuilder::new();
+    let cr = (cap_w * 0.88).min(cap_h * 0.5);
+    cpb.move_to(cap_x, cap_y);
+    cpb.line_to(cap_x + cap_w - cr, cap_y);
+    cpb.quad_to(cap_x + cap_w, cap_y, cap_x + cap_w, cap_y + cr);
+    cpb.line_to(cap_x + cap_w, cap_y + cap_h - cr);
+    cpb.quad_to(cap_x + cap_w, cap_y + cap_h, cap_x + cap_w - cr, cap_y + cap_h);
+    cpb.line_to(cap_x, cap_y + cap_h);
+    cpb.close();
+    if let Some(cap_path) = cpb.finish() {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(rgb[0], rgb[1], rgb[2], if light_ink { 185 } else { 145 }));
+        p.anti_alias = true;
+        pm.fill_path(&cap_path, &p, FillRule::Winding, Transform::identity(), None);
+    }
+
+    // Generous inner charge bar with tight macOS breathing ring
+    let inset = (sw + 0.9).max(2.0);
+    let fx = bx + inset;
+    let fy = by + inset;
     let fmax_w = (bw - inset * 2.0).max(2.0);
-    let fh_in = (bh - inset * 2.0).max(3.0);
-    let fill_w = (fmax_w * (pct.clamp(5, 100) as f32 / 100.0)).round().max(2.0);
+    let fh_in = (bh - inset * 2.0).max(5.0);
+    let fill_w = (fmax_w * (pct.clamp(8, 100) as f32 / 100.0)).max(3.2).min(fmax_w);
     let fill_col = if charging {
-        Color::from_rgba8(34, 197, 94, 255)
-    } else if pct <= 20 {
-        Color::from_rgba8(239, 68, 68, 255)
+        if light_ink {
+            Color::from_rgba8(48, 209, 88, 255) // Apple systemGreen
+        } else {
+            Color::from_rgba8(22, 163, 74, 255) // Rich emerald for light glass
+        }
+    } else if pct <= 15 {
+        Color::from_rgba8(255, 69, 58, 255) // Apple systemRed
+    } else if pct <= 28 {
+        Color::from_rgba8(255, 159, 10, 255) // Apple systemOrange
     } else {
-        Color::from_rgba8(rgb[0], rgb[1], rgb[2], 235)
+        Color::from_rgba8(rgb[0], rgb[1], rgb[2], if light_ink { 244 } else { 220 })
     };
-    fill_rrect(&mut pm, fx, fy, fill_w, fh_in, 1.3, fill_col);
+    fill_rrect(&mut pm, fx, fy, fill_w, fh_in, (fh_in * 0.28).clamp(1.6, 3.0), fill_col);
 
     if charging {
-        // Crisp single-pass high-contrast bolt (no muddy thick halo)
+        // Pure crisp Apple-style lightning bolt (clean solid white over emerald — zero muddy halo)
         let cx = (bx + bw * 0.50).round();
         let cy = (by + bh * 0.50).round();
+        let bh_half = (bh * 0.34).clamp(3.6, 6.4);
+        let bw_half = (bh_half * 0.62).max(2.4);
         let mut pb = PathBuilder::new();
-        pb.move_to(cx + 1.2, by - 0.8);
-        pb.line_to(cx - 3.0, cy + 0.6);
-        pb.line_to(cx - 0.1, cy + 0.6);
-        pb.line_to(cx - 1.2, by + bh + 0.8);
-        pb.line_to(cx + 3.0, cy - 0.6);
-        pb.line_to(cx + 0.1, cy - 0.6);
+        pb.move_to(cx + bw_half * 0.24, cy - bh_half);
+        pb.line_to(cx - bw_half * 0.92, cy + bh_half * 0.14);
+        pb.line_to(cx - bw_half * 0.06, cy + bh_half * 0.14);
+        pb.line_to(cx - bw_half * 0.24, cy + bh_half);
+        pb.line_to(cx + bw_half * 0.92, cy - bh_half * 0.14);
+        pb.line_to(cx + bw_half * 0.06, cy - bh_half * 0.14);
         pb.close();
         if let Some(bolt) = pb.finish() {
             let mut p_in = Paint::default();
-            // High contrast bolt against green fill: crisp white on dark glass, crisp dark on light glass
-            let bolt_col = if (rgb[0] as u32 + rgb[1] as u32 + rgb[2] as u32) > 380 {
+            p_in.set_color(if pct >= 48 || light_ink {
                 Color::from_rgba8(255, 255, 255, 255)
             } else {
-                Color::from_rgba8(18, 20, 26, 255)
-            };
-            p_in.set_color(bolt_col);
+                Color::from_rgba8(15, 23, 42, 235)
+            });
             p_in.anti_alias = true;
             pm.fill_path(&bolt, &p_in, FillRule::Winding, Transform::identity(), None);
         }
     }
+    rgba_to_bgra(&mut pm);
+    pm
+}
+
+/// Crisp, vivid Bluetooth peripheral battery pill icon (unified macOS / Liquid Glass language):
+/// clean translucent capsule shell + D-shaped nub + generous semantic emerald/amber/red fill bar.
+pub fn bt_battery_icon(w: u32, h: u32, pct: u8, dark: bool) -> Pixmap {
+    let w = w.max(22);
+    let h = h.max(12);
+    let mut pm = Pixmap::new(w, h).unwrap();
+    let (fw, fh) = (w as f32, h as f32);
+
+    let sw = if fh >= 16.0 { 1.15 } else { 1.05 };
+    let cap_w = (fw * 0.072).round().clamp(1.8, 2.5);
+    let cap_gap = 1.0;
+    let bx = 1.0;
+    let by = 1.0;
+    let bw = (fw - cap_w - cap_gap - bx - 0.5).floor();
+    let bh = (fh - by * 2.0).floor().max(10.0);
+    let br = (bh * 0.34).clamp(2.6, 4.5);
+
+    let (border_c, track_c, cap_c) = if dark {
+        (
+            Color::from_rgba8(240, 245, 255, 185),
+            Color::from_rgba8(255, 255, 255, 26),
+            Color::from_rgba8(240, 245, 255, 165),
+        )
+    } else {
+        (
+            Color::from_rgba8(30, 41, 59, 135),
+            Color::from_rgba8(15, 23, 42, 14),
+            Color::from_rgba8(30, 41, 59, 125),
+        )
+    };
+
+    fill_rrect(&mut pm, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, (br - 0.5).max(1.5), track_c);
+    stroke_rrect(&mut pm, bx, by, bw, bh, br, sw, border_c);
+
+    // Classic D-shaped right terminal nub
+    let cap_h = (bh * 0.40).round().max(4.0);
+    let cap_y = by + ((bh - cap_h) * 0.5).round();
+    let cap_x = bx + bw + cap_gap;
+    let mut cpb = PathBuilder::new();
+    let cr = (cap_w * 0.88).min(cap_h * 0.5);
+    cpb.move_to(cap_x, cap_y);
+    cpb.line_to(cap_x + cap_w - cr, cap_y);
+    cpb.quad_to(cap_x + cap_w, cap_y, cap_x + cap_w, cap_y + cr);
+    cpb.line_to(cap_x + cap_w, cap_y + cap_h - cr);
+    cpb.quad_to(cap_x + cap_w, cap_y + cap_h, cap_x + cap_w - cr, cap_y + cap_h);
+    cpb.line_to(cap_x, cap_y + cap_h);
+    cpb.close();
+    if let Some(cap_path) = cpb.finish() {
+        let mut p = Paint::default();
+        p.set_color(cap_c);
+        p.anti_alias = true;
+        pm.fill_path(&cap_path, &p, FillRule::Winding, Transform::identity(), None);
+    }
+
+    // Generous vivid semantic interior charge bar
+    let inset = (sw + 0.75).max(1.8);
+    let fx = bx + inset;
+    let fy = by + inset;
+    let fmax_w = (bw - inset * 2.0).max(2.0);
+    let fh_in = (bh - inset * 2.0).max(5.0);
+    let fill_w = (fmax_w * (pct.clamp(8, 100) as f32 / 100.0)).max(3.0).min(fmax_w);
+    let fill_col = if pct <= 15 {
+        Color::from_rgba8(255, 69, 58, 255)
+    } else if pct <= 34 {
+        Color::from_rgba8(245, 158, 11, 255)
+    } else if dark {
+        Color::from_rgba8(48, 209, 88, 255)
+    } else {
+        Color::from_rgba8(22, 163, 74, 255)
+    };
+    fill_rrect(&mut pm, fx, fy, fill_w, fh_in, (fh_in * 0.28).clamp(1.4, 2.6), fill_col);
+
     rgba_to_bgra(&mut pm);
     pm
 }
@@ -268,4 +371,84 @@ pub fn fallback_app_icon(px: u32) -> Pixmap {
     fill_rrect(&mut pm, f * 0.28, f * 0.28, f * 0.44, f * 0.44, f * 0.1, Color::from_rgba8(248, 250, 252, 235));
     rgba_to_bgra(&mut pm);
     pm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_and_bt_battery_icons_render_vivid_pixels() {
+        let b_chg = battery_icon(36, 20, 100, true, [255, 255, 255]);
+        let b_low = battery_icon(36, 20, 12, false, [255, 255, 255]);
+        let bt_ok = bt_battery_icon(30, 17, 75, false);
+        let bt_dark = bt_battery_icon(30, 17, 25, true);
+        for pm in [&b_chg, &b_low, &bt_ok, &bt_dark] {
+            let opaque = pm.data().chunks_exact(4).filter(|px| px[3] > 180).count();
+            assert!(opaque > 40, "expected crisp visible battery icon pixels, got {opaque}");
+        }
+
+        // Optional visual inspection sheet when MACDOCK_PREVIEW_BAT=<path> is set
+        if let Ok(out_path) = std::env::var("MACDOCK_PREVIEW_BAT") {
+            let (cw, ch) = (520u32, 260u32);
+            let mut sheet = Pixmap::new(cw, ch).unwrap();
+            // Top half: dark glass background; bottom half: light glass background
+            fill_rrect(&mut sheet, 0.0, 0.0, cw as f32, 130.0, 0.0, Color::from_rgba8(44, 38, 42, 255));
+            fill_rrect(&mut sheet, 0.0, 130.0, cw as f32, 130.0, 0.0, Color::from_rgba8(242, 246, 250, 255));
+            let blit_bgra = |dst: &mut Pixmap, src: &Pixmap, ox: u32, oy: u32, scale: u32| {
+                let (dw, dh) = (dst.width(), dst.height());
+                let (sw, sh) = (src.width(), src.height());
+                let sdata = src.data();
+                let ddata = dst.data_mut();
+                for y in 0..sh {
+                    for x in 0..sw {
+                        let si = ((y * sw + x) * 4) as usize;
+                        // src is premultiplied BGRA -> convert to RGBA for PNG
+                        let (sb, sg, sr, sa) = (sdata[si], sdata[si + 1], sdata[si + 2], sdata[si + 3]);
+                        let af = sa as f32 / 255.0;
+                        for sy in 0..scale {
+                            for sx in 0..scale {
+                                let (dx, dy) = (ox + x * scale + sx, oy + y * scale + sy);
+                                if dx < dw && dy < dh {
+                                    let di = ((dy * dw + dx) * 4) as usize;
+                                    let (dr, dg, db) = (ddata[di] as f32, ddata[di + 1] as f32, ddata[di + 2] as f32);
+                                    ddata[di] = (sr as f32 + dr * (1.0 - af)).clamp(0.0, 255.0) as u8;
+                                    ddata[di + 1] = (sg as f32 + dg * (1.0 - af)).clamp(0.0, 255.0) as u8;
+                                    ddata[di + 2] = (sb as f32 + db * (1.0 - af)).clamp(0.0, 255.0) as u8;
+                                    ddata[di + 3] = 255;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            let dark_samples = [
+                battery_icon(36, 20, 100, true, [255, 255, 255]),
+                battery_icon(36, 20, 55, true, [255, 255, 255]),
+                battery_icon(36, 20, 75, false, [255, 255, 255]),
+                battery_icon(36, 20, 15, false, [255, 255, 255]),
+            ];
+            let light_samples = [
+                battery_icon(32, 17, 100, true, [18, 22, 30]),
+                bt_battery_icon(30, 17, 75, false),
+                bt_battery_icon(30, 17, 28, false),
+                bt_battery_icon(30, 17, 12, false),
+            ];
+            for (i, s) in dark_samples.iter().enumerate() {
+                let x = 20 + i as u32 * 124;
+                blit_bgra(&mut sheet, s, x, 16, 1);
+                blit_bgra(&mut sheet, s, x, 50, 3);
+            }
+            for (i, s) in light_samples.iter().enumerate() {
+                let x = 20 + i as u32 * 124;
+                blit_bgra(&mut sheet, s, x, 146, 1);
+                blit_bgra(&mut sheet, s, x, 180, 3);
+            }
+            let mut ppm = format!("P6\n{cw} {ch}\n255\n").into_bytes();
+            for px in sheet.data().chunks_exact(4) {
+                ppm.extend_from_slice(&px[..3]);
+            }
+            let _ = std::fs::write(out_path, ppm);
+        }
+    }
 }

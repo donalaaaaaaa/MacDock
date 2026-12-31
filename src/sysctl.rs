@@ -16,10 +16,12 @@ use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDL
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::NetworkManagement::WiFi::{
-    wlan_connection_mode_profile, wlan_interface_state_connected, WlanCloseHandle, WlanConnect, WlanDisconnect,
-    WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanScan,
-    DOT11_BSS_TYPE, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
-    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
+    wlan_connection_mode_profile, wlan_interface_state_connected, wlan_notification_acm_scan_complete,
+    wlan_notification_acm_scan_fail, WlanCloseHandle, WlanConnect, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory,
+    WlanGetAvailableNetworkList, WlanOpenHandle, WlanRegisterNotification, WlanScan, DOT11_BSS_TYPE,
+    L2_NOTIFICATION_DATA, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
+    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM,
+    WLAN_NOTIFICATION_SOURCE_NONE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -196,6 +198,60 @@ fn first_wlan_interface(client: HANDLE) -> Option<(GUID, bool)> {
     }
 }
 
+unsafe fn read_wlan_networks_on_handle(client: HANDLE, iface_guid: &GUID) -> Vec<WifiNetwork> {
+    let mut net_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+    let rc = WlanGetAvailableNetworkList(client, iface_guid, 0, None, &mut net_ptr);
+    let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
+    if rc == 0 && !net_ptr.is_null() {
+        let count = (*net_ptr).dwNumberOfItems as usize;
+        let slice = std::slice::from_raw_parts((*net_ptr).Network.as_ptr(), count);
+        for n in slice {
+            let len = (n.dot11Ssid.uSSIDLength as usize).min(n.dot11Ssid.ucSSID.len());
+            if len == 0 {
+                continue;
+            }
+            let ssid = String::from_utf8_lossy(&n.dot11Ssid.ucSSID[..len]).trim().to_string();
+            if ssid.is_empty() {
+                continue;
+            }
+            let plen = n.strProfileName.iter().position(|&c| c == 0).unwrap_or(n.strProfileName.len());
+            let profile_name = String::from_utf16_lossy(&n.strProfileName[..plen]).trim().to_string();
+            let connected = (n.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0;
+            let has_profile = (n.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0 || !profile_name.is_empty();
+            let secured = n.bSecurityEnabled.as_bool();
+            let signal = n.wlanSignalQuality.min(100) as u8;
+
+            let entry = by_ssid.entry(ssid.clone()).or_insert(WifiNetwork {
+                ssid,
+                profile_name: profile_name.clone(),
+                signal,
+                connected,
+                has_profile,
+                secured,
+            });
+            entry.connected |= connected;
+            if has_profile && !profile_name.is_empty() {
+                entry.has_profile = true;
+                entry.profile_name = profile_name;
+            }
+            if signal > entry.signal {
+                entry.signal = signal;
+            }
+        }
+        WlanFreeMemory(net_ptr as *const c_void);
+    }
+
+    let mut list: Vec<WifiNetwork> = by_ssid.into_values().collect();
+    list.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| b.has_profile.cmp(&a.has_profile))
+            .then_with(|| b.signal.cmp(&a.signal))
+            .then_with(|| a.ssid.cmp(&b.ssid))
+    });
+    list
+}
+
 /// Enumerate real available Wi-Fi networks via native `wlanapi.dll` (zero subprocess flash).
 pub fn scan_wifi_networks(trigger_scan: bool) -> Vec<WifiNetwork> {
     unsafe {
@@ -211,59 +267,142 @@ pub fn scan_wifi_networks(trigger_scan: bool) -> Vec<WifiNetwork> {
         if trigger_scan {
             let _ = WlanScan(client, &iface_guid, None, None, None);
         }
-        let mut net_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
-        let rc = WlanGetAvailableNetworkList(client, &iface_guid, 0, None, &mut net_ptr);
-        let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
-        if rc == 0 && !net_ptr.is_null() {
-            let count = (*net_ptr).dwNumberOfItems as usize;
-            let slice = std::slice::from_raw_parts((*net_ptr).Network.as_ptr(), count);
-            for n in slice {
-                let len = (n.dot11Ssid.uSSIDLength as usize).min(n.dot11Ssid.ucSSID.len());
-                if len == 0 {
-                    continue;
-                }
-                let ssid = String::from_utf8_lossy(&n.dot11Ssid.ucSSID[..len]).trim().to_string();
-                if ssid.is_empty() {
-                    continue;
-                }
-                let plen = n.strProfileName.iter().position(|&c| c == 0).unwrap_or(n.strProfileName.len());
-                let profile_name = String::from_utf16_lossy(&n.strProfileName[..plen]).trim().to_string();
-                let connected = (n.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0;
-                let has_profile = (n.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0 || !profile_name.is_empty();
-                let secured = n.bSecurityEnabled.as_bool();
-                let signal = n.wlanSignalQuality.min(100) as u8;
-
-                let entry = by_ssid.entry(ssid.clone()).or_insert(WifiNetwork {
-                    ssid,
-                    profile_name: profile_name.clone(),
-                    signal,
-                    connected,
-                    has_profile,
-                    secured,
-                });
-                entry.connected |= connected;
-                if has_profile && !profile_name.is_empty() {
-                    entry.has_profile = true;
-                    entry.profile_name = profile_name;
-                }
-                if signal > entry.signal {
-                    entry.signal = signal;
-                }
-            }
-            WlanFreeMemory(net_ptr as *const c_void);
-        }
+        let list = read_wlan_networks_on_handle(client, &iface_guid);
         let _ = WlanCloseHandle(client, None);
-
-        let mut list: Vec<WifiNetwork> = by_ssid.into_values().collect();
-        list.sort_by(|a, b| {
-            b.connected
-                .cmp(&a.connected)
-                .then_with(|| b.has_profile.cmp(&a.has_profile))
-                .then_with(|| b.signal.cmp(&a.signal))
-                .then_with(|| a.ssid.cmp(&b.ssid))
-        });
         list
     }
+}
+
+/// Progressive event-driven Wi-Fi scan:
+/// 1) Immediately pushes Windows' cached network list (<10ms).
+/// 2) Registers `WLAN_NOTIFICATION_SOURCE_ACM` (`scan_complete` / `scan_fail` / `scan_list_refresh`)
+///    and triggers `WlanScan`.
+/// 3) Streams newly discovered APs progressively every ~350ms and exits early the instant
+///    `scan_complete` arrives or Windows throttles a back-to-back scan with >=2 APs already populated.
+pub fn scan_wifi_networks_progressive<F: FnMut(Vec<WifiNetwork>)>(
+    timeout_ms: u64,
+    mut on_update: F,
+) -> Vec<WifiNetwork> {
+    const WLAN_ACM_SCAN_LIST_REFRESH: i32 = 26;
+
+    unsafe extern "system" fn on_wlan_notif(data: *mut L2_NOTIFICATION_DATA, ctx: *mut c_void) {
+        if data.is_null() || ctx.is_null() {
+            return;
+        }
+        let code = (*data).NotificationCode as i32;
+        if code == wlan_notification_acm_scan_complete.0
+            || code == wlan_notification_acm_scan_fail.0
+            || code == WLAN_ACM_SCAN_LIST_REFRESH
+        {
+            let pair = &*(ctx as *const (Mutex<bool>, Condvar));
+            if let Ok(mut done) = pair.0.lock() {
+                *done = true;
+                pair.1.notify_all();
+            }
+        }
+    }
+
+    unsafe {
+        let mut neg_ver = 0u32;
+        let mut client = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut neg_ver, &mut client) != 0 {
+            return Vec::new();
+        }
+        let Some((iface_guid, _)) = first_wlan_interface(client) else {
+            let _ = WlanCloseHandle(client, None);
+            return Vec::new();
+        };
+
+        let mut best = read_wlan_networks_on_handle(client, &iface_guid);
+        let initial_len = best.len();
+        if !best.is_empty() {
+            on_update(best.clone());
+        }
+
+        let waiter = Box::new((Mutex::new(false), Condvar::new()));
+        let ctx_ptr = &*waiter as *const (Mutex<bool>, Condvar) as *const c_void;
+        let reg_ok = WlanRegisterNotification(
+            client,
+            WLAN_NOTIFICATION_SOURCE_ACM,
+            true,
+            Some(on_wlan_notif),
+            Some(ctx_ptr),
+            None,
+            None,
+        ) == 0;
+
+        let scan_ok = WlanScan(client, &iface_guid, None, None, None) == 0;
+        if scan_ok {
+            let started = std::time::Instant::now();
+            let deadline = started + std::time::Duration::from_millis(timeout_ms);
+            let slice_ms = std::time::Duration::from_millis(350);
+            loop {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let step = rem.min(slice_ms);
+                let mut completed = false;
+                if reg_ok {
+                    if let Ok(done) = waiter.0.lock() {
+                        if *done {
+                            completed = true;
+                        } else if let Ok((g, _)) = waiter.1.wait_timeout(done, step) {
+                            completed = *g;
+                        }
+                    }
+                } else {
+                    std::thread::sleep(step);
+                }
+
+                let cur = read_wlan_networks_on_handle(client, &iface_guid);
+                let changed = cur.len() != best.len()
+                    || cur.iter().zip(best.iter()).any(|(a, b)| a.ssid != b.ssid || a.connected != b.connected);
+                if changed && !cur.is_empty() {
+                    best = cur;
+                    on_update(best.clone());
+                } else if !cur.is_empty() {
+                    best = cur;
+                }
+
+                if completed {
+                    break;
+                }
+                // If Windows WLAN AutoConfig throttles a repeated WlanScan, scan_complete won't fire;
+                // exit promptly once we already have a populated neighbor list.
+                let elapsed = started.elapsed().as_millis() as u64;
+                if best.len() >= 2 && ((best.len() > initial_len && elapsed >= 650) || elapsed >= 850) {
+                    break;
+                }
+            }
+        }
+
+        if reg_ok {
+            // Unregister synchronously before dropping `waiter` so callback can never fire after return
+            let _ = WlanRegisterNotification(
+                client,
+                WLAN_NOTIFICATION_SOURCE_NONE,
+                true,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+        drop(waiter);
+
+        let final_list = read_wlan_networks_on_handle(client, &iface_guid);
+        let _ = WlanCloseHandle(client, None);
+        if !final_list.is_empty() {
+            final_list
+        } else {
+            best
+        }
+    }
+}
+
+pub fn scan_wifi_networks_wait(timeout_ms: u64) -> Vec<WifiNetwork> {
+    scan_wifi_networks_progressive(timeout_ms, |_| {})
 }
 
 /// Connect to a saved Wi-Fi profile natively via `WlanConnect`.
@@ -969,13 +1108,19 @@ mod tests {
         let ok2 = set_brightness(orig);
         std::thread::sleep(std::time::Duration::from_millis(120));
         let restored = read_brightness();
-        let wifi = scan_wifi_networks(false);
+        let t0 = std::time::Instant::now();
+        let wifi_fast = scan_wifi_networks(false);
+        let fast_ms = t0.elapsed().as_millis();
+        let t1 = std::time::Instant::now();
+        let wifi_wait = scan_wifi_networks_wait(2500);
+        let wait_ms = t1.elapsed().as_millis();
         let bt = list_bluetooth_devices();
         if com {
             unsafe { CoUninitialize() };
         }
         println!("orig={orig} probe={probe} ok1={ok1} after={after:?} ok2={ok2} restored={restored:?}");
-        println!("wifi={wifi:?}");
+        println!("wifi_fast ({fast_ms}ms, {} nets)={wifi_fast:?}", wifi_fast.len());
+        println!("wifi_wait ({wait_ms}ms, {} nets)={wifi_wait:?}", wifi_wait.len());
         println!("bt={bt:?}");
         assert!(ok1, "set_brightness(probe) failed");
         assert_eq!(after, Some(probe), "brightness did not apply to hardware");

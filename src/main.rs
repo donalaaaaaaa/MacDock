@@ -523,6 +523,8 @@ struct App {
     quick_list_scroll: usize,
     quick_wifi_slot: Arc<Mutex<(bool, Vec<sysctl::WifiNetwork>)>>,
     quick_bt_slot: Arc<Mutex<(bool, Vec<sysctl::BtDevice>)>>,
+    last_wifi_scan_at: Option<Instant>,
+    last_bt_scan_at: Option<Instant>,
     quick_status_msg: Option<(String, Instant)>,
     bright_user_until: Instant,
     vol_user_until: Instant,
@@ -714,6 +716,8 @@ impl App {
             quick_list_scroll: 0,
             quick_wifi_slot: Arc::new(Mutex::new((false, Vec::new()))),
             quick_bt_slot: Arc::new(Mutex::new((false, Vec::new()))),
+            last_wifi_scan_at: None,
+            last_bt_scan_at: None,
             quick_status_msg: None,
             bright_user_until: now,
             vol_user_until: now,
@@ -1429,6 +1433,9 @@ impl App {
                 self.quick_hover_id = None;
                 self.quick_drag = QuickDrag::None;
                 self.quick_status_msg = None;
+                // Pre-warm Wi-Fi & Bluetooth lists immediately so clicking `>` opens populated in 0ms
+                self.spawn_quick_wifi_scan(true);
+                self.spawn_quick_bt_scan();
             }
             OpenFlyout::StartMenu => {
                 self.startmenu_hover = None;
@@ -2296,7 +2303,7 @@ impl App {
         };
         let wifi_m = self.text_cache.get_fluent_icon(wifi_glyph, fluent_px);
         let vol_m = self.text_cache.get_fluent_icon(vol_glyph, fluent_px);
-        let bat_w = (22.0 * dpi).round() as u32;
+        let bat_w = (24.0 * dpi).round() as u32;
         let bat_h = (13.0 * dpi).round() as u32;
         let gap_q = (5.0 * dpi).round();
         let w_wifi = wifi_m.as_ref().map(|m| m.w as f32).unwrap_or(15.0 * dpi);
@@ -2317,7 +2324,7 @@ impl App {
 
         let bat_pct = self.sys_state.battery_pct.unwrap_or(100);
         let bat_key = draw::hash_key(
-            "bat_v2",
+            "bat_v3",
             &[bat_w as u64, bat_h as u64, (bat_pct / 5) as u64, self.sys_state.charging as u64, dark as u64],
         );
         let bat_pm = self
@@ -2704,34 +2711,44 @@ impl App {
                     );
                 }
 
-                // Bottom Battery Telemetry Footer
+                // Bottom Battery Telemetry Footer (uses unified redesigned battery icon)
                 let foot_y = ph - 36.0 * dpi;
                 self.quick_gpu
                     .push_rrect(pad + px, pad + foot_y, pw - px * 2.0, 1.0, 0.5, sep_col, 0.0, 0.0);
 
-                let dot_c = if self.sys_state.charging {
-                    [0.086, 0.639, 0.290, 1.0]
-                } else {
-                    [0.055, 0.647, 0.914, 0.95]
-                };
-                self.quick_gpu.push_rrect(
-                    pad + px,
-                    pad + foot_y + 14.0 * dpi,
-                    7.0 * dpi,
-                    7.0 * dpi,
-                    3.5 * dpi,
-                    dot_c,
-                    0.0,
-                    0.0,
+                let fbat_pct = self.sys_state.battery_pct.unwrap_or(100);
+                let fbat_w = (21.0 * dpi).round() as u32;
+                let fbat_h = (11.5 * dpi).round().max(12.0) as u32;
+                let fbat_key = draw::hash_key(
+                    "qfoot_bat_v3",
+                    &[fbat_w as u64, fbat_h as u64, (fbat_pct / 5) as u64, self.sys_state.charging as u64, dark as u64],
                 );
+                let fbat_pm = self
+                    .glyph_cache
+                    .entry(fbat_key)
+                    .or_insert_with(|| draw::battery_icon(fbat_w, fbat_h, fbat_pct, self.sys_state.charging, ink))
+                    .clone();
                 let bat_label = match self.sys_state.battery_pct {
                     Some(p) if self.sys_state.charging => format!("{p}% · 正在充电"),
                     Some(p) => format!("{p}% · 电池供电"),
                     None => "外接电源".to_string(),
                 };
                 if let Some(mask) = self.text_cache.get_or_rasterize(&bat_label, (11.5 * dpi).round() as u32, 500) {
-                    self.quick_gpu
-                        .push_text_ct(&mask, pad + px + 13.0 * dpi, pad + foot_y + 9.0 * dpi, muted, 1.0);
+                    let row_cy = pad + foot_y + 18.0 * dpi;
+                    self.quick_gpu.push_crisp_pixmap(
+                        fbat_key,
+                        &fbat_pm,
+                        pad + px,
+                        (row_cy - fbat_h as f32 * 0.5).round(),
+                        1.0,
+                    );
+                    self.quick_gpu.push_text_ct(
+                        &mask,
+                        pad + px + fbat_w as f32 + (7.0 * dpi).round(),
+                        (row_cy - mask.h as f32 * 0.5).round(),
+                        muted,
+                        1.0,
+                    );
                 }
             }
             QuickPage::Wifi | QuickPage::Bluetooth => {
@@ -2851,16 +2868,21 @@ impl App {
                     h: ref_sz,
                 };
                 self.quick_sub_spots.push((2, ref_r));
-                if self.quick_hover_id == Some(2) {
+                let ref_spinning = if is_wifi {
+                    self.quick_wifi_slot.lock().map(|g| g.0).unwrap_or(false)
+                } else {
+                    self.quick_bt_slot.lock().map(|g| g.0).unwrap_or(false)
+                };
+                if self.quick_hover_id == Some(2) || ref_spinning {
                     self.quick_gpu.push_rrect(
                         pad + ref_r.x,
                         pad + ref_r.y,
                         ref_r.w,
                         ref_r.h,
                         7.0 * dpi,
-                        btn_bg(true, false),
+                        btn_bg(self.quick_hover_id == Some(2), ref_spinning),
                         1.0,
-                        btn_border(false),
+                        btn_border(ref_spinning),
                     );
                 }
                 if let Some(rm) = self.text_cache.get_fluent_icon("\u{E72C}", (12.0 * dpi).round() as u32) {
@@ -2868,7 +2890,7 @@ impl App {
                         &rm,
                         pad + ref_r.x + (ref_r.w - rm.w as f32) * 0.5,
                         pad + ref_r.y + (ref_r.h - rm.h as f32) * 0.5,
-                        if self.quick_hover_id == Some(2) { ink } else { muted },
+                        if self.quick_hover_id == Some(2) || ref_spinning { ink } else { muted },
                         1.0,
                     );
                 }
@@ -3123,41 +3145,50 @@ impl App {
                                 sub_x += dsz + 5.0 * dpi;
                             }
                             let sub_lbl = if dev.connected { "已连接" } else { "已配对" };
+                            let sub_y = pad + rr.y + 26.0 * dpi;
+                            let mut sub_cy = sub_y + 7.0 * dpi;
                             if let Some(m) = self.text_cache.get_or_rasterize(sub_lbl, (10.5 * dpi).round() as u32, 400) {
-                                self.quick_gpu.push_text_ct(&m, sub_x, pad + rr.y + 26.0 * dpi, muted, 0.95);
+                                sub_cy = sub_y + m.h as f32 * 0.5;
+                                self.quick_gpu.push_text_ct(&m, sub_x, sub_y, muted, 0.95);
                                 sub_x += m.w as f32;
                             }
                             if dev.connected {
                                 if let Some(bp) = dev.battery_pct {
-                                    sub_x += (7.0 * dpi).round();
-                                    let bw = (16.0 * dpi).round() as u32;
-                                    let bh = (9.5 * dpi).round().max(8.0) as u32;
-                                    let bkey = draw::hash_key("bt_bat", &[bw as u64, bh as u64, bp as u64, dark as u64]);
+                                    sub_x += (8.0 * dpi).round();
+                                    let bw = (20.0 * dpi).round() as u32;
+                                    let bh = (11.0 * dpi).round().max(12.0) as u32;
+                                    let bkey = draw::hash_key("bt_bat_v3", &[bw as u64, bh as u64, bp as u64, dark as u64]);
                                     let bpm = self
                                         .glyph_cache
                                         .entry(bkey)
-                                        .or_insert_with(|| draw::battery_icon(bw, bh, bp, false, muted))
+                                        .or_insert_with(|| draw::bt_battery_icon(bw, bh, bp, dark))
                                         .clone();
                                     self.quick_gpu.push_crisp_pixmap(
                                         bkey,
                                         &bpm,
                                         sub_x,
-                                        pad + rr.y + 28.5 * dpi,
-                                        0.95,
+                                        (sub_cy - bh as f32 * 0.5).round(),
+                                        1.0,
                                     );
-                                    sub_x += bw as f32 + (4.0 * dpi).round();
+                                    sub_x += bw as f32 + (4.5 * dpi).round();
                                     let pct_lbl = format!("{bp}%");
                                     let pct_col = if bp <= 15 {
                                         [220, 48, 48]
-                                    } else if bp <= 30 {
-                                        [210, 130, 18]
+                                    } else if bp <= 34 {
+                                        [205, 125, 12]
                                     } else {
-                                        muted
+                                        ink
                                     };
                                     if let Some(bm) =
-                                        self.text_cache.get_or_rasterize(&pct_lbl, (10.5 * dpi).round() as u32, 500)
+                                        self.text_cache.get_or_rasterize(&pct_lbl, (10.5 * dpi).round() as u32, 600)
                                     {
-                                        self.quick_gpu.push_text_ct(&bm, sub_x, pad + rr.y + 26.0 * dpi, pct_col, 0.98);
+                                        self.quick_gpu.push_text_ct(
+                                            &bm,
+                                            sub_x,
+                                            (sub_cy - bm.h as f32 * 0.5).round(),
+                                            pct_col,
+                                            0.96,
+                                        );
                                     }
                                 }
                             }
@@ -5152,40 +5183,49 @@ impl App {
         }
     }
 
-    fn spawn_quick_wifi_scan(&self, trigger_scan: bool) {
+    fn spawn_quick_wifi_scan(&mut self, trigger_scan: bool) {
+        self.last_wifi_scan_at = Some(Instant::now());
         if let Ok(mut g) = self.quick_wifi_slot.lock() {
             g.0 = true;
         }
         let slot = self.quick_wifi_slot.clone();
         let notify = self.ctrl_hwnd.0 as isize;
         std::thread::spawn(move || {
-            // Stage 1: return cached / connected networks immediately (<10ms) and kick off radio scan
-            let nets = sysctl::scan_wifi_networks(trigger_scan);
-            if let Ok(mut g) = slot.lock() {
-                g.0 = trigger_scan;
-                g.1 = nets;
-            }
-            unsafe {
-                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
-            }
-            // Stage 2: after async WlanScan finishes (~1.8s), push full discovered neighbor SSIDs
-            if trigger_scan {
-                std::thread::sleep(Duration::from_millis(1800));
-                let nets2 = sysctl::scan_wifi_networks(false);
+            if !trigger_scan {
+                let nets = sysctl::scan_wifi_networks(false);
                 if let Ok(mut g) = slot.lock() {
                     g.0 = false;
-                    if !nets2.is_empty() {
-                        g.1 = nets2;
-                    }
+                    g.1 = nets;
                 }
                 unsafe {
                     let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
                 }
+                return;
+            }
+            // Progressive event-driven scan: instant cache (<10ms) -> live updates -> fast completion
+            let slot_cb = slot.clone();
+            let final_nets = sysctl::scan_wifi_networks_progressive(2200, move |nets| {
+                if let Ok(mut g) = slot_cb.lock() {
+                    g.1 = nets;
+                }
+                unsafe {
+                    let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                }
+            });
+            if let Ok(mut g) = slot.lock() {
+                g.0 = false;
+                if !final_nets.is_empty() {
+                    g.1 = final_nets;
+                }
+            }
+            unsafe {
+                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
             }
         });
     }
 
-    fn spawn_quick_bt_scan(&self) {
+    fn spawn_quick_bt_scan(&mut self) {
+        self.last_bt_scan_at = Some(Instant::now());
         if let Ok(mut g) = self.quick_bt_slot.lock() {
             g.0 = true;
         }
@@ -5217,8 +5257,23 @@ impl App {
         self.quick_status_msg = None;
         self.prev_mouse_down = true;
         match page {
-            QuickPage::Wifi => self.spawn_quick_wifi_scan(true),
-            QuickPage::Bluetooth => self.spawn_quick_bt_scan(),
+            QuickPage::Wifi => {
+                // Skip redundant WlanScan if Quick Control pre-warm already ran within 12 seconds
+                let fresh = self
+                    .last_wifi_scan_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(12));
+                if !fresh {
+                    self.spawn_quick_wifi_scan(true);
+                }
+            }
+            QuickPage::Bluetooth => {
+                let fresh = self
+                    .last_bt_scan_at
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+                if !fresh {
+                    self.spawn_quick_bt_scan();
+                }
+            }
             QuickPage::Main => {}
         }
         self.layout_flyouts(!self.fullscreen_hidden);
@@ -5394,8 +5449,18 @@ impl App {
             match id {
                 1 => self.open_quick_subpage(QuickPage::Main),
                 2 => match self.quick_page {
-                    QuickPage::Wifi => self.spawn_quick_wifi_scan(true),
-                    QuickPage::Bluetooth => self.spawn_quick_bt_scan(),
+                    QuickPage::Wifi => {
+                        self.quick_status_msg = Some(("正在扫描附近 Wi-Fi...".to_string(), Instant::now()));
+                        self.spawn_quick_wifi_scan(true);
+                        self.fly_dirty = true;
+                        self.render_dirty(true);
+                    }
+                    QuickPage::Bluetooth => {
+                        self.quick_status_msg = Some(("正在刷新蓝牙设备...".to_string(), Instant::now()));
+                        self.spawn_quick_bt_scan();
+                        self.fly_dirty = true;
+                        self.render_dirty(true);
+                    }
                     QuickPage::Main => {}
                 },
                 3 => {
@@ -5413,7 +5478,7 @@ impl App {
                             std::thread::sleep(Duration::from_millis(450));
                             sysctl::spawn_full_refresh(slot);
                             if next {
-                                let nets = sysctl::scan_wifi_networks(true);
+                                let nets = sysctl::scan_wifi_networks_wait(1800);
                                 if let Ok(mut g) = wslot.lock() {
                                     g.0 = false;
                                     g.1 = nets;
@@ -5878,6 +5943,19 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
     }
     if msg == WM_QUICK_DATA && role == ROLE_CTRL {
         if app.open_flyout == OpenFlyout::QuickControl {
+            let still_scanning = match app.quick_page {
+                QuickPage::Wifi => app.quick_wifi_slot.lock().map(|g| g.0).unwrap_or(false),
+                QuickPage::Bluetooth => app.quick_bt_slot.lock().map(|g| g.0).unwrap_or(false),
+                QuickPage::Main => false,
+            };
+            if !still_scanning
+                && app
+                    .quick_status_msg
+                    .as_ref()
+                    .is_some_and(|(m, _)| m.starts_with("正在"))
+            {
+                app.quick_status_msg = None;
+            }
             app.fly_dirty = true;
             app.render_dirty(true);
         }
