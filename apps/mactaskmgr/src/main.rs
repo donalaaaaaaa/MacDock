@@ -42,7 +42,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect,
-    IsZoomed, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+    IsIconic, IsZoomed, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow,
     SetTimer, ShowWindow, TranslateMessage, CS_DBLCLKS, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, MSG, SW_MAXIMIZE,
     SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE,
@@ -2390,6 +2391,14 @@ fn lparam_xy(lp: LPARAM) -> (f32, f32) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CLOSE {
+        let _ = DestroyWindow(hwnd);
+        return LRESULT(0);
+    }
+    if msg == WM_DESTROY {
+        PostQuitMessage(0);
+        return LRESULT(0);
+    }
     if msg == WM_NCCALCSIZE && wp.0 != 0 {
         return LRESULT(0);
     }
@@ -2519,14 +2528,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             WM_IPC_ACTIVATE => {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
                 let _ = SetForegroundWindow(hwnd);
-            }
-            WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
             }
             _ => {}
         }

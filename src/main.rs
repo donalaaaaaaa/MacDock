@@ -4660,6 +4660,8 @@ impl App {
                     }
                 } else if let Some(h) = it.primary_hwnd() {
                     shell::focus_or_toggle_minimize(h);
+                } else if it.key == "exe_name:explorer.exe" {
+                    launch_macexplorer_or_stock(None);
                 } else {
                     shell::launch(&it.target);
                 }
