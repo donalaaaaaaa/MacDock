@@ -887,6 +887,7 @@ impl App {
     fn start_live(&mut self) {
         taskbar::hide();
         let _ = taskbar::reserve_bottom(self.ctrl_hwnd, self.display.rect, self.geom.reserve_px, CB_APPBAR);
+        hotkeys::set_taskmgr_intercept(find_mactaskmgr_exe().is_some());
         hotkeys::start(self.ctrl_hwnd);
         unsafe {
             let _ = RegisterHotKey(
@@ -4871,7 +4872,7 @@ impl App {
             }
             2 => {
                 self.close_flyout();
-                shell::launch("taskmgr.exe");
+                launch_mactaskmgr_or_stock();
             }
             3 => {
                 self.close_flyout();
@@ -6074,6 +6075,7 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
             hotkeys::HOTKEY_WIN_X => app.toggle_flyout(OpenFlyout::StartMenu),
             hotkeys::HOTKEY_WIN_A => app.toggle_flyout(OpenFlyout::QuickControl),
             hotkeys::HOTKEY_WIN_N => app.toggle_flyout(OpenFlyout::NotifyCalendar),
+            hotkeys::HOTKEY_TASKMGR => launch_mactaskmgr_or_stock(),
             _ => {}
         }
         return;
@@ -6394,6 +6396,29 @@ fn run_smoke_test() -> i32 {
             eprintln!("SMOKE_FAIL: {e}");
             1
         }
+    }
+}
+
+fn find_mactaskmgr_exe() -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    for name in ["MacTaskMgr.exe", "mactaskmgr.exe"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn launch_mactaskmgr_or_stock() {
+    let pipe = macdock_ipc::pipe::pipe_path("MacTaskMgr");
+    if macdock_ipc::pipe::try_send(&pipe, &macdock_ipc::pipe::IpcCommand::Activate, 80).is_ok() {
+        return;
+    }
+    if let Some(exe) = find_mactaskmgr_exe() {
+        shell::launch(&exe.to_string_lossy());
+    } else {
+        shell::launch("taskmgr.exe");
     }
 }
 

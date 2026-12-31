@@ -72,6 +72,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "macdock-telemetry"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "mactaskmgr"
+version = "0.1.0"
+dependencies = [
+ "embed-manifest",
+ "macdock-glass",
+ "macdock-ipc",
+ "macdock-telemetry",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

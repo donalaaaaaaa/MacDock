@@ -8,8 +8,8 @@ use std::sync::Mutex;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A, VK_F24, VK_LWIN,
-    VK_N, VK_RWIN, VK_X,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A, VK_ESCAPE, VK_F24,
+    VK_LCONTROL, VK_LSHIFT, VK_LWIN, VK_N, VK_RCONTROL, VK_RSHIFT, VK_RWIN, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
@@ -21,15 +21,21 @@ pub const WM_GLOBAL_HOTKEY: u32 = WM_APP + 52;
 pub const HOTKEY_WIN_X: usize = 2;
 pub const HOTKEY_WIN_A: usize = 3;
 pub const HOTKEY_WIN_N: usize = 4;
+pub const HOTKEY_TASKMGR: usize = 5;
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_TID: AtomicU32 = AtomicU32::new(0);
 static HOOK_ENABLED: AtomicBool = AtomicBool::new(true);
+static TASKMGR_INTERCEPT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Default)]
 struct KeyState {
     lwin: bool,
     rwin: bool,
+    lctrl: bool,
+    rctrl: bool,
+    lshift: bool,
+    rshift: bool,
     other_used: bool,
     swallowed_combo_vk: Option<u16>,
 }
@@ -46,7 +52,35 @@ impl KeyState {
         self.lwin || self.rwin
     }
 
+    fn ctrl_down(&self) -> bool {
+        self.lctrl || self.rctrl
+    }
+
+    fn shift_down(&self) -> bool {
+        self.lshift || self.rshift
+    }
+
     fn process(&mut self, vk: u16, is_down: bool) -> Decision {
+        self.process_with_flags(vk, is_down, TASKMGR_INTERCEPT.load(Ordering::Relaxed))
+    }
+
+    fn process_with_flags(&mut self, vk: u16, is_down: bool, intercept_taskmgr: bool) -> Decision {
+        if vk == VK_LCONTROL.0 {
+            self.lctrl = is_down;
+            return Decision::Pass;
+        }
+        if vk == VK_RCONTROL.0 {
+            self.rctrl = is_down;
+            return Decision::Pass;
+        }
+        if vk == VK_LSHIFT.0 {
+            self.lshift = is_down;
+            return Decision::Pass;
+        }
+        if vk == VK_RSHIFT.0 {
+            self.rshift = is_down;
+            return Decision::Pass;
+        }
         if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
             if is_down {
                 if !self.win_down() {
@@ -70,6 +104,19 @@ impl KeyState {
                 }
                 // Always pass standalone Win release through so native Windows 11 Start Menu stays untouched.
                 return Decision::Pass;
+            }
+        }
+
+        if intercept_taskmgr && !self.win_down() && self.ctrl_down() && self.shift_down() && vk == VK_ESCAPE.0 {
+            if is_down {
+                self.swallowed_combo_vk = Some(vk);
+                return Decision::Trigger {
+                    action: HOTKEY_TASKMGR,
+                    mask_win: false,
+                };
+            } else if self.swallowed_combo_vk == Some(vk) {
+                self.swallowed_combo_vk = None;
+                return Decision::SwallowOnly;
             }
         }
 
@@ -105,6 +152,10 @@ impl KeyState {
 static STATE: Mutex<KeyState> = Mutex::new(KeyState {
     lwin: false,
     rwin: false,
+    lctrl: false,
+    rctrl: false,
+    lshift: false,
+    rshift: false,
     other_used: false,
     swallowed_combo_vk: None,
 });
@@ -171,6 +222,10 @@ unsafe extern "system" fn ll_kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
 
 pub fn set_enabled(enabled: bool) {
     HOOK_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn set_taskmgr_intercept(enabled: bool) {
+    TASKMGR_INTERCEPT.store(enabled, Ordering::Relaxed);
 }
 
 pub fn start(ctrl_hwnd: HWND) {
@@ -258,5 +313,25 @@ mod tests {
         );
         assert_eq!(s.process(VK_N.0, false), Decision::SwallowOnly);
         assert_eq!(s.process(VK_LWIN.0, false), Decision::Pass);
+    }
+
+    #[test]
+    fn ctrl_shift_esc_intercepts_only_when_taskmgr_enabled() {
+        let mut s = KeyState::default();
+        assert_eq!(s.process_with_flags(VK_LCONTROL.0, true, false), Decision::Pass);
+        assert_eq!(s.process_with_flags(VK_LSHIFT.0, true, false), Decision::Pass);
+        assert_eq!(s.process_with_flags(VK_ESCAPE.0, true, false), Decision::Pass);
+        assert_eq!(s.process_with_flags(VK_ESCAPE.0, false, false), Decision::Pass);
+
+        assert_eq!(
+            s.process_with_flags(VK_ESCAPE.0, true, true),
+            Decision::Trigger {
+                action: HOTKEY_TASKMGR,
+                mask_win: false,
+            }
+        );
+        assert_eq!(s.process_with_flags(VK_ESCAPE.0, false, true), Decision::SwallowOnly);
+        assert_eq!(s.process_with_flags(VK_LSHIFT.0, false, true), Decision::Pass);
+        assert_eq!(s.process_with_flags(VK_LCONTROL.0, false, true), Decision::Pass);
     }
 }

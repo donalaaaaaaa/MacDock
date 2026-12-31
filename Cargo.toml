@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/macdock-glass", "crates/macdock-ipc", "installer"]
-default-members = [".", "crates/macdock-glass", "crates/macdock-ipc"]
+members = [".", "crates/macdock-glass", "crates/macdock-ipc", "crates/macdock-telemetry", "apps/mactaskmgr", "installer"]
+default-members = [".", "crates/macdock-glass", "crates/macdock-ipc", "crates/macdock-telemetry", "apps/mactaskmgr"]
 
 [package]
 name = "winbar-a"
