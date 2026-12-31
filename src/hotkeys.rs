@@ -8,8 +8,9 @@ use std::sync::Mutex;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A, VK_E, VK_ESCAPE, VK_F24,
-    VK_LCONTROL, VK_LSHIFT, VK_LWIN, VK_N, VK_RCONTROL, VK_RSHIFT, VK_RWIN, VK_X,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A, VK_E,
+    VK_ESCAPE, VK_F24, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_N, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
@@ -18,11 +19,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const WM_GLOBAL_HOTKEY: u32 = WM_APP + 52;
+const WM_MASK_WIN: u32 = WM_APP + 53;
 pub const HOTKEY_WIN_X: usize = 2;
 pub const HOTKEY_WIN_A: usize = 3;
 pub const HOTKEY_WIN_N: usize = 4;
 pub const HOTKEY_TASKMGR: usize = 5;
 pub const HOTKEY_WIN_E: usize = 6;
+
+const HOOK_TID_STARTING: u32 = u32::MAX;
 
 static TARGET_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_TID: AtomicU32 = AtomicU32::new(0);
@@ -38,6 +42,8 @@ struct KeyState {
     rctrl: bool,
     lshift: bool,
     rshift: bool,
+    lalt: bool,
+    ralt: bool,
     other_used: bool,
     swallowed_combo_vk: Option<u16>,
 }
@@ -50,6 +56,10 @@ enum Decision {
 }
 
 impl KeyState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
     fn win_down(&self) -> bool {
         self.lwin || self.rwin
     }
@@ -60,6 +70,53 @@ impl KeyState {
 
     fn shift_down(&self) -> bool {
         self.lshift || self.rshift
+    }
+
+    fn alt_down(&self) -> bool {
+        self.lalt || self.ralt
+    }
+
+    fn any_modifier_down(&self) -> bool {
+        self.win_down() || self.ctrl_down() || self.shift_down() || self.alt_down()
+    }
+
+    /// Clear any tracked modifier that is no longer physically pressed (e.g. after Win+L,
+    /// UAC secure desktop, or Ctrl+Alt+Del swallowed the KEYUP).
+    fn reconcile_modifiers(&mut self, is_down_fn: impl Fn(VIRTUAL_KEY) -> bool) {
+        if self.lwin && !is_down_fn(VK_LWIN) {
+            self.lwin = false;
+        }
+        if self.rwin && !is_down_fn(VK_RWIN) {
+            self.rwin = false;
+        }
+        if self.lctrl && !is_down_fn(VK_LCONTROL) {
+            self.lctrl = false;
+        }
+        if self.rctrl && !is_down_fn(VK_RCONTROL) {
+            self.rctrl = false;
+        }
+        if self.lshift && !is_down_fn(VK_LSHIFT) {
+            self.lshift = false;
+        }
+        if self.rshift && !is_down_fn(VK_RSHIFT) {
+            self.rshift = false;
+        }
+        if self.lalt && !is_down_fn(VK_LMENU) {
+            self.lalt = false;
+        }
+        if self.ralt && !is_down_fn(VK_RMENU) {
+            self.ralt = false;
+        }
+        if !self.win_down() {
+            self.other_used = false;
+        }
+    }
+
+    fn is_modifier_vk(vk: u16) -> bool {
+        matches!(
+            VIRTUAL_KEY(vk),
+            VK_LWIN | VK_RWIN | VK_LCONTROL | VK_RCONTROL | VK_LSHIFT | VK_RSHIFT | VK_LMENU | VK_RMENU
+        )
     }
 
     fn process(&mut self, vk: u16, is_down: bool) -> Decision {
@@ -94,6 +151,14 @@ impl KeyState {
             self.rshift = is_down;
             return Decision::Pass;
         }
+        if vk == VK_LMENU.0 {
+            self.lalt = is_down;
+            return Decision::Pass;
+        }
+        if vk == VK_RMENU.0 {
+            self.ralt = is_down;
+            return Decision::Pass;
+        }
         if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
             if is_down {
                 if !self.win_down() {
@@ -120,7 +185,18 @@ impl KeyState {
             }
         }
 
-        if intercept_taskmgr && !self.win_down() && self.ctrl_down() && self.shift_down() && vk == VK_ESCAPE.0 {
+        // Suppress key auto-repeat flooding while an intercepted combo key is held down.
+        if is_down && self.swallowed_combo_vk == Some(vk) {
+            return Decision::SwallowOnly;
+        }
+
+        if intercept_taskmgr
+            && !self.win_down()
+            && !self.alt_down()
+            && self.ctrl_down()
+            && self.shift_down()
+            && vk == VK_ESCAPE.0
+        {
             if is_down {
                 self.swallowed_combo_vk = Some(vk);
                 return Decision::Trigger {
@@ -133,7 +209,7 @@ impl KeyState {
             }
         }
 
-        if self.win_down() {
+        if self.win_down() && !self.ctrl_down() && !self.shift_down() && !self.alt_down() {
             if is_down {
                 self.other_used = true;
                 let action = match VIRTUAL_KEY(vk) {
@@ -170,9 +246,15 @@ static STATE: Mutex<KeyState> = Mutex::new(KeyState {
     rctrl: false,
     lshift: false,
     rshift: false,
+    lalt: false,
+    ralt: false,
     other_used: false,
     swallowed_combo_vk: None,
 });
+
+fn lock_state() -> std::sync::MutexGuard<'static, KeyState> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn send_mask_key() {
     let inputs = [
@@ -210,16 +292,26 @@ unsafe extern "system" fn ll_kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
             if is_down || is_up {
-                let decision = STATE
-                    .lock()
-                    .map(|mut s| s.process(kb.vkCode as u16, is_down))
-                    .unwrap_or(Decision::Pass);
+                let vk = kb.vkCode as u16;
+                let decision = {
+                    let mut s = lock_state();
+                    if is_down && !KeyState::is_modifier_vk(vk) && s.any_modifier_down() {
+                        s.reconcile_modifiers(|m| (GetAsyncKeyState(m.0 as i32) as u16 & 0x8000) != 0);
+                    }
+                    s.process(vk, is_down)
+                };
                 match decision {
                     Decision::Pass => {}
                     Decision::SwallowOnly => return LRESULT(1),
                     Decision::Trigger { action, mask_win } => {
                         if mask_win {
-                            send_mask_key();
+                            // Dispatch SendInput asynchronously on the hook thread's message loop
+                            // after ll_kbd_proc returns, avoiding synchronous hook re-entrancy
+                            // and LowLevelHooksTimeout risk.
+                            let tid = HOOK_TID.load(Ordering::Acquire);
+                            if tid != 0 && tid != HOOK_TID_STARTING {
+                                let _ = PostThreadMessageW(tid, WM_MASK_WIN, WPARAM(0), LPARAM(0));
+                            }
                         }
                         let target = HWND(TARGET_HWND.load(Ordering::Relaxed) as *mut _);
                         if !target.0.is_null() {
@@ -235,7 +327,10 @@ unsafe extern "system" fn ll_kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
 }
 
 pub fn set_enabled(enabled: bool) {
-    HOOK_ENABLED.store(enabled, Ordering::Relaxed);
+    let prev = HOOK_ENABLED.swap(enabled, Ordering::AcqRel);
+    if prev != enabled {
+        lock_state().reset();
+    }
 }
 
 pub fn set_taskmgr_intercept(enabled: bool) {
@@ -248,31 +343,49 @@ pub fn set_explorer_intercept(enabled: bool) {
 
 pub fn start(ctrl_hwnd: HWND) {
     TARGET_HWND.store(ctrl_hwnd.0 as isize, Ordering::Relaxed);
-    if HOOK_TID.load(Ordering::Relaxed) != 0 {
+    if HOOK_TID
+        .compare_exchange(0, HOOK_TID_STARTING, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("winbar-hotkeys".into())
         .spawn(move || unsafe {
             let tid = windows::Win32::System::Threading::GetCurrentThreadId();
-            HOOK_TID.store(tid, Ordering::Relaxed);
             let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_kbd_proc), None, 0) else {
-                HOOK_TID.store(0, Ordering::Relaxed);
+                HOOK_TID.store(0, Ordering::Release);
                 return;
             };
+            // Only publish tid if stop() wasn't called while starting up.
+            if HOOK_TID
+                .compare_exchange(HOOK_TID_STARTING, tid, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                let _ = UnhookWindowsHookEx(hook);
+                return;
+            }
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                if msg.message == WM_MASK_WIN {
+                    send_mask_key();
+                    continue;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
             let _ = UnhookWindowsHookEx(hook);
-            HOOK_TID.store(0, Ordering::Relaxed);
+            let _ = HOOK_TID.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
         });
+    if spawned.is_err() {
+        HOOK_TID.store(0, Ordering::Release);
+    }
 }
 
 pub fn stop() {
-    let tid = HOOK_TID.swap(0, Ordering::Relaxed);
-    if tid != 0 {
+    lock_state().reset();
+    let tid = HOOK_TID.swap(0, Ordering::AcqRel);
+    if tid != 0 && tid != HOOK_TID_STARTING {
         unsafe {
             let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
         }
@@ -373,5 +486,38 @@ mod tests {
         );
         assert_eq!(s.process_with_flags(VK_E.0, false, false, true), Decision::SwallowOnly);
         assert_eq!(s.process_with_flags(VK_LWIN.0, false, false, true), Decision::Pass);
+    }
+
+    #[test]
+    fn stuck_modifiers_reconcile_and_key_repeat_does_not_flood() {
+        let mut s = KeyState::default();
+        // Simulate Win+L where Win KEYUP was lost on secure desktop
+        assert_eq!(s.process_with_flags(VK_LWIN.0, true, true, true), Decision::Pass);
+        assert!(s.win_down());
+        // Physical state says no modifiers are pressed -> reconcile clears stuck Win
+        s.reconcile_modifiers(|_| false);
+        assert!(!s.win_down());
+        assert_eq!(s.process_with_flags(VK_X.0, true, true, true), Decision::Pass);
+
+        // Key auto-repeat while holding Win+X triggers only once and swallows repeats
+        assert_eq!(s.process_with_flags(VK_LWIN.0, true, true, true), Decision::Pass);
+        assert_eq!(
+            s.process_with_flags(VK_X.0, true, true, true),
+            Decision::Trigger {
+                action: HOTKEY_WIN_X,
+                mask_win: true,
+            }
+        );
+        assert_eq!(s.process_with_flags(VK_X.0, true, true, true), Decision::SwallowOnly);
+        assert_eq!(s.process_with_flags(VK_X.0, false, true, true), Decision::SwallowOnly);
+        assert_eq!(s.process_with_flags(VK_LWIN.0, false, true, true), Decision::Pass);
+
+        // Extra Alt/Ctrl modifiers prevent false hijacking of Ctrl+Alt+Shift+Esc or Win+Alt+X
+        assert_eq!(s.process_with_flags(VK_LCONTROL.0, true, true, true), Decision::Pass);
+        assert_eq!(s.process_with_flags(VK_LSHIFT.0, true, true, true), Decision::Pass);
+        assert_eq!(s.process_with_flags(VK_LMENU.0, true, true, true), Decision::Pass);
+        assert_eq!(s.process_with_flags(VK_ESCAPE.0, true, true, true), Decision::Pass);
+        s.reset();
+        assert!(!s.any_modifier_down());
     }
 }

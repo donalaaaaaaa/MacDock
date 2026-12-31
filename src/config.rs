@@ -5,10 +5,13 @@
 //!   next to the executable): `<exe_dir>\data\`
 //! - Standard / installed mode: `%APPDATA%\WinBarA\`
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use windows::core::{w, PCWSTR};
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -19,9 +22,121 @@ const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: PCWSTR = w!("MacDock");
 
 static PORTABLE_CLI_FLAG: OnceLock<bool> = OnceLock::new();
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn enable_portable_mode() {
     let _ = PORTABLE_CLI_FLAG.set(true);
+}
+
+/// Atomically write `data` to `path` via a same-directory temp file + flush + replace-existing move.
+pub fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data");
+    let tmp_path = path.with_file_name(format!(".{fname}.tmp.{pid}.{seq}"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    let src_w: Vec<u16> = tmp_path.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    let moved = unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved.is_err() {
+        // Fallback to std::fs::rename; clean up temp file on failure.
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Returns true if `s` starts with a UNC or Windows device namespace prefix that could trigger
+/// outbound SMB/NTLM authentication or device access.
+pub fn is_unc_or_device_path(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with(r"\??\") || lower.starts_with("file://")
+}
+
+/// Validate a pinned dock target (`.exe`, `.lnk`, or `shell:AppsFolder\<AUMID>`) against
+/// UNC/NTLM leaks, control-character injection, quote breakout, and shell switch injection.
+pub fn is_safe_pinned_target(target: &str) -> bool {
+    let t = target.trim();
+    if t.is_empty() || t.len() > 2048 {
+        return false;
+    }
+    if t.chars().any(|c| c.is_control() || c == '"') {
+        return false;
+    }
+    if is_unc_or_device_path(t) {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("shell:") {
+        let Some(rest) = t
+            .get("shell:AppsFolder\\".len()..)
+            .filter(|_| lower.starts_with("shell:appsfolder\\") || lower.starts_with("shell:appsfolder/"))
+        else {
+            return false;
+        };
+        if rest.is_empty() || rest.starts_with(['\\', '/']) || rest.contains("..") {
+            return false;
+        }
+        // Reject shell/explorer command-line metacharacters and switch injection.
+        if rest.contains(['&', '|', ';', '<', '>', '`', '$', '%', ','])
+            || rest.contains(" /")
+            || rest.contains(" -")
+        {
+            return false;
+        }
+        return true;
+    }
+    true
+}
+
+/// Build a safe HKCU\...\Run registry command string for the current executable.
+/// Rejects UNC/device paths, control characters, and embedded quotes.
+fn format_autostart_command(exe: &Path, add_portable: bool) -> Option<String> {
+    let raw = exe.to_str()?;
+    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    if normalized.is_empty()
+        || is_unc_or_device_path(normalized)
+        || normalized.chars().any(|c| c.is_control() || c == '"')
+    {
+        return None;
+    }
+    let mut cmd = format!("\"{normalized}\"");
+    if add_portable {
+        cmd.push_str(" --portable");
+    }
+    Some(cmd)
 }
 
 fn exe_dir() -> Option<PathBuf> {
@@ -89,15 +204,15 @@ pub fn set_autostart_enabled(enable: bool) -> bool {
         }
         let ok = if enable {
             if let Ok(exe) = std::env::current_exe() {
-                let mut cmd = format!("\"{}\"", exe.display());
-                if PORTABLE_CLI_FLAG.get().copied().unwrap_or(false)
-                    && !exe.parent().is_some_and(is_portable_dir)
-                {
-                    cmd.push_str(" --portable");
+                let add_portable = PORTABLE_CLI_FLAG.get().copied().unwrap_or(false)
+                    && !exe.parent().is_some_and(is_portable_dir);
+                if let Some(cmd) = format_autostart_command(&exe, add_portable) {
+                    let wide: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
+                    let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                    RegSetValueExW(hkey, RUN_VALUE, 0, REG_SZ, Some(bytes)).is_ok()
+                } else {
+                    false
                 }
-                let wide: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
-                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-                RegSetValueExW(hkey, RUN_VALUE, 0, REG_SZ, Some(bytes)).is_ok()
             } else {
                 false
             }
@@ -114,6 +229,20 @@ pub struct Config {
     pub pinned: Vec<String>,
 }
 
+fn backup_corrupt_config(path: &Path) {
+    let bak = path.with_extension("json.corrupt");
+    if bak.exists() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let alt = path.with_extension(format!("json.corrupt.{ts}"));
+        let _ = std::fs::copy(path, alt);
+    } else {
+        let _ = std::fs::copy(path, bak);
+    }
+}
+
 impl Config {
     fn path() -> Option<PathBuf> {
         Some(data_dir()?.join("config.json"))
@@ -121,40 +250,73 @@ impl Config {
 
     pub fn load(default_pinned: impl FnOnce() -> Vec<String>) -> Self {
         if let Some(p) = Self::path() {
-            if let Ok(raw) = std::fs::read_to_string(&p) {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                    let ver = val.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
-                    if ver >= CONFIG_VERSION {
-                        if let Some(arr) = val.get("pinned").and_then(|v| v.as_array()) {
-                            let list: Vec<String> = arr
-                                .iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            if !list.is_empty() {
-                                return Self { pinned: list };
-                            }
-                        }
-                    }
-                }
+            Self::load_from_path(&p, default_pinned)
+        } else {
+            Self {
+                pinned: default_pinned()
+                    .into_iter()
+                    .filter(|s| is_safe_pinned_target(s))
+                    .collect(),
             }
         }
-        // First run or one-time migration from v1 (.lnk-only) to v2 (full Taskband\Favorites + UWP)
+    }
+
+    pub fn load_from_path(path: &Path, default_pinned: impl FnOnce() -> Vec<String>) -> Self {
+        let mut corrupt_existing = false;
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let cleaned = raw.trim_start_matches('\u{feff}');
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(cleaned) {
+                let ver = val.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
+                if ver >= CONFIG_VERSION {
+                    if let Some(arr) = val.get("pinned").and_then(|v| v.as_array()) {
+                        let list: Vec<String> = arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .filter(|s| is_safe_pinned_target(s))
+                            .collect();
+                        if !list.is_empty() {
+                            return Self { pinned: list };
+                        }
+                    } else {
+                        corrupt_existing = true;
+                    }
+                }
+            } else {
+                corrupt_existing = true;
+            }
+        } else if path.exists() {
+            // File exists on disk but failed to read as UTF-8 (e.g. corrupt binary garbage).
+            corrupt_existing = true;
+        }
+
+        if corrupt_existing {
+            backup_corrupt_config(path);
+        }
+
+        // First run, corrupt recovery (after preserving backup), or one-time v1 -> v2 migration.
         let cfg = Self {
-            pinned: default_pinned(),
+            pinned: default_pinned()
+                .into_iter()
+                .filter(|s| is_safe_pinned_target(s))
+                .collect(),
         };
-        cfg.save();
+        cfg.save_to_path(path);
         cfg
     }
 
     pub fn save(&self) {
         let Some(p) = Self::path() else { return };
+        self.save_to_path(&p);
+    }
+
+    pub fn save_to_path(&self, path: &Path) {
+        let safe_pinned: Vec<&String> = self.pinned.iter().filter(|s| is_safe_pinned_target(s)).collect();
         let val = serde_json::json!({
             "version": CONFIG_VERSION,
-            "pinned": self.pinned,
+            "pinned": safe_pinned,
         });
         if let Ok(text) = serde_json::to_string_pretty(&val) {
-            let _ = std::fs::write(p, text);
+            let _ = atomic_write_file(path, text.as_bytes());
         }
     }
 }
@@ -175,5 +337,65 @@ mod tests {
             resolve_data_dir(false, Some(exe), Some(appdata)),
             Some(PathBuf::from(r"C:\Users\Demo\AppData\Roaming\WinBarA"))
         );
+    }
+
+    #[test]
+    fn pinned_target_validator_blocks_unc_control_and_shell_injection() {
+        assert!(is_safe_pinned_target(r"C:\Windows\explorer.exe"));
+        assert!(is_safe_pinned_target(r"C:\Program Files\App\app.lnk"));
+        assert!(is_safe_pinned_target(r"shell:AppsFolder\Microsoft.WindowsStore_8wekyb3d8bbwe!App"));
+        assert!(is_safe_pinned_target(
+            r"shell:AppsFolder\{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe"
+        ));
+
+        assert!(!is_safe_pinned_target(""));
+        assert!(!is_safe_pinned_target(r"\\attacker\share\evil.exe"));
+        assert!(!is_safe_pinned_target("//attacker/share/evil.exe"));
+        assert!(!is_safe_pinned_target(r"\\?\UNC\attacker\share\evil.exe"));
+        assert!(!is_safe_pinned_target("file://attacker/share/evil.exe"));
+        assert!(!is_safe_pinned_target("C:\\app.exe\" /c calc"));
+        assert!(!is_safe_pinned_target("C:\\app.exe\ncalc.exe"));
+        assert!(!is_safe_pinned_target("shell:RecycleBinFolder"));
+        assert!(!is_safe_pinned_target(r"shell:AppsFolder\foo /select,C:\Windows\win.ini"));
+        assert!(!is_safe_pinned_target(r"shell:AppsFolder\foo&calc.exe"));
+        assert!(!is_safe_pinned_target(r"shell:AppsFolder\..\evil.exe"));
+    }
+
+    #[test]
+    fn autostart_command_rejects_unc_and_embedded_quotes() {
+        assert_eq!(
+            format_autostart_command(Path::new(r"C:\Users\Demo\MacDock.exe"), false).as_deref(),
+            Some("\"C:\\Users\\Demo\\MacDock.exe\"")
+        );
+        assert_eq!(
+            format_autostart_command(Path::new(r"\\?\C:\Users\Demo\MacDock.exe"), true).as_deref(),
+            Some("\"C:\\Users\\Demo\\MacDock.exe\" --portable")
+        );
+        assert!(format_autostart_command(Path::new(r"\\evil\share\MacDock.exe"), false).is_none());
+        assert!(format_autostart_command(Path::new("C:\\Bad\"Path\\MacDock.exe"), false).is_none());
+    }
+
+    #[test]
+    fn load_from_path_handles_bom_and_preserves_corrupt_backup() {
+        let dir = std::env::temp_dir().join(format!("macdock_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // 1. UTF-8 BOM valid config is preserved intact
+        let bom_json = "\u{feff}{\"version\":2,\"pinned\":[\"C:\\\\Windows\\\\notepad.exe\",\"\\\\\\\\evil\\\\share\\\\a.exe\"]}";
+        std::fs::write(&cfg_path, bom_json).unwrap();
+        let loaded = Config::load_from_path(&cfg_path, || vec![r"C:\Windows\explorer.exe".into()]);
+        assert_eq!(loaded.pinned, vec![r"C:\Windows\notepad.exe"]);
+
+        // 2. Corrupt JSON is backed up before falling back to defaults
+        std::fs::write(&cfg_path, "{broken json").unwrap();
+        let recovered = Config::load_from_path(&cfg_path, || vec![r"C:\Windows\explorer.exe".into()]);
+        assert_eq!(recovered.pinned, vec![r"C:\Windows\explorer.exe"]);
+        let bak_path = cfg_path.with_extension("json.corrupt");
+        assert!(bak_path.is_file());
+        assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), "{broken json");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

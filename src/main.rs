@@ -620,7 +620,10 @@ struct App {
     tray_dirty: bool,
     fly_dirty: bool,
     winlist_dirty: bool,
+    shutdown_done: bool,
 }
+
+static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -672,12 +675,13 @@ impl App {
         let sys_slot = Arc::new(Mutex::new(sys_init.clone()));
 
         let (clock_time, clock_date) = format_local_clock();
-        let ime_state = ime::read_state(own_pid, 0);
+        let ime_state = ime::read_state(own_pid, 0, None);
         let start_logo_px = (ICON_SIZE_DIP * dpi * 0.78).round() as u32;
         let start_logo = draw::start_logo(start_logo_px);
         let start_logo_hi = draw::start_logo((start_logo_px * 2).max(48));
         let geom = compute_bar_geometry(disp.rect, dpi, 1, 204.0);
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        TASKBAR_CREATED_MSG.store(taskbar_created_msg, std::sync::atomic::Ordering::Release);
         let now = Instant::now();
 
         let mut app = Self {
@@ -812,6 +816,7 @@ impl App {
             tray_dirty: true,
             fly_dirty: false,
             winlist_dirty: false,
+            shutdown_done: false,
         };
         app.refresh_dock_items();
         app.relayout(!smoke_only);
@@ -906,15 +911,25 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
         if let Some(ref mut g) = self.boot_guard {
             g.mark_healthy();
         }
+        self.focus_timer.stop();
+        notify_cal::restore_dnd_on_exit();
         hotkeys::stop();
         self.close_flyout();
         self.close_winlist();
         unsafe {
             let _ = UnregisterHotKey(self.ctrl_hwnd, HOTKEY_EXIT_ID);
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(self.ctrl_hwnd, TIMER_POLL);
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(self.ctrl_hwnd, TIMER_ANIM);
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(self.ctrl_hwnd, TIMER_TRAY_STOP);
         }
+        self.anim_running = false;
         self.dock_hit.hide();
         self.dock_gpu.hide();
         self.hide_dock_tooltip();
@@ -1845,8 +1860,13 @@ impl App {
         }
 
         // Advance focus session countdown if active
-        if self.focus_timer.tick() && self.open_flyout == OpenFlyout::NotifyCalendar {
-            self.fly_dirty = true;
+        if self.focus_timer.tick() {
+            if !self.focus_timer.running {
+                self.dnd_enabled = notify_cal::read_dnd();
+            }
+            if self.open_flyout == OpenFlyout::NotifyCalendar {
+                self.fly_dirty = true;
+            }
         }
 
         let (tm, dt) = format_local_clock();
@@ -1856,7 +1876,7 @@ impl App {
             self.tray_dirty = true;
         }
 
-        let ime_now = ime::read_state(self.own_pid, self.last_ext_fg);
+        let ime_now = ime::read_state(self.own_pid, self.last_ext_fg, Some(self.ime_state));
         if ime_now.target_hwnd != 0 {
             self.last_ext_fg = ime_now.target_hwnd;
         }
@@ -4023,18 +4043,19 @@ impl App {
 
                 // Meta line: App icon + App name · HH:MM
                 let icon_px = (14.0 * dpi).round() as u32;
-                let app_target = notice_launch_target(&item.aumid);
                 let mut meta_x = pad + cr.x + (9.0 * dpi).round();
-                if let Some(ic_pm) = self.cached_real_icon(&app_target, icon_px) {
-                    let ic_key = draw::hash_key("notic", &[str_hash(&app_target), icon_px as u64]);
-                    self.notify_gpu.push_crisp_pixmap(
-                        ic_key,
-                        &ic_pm,
-                        meta_x,
-                        pad + cr.y + (6.0 * dpi).round(),
-                        1.0,
-                    );
-                    meta_x += icon_px as f32 + (5.0 * dpi).round();
+                if let Some(app_target) = notice_launch_target(&item.aumid) {
+                    if let Some(ic_pm) = self.cached_real_icon(&app_target, icon_px) {
+                        let ic_key = draw::hash_key("notic", &[str_hash(&app_target), icon_px as u64]);
+                        self.notify_gpu.push_crisp_pixmap(
+                            ic_key,
+                            &ic_pm,
+                            meta_x,
+                            pad + cr.y + (6.0 * dpi).round(),
+                            1.0,
+                        );
+                        meta_x += icon_px as f32 + (5.0 * dpi).round();
+                    }
                 }
                 let meta = if item.time_label.is_empty() {
                     truncate_visual(&item.app_name, 20)
@@ -4662,7 +4683,7 @@ impl App {
                     shell::focus_or_toggle_minimize(h);
                 } else if it.key == "exe_name:explorer.exe" {
                     launch_macexplorer_or_stock(None);
-                } else {
+                } else if config::is_safe_pinned_target(&it.target) {
                     shell::launch(&it.target);
                 }
             }
@@ -4701,6 +4722,9 @@ impl App {
                 continue;
             }
             let path = String::from_utf16_lossy(&buf[..got as usize]);
+            if !config::is_safe_pinned_target(&path) {
+                continue;
+            }
             let lower = path.to_ascii_lowercase();
             if !(lower.ends_with(".exe") || lower.ends_with(".lnk")) {
                 continue;
@@ -4710,6 +4734,9 @@ impl App {
             } else {
                 path
             };
+            if !config::is_safe_pinned_target(&target) {
+                continue;
+            }
             let id = shell::resolve_target_identity(&target);
             if !self.cfg.pinned.iter().any(|p| shell::resolve_target_identity(p).key == id.key) {
                 added.push(target);
@@ -4787,7 +4814,10 @@ impl App {
             match cmd {
                 CMD_LAUNCH_NEW => {
                     if let Some(i) = idx.filter(|&i| i >= 0 && (i as usize) < self.items.len()) {
-                        shell::launch(&self.items[i as usize].target);
+                        let target = &self.items[i as usize].target;
+                        if config::is_safe_pinned_target(target) {
+                            shell::launch(target);
+                        }
                     }
                 }
                 CMD_TOGGLE_PIN => {
@@ -4867,11 +4897,11 @@ impl App {
         match id {
             0 => {
                 self.close_flyout();
-                shell::launch("wt.exe");
+                shell::launch(&resolve_wt_exe());
             }
             1 => {
                 self.close_flyout();
-                shell::launch_elevated("wt.exe");
+                shell::launch_elevated(&resolve_wt_exe());
             }
             2 => {
                 self.close_flyout();
@@ -4887,11 +4917,11 @@ impl App {
             }
             5 => {
                 self.close_flyout();
-                shell::launch("devmgmt.msc");
+                shell::launch(&resolve_system_binary("devmgmt.msc", false));
             }
             6 => {
                 self.close_flyout();
-                shell::launch("diskmgmt.msc");
+                shell::launch(&resolve_system_binary("diskmgmt.msc", false));
             }
             7 => {
                 self.close_flyout();
@@ -5127,9 +5157,10 @@ impl App {
                 let slot = (id - 100) as usize;
                 let nidx = self.notice_scroll + slot;
                 if let Some(item) = self.notices.get(nidx).cloned() {
-                    let target = notice_launch_target(&item.aumid);
                     self.close_flyout();
-                    shell::launch(&target);
+                    if let Some(target) = notice_launch_target(&item.aumid) {
+                        shell::launch(&target);
+                    }
                 }
             }
             id if id >= 200 => {
@@ -5181,10 +5212,11 @@ impl App {
             Some(TrayZone::Chevron) => self.toggle_flyout(OpenFlyout::TrayOverflow),
             Some(TrayZone::Ime) => {
                 self.close_flyout();
-                ime::toggle(self.ime_state);
-                self.ime_state.is_chinese = !self.ime_state.is_chinese;
-                self.tray_dirty = true;
-                self.render_dirty(true);
+                if ime::toggle(self.ime_state) {
+                    self.ime_state.is_chinese = !self.ime_state.is_chinese;
+                    self.tray_dirty = true;
+                    self.render_dirty(true);
+                }
             }
             Some(TrayZone::Quick) => self.toggle_flyout(OpenFlyout::QuickControl),
             Some(TrayZone::Clock) => self.toggle_flyout(OpenFlyout::NotifyCalendar),
@@ -5991,11 +6023,99 @@ fn truncate_visual(s: &str, max_units: usize) -> String {
     out
 }
 
-fn notice_launch_target(aumid: &str) -> String {
-    if std::path::Path::new(aumid).exists() {
-        aumid.to_string()
+/// Quote a single Windows command-line argument according to `CommandLineToArgvW` rules.
+/// Rejects control characters (`\0`, `\r`, `\n`) and UNC/device paths to prevent argument
+/// injection and outbound SMB/NTLM hash leaks.
+fn quote_windows_arg(arg: &str) -> Option<String> {
+    if arg.is_empty() || arg.chars().any(|c| c.is_control()) || config::is_unc_or_device_path(arg) {
+        return None;
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    // Double any trailing backslashes so they do not escape the closing quote.
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    Some(out)
+}
+
+/// Resolve a trusted Windows system binary from `%SystemRoot%` or `%SystemRoot%\System32`
+/// instead of passing a bare filename to `ShellExecuteW` (which searches CWD first).
+fn resolve_system_binary(name: &str, in_windows_dir: bool) -> String {
+    if let Ok(root) = std::env::var("SystemRoot").or_else(|_| std::env::var("WINDIR")) {
+        let base = std::path::PathBuf::from(root);
+        let full = if in_windows_dir {
+            base.join(name)
+        } else {
+            base.join("System32").join(name)
+        };
+        if full.is_file() {
+            return full.to_string_lossy().into_owned();
+        }
+    }
+    name.to_string()
+}
+
+fn resolve_wt_exe() -> String {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let candidate = std::path::PathBuf::from(local)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("wt.exe");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().into_owned();
+        }
+    }
+    "wt.exe".to_string()
+}
+
+/// Safely validate a notification's `PrimaryId` / AUMID before launching or probing the filesystem.
+/// Blocks UNC/NTLM paths (never calls `.exists()` on UNC paths), non-executable local files,
+/// control characters, quotes, and `explorer.exe` switch injection.
+fn notice_launch_target(aumid: &str) -> Option<String> {
+    let trimmed = aumid.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.chars().any(|c| c.is_control() || c == '"')
+        || config::is_unc_or_device_path(trimmed)
+    {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let is_local_drive_path = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if is_local_drive_path {
+        let lower = trimmed.to_ascii_lowercase();
+        if (lower.ends_with(".exe") || lower.ends_with(".lnk")) && std::path::Path::new(trimmed).is_file() {
+            return Some(trimmed.to_string());
+        }
+        return None;
+    }
+    let candidate = format!(r"shell:AppsFolder\{trimmed}");
+    if config::is_safe_pinned_target(&candidate) {
+        Some(candidate)
     } else {
-        format!(r"shell:AppsFolder\{aumid}")
+        None
     }
 }
 
@@ -6057,10 +6177,24 @@ fn lparam_xy(lp: LPARAM) -> (f32, f32) {
     (x, y)
 }
 
-fn is_critical_input_msg(msg: u32) -> bool {
+fn should_queue_during_reentrancy(msg: u32, taskbar_created_msg: u32) -> bool {
+    if taskbar_created_msg != 0 && msg == taskbar_created_msg {
+        return true;
+    }
     matches!(
         msg,
-        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_DROPFILES
+        WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_LBUTTONDBLCLK
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_DROPFILES
+            | WM_CLOSE
+            | WM_HOTKEY
+            | WM_DISPLAYCHANGE
+            | WM_DPICHANGED
+            | hotkeys::WM_GLOBAL_HOTKEY
     )
 }
 
@@ -6290,13 +6424,39 @@ unsafe extern "system" fn hit_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     if msg == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as isize);
     }
-    let role = ROLES.with(|r| r.borrow().get(&(h.0 as isize)).copied().unwrap_or(ROLE_CTRL));
+    let role = ROLES.with(|r| {
+        r.try_borrow()
+            .ok()
+            .and_then(|map| map.get(&(h.0 as isize)).copied())
+            .unwrap_or(ROLE_CTRL)
+    });
 
     APP.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
-            if is_critical_input_msg(msg) {
-                PENDING_INPUT.with(|q| q.borrow_mut().push((role, msg, wp, lp)));
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(h, WM_DRAIN_INPUT, WPARAM(0), LPARAM(0));
+            // Emergency teardown if Windows is logging off/shutting down while a nested modal
+            // loop (e.g. TrackPopupMenu) currently holds APP borrowed.
+            if role == ROLE_CTRL && matches!(msg, WM_QUERYENDSESSION | WM_ENDSESSION | WM_DESTROY) {
+                hotkeys::stop();
+                notify_cal::restore_dnd_on_exit();
+                taskbar::restore(false);
+                return;
+            }
+            let tb_msg = TASKBAR_CREATED_MSG.load(std::sync::atomic::Ordering::Acquire);
+            if should_queue_during_reentrancy(msg, tb_msg) {
+                let queued = PENDING_INPUT.with(|q| {
+                    if let Ok(mut v) = q.try_borrow_mut() {
+                        if v.len() < 64 {
+                            v.push((role, msg, wp, lp));
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if queued {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(h, WM_DRAIN_INPUT, WPARAM(0), LPARAM(0));
+                } else if msg == WM_DROPFILES {
+                    DragFinish(HDROP(wp.0 as *mut _));
+                }
             }
             return;
         };
@@ -6307,8 +6467,9 @@ unsafe extern "system" fn hit_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         loop {
             let next = PENDING_INPUT.with(|q| {
-                let mut v = q.borrow_mut();
-                if v.is_empty() { None } else { Some(v.remove(0)) }
+                q.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) })
             });
             let Some((pr, pm, pw, pl)) = next else { break };
             dispatch_app_event(app, pr, pm, pw, pl);
@@ -6422,7 +6583,7 @@ fn launch_mactaskmgr_or_stock() {
     if let Some(exe) = find_mactaskmgr_exe() {
         shell::launch(&exe.to_string_lossy());
     } else {
-        shell::launch("taskmgr.exe");
+        shell::launch(&resolve_system_binary("taskmgr.exe", false));
     }
 }
 
@@ -6438,9 +6599,10 @@ fn find_macexplorer_exe() -> Option<std::path::PathBuf> {
 }
 
 fn launch_macexplorer_or_stock(path: Option<&str>) {
+    let safe_path = path.filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()) && !config::is_unc_or_device_path(s));
     let pipe = macdock_ipc::pipe::pipe_path("MacExplorer");
     let cmd = macdock_ipc::pipe::IpcCommand::OpenPath {
-        path: path.unwrap_or("").to_string(),
+        path: safe_path.unwrap_or("").to_string(),
         new_tab: true,
     };
     if macdock_ipc::pipe::try_send(&pipe, &cmd, 80).is_ok() {
@@ -6448,15 +6610,18 @@ fn launch_macexplorer_or_stock(path: Option<&str>) {
     }
     if let Some(exe) = find_macexplorer_exe() {
         let exe_s = exe.to_string_lossy();
-        if let Some(p) = path.filter(|s| !s.is_empty()) {
-            shell::launch_with_args(&exe_s, &format!("\"{p}\""));
+        if let Some(quoted) = safe_path.and_then(quote_windows_arg) {
+            shell::launch_with_args(&exe_s, &quoted);
         } else {
             shell::launch(&exe_s);
         }
-    } else if let Some(p) = path.filter(|s| !s.is_empty()) {
-        shell::launch_with_args("explorer.exe", &format!("\"{p}\""));
     } else {
-        shell::launch("explorer.exe");
+        let explorer = resolve_system_binary("explorer.exe", true);
+        if let Some(quoted) = safe_path.and_then(quote_windows_arg) {
+            shell::launch_with_args(&explorer, &quoted);
+        } else {
+            shell::launch(&explorer);
+        }
     }
 }
 
@@ -6598,6 +6763,7 @@ fn main() {
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        notify_cal::restore_dnd_on_exit();
         tray::restore_on_panic();
         taskbar::restore(false);
         prev_hook(info);
@@ -6776,5 +6942,47 @@ mod tests {
         assert!(dock_items_visually_equal(&a, &b));
         assert!(!dock_items_visually_equal(&a, &c));
         assert!(!dock_items_visually_equal(&a, &d));
+    }
+
+    #[test]
+    fn windows_arg_quoting_prevents_quote_and_backslash_breakout_and_unc() {
+        assert_eq!(quote_windows_arg(r"C:\Users\Demo\Docs").as_deref(), Some("\"C:\\Users\\Demo\\Docs\""));
+        // Trailing backslash must be doubled so it doesn't escape the closing quote
+        assert_eq!(quote_windows_arg(r"C:\Users\Demo\").as_deref(), Some("\"C:\\Users\\Demo\\\\\""));
+        // Embedded quote must be escaped with backslash
+        assert_eq!(
+            quote_windows_arg(r#"C:\a"b\c"#).as_deref(),
+            Some("\"C:\\a\\\"b\\c\"")
+        );
+        // UNC / control characters must be rejected
+        assert!(quote_windows_arg(r"\\attacker\share\folder").is_none());
+        assert!(quote_windows_arg("C:\\Users\\Demo\ncalc.exe").is_none());
+        assert!(quote_windows_arg("").is_none());
+    }
+
+    #[test]
+    fn notice_launch_target_blocks_unc_ntlm_and_explorer_switch_injection() {
+        assert_eq!(
+            notice_launch_target("Microsoft.WindowsStore_8wekyb3d8bbwe!App").as_deref(),
+            Some(r"shell:AppsFolder\Microsoft.WindowsStore_8wekyb3d8bbwe!App")
+        );
+        assert!(notice_launch_target("").is_none());
+        assert!(notice_launch_target(r"\\attacker\share\evil.exe").is_none());
+        assert!(notice_launch_target("//attacker/share/evil.exe").is_none());
+        assert!(notice_launch_target(r"foo /select,C:\Windows\win.ini").is_none());
+        assert!(notice_launch_target("foo\" /c calc.exe").is_none());
+        assert!(notice_launch_target(r"C:\Users\Demo\script.bat").is_none());
+    }
+
+    #[test]
+    fn reentrancy_queue_retains_lifecycle_display_and_hotkey_messages() {
+        let tb_msg = 0xC123;
+        assert!(should_queue_during_reentrancy(WM_CLOSE, tb_msg));
+        assert!(should_queue_during_reentrancy(WM_HOTKEY, tb_msg));
+        assert!(should_queue_during_reentrancy(WM_DISPLAYCHANGE, tb_msg));
+        assert!(should_queue_during_reentrancy(WM_DPICHANGED, tb_msg));
+        assert!(should_queue_during_reentrancy(hotkeys::WM_GLOBAL_HOTKEY, tb_msg));
+        assert!(should_queue_during_reentrancy(tb_msg, tb_msg));
+        assert!(!should_queue_during_reentrancy(WM_MOUSEMOVE, tb_msg));
     }
 }

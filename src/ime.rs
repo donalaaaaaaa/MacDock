@@ -7,7 +7,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_IME_CONTROL,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindow, SendMessageTimeoutW, GUITHREADINFO,
+    SMTO_ABORTIFHUNG, WM_IME_CONTROL,
 };
 
 const IMC_GETCONVERSIONMODE: usize = 0x0001;
@@ -36,8 +37,52 @@ fn is_cjk_lang(lang_id: u16) -> bool {
     matches!(lang_id, 0x0804 | 0x0404 | 0x0C04 | 0x1004 | 0x0411 | 0x0412)
 }
 
+/// Pure IME Chinese/English decision logic.
+/// When both `IMC_GETOPENSTATUS` and `IMC_GETCONVERSIONMODE` fail (for example under UIPI against
+/// an elevated Administrator window or a hung UWP frame), preserve `prev_is_chinese` instead of
+/// blindly forcing `"中"`.
+fn resolve_ime_chinese(
+    open_ok: bool,
+    open: usize,
+    conv_ok: bool,
+    conv: u32,
+    prev_is_chinese: Option<bool>,
+) -> bool {
+    let native = (conv & IME_CMODE_NATIVE.0) != 0;
+    if open_ok && conv_ok {
+        open != 0 && native
+    } else if conv_ok {
+        native
+    } else if open_ok {
+        open != 0
+    } else {
+        prev_is_chinese.unwrap_or(false)
+    }
+}
+
+/// Resolve the true active input window and thread for UWP `ApplicationFrameWindow` hosts by
+/// inspecting `GUITHREADINFO::hwndFocus` when available.
+unsafe fn resolve_input_target(fg: HWND) -> (HWND, u32) {
+    let tid = GetWindowThreadProcessId(fg, None);
+    if tid == 0 {
+        return (fg, 0);
+    }
+    let mut gui = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if GetGUIThreadInfo(tid, &mut gui).is_ok() && !gui.hwndFocus.0.is_null() && IsWindow(gui.hwndFocus).as_bool() {
+        let focus_tid = GetWindowThreadProcessId(gui.hwndFocus, None);
+        if focus_tid != 0 {
+            return (gui.hwndFocus, focus_tid);
+        }
+    }
+    (fg, tid)
+}
+
 /// Probe the foreground application's active keyboard layout & IME conversion mode.
-pub fn read_state(own_pid: u32, fallback_hwnd: isize) -> ImeState {
+pub fn read_state(own_pid: u32, fallback_hwnd: isize, prev: Option<ImeState>) -> ImeState {
+    let prev_same_lang = |lang_id: u16| prev.filter(|p| p.lang_id == lang_id).map(|p| p.is_chinese);
     unsafe {
         let mut fg = GetForegroundWindow();
         if !fg.0.is_null() {
@@ -50,17 +95,34 @@ pub fn read_state(own_pid: u32, fallback_hwnd: isize) -> ImeState {
             fg = HWND(fallback_hwnd as *mut _);
         }
 
+        if !fg.0.is_null() && !IsWindow(fg).as_bool() {
+            fg = HWND::default();
+        }
+
         if fg.0.is_null() {
             let hkl = GetKeyboardLayout(0);
             let lang_id = (hkl.0 as usize & 0xFFFF) as u16;
             return ImeState {
-                is_chinese: is_cjk_lang(lang_id),
+                is_chinese: if is_cjk_lang(lang_id) {
+                    prev_same_lang(lang_id).unwrap_or(false)
+                } else {
+                    false
+                },
                 lang_id,
                 target_hwnd: 0,
             };
         }
 
-        let tid = GetWindowThreadProcessId(fg, None);
+        let (input_wnd, tid) = resolve_input_target(fg);
+        if tid == 0 {
+            let hkl = GetKeyboardLayout(0);
+            let lang_id = (hkl.0 as usize & 0xFFFF) as u16;
+            return ImeState {
+                is_chinese: false,
+                lang_id,
+                target_hwnd: 0,
+            };
+        }
         let hkl = GetKeyboardLayout(tid);
         let lang_id = (hkl.0 as usize & 0xFFFF) as u16;
 
@@ -72,10 +134,13 @@ pub fn read_state(own_pid: u32, fallback_hwnd: isize) -> ImeState {
             };
         }
 
-        let ime_wnd = ImmGetDefaultIMEWnd(fg);
+        let mut ime_wnd = ImmGetDefaultIMEWnd(input_wnd);
+        if ime_wnd.0.is_null() && input_wnd != fg {
+            ime_wnd = ImmGetDefaultIMEWnd(fg);
+        }
         if ime_wnd.0.is_null() {
             return ImeState {
-                is_chinese: true,
+                is_chinese: prev_same_lang(lang_id).unwrap_or(false),
                 lang_id,
                 target_hwnd: fg.0 as isize,
             };
@@ -105,16 +170,7 @@ pub fn read_state(own_pid: u32, fallback_hwnd: isize) -> ImeState {
         )
         .0 != 0;
 
-        let native = (conv as u32 & IME_CMODE_NATIVE.0) != 0;
-        let is_chinese = if open_ok && conv_ok {
-            open != 0 && native
-        } else if conv_ok {
-            native
-        } else if open_ok {
-            open != 0
-        } else {
-            true
-        };
+        let is_chinese = resolve_ime_chinese(open_ok, open, conv_ok, conv as u32, prev_same_lang(lang_id));
 
         ImeState {
             is_chinese,
@@ -125,14 +181,19 @@ pub fn read_state(own_pid: u32, fallback_hwnd: isize) -> ImeState {
 }
 
 /// Toggle Chinese/English mode for the active window (or switch keyboard layout via Win+Space).
-pub fn toggle(current: ImeState) {
+/// Returns `true` if a toggle command was accepted, or `false` if blocked (e.g. by UIPI).
+pub fn toggle(current: ImeState) -> bool {
     unsafe {
         let fg = HWND(current.target_hwnd as *mut _);
-        if is_cjk_lang(current.lang_id) && !fg.0.is_null() {
-            let ime_wnd = ImmGetDefaultIMEWnd(fg);
+        if is_cjk_lang(current.lang_id) && !fg.0.is_null() && IsWindow(fg).as_bool() {
+            let (input_wnd, _) = resolve_input_target(fg);
+            let mut ime_wnd = ImmGetDefaultIMEWnd(input_wnd);
+            if ime_wnd.0.is_null() && input_wnd != fg {
+                ime_wnd = ImmGetDefaultIMEWnd(fg);
+            }
             if !ime_wnd.0.is_null() {
                 let mut conv = 0usize;
-                let _ = SendMessageTimeoutW(
+                let got_conv = SendMessageTimeoutW(
                     ime_wnd,
                     WM_IME_CONTROL,
                     WPARAM(IMC_GETCONVERSIONMODE),
@@ -140,15 +201,16 @@ pub fn toggle(current: ImeState) {
                     SMTO_ABORTIFHUNG,
                     60,
                     Some(&mut conv),
-                );
+                )
+                .0 != 0;
                 let next_chinese = !current.is_chinese;
-                let mut new_conv = conv as u32;
+                let mut new_conv = if got_conv { conv as u32 } else { 0 };
                 if next_chinese {
                     new_conv |= IME_CMODE_NATIVE.0;
                 } else {
                     new_conv &= !IME_CMODE_NATIVE.0;
                 }
-                let _ = SendMessageTimeoutW(
+                let open_sent = SendMessageTimeoutW(
                     ime_wnd,
                     WM_IME_CONTROL,
                     WPARAM(IMC_SETOPENSTATUS),
@@ -156,8 +218,9 @@ pub fn toggle(current: ImeState) {
                     SMTO_ABORTIFHUNG,
                     60,
                     None,
-                );
-                let _ = SendMessageTimeoutW(
+                )
+                .0 != 0;
+                let conv_sent = SendMessageTimeoutW(
                     ime_wnd,
                     WM_IME_CONTROL,
                     WPARAM(IMC_SETCONVERSIONMODE),
@@ -165,24 +228,27 @@ pub fn toggle(current: ImeState) {
                     SMTO_ABORTIFHUNG,
                     60,
                     None,
-                );
-                return;
+                )
+                .0 != 0;
+                if open_sent || conv_sent {
+                    return true;
+                }
+                // UIPI blocked WM_IME_CONTROL to an elevated window: do not claim toggle succeeded.
+                return false;
             }
         }
-        send_chord(VK_LWIN, VK_SPACE);
+        send_chord(VK_LWIN, VK_SPACE)
     }
 }
 
-fn send_chord(mod_vk: VIRTUAL_KEY, key_vk: VIRTUAL_KEY) {
+fn send_chord(mod_vk: VIRTUAL_KEY, key_vk: VIRTUAL_KEY) -> bool {
     let inputs = [
         kbd_input(mod_vk, false),
         kbd_input(key_vk, false),
         kbd_input(key_vk, true),
         kbd_input(mod_vk, true),
     ];
-    unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
 }
 
 fn kbd_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
@@ -206,5 +272,15 @@ mod tests {
     fn label_formats_chinese_and_english() {
         assert_eq!(ImeState { is_chinese: true, lang_id: 0x0804, target_hwnd: 0 }.label(), "中");
         assert_eq!(ImeState { is_chinese: false, lang_id: 0x0409, target_hwnd: 0 }.label(), "英");
+    }
+
+    #[test]
+    fn uipi_blocked_ime_query_preserves_previous_state_instead_of_forcing_chinese() {
+        assert!(!resolve_ime_chinese(false, 0, false, 0, None));
+        assert!(!resolve_ime_chinese(false, 0, false, 0, Some(false)));
+        assert!(resolve_ime_chinese(false, 0, false, 0, Some(true)));
+        assert!(resolve_ime_chinese(true, 1, true, IME_CMODE_NATIVE.0, Some(false)));
+        assert!(!resolve_ime_chinese(true, 0, true, IME_CMODE_NATIVE.0, Some(true)));
+        assert!(!resolve_ime_chinese(true, 1, true, 0, Some(true)));
     }
 }

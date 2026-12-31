@@ -5,12 +5,13 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI8, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{s, w};
-use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::Foundation::{FreeLibrary, FILETIME, HANDLE, SYSTEMTIME};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
@@ -77,7 +78,7 @@ impl DismissStore {
             "cleared_before": self.cleared_before,
             "dismissed_ids": map,
         });
-        let _ = std::fs::write(p, val.to_string());
+        let _ = crate::config::atomic_write_file(&p, val.to_string().as_bytes());
     }
 
     fn is_dismissed(&self, id: u32, at: i64) -> bool {
@@ -149,18 +150,32 @@ impl SqliteApi {
     fn get() -> Option<&'static Self> {
         static API: OnceLock<Option<SqliteApi>> = OnceLock::new();
         API.get_or_init(|| unsafe {
-            let lib = LoadLibraryW(w!("winsqlite3.dll")).ok()?;
+            // Pin to System32 to prevent DLL planting via CWD or app directory.
+            let lib = LoadLibraryExW(w!("winsqlite3.dll"), HANDLE::default(), LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
             macro_rules! sym {
                 ($name:expr, $t:ty) => {
                     match GetProcAddress(lib, $name) {
                         Some(p) => std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(p),
-                        None => return None,
+                        None => {
+                            let _ = FreeLibrary(lib);
+                            return None;
+                        }
                     }
                 };
             }
+            // Prefer sqlite3_close_v2 so lingering statements never leak DB file locks.
+            let close = match GetProcAddress(lib, s!("sqlite3_close_v2"))
+                .or_else(|| GetProcAddress(lib, s!("sqlite3_close")))
+            {
+                Some(p) => std::mem::transmute::<unsafe extern "system" fn() -> isize, SqlClose>(p),
+                None => {
+                    let _ = FreeLibrary(lib);
+                    return None;
+                }
+            };
             Some(Self {
                 open: sym!(s!("sqlite3_open_v2"), SqlOpen),
-                close: sym!(s!("sqlite3_close"), SqlClose),
+                close,
                 busy: sym!(s!("sqlite3_busy_timeout"), SqlBusy),
                 prepare: sym!(s!("sqlite3_prepare_v2"), SqlPrepare),
                 step: sym!(s!("sqlite3_step"), SqlStep),
@@ -170,6 +185,34 @@ impl SqliteApi {
             })
         })
         .as_ref()
+    }
+}
+
+struct SqliteDbGuard {
+    api: &'static SqliteApi,
+    db: *mut c_void,
+}
+
+impl Drop for SqliteDbGuard {
+    fn drop(&mut self) {
+        if !self.db.is_null() {
+            unsafe { (self.api.close)(self.db) };
+            self.db = std::ptr::null_mut();
+        }
+    }
+}
+
+struct SqliteStmtGuard {
+    api: &'static SqliteApi,
+    stmt: *mut c_void,
+}
+
+impl Drop for SqliteStmtGuard {
+    fn drop(&mut self) {
+        if !self.stmt.is_null() {
+            unsafe { (self.api.finalize)(self.stmt) };
+            self.stmt = std::ptr::null_mut();
+        }
     }
 }
 
@@ -183,38 +226,41 @@ pub fn load_notifications() -> Vec<NoticeItem> {
     let Some(api) = SqliteApi::get() else { return out };
     let Ok(cpath) = CString::new(db_path) else { return out };
 
-    let mut db = std::ptr::null_mut();
-    let rc = unsafe { (api.open)(cpath.as_ptr(), &mut db, 1 /* SQLITE_OPEN_READONLY */, std::ptr::null()) };
-    if rc != 0 || db.is_null() {
-        if !db.is_null() {
-            unsafe { (api.close)(db) };
-        }
+    let mut raw_db = std::ptr::null_mut();
+    let rc = unsafe { (api.open)(cpath.as_ptr(), &mut raw_db, 1 /* SQLITE_OPEN_READONLY */, std::ptr::null()) };
+    let db_guard = SqliteDbGuard { api, db: raw_db };
+    if rc != 0 || db_guard.db.is_null() {
         return out;
     }
-    unsafe { (api.busy)(db, 180) };
+    unsafe { (api.busy)(db_guard.db, 180) };
 
-    let sql = CString::new(
+    let Ok(sql) = CString::new(
         "SELECT n.Id, h.PrimaryId, n.ArrivalTime, substr(cast(n.Payload as text), 1, 16384) \
          FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
          WHERE n.Type = 'toast' ORDER BY n.ArrivalTime DESC LIMIT 40",
-    )
-    .unwrap();
+    ) else {
+        return out;
+    };
 
-    let mut stmt = std::ptr::null_mut();
-    if unsafe { (api.prepare)(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) } == 0 && !stmt.is_null() {
+    let mut raw_stmt = std::ptr::null_mut();
+    if unsafe { (api.prepare)(db_guard.db, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) } == 0
+        && !raw_stmt.is_null()
+    {
+        // Declared after db_guard so Drop finalizes stmt BEFORE closing db even on panic.
+        let stmt_guard = SqliteStmtGuard { api, stmt: raw_stmt };
         let mut name_cache: HashMap<String, String> = HashMap::new();
-        while unsafe { (api.step)(stmt) } == 100 {
-            let id = unsafe { (api.col_i64)(stmt, 0) }.max(0) as u32;
-            let aumid_ptr = unsafe { (api.col_text)(stmt, 1) };
+        while unsafe { (api.step)(stmt_guard.stmt) } == 100 {
+            let id = u32::try_from(unsafe { (api.col_i64)(stmt_guard.stmt, 0) }.max(0)).unwrap_or(0);
+            let aumid_ptr = unsafe { (api.col_text)(stmt_guard.stmt, 1) };
             if aumid_ptr.is_null() {
                 continue;
             }
             let aumid = unsafe { CStr::from_ptr(aumid_ptr) }.to_string_lossy().into_owned();
-            let at = unsafe { (api.col_i64)(stmt, 2) };
+            let at = unsafe { (api.col_i64)(stmt_guard.stmt, 2) };
             if DISMISSED.lock().is_ok_and(|s| s.is_dismissed(id, at)) {
                 continue;
             }
-            let payload_ptr = unsafe { (api.col_text)(stmt, 3) };
+            let payload_ptr = unsafe { (api.col_text)(stmt_guard.stmt, 3) };
             let lines = if payload_ptr.is_null() {
                 Vec::new()
             } else {
@@ -243,22 +289,24 @@ pub fn load_notifications() -> Vec<NoticeItem> {
                 body,
             });
         }
-        unsafe { (api.finalize)(stmt) };
     }
-    unsafe { (api.close)(db) };
     out
 }
 
 fn resolve_app_label(aumid: &str) -> String {
-    if let Some(name) = crate::shell::display_name(&format!(r"shell:AppsFolder\{aumid}")) {
-        return name;
-    }
-    if std::path::Path::new(aumid).exists() {
-        if let Some(name) = crate::shell::display_name(aumid) {
-            return name.trim_end_matches(".exe").to_string();
+    if !crate::config::is_unc_or_device_path(aumid) {
+        if crate::config::is_safe_pinned_target(&format!(r"shell:AppsFolder\{aumid}")) {
+            if let Some(name) = crate::shell::display_name(&format!(r"shell:AppsFolder\{aumid}")) {
+                return name;
+            }
         }
-        if let Some(stem) = std::path::Path::new(aumid).file_stem() {
-            return stem.to_string_lossy().into_owned();
+        if std::path::Path::new(aumid).exists() {
+            if let Some(name) = crate::shell::display_name(aumid) {
+                return name.trim_end_matches(".exe").to_string();
+            }
+            if let Some(stem) = std::path::Path::new(aumid).file_stem() {
+                return stem.to_string_lossy().into_owned();
+            }
         }
     }
     let clean = aumid.split('!').next().unwrap_or(aumid);
@@ -270,26 +318,93 @@ fn resolve_app_label(aumid: &str) -> String {
         .to_string()
 }
 
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[..semi];
+            let decoded_char = match ent {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Find the closing `>` of an opening XML tag while respecting single- and double-quoted attributes.
+/// Returns `(byte_index_of_gt, is_self_closing)`.
+fn find_tag_close(s: &str) -> Option<(usize, bool)> {
+    let mut quote: Option<u8> = None;
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => {
+                    let prev_non_ws = bytes[..i]
+                        .iter()
+                        .rposition(|c| !c.is_ascii_whitespace())
+                        .map(|p| bytes[p]);
+                    return Some((i, prev_non_ws == Some(b'/')));
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
 pub fn parse_toast_text_nodes(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = xml;
     while let Some((_, part)) = rest.split_once("<text") {
         rest = part;
-        if !part.starts_with([' ', '>', '\t', '\n', '\r']) {
+        if !part.starts_with([' ', '>', '/', '\t', '\n', '\r']) {
             continue;
         }
-        let Some((_, body)) = part.split_once('>') else { break };
-        let Some((content, tail)) = body.split_once("</text>") else { break };
+        let Some((gt_idx, self_closing)) = find_tag_close(part) else {
+            break;
+        };
+        let after_open = &part[gt_idx + 1..];
+        if self_closing {
+            rest = after_open;
+            continue;
+        }
+        let Some((content, tail)) = after_open.split_once("</text>") else {
+            break;
+        };
         rest = tail;
-        let decoded = content
-            .trim()
-            .trim_start_matches("<![CDATA[")
-            .trim_end_matches("]]>")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&amp;", "&");
+        let trimmed = content.trim();
+        let decoded = if let Some(cdata) = trimmed.strip_prefix("<![CDATA[").and_then(|s| s.strip_suffix("]]>")) {
+            cdata.to_string()
+        } else {
+            decode_xml_entities(trimmed)
+        };
         let compact = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
         if !compact.is_empty() {
             out.push(compact.chars().take(180).collect());
@@ -378,6 +493,20 @@ pub fn set_dnd(dnd_on: bool) {
 // 4. Focus Session Timer (matching Win11 "30 分钟 · 开始专注")
 // ============================================================================
 
+/// Process-wide backup of pre-focus DND state (-1 = none, 0 = off, 1 = on) so panic hooks,
+/// shutdown, and re-entrant WM_ENDSESSION can always restore the user's original DND setting.
+static FOCUS_DND_BACKUP: AtomicI8 = AtomicI8::new(-1);
+
+/// Restore Windows Do-Not-Disturb if a Focus Session modified it and has not yet restored it.
+pub fn restore_dnd_on_exit() {
+    let prev = FOCUS_DND_BACKUP.swap(-1, Ordering::AcqRel);
+    if prev == 0 {
+        set_dnd(false);
+    } else if prev == 1 {
+        set_dnd(true);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FocusTimer {
     pub minutes: u32,
@@ -387,6 +516,15 @@ pub struct FocusTimer {
     pub total: Duration,
     last_tick: Option<Instant>,
     dnd_before_focus: Option<bool>,
+}
+
+impl Drop for FocusTimer {
+    fn drop(&mut self) {
+        if let Some(prev) = self.dnd_before_focus.take() {
+            FOCUS_DND_BACKUP.store(-1, Ordering::Release);
+            set_dnd(prev);
+        }
+    }
 }
 
 impl Default for FocusTimer {
@@ -408,7 +546,7 @@ impl FocusTimer {
         if self.running {
             return;
         }
-        let next = (self.minutes as i32 + delta).clamp(5, 120) as u32;
+        let next = (self.minutes as i32).saturating_add(delta).clamp(5, 120) as u32;
         self.minutes = next;
         self.total = Duration::from_secs(next as u64 * 60);
         self.remaining = self.total;
@@ -423,6 +561,7 @@ impl FocusTimer {
         if self.dnd_before_focus.is_none() {
             let prev = read_dnd();
             self.dnd_before_focus = Some(prev);
+            FOCUS_DND_BACKUP.store(if prev { 1 } else { 0 }, Ordering::Release);
             if !prev {
                 set_dnd(true);
             }
@@ -444,6 +583,7 @@ impl FocusTimer {
         self.last_tick = None;
         self.remaining = Duration::from_secs(self.minutes as u64 * 60);
         if let Some(prev) = self.dnd_before_focus.take() {
+            FOCUS_DND_BACKUP.store(-1, Ordering::Release);
             set_dnd(prev);
         }
     }
@@ -710,6 +850,25 @@ mod tests {
     }
 
     #[test]
+    fn toast_xml_parser_handles_self_closing_quoted_attrs_cdata_and_entities() {
+        let xml = concat!(
+            r#"<toast><visual><binding>"#,
+            r#"<text id="1" />"#,
+            r#"<text hint-style="a>b">Tom &amp; Jerry&#39;s &#x27;Show&#x27; &amp;lt;1&amp;gt;</text>"#,
+            r#"<text><![CDATA[Literal &lt;tag&gt; stays literal]]></text>"#,
+            r#"<text>Unclosed tail"#,
+        );
+        let lines = parse_toast_text_nodes(xml);
+        assert_eq!(
+            lines,
+            vec![
+                "Tom & Jerry's 'Show' &lt;1&gt;",
+                "Literal &lt;tag&gt; stays literal",
+            ]
+        );
+    }
+
+    #[test]
     fn focus_timer_adjusts_and_formats_cleanly() {
         let mut t = FocusTimer::default();
         assert_eq!(t.minutes, 30);
@@ -718,5 +877,7 @@ mod tests {
         assert_eq!(t.remaining_label(), "35:00");
         t.adjust_minutes(-100);
         assert_eq!(t.minutes, 5);
+        t.adjust_minutes(i32::MAX);
+        assert_eq!(t.minutes, 120);
     }
 }

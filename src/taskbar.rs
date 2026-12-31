@@ -1,12 +1,15 @@
 //! Safe Windows 11 taskbar hide/restore + bottom AppBar work-area reservation + fullscreen check.
 
 use std::cell::Cell;
+use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
@@ -14,8 +17,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindow, ShowWindowAsync, GWL_STYLE, SW_HIDE, SW_SHOW,
-    WS_CAPTION, WS_THICKFRAME,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, SW_HIDE,
+    SW_SHOW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 const ABS_AUTOHIDE: isize = 1;
@@ -133,19 +136,35 @@ fn state_backup_path() -> Option<std::path::PathBuf> {
     Some(crate::config::data_dir()?.join("taskbar_state.txt"))
 }
 
-fn save_backup_once(state: isize) {
-    if let Some(p) = state_backup_path() {
-        if !p.exists() {
-            let _ = std::fs::write(p, state.to_string());
-        }
+fn read_backup_from(path: &Path) -> Option<isize> {
+    std::fs::read_to_string(path).ok()?.trim().parse::<isize>().ok()
+}
+
+fn save_backup_once_at(path: &Path, state: isize) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        let _ = write!(f, "{state}");
+        let _ = f.sync_all();
     }
 }
 
-fn take_backup() -> Option<isize> {
+fn save_backup_once(state: isize) {
+    if let Some(p) = state_backup_path() {
+        save_backup_once_at(&p, state);
+    }
+}
+
+fn peek_backup() -> Option<isize> {
     let p = state_backup_path()?;
-    let txt = std::fs::read_to_string(&p).ok()?;
-    let _ = std::fs::remove_file(&p);
-    txt.trim().parse::<isize>().ok()
+    read_backup_from(&p)
+}
+
+fn clear_backup() {
+    if let Some(p) = state_backup_path() {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 fn appbar_data(h: HWND, state: isize) -> APPBARDATA {
@@ -165,9 +184,12 @@ pub fn hide() {
         let mut d = appbar_data(main, 0);
         let state = SHAppBarMessage(ABM_GETSTATE, &mut d) as isize;
         if !HIDDEN.load(Ordering::Acquire) {
-            ORIGINAL_STATE.store(state, Ordering::Release);
+            // If a crash backup already exists on disk, preserve its original state instead of
+            // overwriting ORIGINAL_STATE with the crash-leftover ABS_AUTOHIDE state.
+            let preserved = peek_backup().unwrap_or(state);
+            ORIGINAL_STATE.store(preserved, Ordering::Release);
             HAS_ORIGINAL.store(true, Ordering::Release);
-            save_backup_once(state);
+            save_backup_once(preserved);
         }
         if state & ABS_AUTOHIDE == 0 {
             let mut set = appbar_data(main, state | ABS_AUTOHIDE);
@@ -192,9 +214,12 @@ pub fn reset_appbar_registration() {
 }
 
 pub fn primary_work_area(mon: RECT) -> Option<RECT> {
+    if mon.right <= mon.left || mon.bottom <= mon.top {
+        return None;
+    }
     let pt = POINT {
-        x: (mon.left + mon.right) / 2,
-        y: (mon.top + mon.bottom) / 2,
+        x: mon.left + (mon.right - mon.left) / 2,
+        y: mon.top + (mon.bottom - mon.top) / 2,
     };
     unsafe {
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -207,18 +232,30 @@ pub fn primary_work_area(mon: RECT) -> Option<RECT> {
 }
 
 /// Self-healing guard: if Explorer restarted or silently dropped our bottom AppBar strip,
-/// force a fresh `ABM_NEW + ABM_SETPOS` so maximized windows never slide behind the Dock.
+/// cleanly remove any stale registration first and re-register `ABM_NEW + ABM_SETPOS` so
+/// maximized windows never slide behind the Dock and AppBar handles never leak.
 pub fn ensure_bottom_reserved(owner: HWND, mon: RECT, reserve_px: i32, cb_msg: u32) {
+    if reserve_px <= 0 {
+        return;
+    }
     let Some(work) = primary_work_area(mon) else {
         return;
     };
     if work.bottom > mon.bottom - reserve_px + 4 {
-        reset_appbar_registration();
+        unreserve_bottom();
         let _ = reserve_bottom(owner, mon, reserve_px, cb_msg);
     }
 }
 
 pub fn reserve_bottom(owner: HWND, mon: RECT, reserve_px: i32, cb_msg: u32) -> bool {
+    if owner.0.is_null() || reserve_px <= 0 || mon.right <= mon.left || mon.bottom <= mon.top {
+        return false;
+    }
+    let owner_raw = owner.0 as isize;
+    let prev = APPBAR_HWND.load(Ordering::Acquire);
+    if prev != 0 && prev != owner_raw {
+        unreserve_bottom();
+    }
     let mut abd = APPBARDATA {
         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
         hWnd: owner,
@@ -233,12 +270,11 @@ pub fn reserve_bottom(owner: HWND, mon: RECT, reserve_px: i32, cb_msg: u32) -> b
         ..Default::default()
     };
     unsafe {
-        let prev = APPBAR_HWND.load(Ordering::Acquire);
-        if prev == 0 {
+        if APPBAR_HWND.load(Ordering::Acquire) == 0 {
             if SHAppBarMessage(ABM_NEW, &mut abd) == 0 {
                 return false;
             }
-            APPBAR_HWND.store(owner.0 as isize, Ordering::Release);
+            APPBAR_HWND.store(owner_raw, Ordering::Release);
         }
         SHAppBarMessage(ABM_QUERYPOS, &mut abd);
         abd.rc.top = abd.rc.bottom - reserve_px;
@@ -269,14 +305,18 @@ pub fn restore(force: bool) {
         return;
     }
     unwatch();
+    // Resolve explorer_taskbar() BEFORE clearing the on-disk crash backup so a temporary
+    // Explorer restart during shutdown/panic never permanently destroys taskbar_state.txt.
+    let Some((main, _)) = explorer_taskbar() else {
+        if hidden {
+            HIDDEN.store(true, Ordering::Release);
+        }
+        return;
+    };
     let restore_state = if HAS_ORIGINAL.swap(false, Ordering::AcqRel) {
-        let _ = take_backup();
         ORIGINAL_STATE.load(Ordering::Acquire)
     } else {
-        take_backup().unwrap_or(0)
-    };
-    let Some((main, _)) = explorer_taskbar() else {
-        return;
+        peek_backup().unwrap_or(0)
     };
     unsafe {
         let mut d = appbar_data(main, restore_state);
@@ -285,9 +325,62 @@ pub fn restore(force: bool) {
             let _ = ShowWindow(b, SW_SHOW);
         }
     }
+    clear_backup();
 }
 
-/// Detect whether the foreground app is running fullscreen on the primary monitor (video / game).
+/// Pure fullscreen geometry & window-class classifier supporting borderless games,
+/// multi-monitor spanning fullscreen windows, and UWP `ApplicationFrameWindow` / `CoreWindow`
+/// while rejecting desktop/shell windows, tool overlays, and normal maximized windows.
+fn is_fullscreen_candidate(
+    wr: RECT,
+    primary_mon: RECT,
+    work_area: Option<RECT>,
+    style: u32,
+    ex_style: u32,
+    cls_name: &str,
+) -> bool {
+    if primary_mon.right <= primary_mon.left || primary_mon.bottom <= primary_mon.top {
+        return false;
+    }
+    if matches!(
+        cls_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+    ) {
+        return false;
+    }
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+    let covers_primary = wr.left <= primary_mon.left + 2
+        && wr.top <= primary_mon.top + 2
+        && wr.right >= primary_mon.right - 2
+        && wr.bottom >= primary_mon.bottom - 2;
+    if !covers_primary {
+        return false;
+    }
+    let borderless = (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) == 0;
+    if borderless {
+        return true;
+    }
+    // UWP fullscreen apps (`ApplicationFrameWindow`) retain WS_CAPTION | WS_THICKFRAME on Win11.
+    if cls_name == "ApplicationFrameWindow" {
+        let maximized = (style & WS_MAXIMIZE.0) != 0;
+        let exact_monitor = wr.left == primary_mon.left
+            && wr.top == primary_mon.top
+            && wr.right == primary_mon.right
+            && wr.bottom == primary_mon.bottom;
+        let exceeds_work_area = work_area.is_some_and(|wa| wa.bottom < primary_mon.bottom - 16);
+        return !maximized || exact_monitor || exceeds_work_area;
+    }
+    false
+}
+
+/// Detect whether the foreground app is running fullscreen on the primary monitor (video / game / UWP).
 pub fn is_foreground_fullscreen(primary_mon: RECT, own_pid: u32) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -299,38 +392,29 @@ pub fn is_foreground_fullscreen(primary_mon: RECT, own_pid: u32) -> bool {
         if pid == 0 || pid == own_pid {
             return false;
         }
+        let mut cloaked: u32 = 0;
+        if DwmGetWindowAttribute(
+            fg,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return false;
+        }
         let mut cls = [0u16; 64];
         let n = GetClassNameW(fg, &mut cls) as usize;
         let cls_name = String::from_utf16_lossy(&cls[..n]);
-        if matches!(
-            cls_name.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
-        ) {
-            return false;
-        }
         let mut wr = RECT::default();
         if GetWindowRect(fg, &mut wr).is_err() {
             return false;
         }
-        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-            return false;
-        }
-        // Only hide when fullscreen covers our primary monitor
-        if mi.rcMonitor != primary_mon {
-            return false;
-        }
         let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-        let borderless = (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) == 0;
-        let covers = wr.left <= primary_mon.left + 2
-            && wr.top <= primary_mon.top + 2
-            && wr.right >= primary_mon.right - 2
-            && wr.bottom >= primary_mon.bottom - 2;
-        covers && borderless
+        let ex_style = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+        let work_area = primary_work_area(primary_mon);
+        is_fullscreen_candidate(wr, primary_mon, work_area, style, ex_style, &cls_name)
     }
 }
 
@@ -344,5 +428,46 @@ mod tests {
         assert!(is_bar_class("Shell_SecondaryTrayWnd"));
         assert!(!is_bar_class("Progman"));
         assert!(!is_bar_class("WinBarAGlassVisual"));
+    }
+
+    #[test]
+    fn backup_file_preserves_first_original_state_across_crashes() {
+        let dir = std::env::temp_dir().join(format!("macdock_tb_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("taskbar_state.txt");
+
+        save_backup_once_at(&path, 0);
+        // Second call after simulated crash with autohide=1 must NOT overwrite original 0.
+        save_backup_once_at(&path, ABS_AUTOHIDE);
+        assert_eq!(read_backup_from(&path), Some(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fullscreen_classifier_handles_uwp_spanning_and_rejects_shell_and_maximized() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = Some(RECT { left: 0, top: 0, right: 1920, bottom: 1014 });
+
+        // Borderless fullscreen game on primary monitor
+        assert!(is_fullscreen_candidate(mon, mon, work, 0, 0, "GameWindow"));
+        // Multi-monitor spanning borderless fullscreen covering primary + secondary
+        let spanning = RECT { left: -1920, top: 0, right: 1920, bottom: 1080 };
+        assert!(is_fullscreen_candidate(spanning, mon, work, 0, 0, "SurroundGame"));
+        // UWP fullscreen app (ApplicationFrameWindow keeps WS_CAPTION | WS_THICKFRAME)
+        let uwp_style = WS_CAPTION.0 | WS_THICKFRAME.0;
+        assert!(is_fullscreen_candidate(mon, mon, work, uwp_style, 0, "ApplicationFrameWindow"));
+        // UWP CoreWindow fullscreen
+        assert!(is_fullscreen_candidate(mon, mon, work, 0, 0, "Windows.UI.Core.CoreWindow"));
+        // Desktop / shell classes are rejected
+        assert!(!is_fullscreen_candidate(mon, mon, work, 0, 0, "Progman"));
+        assert!(!is_fullscreen_candidate(mon, mon, work, 0, 0, "WorkerW"));
+        // Toolwindow overlay is rejected
+        assert!(!is_fullscreen_candidate(mon, mon, work, 0, WS_EX_TOOLWINDOW.0, "Windows.UI.Core.CoreWindow"));
+        // Normal maximized Win32 window (even if work area was temporarily full height) is rejected
+        let max_rect = RECT { left: -8, top: -8, right: 1928, bottom: 1088 };
+        let max_style = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MAXIMIZE.0;
+        assert!(!is_fullscreen_candidate(max_rect, mon, Some(mon), max_style, 0, "Chrome_WidgetWin_1"));
     }
 }
