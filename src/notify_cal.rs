@@ -1,0 +1,725 @@
+//! Native Windows 11 Notifications reader (`winsqlite3.dll` -> `wpndatabase.db`),
+//! persistent dismissal store, Do-Not-Disturb toggle, exact 1900-2100 Chinese Lunar calendar,
+//! Gregorian month grid generator, and built-in Focus Timer.
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::core::{s, w};
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+// ============================================================================
+// 1. Notification Model & Persistent Dismissal Store
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct NoticeItem {
+    pub id: u32,
+    pub aumid: String,
+    pub app_name: String,
+    pub arrival_ft: i64,
+    pub time_label: String,
+    pub title: String,
+    pub body: String,
+}
+
+const SEVEN_DAYS_FT: i64 = 7 * 86_400 * 10_000_000;
+
+#[derive(Default)]
+struct DismissStore {
+    cleared_before: i64,
+    dismissed_ids: HashMap<u32, i64>,
+}
+
+fn store_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")?;
+    let dir = PathBuf::from(base).join("WinBarA");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join("notifications_dismissed.json"))
+}
+
+impl DismissStore {
+    fn load() -> Self {
+        let Some(p) = store_path() else { return Self::default() };
+        let Ok(raw) = std::fs::read_to_string(p) else { return Self::default() };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) else {
+            return Self::default();
+        };
+        let mut s = Self::default();
+        if let Some(cb) = v.get("cleared_before").and_then(|x| x.as_i64()) {
+            s.cleared_before = cb;
+        }
+        if let Some(obj) = v.get("dismissed_ids").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                if let (Ok(id), Some(at)) = (k.parse::<u32>(), val.as_i64()) {
+                    s.dismissed_ids.insert(id, at);
+                }
+            }
+        }
+        s
+    }
+
+    fn save(&self) {
+        let Some(p) = store_path() else { return };
+        let map: serde_json::Map<String, serde_json::Value> = self
+            .dismissed_ids
+            .iter()
+            .map(|(k, v)| (k.to_string(), serde_json::Value::from(*v)))
+            .collect();
+        let val = serde_json::json!({
+            "cleared_before": self.cleared_before,
+            "dismissed_ids": map,
+        });
+        let _ = std::fs::write(p, val.to_string());
+    }
+
+    fn is_dismissed(&self, id: u32, at: i64) -> bool {
+        at <= self.cleared_before || (id != 0 && self.dismissed_ids.contains_key(&id))
+    }
+
+    fn dismiss_one(&mut self, id: u32, at: i64) {
+        if id != 0 {
+            self.dismissed_ids.insert(id, at);
+        }
+        let now = now_filetime();
+        let floor = self.cleared_before.max(now.saturating_sub(SEVEN_DAYS_FT));
+        self.dismissed_ids.retain(|_, &mut t| t > floor);
+    }
+
+    fn clear_all(&mut self, cutoff: i64) {
+        self.cleared_before = self.cleared_before.max(cutoff);
+        self.dismissed_ids.clear();
+    }
+}
+
+static DISMISSED: LazyLock<Mutex<DismissStore>> = LazyLock::new(|| Mutex::new(DismissStore::load()));
+
+pub fn now_filetime() -> i64 {
+    let ft = unsafe { GetSystemTimeAsFileTime() };
+    ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as u32 as i64)
+}
+
+pub fn dismiss_notice(id: u32, arrival_ft: i64) {
+    if let Ok(mut s) = DISMISSED.lock() {
+        s.dismiss_one(id, arrival_ft);
+        s.save();
+    }
+}
+
+pub fn clear_all_notices(latest_ft: i64) {
+    let cutoff = latest_ft.max(now_filetime());
+    if let Ok(mut s) = DISMISSED.lock() {
+        s.clear_all(cutoff);
+        s.save();
+    }
+}
+
+// ============================================================================
+// 2. Zero-Dependency `winsqlite3.dll` Reader for Windows `wpndatabase.db`
+// ============================================================================
+
+type SqlOpen = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+type SqlClose = unsafe extern "C" fn(*mut c_void) -> c_int;
+type SqlBusy = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type SqlPrepare = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
+type SqlStep = unsafe extern "C" fn(*mut c_void) -> c_int;
+type SqlFinalize = unsafe extern "C" fn(*mut c_void) -> c_int;
+type SqlColText = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
+type SqlColI64 = unsafe extern "C" fn(*mut c_void, c_int) -> i64;
+
+struct SqliteApi {
+    open: SqlOpen,
+    close: SqlClose,
+    busy: SqlBusy,
+    prepare: SqlPrepare,
+    step: SqlStep,
+    finalize: SqlFinalize,
+    col_text: SqlColText,
+    col_i64: SqlColI64,
+}
+
+impl SqliteApi {
+    fn get() -> Option<&'static Self> {
+        static API: OnceLock<Option<SqliteApi>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let lib = LoadLibraryW(w!("winsqlite3.dll")).ok()?;
+            macro_rules! sym {
+                ($name:expr, $t:ty) => {
+                    match GetProcAddress(lib, $name) {
+                        Some(p) => std::mem::transmute::<unsafe extern "system" fn() -> isize, $t>(p),
+                        None => return None,
+                    }
+                };
+            }
+            Some(Self {
+                open: sym!(s!("sqlite3_open_v2"), SqlOpen),
+                close: sym!(s!("sqlite3_close"), SqlClose),
+                busy: sym!(s!("sqlite3_busy_timeout"), SqlBusy),
+                prepare: sym!(s!("sqlite3_prepare_v2"), SqlPrepare),
+                step: sym!(s!("sqlite3_step"), SqlStep),
+                finalize: sym!(s!("sqlite3_finalize"), SqlFinalize),
+                col_text: sym!(s!("sqlite3_column_text"), SqlColText),
+                col_i64: sym!(s!("sqlite3_column_int64"), SqlColI64),
+            })
+        })
+        .as_ref()
+    }
+}
+
+pub fn load_notifications() -> Vec<NoticeItem> {
+    let mut out = Vec::new();
+    let Ok(local) = std::env::var("LOCALAPPDATA") else { return out };
+    let db_path = format!(r"{local}\Microsoft\Windows\Notifications\wpndatabase.db");
+    if !std::path::Path::new(&db_path).exists() {
+        return out;
+    }
+    let Some(api) = SqliteApi::get() else { return out };
+    let Ok(cpath) = CString::new(db_path) else { return out };
+
+    let mut db = std::ptr::null_mut();
+    let rc = unsafe { (api.open)(cpath.as_ptr(), &mut db, 1 /* SQLITE_OPEN_READONLY */, std::ptr::null()) };
+    if rc != 0 || db.is_null() {
+        if !db.is_null() {
+            unsafe { (api.close)(db) };
+        }
+        return out;
+    }
+    unsafe { (api.busy)(db, 180) };
+
+    let sql = CString::new(
+        "SELECT n.Id, h.PrimaryId, n.ArrivalTime, substr(cast(n.Payload as text), 1, 16384) \
+         FROM Notification n JOIN NotificationHandler h ON h.RecordId = n.HandlerId \
+         WHERE n.Type = 'toast' ORDER BY n.ArrivalTime DESC LIMIT 40",
+    )
+    .unwrap();
+
+    let mut stmt = std::ptr::null_mut();
+    if unsafe { (api.prepare)(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) } == 0 && !stmt.is_null() {
+        let mut name_cache: HashMap<String, String> = HashMap::new();
+        while unsafe { (api.step)(stmt) } == 100 {
+            let id = unsafe { (api.col_i64)(stmt, 0) }.max(0) as u32;
+            let aumid_ptr = unsafe { (api.col_text)(stmt, 1) };
+            if aumid_ptr.is_null() {
+                continue;
+            }
+            let aumid = unsafe { CStr::from_ptr(aumid_ptr) }.to_string_lossy().into_owned();
+            let at = unsafe { (api.col_i64)(stmt, 2) };
+            if DISMISSED.lock().is_ok_and(|s| s.is_dismissed(id, at)) {
+                continue;
+            }
+            let payload_ptr = unsafe { (api.col_text)(stmt, 3) };
+            let lines = if payload_ptr.is_null() {
+                Vec::new()
+            } else {
+                parse_toast_text_nodes(&unsafe { CStr::from_ptr(payload_ptr) }.to_string_lossy())
+            };
+            if lines.is_empty() {
+                continue;
+            }
+            let app_name = name_cache
+                .entry(aumid.clone())
+                .or_insert_with(|| resolve_app_label(&aumid))
+                .clone();
+            let title = lines[0].clone();
+            let body = if lines.len() > 1 {
+                lines[1..].join(" ")
+            } else {
+                String::new()
+            };
+            out.push(NoticeItem {
+                id,
+                aumid,
+                app_name,
+                arrival_ft: at,
+                time_label: format_filetime_hm(at),
+                title,
+                body,
+            });
+        }
+        unsafe { (api.finalize)(stmt) };
+    }
+    unsafe { (api.close)(db) };
+    out
+}
+
+fn resolve_app_label(aumid: &str) -> String {
+    if let Some(name) = crate::shell::display_name(&format!(r"shell:AppsFolder\{aumid}")) {
+        return name;
+    }
+    if std::path::Path::new(aumid).exists() {
+        if let Some(name) = crate::shell::display_name(aumid) {
+            return name.trim_end_matches(".exe").to_string();
+        }
+        if let Some(stem) = std::path::Path::new(aumid).file_stem() {
+            return stem.to_string_lossy().into_owned();
+        }
+    }
+    let clean = aumid.split('!').next().unwrap_or(aumid);
+    let clean = clean.split('_').next().unwrap_or(clean);
+    clean
+        .rsplit(['.', '\\', '/'])
+        .next()
+        .unwrap_or(clean)
+        .to_string()
+}
+
+pub fn parse_toast_text_nodes(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some((_, part)) = rest.split_once("<text") {
+        rest = part;
+        if !part.starts_with([' ', '>', '\t', '\n', '\r']) {
+            continue;
+        }
+        let Some((_, body)) = part.split_once('>') else { break };
+        let Some((content, tail)) = body.split_once("</text>") else { break };
+        rest = tail;
+        let decoded = content
+            .trim()
+            .trim_start_matches("<![CDATA[")
+            .trim_end_matches("]]>")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+        let compact = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !compact.is_empty() {
+            out.push(compact.chars().take(180).collect());
+        }
+        if out.len() >= 3 {
+            break;
+        }
+    }
+    out
+}
+
+fn format_filetime_hm(ft_i64: i64) -> String {
+    if ft_i64 <= 0 {
+        return String::new();
+    }
+    let ft = FILETIME {
+        dwLowDateTime: (ft_i64 as u64 & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: ((ft_i64 as u64) >> 32) as u32,
+    };
+    let mut utc_st = SYSTEMTIME::default();
+    let mut st = SYSTEMTIME::default();
+    unsafe {
+        if FileTimeToSystemTime(&ft, &mut utc_st).is_ok()
+            && SystemTimeToTzSpecificLocalTime(None, &utc_st, &mut st).is_ok()
+        {
+            return format!("{:02}:{:02}", st.wHour, st.wMinute);
+        }
+    }
+    String::new()
+}
+
+// ============================================================================
+// 3. Do-Not-Disturb (ToastEnabled registry flag)
+// ============================================================================
+
+const NOTIF_KEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings");
+
+pub fn read_dnd() -> bool {
+    unsafe {
+        let mut hk = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, NOTIF_KEY, 0, KEY_READ, &mut hk).is_err() {
+            return false;
+        }
+        let mut val = 1u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hk,
+            w!("NOC_GLOBAL_SETTING_TOASTS_ENABLED"),
+            None,
+            None,
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hk);
+        ok && val == 0
+    }
+}
+
+pub fn set_dnd(dnd_on: bool) {
+    unsafe {
+        let mut hk = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            NOTIF_KEY,
+            0,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hk,
+            None,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let toasts_enabled: u32 = if dnd_on { 0 } else { 1 };
+        let bytes = toasts_enabled.to_le_bytes();
+        let _ = RegSetValueExW(hk, w!("NOC_GLOBAL_SETTING_TOASTS_ENABLED"), 0, REG_DWORD, Some(&bytes));
+        let _ = RegCloseKey(hk);
+    }
+}
+
+// ============================================================================
+// 4. Focus Session Timer (matching Win11 "30 分钟 · 开始专注")
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct FocusTimer {
+    pub minutes: u32,
+    pub running: bool,
+    pub paused: bool,
+    pub remaining: Duration,
+    pub total: Duration,
+    last_tick: Option<Instant>,
+    dnd_before_focus: Option<bool>,
+}
+
+impl Default for FocusTimer {
+    fn default() -> Self {
+        Self {
+            minutes: 30,
+            running: false,
+            paused: false,
+            remaining: Duration::from_secs(30 * 60),
+            total: Duration::from_secs(30 * 60),
+            last_tick: None,
+            dnd_before_focus: None,
+        }
+    }
+}
+
+impl FocusTimer {
+    pub fn adjust_minutes(&mut self, delta: i32) {
+        if self.running {
+            return;
+        }
+        let next = (self.minutes as i32 + delta).clamp(5, 120) as u32;
+        self.minutes = next;
+        self.total = Duration::from_secs(next as u64 * 60);
+        self.remaining = self.total;
+    }
+
+    pub fn start(&mut self) {
+        self.total = Duration::from_secs(self.minutes as u64 * 60);
+        self.remaining = self.total;
+        self.running = true;
+        self.paused = false;
+        self.last_tick = Some(Instant::now());
+        if self.dnd_before_focus.is_none() {
+            let prev = read_dnd();
+            self.dnd_before_focus = Some(prev);
+            if !prev {
+                set_dnd(true);
+            }
+        }
+    }
+
+    pub fn toggle_pause(&mut self) {
+        if !self.running {
+            return;
+        }
+        self.tick();
+        self.paused = !self.paused;
+        self.last_tick = if self.paused { None } else { Some(Instant::now()) };
+    }
+
+    pub fn stop(&mut self) {
+        self.running = false;
+        self.paused = false;
+        self.last_tick = None;
+        self.remaining = Duration::from_secs(self.minutes as u64 * 60);
+        if let Some(prev) = self.dnd_before_focus.take() {
+            set_dnd(prev);
+        }
+    }
+
+    /// Advance countdown. Returns true if visible timer text or state changed.
+    pub fn tick(&mut self) -> bool {
+        if !self.running || self.paused {
+            return false;
+        }
+        let now = Instant::now();
+        let Some(last) = self.last_tick else {
+            self.last_tick = Some(now);
+            return false;
+        };
+        let elapsed = now.duration_since(last);
+        if elapsed < Duration::from_millis(250) {
+            return false;
+        }
+        let prev_secs = self.remaining.as_secs();
+        self.last_tick = Some(now);
+        self.remaining = self.remaining.saturating_sub(elapsed);
+        if self.remaining.is_zero() {
+            self.stop();
+            return true;
+        }
+        self.remaining.as_secs() != prev_secs
+    }
+
+    pub fn remaining_label(&self) -> String {
+        let secs = self.remaining.as_secs();
+        let m = secs / 60;
+        let s = secs % 60;
+        format!("{:02}:{:02}", m, s)
+    }
+
+    pub fn progress(&self) -> f32 {
+        let tot = self.total.as_secs_f32().max(1.0);
+        (1.0 - self.remaining.as_secs_f32() / tot).clamp(0.0, 1.0)
+    }
+}
+
+// ============================================================================
+// 5. Gregorian Month Grid & Exact 1900-2100 Chinese Lunar Calendar
+// ============================================================================
+
+#[derive(Clone, Copy, Debug)]
+pub struct CalCell {
+    pub day: u32,
+    pub in_month: bool,
+    pub is_today: bool,
+}
+
+pub fn weekday_zh(dow: u16) -> &'static str {
+    match dow {
+        0 => "星期日",
+        1 => "星期一",
+        2 => "星期二",
+        3 => "星期三",
+        4 => "星期四",
+        5 => "星期五",
+        6 => "星期六",
+        _ => "",
+    }
+}
+
+pub fn is_leap_year(y: i32) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+pub fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(y) { 29 } else { 28 },
+        _ => 30,
+    }
+}
+
+/// Sakamoto's algorithm: returns 0 = Monday .. 6 = Sunday.
+pub fn weekday_mon0(y: i32, m: u32, d: u32) -> u32 {
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if m < 3 { y - 1 } else { y };
+    let sun0 = (y + y / 4 - y / 100 + y / 400 + T[(m.clamp(1, 12) - 1) as usize] + d as i32).rem_euclid(7);
+    ((sun0 + 6) % 7) as u32
+}
+
+pub fn build_month_grid(view_y: i32, view_m: u32, today_y: i32, today_m: u32, today_d: u32) -> [CalCell; 42] {
+    let first_col = weekday_mon0(view_y, view_m, 1);
+    let cur_days = days_in_month(view_y, view_m);
+    let (prev_y, prev_m) = if view_m == 1 { (view_y - 1, 12) } else { (view_y, view_m - 1) };
+    let prev_days = days_in_month(prev_y, prev_m);
+
+    let mut cells = [CalCell { day: 1, in_month: false, is_today: false }; 42];
+    for i in 0..42u32 {
+        if i < first_col {
+            cells[i as usize] = CalCell {
+                day: prev_days - (first_col - 1 - i),
+                in_month: false,
+                is_today: false,
+            };
+        } else if i < first_col + cur_days {
+            let d = i - first_col + 1;
+            cells[i as usize] = CalCell {
+                day: d,
+                in_month: true,
+                is_today: view_y == today_y && view_m == today_m && d == today_d,
+            };
+        } else {
+            cells[i as usize] = CalCell {
+                day: i - (first_col + cur_days) + 1,
+                in_month: false,
+                is_today: false,
+            };
+        }
+    }
+    cells
+}
+
+// Standard 1900-2100 Chinese Lunar Calendar table (base date: 1900-01-31 = Lunar 1900-01-01).
+// Bits 0..3: leap month (0 if none), bits 4..15: 12 months (1=30d, 0=29d), bit 16: leap month days (1=30d, 0=29d).
+const LUNAR_INFO: [u32; 201] = [
+    0x04bd8, 0x04ae0, 0x0a570, 0x054d5, 0x0d260, 0x0d950, 0x16554, 0x056a0, 0x09ad0, 0x055d2,
+    0x04ae0, 0x0a5b6, 0x0a4d0, 0x0d250, 0x1d255, 0x0b540, 0x0d6a0, 0x0ada2, 0x095b0, 0x14977,
+    0x04970, 0x0a4b0, 0x0b4b5, 0x06a50, 0x06d40, 0x1ab54, 0x02b60, 0x09570, 0x052f2, 0x04970,
+    0x06566, 0x0d4a0, 0x0ea50, 0x06e95, 0x05ad0, 0x02b60, 0x186e3, 0x092e0, 0x1c8d7, 0x0c950,
+    0x0d4a0, 0x1d8a6, 0x0b550, 0x056a0, 0x1a5b4, 0x025d0, 0x092d0, 0x0d2b2, 0x0a950, 0x0b557,
+    0x06ca0, 0x0b550, 0x15355, 0x04da0, 0x0a5b0, 0x14573, 0x052b0, 0x0a9a8, 0x0e950, 0x06aa0,
+    0x0aea6, 0x0ab50, 0x04b60, 0x0aae4, 0x0a570, 0x05260, 0x0f263, 0x0d950, 0x05b57, 0x056a0,
+    0x096d0, 0x04dd5, 0x04ad0, 0x0a4d0, 0x0d4d4, 0x0d250, 0x0d558, 0x0b540, 0x0b6a0, 0x195a6,
+    0x095b0, 0x049b0, 0x0a974, 0x0a4b0, 0x0b27a, 0x06a50, 0x06d40, 0x0af46, 0x0ab60, 0x09570,
+    0x04af5, 0x04970, 0x064b0, 0x074a3, 0x0ea50, 0x06b58, 0x05ac0, 0x0ab60, 0x096d5, 0x092e0,
+    0x0c960, 0x0d954, 0x0d4a0, 0x0da50, 0x07552, 0x056a0, 0x0abb7, 0x025d0, 0x092d0, 0x0cab5,
+    0x0a950, 0x0b4a0, 0x0baa4, 0x0ad50, 0x055d9, 0x04ba0, 0x0a5b0, 0x15176, 0x052b0, 0x0a930,
+    0x07954, 0x06aa0, 0x0ad50, 0x05b52, 0x04b60, 0x0a6e6, 0x0a4e0, 0x0d260, 0x0ea65, 0x0d530,
+    0x05aa0, 0x076a3, 0x096d0, 0x04afb, 0x04ad0, 0x0a4d0, 0x1d0b6, 0x0d250, 0x0d520, 0x0dd45,
+    0x0b5a0, 0x056d0, 0x055b2, 0x049b0, 0x0a577, 0x0a4b0, 0x0aa50, 0x1b255, 0x06d20, 0x0ada0,
+    0x14b63, 0x09370, 0x049f8, 0x04970, 0x064b0, 0x168a6, 0x0ea50, 0x06b20, 0x1a6c4, 0x0aae0,
+    0x092e0, 0x0d2e3, 0x0c960, 0x0d557, 0x0d4a0, 0x0da50, 0x05d55, 0x056a0, 0x0a6d0, 0x055d4,
+    0x052d0, 0x0a9b8, 0x0a950, 0x0b4a0, 0x0b6a6, 0x0ad50, 0x055a0, 0x0aba4, 0x0a5b0, 0x052b0,
+    0x0b273, 0x06930, 0x07337, 0x06aa0, 0x0ad50, 0x14b55, 0x04b60, 0x0a570, 0x054e4, 0x0d160,
+    0x0e968, 0x0d520, 0x0daa0, 0x16aa6, 0x056d0, 0x04ae0, 0x0a9d4, 0x0a2d0, 0x0d150, 0x0f252,
+    0x0d520,
+];
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = m as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn lunar_leap_month(idx: usize) -> u32 {
+    LUNAR_INFO[idx] & 0x0F
+}
+
+fn lunar_leap_days(idx: usize) -> i64 {
+    if lunar_leap_month(idx) != 0 {
+        if (LUNAR_INFO[idx] & 0x10000) != 0 { 30 } else { 29 }
+    } else {
+        0
+    }
+}
+
+fn lunar_month_days(idx: usize, month: u32) -> i64 {
+    if (LUNAR_INFO[idx] & (0x10000 >> month)) != 0 { 30 } else { 29 }
+}
+
+fn lunar_year_days(idx: usize) -> i64 {
+    let mut sum = 348i64;
+    let info = LUNAR_INFO[idx];
+    let mut mask = 0x8000u32;
+    while mask > 0x08 {
+        if (info & mask) != 0 {
+            sum += 1;
+        }
+        mask >>= 1;
+    }
+    sum + lunar_leap_days(idx)
+}
+
+/// Convert a Gregorian date (1900-01-31 .. 2100-12-31) into Chinese lunar label, e.g. `"冬月廿三"`.
+pub fn lunar_label(year: i32, month: u32, day: u32) -> String {
+    let base = days_from_civil(1900, 1, 31);
+    let mut offset = days_from_civil(year, month, day) - base;
+    if offset < 0 {
+        return String::new();
+    }
+    let mut y_idx = 0usize;
+    while y_idx < LUNAR_INFO.len() {
+        let yd = lunar_year_days(y_idx);
+        if offset < yd {
+            break;
+        }
+        offset -= yd;
+        y_idx += 1;
+    }
+    if y_idx >= LUNAR_INFO.len() {
+        return String::new();
+    }
+    let leap = lunar_leap_month(y_idx);
+    let mut is_leap = false;
+    let mut lm = 1u32;
+    while lm <= 12 {
+        let md = if is_leap {
+            lunar_leap_days(y_idx)
+        } else {
+            lunar_month_days(y_idx, lm)
+        };
+        if offset < md {
+            break;
+        }
+        offset -= md;
+        if leap > 0 && lm == leap && !is_leap {
+            is_leap = true;
+        } else {
+            if is_leap {
+                is_leap = false;
+            }
+            lm += 1;
+        }
+    }
+    let ld = (offset + 1) as u32;
+
+    const MONTHS: [&str; 12] = [
+        "正月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "冬月", "腊月",
+    ];
+    const TENS: [&str; 4] = ["初", "十", "廿", "三"];
+    const DIGITS: [&str; 10] = ["十", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+
+    let m_str = MONTHS[(lm.clamp(1, 12) - 1) as usize];
+    let d_str = match ld {
+        10 => "初十".to_string(),
+        20 => "二十".to_string(),
+        30 => "三十".to_string(),
+        _ => format!("{}{}", TENS[(ld / 10).min(3) as usize], DIGITS[(ld % 10) as usize]),
+    };
+    if is_leap {
+        format!("闰{m_str}{d_str}")
+    } else {
+        format!("{m_str}{d_str}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lunar_calendar_matches_known_dates_including_screenshot() {
+        assert_eq!(lunar_label(2026, 12, 31), "冬月廿三");
+        assert_eq!(lunar_label(2025, 1, 29), "正月初一");
+        assert_eq!(lunar_label(2026, 2, 17), "正月初一");
+        assert_eq!(weekday_mon0(2026, 12, 31), 3); // Thursday
+    }
+
+    #[test]
+    fn toast_xml_parser_extracts_title_and_body() {
+        let xml = r#"<toast><visual><binding><text>屏幕截图已复制到剪贴板</text><text>已自动保存到屏幕截图文件夹。</text></binding></visual></toast>"#;
+        let lines = parse_toast_text_nodes(xml);
+        assert_eq!(lines, vec!["屏幕截图已复制到剪贴板", "已自动保存到屏幕截图文件夹。"]);
+    }
+
+    #[test]
+    fn focus_timer_adjusts_and_formats_cleanly() {
+        let mut t = FocusTimer::default();
+        assert_eq!(t.minutes, 30);
+        t.adjust_minutes(5);
+        assert_eq!(t.minutes, 35);
+        assert_eq!(t.remaining_label(), "35:00");
+        t.adjust_minutes(-100);
+        assert_eq!(t.minutes, 5);
+    }
+}

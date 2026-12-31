@@ -1,0 +1,11 @@
+/target/
+*.exe
+*.pdb
+*.log
+*.tmp
+*.bak
+*.dmp
+.env*
+.vscode/
+.idea/
+.claude/
