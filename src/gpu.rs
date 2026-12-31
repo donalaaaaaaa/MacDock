@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetLayeredWindowAttributes, SetWindowPos,
-    ShowWindow, HMENU, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, SWP_NOACTIVATE, SW_HIDE,
+    ShowWindow, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, SWP_NOACTIVATE, SW_HIDE,
     SW_SHOWNOACTIVATE, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -213,9 +213,9 @@ fn create_visual_window() -> windows::core::Result<HWND> {
             0,
             16,
             16,
-            HWND::default(),
-            HMENU::default(),
-            hinst,
+            None,
+            None,
+            Some(hinst.into()),
             None,
         )?;
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
@@ -529,7 +529,7 @@ impl GlassSurface {
                 self.size = (w, h);
                 self.recreate_rtv()?;
             }
-            let _ = SetWindowPos(self.vis_hwnd, HWND_TOPMOST, x, y, w as i32, h as i32, SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.vis_hwnd, Some(HWND_TOPMOST), x, y, w as i32, h as i32, SWP_NOACTIVATE);
             if show != self.visible {
                 let _ = ShowWindow(self.vis_hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
                 self.visible = show;

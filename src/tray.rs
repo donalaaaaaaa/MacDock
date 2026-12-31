@@ -6,14 +6,14 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
-use windows::core::{w, GUID};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{w, BOOL, GUID};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetCursorPos,
     GetSystemMetrics, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-    SendMessageTimeoutW, SendNotifyMessageW, SetTimer, SetWindowPos, HICON, HMENU, HWND_TOPMOST, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, SendNotifyMessageW, SetTimer, SetWindowPos, HICON, HWND_TOPMOST, SMTO_ABORTIFHUNG,
     SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE, WM_COPYDATA, WM_TIMER, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -173,9 +173,9 @@ pub fn start(notify_hwnd: HWND) -> bool {
             0,
             0,
             0,
-            HWND::default(),
-            HMENU::default(),
-            hinst,
+            None,
+            None,
+            Some(hinst.into()),
             None,
         ) else {
             return false;
@@ -189,8 +189,8 @@ pub fn start(notify_hwnd: HWND) -> bool {
         });
         HOST_HWND.store(hwnd.0 as isize, Ordering::Release);
         HOST_ACTIVE.store(true, Ordering::Release);
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetTimer(hwnd, TIMER_TOP, 500, None);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetTimer(Some(hwnd), TIMER_TOP, 500, None);
         broadcast_taskbar_created();
     }
     true
@@ -226,7 +226,7 @@ pub fn restore_on_panic() {
     });
     if raw != 0 {
         unsafe {
-            let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
     broadcast_taskbar_created();
@@ -422,7 +422,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     1 => {
                         let ok = on_notify(host, bytes);
                         if ok && host.notify_hwnd != 0 {
-                            let _ = PostMessageW(HWND(host.notify_hwnd as *mut _), WM_TRAY_DATA, WPARAM(0), LPARAM(0));
+                            let _ = PostMessageW(Some(HWND(host.notify_hwnd as *mut _)), WM_TRAY_DATA, WPARAM(0), LPARAM(0));
                         }
                         Some(LRESULT(ok as isize))
                     }
@@ -452,7 +452,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 }
             });
-            let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         _ => {}
     }

@@ -98,7 +98,7 @@ fn default_install_dir() -> PathBuf {
 fn read_reg_sz(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
     unsafe {
         let mut hkey = HKEY::default();
-        RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).ok().ok()?;
+        RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_READ, &mut hkey).ok().ok()?;
         let mut len = 0u32;
         let res = RegQueryValueExW(hkey, value_name, None, None, None, Some(&mut len));
         if res.is_err() || len < 2 {
@@ -129,7 +129,7 @@ fn write_reg_sz(hkey: HKEY, name: PCWSTR, val: &str) -> Result<(), String> {
     let wv = to_wide(val);
     unsafe {
         let bytes = std::slice::from_raw_parts(wv.as_ptr() as *const u8, wv.len() * 2);
-        RegSetValueExW(hkey, name, 0, REG_SZ, Some(bytes))
+        RegSetValueExW(hkey, name, Some(0), REG_SZ, Some(bytes))
             .ok()
             .map_err(|e| format!("写注册表项失败: {e}"))
     }
@@ -138,7 +138,7 @@ fn write_reg_sz(hkey: HKEY, name: PCWSTR, val: &str) -> Result<(), String> {
 fn write_reg_dword(hkey: HKEY, name: PCWSTR, val: u32) -> Result<(), String> {
     let bytes = val.to_le_bytes();
     unsafe {
-        RegSetValueExW(hkey, name, 0, REG_DWORD, Some(&bytes))
+        RegSetValueExW(hkey, name, Some(0), REG_DWORD, Some(&bytes))
             .ok()
             .map_err(|e| format!("写注册表 DWORD 失败: {e}"))
     }
@@ -154,10 +154,10 @@ fn stop_running_macdock() {
     unsafe {
         if let Ok(hwnd) = FindWindowW(w!("WinBarACtrl"), None) {
             if !hwnd.0.is_null() {
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 let deadline = Instant::now() + Duration::from_millis(3000);
                 while Instant::now() < deadline {
-                    if !IsWindow(hwnd).as_bool() {
+                    if !IsWindow(Some(hwnd)).as_bool() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -310,7 +310,7 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
             if RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 RUN_SUBKEY,
-                0,
+                Some(0),
                 None,
                 REG_OPTION_NON_VOLATILE,
                 KEY_SET_VALUE,
@@ -336,7 +336,7 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 UNINSTALL_SUBKEY,
-                0,
+                Some(0),
                 None,
                 REG_OPTION_NON_VOLATILE,
                 KEY_SET_VALUE,
@@ -376,7 +376,7 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
             let file = to_wide(&exe_dst.to_string_lossy());
             let dir = to_wide(&opts.dir.to_string_lossy());
             let _ = ShellExecuteW(
-                HWND::default(),
+                None,
                 PCWSTR(op.as_ptr()),
                 PCWSTR(file.as_ptr()),
                 PCWSTR::null(),
@@ -416,7 +416,7 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
 
         unsafe {
             let mut hkey = HKEY::default();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_SET_VALUE, &mut hkey).is_ok() {
+            if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_SET_VALUE, &mut hkey).is_ok() {
                 let _ = RegDeleteValueW(hkey, RUN_VALUE);
                 let _ = RegCloseKey(hkey);
             }
@@ -484,25 +484,25 @@ impl Drop for UiState {
     fn drop(&mut self) {
         unsafe {
             if !self.font_title.0.is_null() {
-                let _ = DeleteObject(self.font_title);
+                let _ = DeleteObject(self.font_title.into());
             }
             if !self.font_sub.0.is_null() {
-                let _ = DeleteObject(self.font_sub);
+                let _ = DeleteObject(self.font_sub.into());
             }
             if !self.font_ui.0.is_null() {
-                let _ = DeleteObject(self.font_ui);
+                let _ = DeleteObject(self.font_ui.into());
             }
             if !self.font_hint.0.is_null() {
-                let _ = DeleteObject(self.font_hint);
+                let _ = DeleteObject(self.font_hint.into());
             }
             if !self.icon_big.0.is_null() {
                 let _ = DestroyIcon(self.icon_big);
             }
             if !self.header_brush.0.is_null() {
-                let _ = DeleteObject(self.header_brush);
+                let _ = DeleteObject(self.header_brush.into());
             }
             if !self.divider_brush.0.is_null() {
-                let _ = DeleteObject(self.divider_brush);
+                let _ = DeleteObject(self.divider_brush.into());
             }
         }
     }
@@ -524,10 +524,10 @@ fn make_font(pt: i32, weight: i32, dpi: f32) -> HFONT {
             0,
             0,
             0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
             (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
             w!("Microsoft YaHei UI"),
         )
@@ -536,12 +536,12 @@ fn make_font(pt: i32, weight: i32, dpi: f32) -> HFONT {
 
 fn set_ctrl_font(ctrl: HWND, font: HFONT) {
     unsafe {
-        let _ = SendMessageW(ctrl, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        let _ = SendMessageW(ctrl, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
     }
 }
 
 fn is_checked(ctrl: HWND) -> bool {
-    unsafe { SendMessageW(ctrl, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 as usize == BST_CHECKED_VAL }
+    unsafe { SendMessageW(ctrl, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize == BST_CHECKED_VAL }
 }
 
 fn get_edit_text(ctrl: HWND) -> String {
@@ -563,7 +563,7 @@ fn pick_folder_dialog(owner: HWND) -> Option<PathBuf> {
         dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
         let title = to_wide("选择 MacDock 安装目录");
         let _ = dlg.SetTitle(PCWSTR(title.as_ptr()));
-        dlg.Show(owner).ok()?;
+        dlg.Show(Some(owner)).ok()?;
         let item = dlg.GetResult().ok()?;
         let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let s = pwstr.to_string().ok();
@@ -575,7 +575,7 @@ fn pick_folder_dialog(owner: HWND) -> Option<PathBuf> {
 fn msg_box(owner: HWND, text: &str, title: &str, flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE) -> i32 {
     let t = to_wide(text);
     let cap = to_wide(title);
-    unsafe { MessageBoxW(owner, PCWSTR(t.as_ptr()), PCWSTR(cap.as_ptr()), flags).0 }
+    unsafe { MessageBoxW(Some(owner), PCWSTR(t.as_ptr()), PCWSTR(cap.as_ptr()), flags).0 }
 }
 
 unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -607,14 +607,14 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         ic_sz,
                         ic_sz,
                         0,
-                        HBRUSH::default(),
+                        None,
                         DI_NORMAL,
                     );
                 }
 
                 // Header title & subtitle
                 SetBkMode(hdc, TRANSPARENT);
-                let old_f = SelectObject(hdc, st.font_title);
+                let old_f = SelectObject(hdc, st.font_title.into());
                 SetTextColor(hdc, COLORREF(0x00241A12));
                 let mut title_rc = RECT {
                     left: s_px(82, st.dpi),
@@ -630,7 +630,7 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE,
                 );
 
-                SelectObject(hdc, st.font_sub);
+                SelectObject(hdc, st.font_sub.into());
                 SetTextColor(hdc, COLORREF(0x00746455));
                 let mut sub_rc = RECT {
                     left: s_px(82, st.dpi),
@@ -768,7 +768,7 @@ fn run_gui() -> i32 {
         };
         let cls = w!("MacDockSetupWindow");
         let hicon_sm = LoadImageW(
-            hinst,
+            Some(hinst.into()),
             PCWSTR(1usize as *const u16),
             IMAGE_ICON,
             32,
@@ -800,9 +800,9 @@ fn run_gui() -> i32 {
             100,
             520,
             400,
-            HWND::default(),
-            HMENU::default(),
-            hinst,
+            None,
+            None,
+            Some(hinst.into()),
             None,
         ) else {
             return 1;
@@ -825,7 +825,7 @@ fn run_gui() -> i32 {
         let sy = (GetSystemMetrics(SM_CYSCREEN) - win_h) / 2;
         let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
             hwnd,
-            HWND::default(),
+            None,
             sx.max(0),
             sy.max(0),
             win_w,
@@ -840,7 +840,7 @@ fn run_gui() -> i32 {
 
         let ic_sz = s_px(48, dpi);
         let icon_big = LoadImageW(
-            hinst,
+            Some(hinst.into()),
             PCWSTR(1usize as *const u16),
             IMAGE_ICON,
             ic_sz,
@@ -864,9 +864,9 @@ fn run_gui() -> i32 {
             s_px(102, dpi),
             s_px(100, dpi),
             s_px(20, dpi),
-            hwnd,
-            HMENU::default(),
-            hinst,
+            Some(hwnd),
+            None,
+            Some(hinst.into()),
             None,
         )
         .unwrap();
@@ -882,9 +882,9 @@ fn run_gui() -> i32 {
             s_px(124, dpi),
             s_px(382, dpi),
             s_px(28, dpi),
-            hwnd,
-            HMENU(ID_EDIT_DIR as *mut _),
-            hinst,
+            Some(hwnd),
+            Some(HMENU(ID_EDIT_DIR as *mut _)),
+            Some(hinst.into()),
             None,
         )
         .unwrap();
@@ -899,9 +899,9 @@ fn run_gui() -> i32 {
             s_px(124, dpi),
             s_px(80, dpi),
             s_px(28, dpi),
-            hwnd,
-            HMENU(ID_BTN_BROWSE as *mut _),
-            hinst,
+            Some(hwnd),
+            Some(HMENU(ID_BTN_BROWSE as *mut _)),
+            Some(hinst.into()),
             None,
         )
         .unwrap();
@@ -917,9 +917,9 @@ fn run_gui() -> i32 {
                 s_px(y, dpi),
                 s_px(470, dpi),
                 s_px(22, dpi),
-                hwnd,
-                HMENU(id as *mut _),
-                hinst,
+                Some(hwnd),
+                Some(HMENU(id as *mut _)),
+                Some(hinst.into()),
                 None,
             )
             .unwrap();
@@ -927,8 +927,8 @@ fn run_gui() -> i32 {
             let _ = SendMessageW(
                 h,
                 BM_SETCHECK,
-                WPARAM(if checked { BST_CHECKED_VAL } else { BST_UNCHECKED_VAL }),
-                LPARAM(0),
+                Some(WPARAM(if checked { BST_CHECKED_VAL } else { BST_UNCHECKED_VAL })),
+                Some(LPARAM(0)),
             );
             h
         };
@@ -952,9 +952,9 @@ fn run_gui() -> i32 {
             s_px(282, dpi),
             s_px(472, dpi),
             s_px(20, dpi),
-            hwnd,
-            HMENU::default(),
-            hinst,
+            Some(hwnd),
+            None,
+            Some(hinst.into()),
             None,
         )
         .unwrap();
@@ -974,9 +974,9 @@ fn run_gui() -> i32 {
             s_px(308, dpi),
             s_px(120, dpi),
             s_px(32, dpi),
-            hwnd,
-            HMENU(ID_BTN_INSTALL as *mut _),
-            hinst,
+            Some(hwnd),
+            Some(HMENU(ID_BTN_INSTALL as *mut _)),
+            Some(hinst.into()),
             None,
         )
         .unwrap();
@@ -991,9 +991,9 @@ fn run_gui() -> i32 {
             s_px(308, dpi),
             s_px(122, dpi),
             s_px(32, dpi),
-            hwnd,
-            HMENU(ID_BTN_UNINSTALL as *mut _),
-            hinst,
+            Some(hwnd),
+            Some(HMENU(ID_BTN_UNINSTALL as *mut _)),
+            Some(hinst.into()),
             None,
         )
         .unwrap();
@@ -1009,9 +1009,9 @@ fn run_gui() -> i32 {
             s_px(308, dpi),
             s_px(84, dpi),
             s_px(32, dpi),
-            hwnd,
-            HMENU(ID_BTN_CANCEL as *mut _),
-            hinst,
+            Some(hwnd),
+            Some(HMENU(ID_BTN_CANCEL as *mut _)),
+            Some(hinst.into()),
             None,
         )
         .unwrap();
@@ -1038,10 +1038,10 @@ fn run_gui() -> i32 {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = InvalidateRect(hwnd, None, true);
+        let _ = InvalidateRect(Some(hwnd), None, true);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

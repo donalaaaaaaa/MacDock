@@ -98,7 +98,7 @@ pub fn explorer_taskbar() -> Option<(HWND, u32)> {
     unsafe {
         let mut h = HWND::default();
         loop {
-            h = FindWindowExW(HWND::default(), h, w!("Shell_TrayWnd"), None).ok()?;
+            h = FindWindowExW(None, Some(h), w!("Shell_TrayWnd"), None).ok()?;
             if h.0.is_null() {
                 return None;
             }
@@ -116,7 +116,7 @@ fn all_bars() -> Vec<HWND> {
     };
     let mut bars = vec![main];
     let mut h = HWND::default();
-    while let Ok(next) = unsafe { FindWindowExW(HWND::default(), h, w!("Shell_SecondaryTrayWnd"), None) } {
+    while let Ok(next) = unsafe { FindWindowExW(None, Some(h), w!("Shell_SecondaryTrayWnd"), None) } {
         if next.0.is_null() {
             break;
         }

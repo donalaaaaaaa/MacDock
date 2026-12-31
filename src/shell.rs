@@ -6,12 +6,12 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use tiny_skia::{IntSize, Pixmap};
-use windows::core::{w, Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, GENERIC_READ, HWND, LPARAM, SIZE, WPARAM};
+use windows::core::{w, Interface, BOOL, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HWND, LPARAM, PROPERTYKEY, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDIBits, GetObjectW, SelectObject,
-    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC,
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
@@ -33,7 +33,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN, VK_N, VK_R,
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY};
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::{
     BHID_PropertyStore, BHID_SFUIObject, IExtractIconW, IShellItem, IShellItemImageFactory,
     SHCreateItemFromIDList, SHCreateItemFromParsingName, SHDefExtractIconW, ShellExecuteW, GIL_NOTFILENAME,
@@ -249,7 +249,7 @@ fn read_taskband_favorites_raw() -> Option<Vec<u8>> {
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
             w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband"),
-            0,
+            Some(0),
             KEY_READ,
             &mut hk,
         )
@@ -426,7 +426,7 @@ impl ShellTracker {
                 }
                 let mut ab = [0u16; 512];
                 let mut len = ab.len() as u32;
-                if GetApplicationUserModelId(h, &mut len, PWSTR(ab.as_mut_ptr())).is_ok() {
+                if GetApplicationUserModelId(h, &mut len, Some(PWSTR(ab.as_mut_ptr()))).is_ok() {
                     r.1 = Some(from_wide(&ab));
                 }
                 let _ = CloseHandle(h);
@@ -486,7 +486,7 @@ impl ShellTracker {
                 }
                 let (mut exe, paumid) = self.process_info(pid);
                 let waumid = if !IsHungAppWindow(h).as_bool() {
-                    SHGetPropertyStoreForWindow::<_, IPropertyStore>(h)
+                    SHGetPropertyStoreForWindow::<IPropertyStore>(h)
                         .ok()
                         .and_then(|s| store_string(&s, &PKEY_AUMID))
                 } else {
@@ -504,7 +504,7 @@ impl ShellTracker {
                         }
                         true.into()
                     }
-                    let _ = EnumChildWindows(h, Some(each_child), LPARAM(&mut inner as *mut _ as isize));
+                    let _ = EnumChildWindows(Some(h), Some(each_child), LPARAM(&mut inner as *mut _ as isize));
                     if inner.1 != 0 {
                         let ip = self.process_info(inner.1);
                         exe = ip.0;
@@ -643,7 +643,7 @@ pub fn launch(target: &str) {
             let exe = wide("explorer.exe");
             let arg = wide(target);
             ShellExecuteW(
-                HWND::default(),
+                None,
                 PCWSTR(open.as_ptr()),
                 PCWSTR(exe.as_ptr()),
                 PCWSTR(arg.as_ptr()),
@@ -653,7 +653,7 @@ pub fn launch(target: &str) {
         } else {
             let t = wide(target);
             ShellExecuteW(
-                HWND::default(),
+                None,
                 PCWSTR(open.as_ptr()),
                 PCWSTR(t.as_ptr()),
                 PCWSTR::null(),
@@ -669,7 +669,7 @@ pub fn launch_elevated(target: &str) {
         let verb = wide("runas");
         let t = wide(target);
         ShellExecuteW(
-            HWND::default(),
+            None,
             PCWSTR(verb.as_ptr()),
             PCWSTR(t.as_ptr()),
             PCWSTR::null(),
@@ -683,7 +683,7 @@ fn raise_window(h: HWND) {
     unsafe {
         let _ = SetWindowPos(
             h,
-            HWND_TOP,
+            Some(HWND_TOP),
             0,
             0,
             0,
@@ -732,12 +732,12 @@ pub fn focus_or_toggle_minimize(h: HWND) {
     unsafe {
         let fg = GetForegroundWindow();
         if fg == h && !IsIconic(h).as_bool() {
-            let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+            let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
             return;
         }
         if IsIconic(h).as_bool() {
             if !ShowWindowAsync(h, SW_RESTORE).as_bool() {
-                let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                let _ = PostMessageW(Some(h), WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
             }
         }
         focus_window_reliable(h);
@@ -746,7 +746,7 @@ pub fn focus_or_toggle_minimize(h: HWND) {
 
 pub fn close_window(h: HWND) {
     unsafe {
-        let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
 }
 
@@ -780,7 +780,7 @@ pub fn launch_with_args(exe: &str, args: &str) {
         let e = wide(exe);
         let a = wide(args);
         ShellExecuteW(
-            HWND::default(),
+            None,
             PCWSTR(open.as_ptr()),
             PCWSTR(e.as_ptr()),
             PCWSTR(a.as_ptr()),
@@ -855,7 +855,7 @@ fn extract_icon_hi_res(parsing: &str, ask_px: u32) -> Option<Pixmap> {
             .GetImage(SIZE { cx: ask, cy: ask }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
             .ok()?;
         let pm = hbitmap_pixels(hbm);
-        let _ = DeleteObject(hbm);
+        let _ = DeleteObject(hbm.into());
         pm
     }
 }
@@ -980,7 +980,7 @@ fn hicon_direct_32bpp_pixmap(h: HICON) -> Option<Pixmap> {
         let mask = ii.hbmMask;
         let out = if !color.is_invalid() {
             let mut bm = BITMAP::default();
-            if GetObjectW(color, size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) != 0
+            if GetObjectW(color.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) != 0
                 && bm.bmWidth > 0
                 && bm.bmHeight != 0
                 && bm.bmBitsPixel == 32
@@ -988,7 +988,7 @@ fn hicon_direct_32bpp_pixmap(h: HICON) -> Option<Pixmap> {
                 let w = bm.bmWidth as u32;
                 let ht = bm.bmHeight.unsigned_abs();
                 if w <= 256 && ht <= 256 {
-                    let dc = CreateCompatibleDC(HDC::default());
+                    let dc = CreateCompatibleDC(None);
                     if !dc.0.is_null() {
                         let mut bmi = BITMAPINFO {
                             bmiHeader: BITMAPINFOHEADER {
@@ -1038,10 +1038,10 @@ fn hicon_direct_32bpp_pixmap(h: HICON) -> Option<Pixmap> {
             None
         };
         if !color.is_invalid() {
-            let _ = DeleteObject(color);
+            let _ = DeleteObject(color.into());
         }
         if !mask.is_invalid() {
-            let _ = DeleteObject(mask);
+            let _ = DeleteObject(mask.into());
         }
         out
     }
@@ -1057,7 +1057,7 @@ pub fn hicon_native_pixmap(h: HICON, fallback: u32) -> Option<Pixmap> {
             let mut dims = None;
             if !ii.hbmColor.is_invalid() {
                 let mut bm = BITMAP::default();
-                if GetObjectW(ii.hbmColor, size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) != 0
+                if GetObjectW(ii.hbmColor.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) != 0
                     && bm.bmWidth > 0
                     && bm.bmHeight != 0
                 {
@@ -1065,10 +1065,10 @@ pub fn hicon_native_pixmap(h: HICON, fallback: u32) -> Option<Pixmap> {
                 }
             }
             if !ii.hbmColor.is_invalid() {
-                let _ = DeleteObject(ii.hbmColor);
+                let _ = DeleteObject(ii.hbmColor.into());
             }
             if !ii.hbmMask.is_invalid() {
-                let _ = DeleteObject(ii.hbmMask);
+                let _ = DeleteObject(ii.hbmMask.into());
             }
             dims
         } else {
@@ -1085,7 +1085,7 @@ pub fn hicon_to_pixmap(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {
     }
     let draw = |bg: u8| -> Option<Vec<u8>> {
         unsafe {
-            let dc = CreateCompatibleDC(HDC::default());
+            let dc = CreateCompatibleDC(None);
             if dc.0.is_null() {
                 return None;
             }
@@ -1102,17 +1102,17 @@ pub fn hicon_to_pixmap(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {
                 ..Default::default()
             };
             let mut bits = std::ptr::null_mut();
-            let Ok(bmp) = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+            let Ok(bmp) = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
                 let _ = DeleteDC(dc);
                 return None;
             };
-            let old = SelectObject(dc, bmp);
+            let old = SelectObject(dc, bmp.into());
             std::ptr::write_bytes(bits as *mut u8, bg, (w * ht * 4) as usize);
-            let ok = DrawIconEx(dc, 0, 0, h, w as i32, ht as i32, 0, HBRUSH::default(), DI_NORMAL).is_ok();
+            let ok = DrawIconEx(dc, 0, 0, h, w as i32, ht as i32, 0, None, DI_NORMAL).is_ok();
             let _ = GdiFlush();
             let v = std::slice::from_raw_parts(bits as *const u8, (w * ht * 4) as usize).to_vec();
             SelectObject(dc, old);
-            let _ = DeleteObject(bmp);
+            let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(dc);
             ok.then_some(v)
         }
@@ -1132,7 +1132,7 @@ pub fn hicon_to_pixmap(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {
 
 unsafe fn hbitmap_pixels(hbm: HBITMAP) -> Option<Pixmap> {
     let mut bm = BITMAP::default();
-    if GetObjectW(hbm, size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0
+    if GetObjectW(hbm.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0
         || bm.bmBits.is_null()
         || bm.bmBitsPixel != 32
     {

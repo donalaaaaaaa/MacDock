@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_APP,
+    TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_APP,
     WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
@@ -158,7 +158,7 @@ unsafe extern "system" fn ll_kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                         let target = HWND(TARGET_HWND.load(Ordering::Relaxed) as *mut _);
                         if !target.0.is_null() {
-                            let _ = PostMessageW(target, WM_GLOBAL_HOTKEY, WPARAM(action), LPARAM(0));
+                            let _ = PostMessageW(Some(target), WM_GLOBAL_HOTKEY, WPARAM(action), LPARAM(0));
                         }
                         return LRESULT(1);
                     }
@@ -166,7 +166,7 @@ unsafe extern "system" fn ll_kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
             }
         }
     }
-    CallNextHookEx(HHOOK::default(), code, wp, lp)
+    CallNextHookEx(None, code, wp, lp)
 }
 
 pub fn set_enabled(enabled: bool) {
@@ -188,7 +188,7 @@ pub fn start(ctrl_hwnd: HWND) {
                 return;
             };
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

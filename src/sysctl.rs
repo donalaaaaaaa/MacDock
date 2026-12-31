@@ -7,12 +7,13 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
-use windows::core::{w, BSTR, GUID, HSTRING, PCSTR, PCWSTR, VARIANT};
+use windows::core::{w, BSTR, GUID, HSTRING, PCSTR, PCWSTR};
 use windows::Devices::Enumeration::DeviceInformation;
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
-use windows::Foundation::Collections::IIterable;
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, DEVPROPKEY, GENERIC_READ, GENERIC_WRITE, HANDLE, LPARAM, WPARAM};
+use windows::Win32::System::Variant::VARIANT;
+use windows_collections::IIterable;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::NetworkManagement::WiFi::{
@@ -455,9 +456,9 @@ pub fn disconnect_wifi() -> bool {
 // ---- Radios (Wi-Fi / Bluetooth) & Paired Bluetooth Device Enumeration (Classic + BLE)
 
 fn find_radio(kind: RadioKind) -> Option<Radio> {
-    let _ = Radio::RequestAccessAsync().and_then(|o| o.get());
+    let _ = Radio::RequestAccessAsync().and_then(|o| o.join());
     Radio::GetRadiosAsync()
-        .and_then(|o| o.get())
+        .and_then(|o| o.join())
         .ok()?
         .into_iter()
         .find(|r| r.Kind().is_ok_and(|k| k == kind))
@@ -472,7 +473,7 @@ pub fn set_radio_on(kind: RadioKind, on: bool) {
     if let Some(r) = find_radio(kind) {
         let _ = r
             .SetStateAsync(if on { RadioState::On } else { RadioState::Off })
-            .and_then(|o| o.get());
+            .and_then(|o| o.join());
     }
 }
 
@@ -542,7 +543,7 @@ fn read_bluetooth_battery_maps() -> (HashMap<GUID, u8>, HashMap<String, u8>) {
         CM_Get_DevNode_PropertyW, CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_SizeW, CM_Locate_DevNodeW,
         CM_GETIDLIST_FILTER_ENUMERATOR, CM_LOCATE_DEVNODE_PHANTOM, CR_SUCCESS,
     };
-    use windows::Win32::Devices::Properties::{DEVPROPKEY, DEVPROPTYPE};
+    use windows::Win32::Devices::Properties::DEVPROPTYPE;
 
     const DEVPKEY_BT_BATTERY: DEVPROPKEY = DEVPROPKEY {
         fmtid: GUID::from_u128(0x104EA319_6EE2_4701_BD47_8DDBF425BBE5),
@@ -637,12 +638,10 @@ pub fn list_bluetooth_devices() -> Vec<BtDevice> {
     let (bat_by_container, bat_by_mac) = read_bluetooth_battery_maps();
     let mut out = Vec::new();
     let mut seen = HashSet::<String>::new();
-    let Ok(props) = IIterable::<HSTRING>::try_from(vec![
+    let props = IIterable::<HSTRING>::from(vec![
         HSTRING::from("System.Devices.Aep.IsConnected"),
         HSTRING::from("System.Devices.ContainerId"),
-    ]) else {
-        return out;
-    };
+    ]);
     let conn_key = HSTRING::from("System.Devices.Aep.IsConnected");
     let cid_key = HSTRING::from("System.Devices.ContainerId");
 
@@ -655,7 +654,7 @@ pub fn list_bluetooth_devices() -> Vec<BtDevice> {
         let Ok(op) = DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&sel, &props) else {
             continue;
         };
-        let Ok(coll) = op.get() else {
+        let Ok(coll) = op.join() else {
             continue;
         };
         for dev in coll {
@@ -751,10 +750,9 @@ fn wmi_first(svc: &IWbemServices, query: &str) -> Option<IWbemClassObject> {
 }
 
 fn variant_to_u8_pct(v: &VARIANT) -> Option<u8> {
-    const VT_UI1: u16 = 17;
     unsafe {
-        let raw = &v.as_raw().Anonymous.Anonymous;
-        if raw.vt == VT_UI1 {
+        let raw = &v.Anonymous.Anonymous;
+        if raw.vt == windows::Win32::System::Variant::VT_UI1 {
             return Some(raw.Anonymous.bVal.min(100));
         }
     }
@@ -968,7 +966,7 @@ const THEME_KEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\Current
 pub fn read_dark_mode() -> bool {
     unsafe {
         let mut hk = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, THEME_KEY, 0, KEY_READ, &mut hk).is_err() {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, THEME_KEY, Some(0), KEY_READ, &mut hk).is_err() {
             return false;
         }
         let mut val = 1u32;
@@ -990,13 +988,13 @@ pub fn read_dark_mode() -> bool {
 pub fn set_dark_mode(dark: bool) {
     unsafe {
         let mut hk = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, THEME_KEY, 0, KEY_SET_VALUE, &mut hk).is_err() {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, THEME_KEY, Some(0), KEY_SET_VALUE, &mut hk).is_err() {
             return;
         }
         let light: u32 = if dark { 0 } else { 1 };
         let bytes = light.to_le_bytes();
-        let _ = RegSetValueExW(hk, w!("AppsUseLightTheme"), 0, REG_DWORD, Some(&bytes));
-        let _ = RegSetValueExW(hk, w!("SystemUsesLightTheme"), 0, REG_DWORD, Some(&bytes));
+        let _ = RegSetValueExW(hk, w!("AppsUseLightTheme"), Some(0), REG_DWORD, Some(&bytes));
+        let _ = RegSetValueExW(hk, w!("SystemUsesLightTheme"), Some(0), REG_DWORD, Some(&bytes));
         let _ = RegCloseKey(hk);
         let msg = w!("ImmersiveColorSet");
         let _ = SendMessageTimeoutW(

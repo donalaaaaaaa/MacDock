@@ -37,7 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     FindWindowW, GetCursorPos, GetMessageW, IsWindow, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, HMENU, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    TranslateMessage, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
     TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
     WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
@@ -220,9 +220,9 @@ impl HitWindow {
                 0,
                 1,
                 1,
-                HWND::default(),
-                HMENU::default(),
-                hinst,
+                None,
+                None,
+                Some(hinst.into()),
                 None,
             )?;
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA);
@@ -252,12 +252,12 @@ impl HitWindow {
                 || (self.rect.bottom - self.rect.top) != h
                 || self.radius != radius;
             if self.rect != next {
-                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE);
                 self.rect = next;
             }
             if size_changed && radius > 0 {
                 let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
-                let _ = SetWindowRgn(self.hwnd, rgn, false);
+                let _ = SetWindowRgn(self.hwnd, Some(rgn), false);
                 self.radius = radius;
             }
             if show != self.visible {
@@ -835,12 +835,12 @@ impl App {
         hotkeys::start(self.ctrl_hwnd);
         unsafe {
             let _ = RegisterHotKey(
-                self.ctrl_hwnd,
+                Some(self.ctrl_hwnd),
                 HOTKEY_EXIT_ID,
                 HOT_KEY_MODIFIERS((MOD_CONTROL | MOD_ALT | MOD_SHIFT).0),
                 b'Q' as u32,
             );
-            SetTimer(self.ctrl_hwnd, TIMER_POLL, 420, None);
+            SetTimer(Some(self.ctrl_hwnd), TIMER_POLL, 420, None);
         }
         self.dock_dirty = true;
         self.tray_dirty = true;
@@ -852,7 +852,7 @@ impl App {
         self.close_flyout();
         self.close_winlist();
         unsafe {
-            let _ = UnregisterHotKey(self.ctrl_hwnd, HOTKEY_EXIT_ID);
+            let _ = UnregisterHotKey(Some(self.ctrl_hwnd), HOTKEY_EXIT_ID);
         }
         self.dock_hit.hide();
         self.dock_gpu.hide();
@@ -866,7 +866,7 @@ impl App {
     fn ensure_anim_timer(&mut self) {
         if !self.anim_running {
             unsafe {
-                SetTimer(self.ctrl_hwnd, TIMER_ANIM, 16, None);
+                SetTimer(Some(self.ctrl_hwnd), TIMER_ANIM, 16, None);
             }
             self.anim_running = true;
             self.last_frame_at = Instant::now();
@@ -1414,7 +1414,7 @@ impl App {
         }
         self.close_winlist();
         unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(self.ctrl_hwnd, TIMER_TRAY_STOP);
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(self.ctrl_hwnd), TIMER_TRAY_STOP);
         }
         self.close_flyout();
         // Clear any floating Dock tooltip pill ("开始" etc.) BEFORE capturing live behind-window glass!
@@ -1470,11 +1470,11 @@ impl App {
         if self.open_flyout == OpenFlyout::TrayOverflow {
             if defer_tray_stop {
                 unsafe {
-                    SetTimer(self.ctrl_hwnd, TIMER_TRAY_STOP, 300, None);
+                    SetTimer(Some(self.ctrl_hwnd), TIMER_TRAY_STOP, 300, None);
                 }
             } else {
                 unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(self.ctrl_hwnd, TIMER_TRAY_STOP);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(self.ctrl_hwnd), TIMER_TRAY_STOP);
                 }
                 tray::stop();
             }
@@ -1921,7 +1921,7 @@ impl App {
 
         if !moving && self.anim_running {
             unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(self.ctrl_hwnd, TIMER_ANIM);
+                let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(self.ctrl_hwnd), TIMER_ANIM);
             }
             self.anim_running = false;
         }
@@ -4628,7 +4628,7 @@ impl App {
                 TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
                 pt.x,
                 pt.y,
-                0,
+                Some(0),
                 self.ctrl_hwnd,
                 None,
             )
@@ -5076,7 +5076,7 @@ impl App {
                 TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
                 pt.x,
                 pt.y,
-                0,
+                Some(0),
                 self.ctrl_hwnd,
                 None,
             )
@@ -5198,7 +5198,7 @@ impl App {
                     g.1 = nets;
                 }
                 unsafe {
-                    let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
                 }
                 return;
             }
@@ -5209,7 +5209,7 @@ impl App {
                     g.1 = nets;
                 }
                 unsafe {
-                    let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
                 }
             });
             if let Ok(mut g) = slot.lock() {
@@ -5219,7 +5219,7 @@ impl App {
                 }
             }
             unsafe {
-                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
             }
         });
     }
@@ -5242,7 +5242,7 @@ impl App {
                 g.1 = devs;
             }
             unsafe {
-                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
             }
         });
     }
@@ -5485,7 +5485,7 @@ impl App {
                                 }
                             }
                             unsafe {
-                                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                                let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
                             }
                         });
                     } else if self.sys_state.bt_available {
@@ -5515,7 +5515,7 @@ impl App {
                                 }
                             }
                             unsafe {
-                                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                                let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
                             }
                         });
                     }
@@ -5552,7 +5552,7 @@ impl App {
                                         g.1 = nets;
                                     }
                                     unsafe {
-                                        let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                                        let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
                                     }
                                 });
                             } else if net.has_profile {
@@ -5575,7 +5575,7 @@ impl App {
                                         g.1 = nets;
                                     }
                                     unsafe {
-                                        let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                                        let _ = PostMessageW(Some(HWND(notify as *mut _)), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
                                     }
                                 });
                             } else {
@@ -5894,9 +5894,9 @@ fn create_ctrl_window() -> windows::core::Result<HWND> {
             0,
             1,
             1,
-            HWND::default(),
-            HMENU::default(),
-            hinst,
+            None,
+            None,
+            Some(hinst.into()),
             None,
         )
     }
@@ -5968,7 +5968,7 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
             TIMER_POLL => app.poll_tick(),
             TIMER_TRAY_STOP => {
                 unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(app.ctrl_hwnd, TIMER_TRAY_STOP);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(app.ctrl_hwnd), TIMER_TRAY_STOP);
                 }
                 if app.open_flyout != OpenFlyout::TrayOverflow {
                     tray::stop();
@@ -6134,7 +6134,7 @@ unsafe extern "system" fn hit_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         let Ok(mut guard) = cell.try_borrow_mut() else {
             if is_critical_input_msg(msg) {
                 PENDING_INPUT.with(|q| q.borrow_mut().push((role, msg, wp, lp)));
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(h, WM_DRAIN_INPUT, WPARAM(0), LPARAM(0));
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(h), WM_DRAIN_INPUT, WPARAM(0), LPARAM(0));
             }
             return;
         };
@@ -6249,15 +6249,15 @@ fn quit_running_instance() -> bool {
         if hwnd.0.is_null() {
             return false;
         }
-        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         let deadline = Instant::now() + Duration::from_millis(2500);
         while Instant::now() < deadline {
-            if !IsWindow(hwnd).as_bool() {
+            if !IsWindow(Some(hwnd)).as_bool() {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        !IsWindow(hwnd).as_bool()
+        !IsWindow(Some(hwnd)).as_bool()
     }
 }
 
@@ -6327,7 +6327,7 @@ fn main() {
 
     let mut msg = MSG::default();
     unsafe {
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

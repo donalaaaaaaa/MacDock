@@ -59,7 +59,7 @@ pub fn data_dir() -> Option<PathBuf> {
 pub fn is_autostart_enabled() -> bool {
     unsafe {
         let mut hkey = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_READ, &mut hkey).is_err() {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_READ, &mut hkey).is_err() {
             return false;
         }
         let mut len = 0u32;
@@ -75,7 +75,7 @@ pub fn set_autostart_enabled(enable: bool) -> bool {
         if RegCreateKeyExW(
             HKEY_CURRENT_USER,
             RUN_SUBKEY,
-            0,
+            Some(0),
             None,
             REG_OPTION_NON_VOLATILE,
             KEY_SET_VALUE,
@@ -97,7 +97,7 @@ pub fn set_autostart_enabled(enable: bool) -> bool {
                 }
                 let wide: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
                 let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-                RegSetValueExW(hkey, RUN_VALUE, 0, REG_SZ, Some(bytes)).is_ok()
+                RegSetValueExW(hkey, RUN_VALUE, Some(0), REG_SZ, Some(bytes)).is_ok()
             } else {
                 false
             }

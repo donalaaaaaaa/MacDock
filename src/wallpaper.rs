@@ -3,8 +3,8 @@
 use std::ffi::c_void;
 
 use tiny_skia::{IntSize, Pixmap};
-use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{BOOL, GENERIC_READ, HWND, LPARAM, RECT};
+use windows::core::{Interface, BOOL, PCWSTR};
+use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, GetSysColor, ReleaseDC,
     SelectObject, BITMAPINFO, BITMAPINFOHEADER, COLOR_BACKGROUND, DIB_RGB_COLORS, SRCCOPY,
@@ -173,7 +173,7 @@ pub fn capture_live_rect(rect: RECT, blur_radius: usize) -> Option<WallpaperStri
         if sdc.0.is_null() {
             return None;
         }
-        let dc = CreateCompatibleDC(sdc);
+        let dc = CreateCompatibleDC(Some(sdc));
         if dc.0.is_null() {
             ReleaseDC(None, sdc);
             return None;
@@ -190,9 +190,9 @@ pub fn capture_live_rect(rect: RECT, blur_radius: usize) -> Option<WallpaperStri
             ..Default::default()
         };
         let mut bits = std::ptr::null_mut();
-        let out = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok().and_then(|bm| {
-            let old = SelectObject(dc, bm);
-            let ok = BitBlt(dc, 0, 0, w as i32, h as i32, sdc, rect.left, rect.top, SRCCOPY).is_ok();
+        let out = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok().and_then(|bm| {
+            let old = SelectObject(dc, bm.into());
+            let ok = BitBlt(dc, 0, 0, w as i32, h as i32, Some(sdc), rect.left, rect.top, SRCCOPY).is_ok();
             let _ = GdiFlush();
             let res = if ok && !bits.is_null() {
                 let mut v = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
@@ -215,7 +215,7 @@ pub fn capture_live_rect(rect: RECT, blur_radius: usize) -> Option<WallpaperStri
                 None
             };
             SelectObject(dc, old);
-            let _ = DeleteObject(bm);
+            let _ = DeleteObject(bm.into());
             res
         });
         let _ = DeleteDC(dc);
@@ -310,7 +310,7 @@ fn capture_via_progman(strip: RECT) -> Option<Pixmap> {
     }
     unsafe {
         let sdc = GetDC(None);
-        let dc = CreateCompatibleDC(sdc);
+        let dc = CreateCompatibleDC(Some(sdc));
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -323,8 +323,8 @@ fn capture_via_progman(strip: RECT) -> Option<Pixmap> {
             ..Default::default()
         };
         let mut bits = std::ptr::null_mut();
-        let out = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok().and_then(|bm| {
-            let old = SelectObject(dc, bm);
+        let out = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok().and_then(|bm| {
+            let old = SelectObject(dc, bm.into());
             let ok = PrintWindow(host, dc, PRINT_WINDOW_FLAGS(2)).as_bool();
             let _ = GdiFlush();
             let res = if ok {
@@ -345,7 +345,7 @@ fn capture_via_progman(strip: RECT) -> Option<Pixmap> {
                 None
             };
             SelectObject(dc, old);
-            let _ = DeleteObject(bm);
+            let _ = DeleteObject(bm.into());
             res
         });
         let _ = DeleteDC(dc);

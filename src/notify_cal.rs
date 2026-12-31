@@ -330,7 +330,7 @@ const NOTIF_KEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\Current
 pub fn read_dnd() -> bool {
     unsafe {
         let mut hk = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, NOTIF_KEY, 0, KEY_READ, &mut hk).is_err() {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, NOTIF_KEY, Some(0), KEY_READ, &mut hk).is_err() {
             return false;
         }
         let mut val = 1u32;
@@ -355,7 +355,7 @@ pub fn set_dnd(dnd_on: bool) {
         if RegCreateKeyExW(
             HKEY_CURRENT_USER,
             NOTIF_KEY,
-            0,
+            Some(0),
             None,
             REG_OPTION_NON_VOLATILE,
             KEY_SET_VALUE,
@@ -369,7 +369,7 @@ pub fn set_dnd(dnd_on: bool) {
         }
         let toasts_enabled: u32 = if dnd_on { 0 } else { 1 };
         let bytes = toasts_enabled.to_le_bytes();
-        let _ = RegSetValueExW(hk, w!("NOC_GLOBAL_SETTING_TOASTS_ENABLED"), 0, REG_DWORD, Some(&bytes));
+        let _ = RegSetValueExW(hk, w!("NOC_GLOBAL_SETTING_TOASTS_ENABLED"), Some(0), REG_DWORD, Some(&bytes));
         let _ = RegCloseKey(hk);
     }
 }

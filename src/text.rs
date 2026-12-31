@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::core::{implement, PCWSTR};
-use windows::Win32::Foundation::{BOOL, RECT};
+use windows::core::{implement, BOOL, PCWSTR};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWritePixelSnapping_Impl, IDWriteTextLayout,
     IDWriteTextRenderer, IDWriteTextRenderer_Impl, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
@@ -101,7 +101,7 @@ impl IDWriteTextRenderer_Impl for ClearTypeRenderer_Impl {
         measuring_mode: DWRITE_MEASURING_MODE,
         glyph_run: *const DWRITE_GLYPH_RUN,
         _desc: *const DWRITE_GLYPH_RUN_DESCRIPTION,
-        _effect: Option<&windows::core::IUnknown>,
+        _effect: windows_core::Ref<'_, windows::core::IUnknown>,
     ) -> windows::core::Result<()> {
         if glyph_run.is_null() {
             return Ok(());
@@ -212,7 +212,7 @@ impl IDWriteTextRenderer_Impl for ClearTypeRenderer_Impl {
         _x: f32,
         _y: f32,
         _u: *const DWRITE_UNDERLINE,
-        _effect: Option<&windows::core::IUnknown>,
+        _effect: windows_core::Ref<'_, windows::core::IUnknown>,
     ) -> windows::core::Result<()> {
         Ok(())
     }
@@ -223,7 +223,7 @@ impl IDWriteTextRenderer_Impl for ClearTypeRenderer_Impl {
         _x: f32,
         _y: f32,
         _s: *const DWRITE_STRIKETHROUGH,
-        _effect: Option<&windows::core::IUnknown>,
+        _effect: windows_core::Ref<'_, windows::core::IUnknown>,
     ) -> windows::core::Result<()> {
         Ok(())
     }
@@ -233,10 +233,10 @@ impl IDWriteTextRenderer_Impl for ClearTypeRenderer_Impl {
         _ctx: *const core::ffi::c_void,
         _x: f32,
         _y: f32,
-        _obj: Option<&IDWriteInlineObject>,
+        _obj: windows_core::Ref<'_, IDWriteInlineObject>,
         _sideways: BOOL,
         _rtl: BOOL,
-        _effect: Option<&windows::core::IUnknown>,
+        _effect: windows_core::Ref<'_, windows::core::IUnknown>,
     ) -> windows::core::Result<()> {
         Ok(())
     }
