@@ -10,10 +10,11 @@ use windows::core::{w, BOOL, GUID};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetCursorPos,
     GetSystemMetrics, IsWindow, PostMessageW, RegisterClassW, RegisterWindowMessageW, SendMessageTimeoutW,
-    SendNotifyMessageW, SetTimer, SetWindowPos, HICON, HWND_TOPMOST, SMTO_ABORTIFHUNG, SM_CXSMICON,
+    SendNotifyMessageW, SetTimer, SetWindowPos, HICON, HWND_TOPMOST, SMTO_ABORTIFHUNG, SMTO_BLOCK, SM_CXSMICON,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE, WM_COPYDATA, WM_TIMER, WM_USER, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -123,11 +124,12 @@ fn broadcast_taskbar_created() {
     struct State {
         tracker: crate::shell::ShellTracker,
         msg: u32,
+        own_pid: u32,
     }
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
         let s = &mut *(lp.0 as *mut State);
         let pid = crate::shell::window_pid(h);
-        if pid != 0 && should_tell(s.tracker.process_info(pid).0.as_deref()) {
+        if pid != 0 && pid != s.own_pid && should_tell(s.tracker.process_info(pid).0.as_deref()) {
             let _ = SendNotifyMessageW(h, s.msg, WPARAM(0), LPARAM(0));
         }
         true.into()
@@ -135,10 +137,19 @@ fn broadcast_taskbar_created() {
     let mut s = State {
         tracker: crate::shell::ShellTracker::default(),
         msg: taskbar_created_msg(),
+        own_pid: unsafe { GetCurrentProcessId() },
     };
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut s as *mut _ as isize));
     }
+}
+
+pub fn notify_taskbar_restored() {
+    broadcast_taskbar_created();
+}
+
+pub(crate) fn pack_point_16(x: i32, y: i32) -> usize {
+    (x as u16 as usize) | ((y as u16 as usize) << 16)
 }
 
 pub fn start(notify_hwnd: HWND) -> bool {
@@ -200,11 +211,19 @@ pub fn stop() {
     if !HOST_ACTIVE.swap(false, Ordering::AcqRel) {
         return;
     }
-    HOST_HWND.store(0, Ordering::Release);
-    let host = HOST.with(|h| h.borrow_mut().take());
+    let raw = HOST_HWND.swap(0, Ordering::AcqRel);
+    let host = HOST.with(|h| h.try_borrow_mut().ok().and_then(|mut g| g.take()));
     if let Some(h) = host {
         unsafe {
             let _ = DestroyWindow(h.hwnd);
+        }
+        broadcast_taskbar_created();
+    } else if raw != 0 {
+        let hwnd = HWND(raw as *mut _);
+        unsafe {
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
         }
         broadcast_taskbar_created();
     }
@@ -215,18 +234,27 @@ pub fn restore_on_panic() {
         return;
     }
     let raw = HOST_HWND.swap(0, Ordering::AcqRel);
+    let mut destroyed_sync = false;
     let _ = HOST.try_with(|h| {
         if let Ok(mut g) = h.try_borrow_mut() {
             if let Some(host) = g.take() {
                 unsafe {
                     let _ = DestroyWindow(host.hwnd);
                 }
+                destroyed_sync = true;
             }
         }
     });
-    if raw != 0 {
+    if !destroyed_sync && raw != 0 {
+        let hwnd = HWND(raw as *mut _);
         unsafe {
-            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let deadline = Instant::now() + Duration::from_millis(150);
+                while Instant::now() < deadline && IsWindow(Some(hwnd)).as_bool() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
         }
     }
     broadcast_taskbar_created();
@@ -256,8 +284,8 @@ pub fn send_mouse(ic: &TrayIcon, mouse_msg: u32) {
         }
         let (wp, lp) = if ic.version >= 4 {
             (
-                ((pt.x as u16 as usize) | ((pt.y as u16 as usize) << 16)),
-                ((mouse_msg as u16 as usize) | ((ic.uid as u16 as usize) << 16)) as isize,
+                pack_point_16(pt.x, pt.y),
+                pack_point_16(mouse_msg as i32, ic.uid as i32) as isize,
             )
         } else {
             (ic.uid as usize, mouse_msg as isize)
@@ -407,10 +435,9 @@ fn on_identify(host: &Host, b: &[u8]) -> isize {
         return 0;
     };
     let r = ic.place;
-    let mk = |x: i32, y: i32| ((x as u16 as usize) | ((y as u16 as usize) << 16)) as isize;
     match msg {
-        1 => mk(r.left, r.top),
-        2 => mk(r.right, r.bottom),
+        1 => pack_point_16(r.left, r.top) as isize,
+        2 => pack_point_16(r.right, r.bottom) as isize,
         _ => 0,
     }
 }
@@ -446,7 +473,17 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             return Some(LRESULT(0));
                         };
                         let mut out = 0usize;
-                        if SendMessageTimeoutW(ex, WM_COPYDATA, wp, lp, SMTO_ABORTIFHUNG, 200, Some(&mut out)).0 == 0 {
+                        if SendMessageTimeoutW(
+                            ex,
+                            WM_COPYDATA,
+                            wp,
+                            lp,
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                            200,
+                            Some(&mut out),
+                        )
+                        .0 == 0
+                        {
                             Some(LRESULT(0))
                         } else {
                             Some(LRESULT(out as isize))
@@ -483,5 +520,14 @@ mod tests {
         assert!(is_builtin_system_tray_icon(0, Some(SYSTEM_TRAY_GUIDS[1]), ""));
         assert!(is_builtin_system_tray_icon(0, Some(SYSTEM_TRAY_GUIDS[2]), ""));
         assert!(!is_builtin_system_tray_icon(0, None, "FlClash"));
+    }
+
+    #[test]
+    fn pack_point_16_handles_negative_coordinates_without_64bit_sign_extension() {
+        let packed = pack_point_16(-120, -45);
+        assert_eq!(packed >> 32, 0, "upper 32 bits must stay zero on 64-bit");
+        let x = (packed & 0xFFFF) as u16 as i16;
+        let y = ((packed >> 16) & 0xFFFF) as u16 as i16;
+        assert_eq!((x, y), (-120, -45));
     }
 }

@@ -15,11 +15,35 @@ use windows::Win32::Graphics::Imaging::{
     WICDecodeMetadataCacheOnDemand, WICRect,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowRect, IsHungAppWindow, IsWindowVisible, SystemParametersInfoW,
     SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
+
+const MAX_WALLPAPER_DIM: u32 = 16_384;
+const MAX_WALLPAPER_PIXELS: usize = 64_000_000;
+
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init_sta() -> Self {
+        let ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        Self(ok)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
 
 pub struct WallpaperStrip {
     pub pixmap: Pixmap,
@@ -165,9 +189,10 @@ pub fn blur_pixmap_separable(pm: &mut Pixmap, radius: usize) {
 pub fn capture_live_rect(rect: RECT, blur_radius: usize) -> Option<WallpaperStrip> {
     let w = (rect.right - rect.left).max(0) as u32;
     let h = (rect.bottom - rect.top).max(0) as u32;
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || w > MAX_WALLPAPER_DIM || h > MAX_WALLPAPER_DIM {
         return None;
     }
+    let total_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     unsafe {
         let sdc = GetDC(None);
         if sdc.0.is_null() {
@@ -191,30 +216,42 @@ pub fn capture_live_rect(rect: RECT, blur_radius: usize) -> Option<WallpaperStri
         };
         let mut bits = std::ptr::null_mut();
         let out = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok().and_then(|bm| {
-            let old = SelectObject(dc, bm.into());
-            let ok = BitBlt(dc, 0, 0, w as i32, h as i32, Some(sdc), rect.left, rect.top, SRCCOPY).is_ok();
-            let _ = GdiFlush();
-            let res = if ok && !bits.is_null() {
-                let mut v = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
-                for p in v.chunks_exact_mut(4) {
-                    p[3] = 255;
-                }
-                Pixmap::from_vec(v, IntSize::from_wh(w, h)?).map(|mut pm| {
-                    let avg_luma = average_luma(&pm);
-                    if blur_radius > 0 {
-                        blur_pixmap_separable(&mut pm, blur_radius);
-                    }
-                    WallpaperStrip {
-                        pixmap: pm,
-                        origin_x: rect.left,
-                        origin_y: rect.top,
-                        avg_luma,
-                    }
-                })
+            let res = if !bits.is_null() {
+                let old = SelectObject(dc, bm.into());
+                let inner = if !old.is_invalid() {
+                    let ok = BitBlt(dc, 0, 0, w as i32, h as i32, Some(sdc), rect.left, rect.top, SRCCOPY).is_ok();
+                    let _ = GdiFlush();
+                    let cap = if ok {
+                        let mut v = std::slice::from_raw_parts(bits as *const u8, total_bytes).to_vec();
+                        for p in v.chunks_exact_mut(4) {
+                            p[3] = 255;
+                        }
+                        IntSize::from_wh(w, h)
+                            .and_then(|sz| Pixmap::from_vec(v, sz))
+                            .map(|mut pm| {
+                                let avg_luma = average_luma(&pm);
+                                if blur_radius > 0 {
+                                    blur_pixmap_separable(&mut pm, blur_radius);
+                                }
+                                WallpaperStrip {
+                                    pixmap: pm,
+                                    origin_x: rect.left,
+                                    origin_y: rect.top,
+                                    avg_luma,
+                                }
+                            })
+                    } else {
+                        None
+                    };
+                    SelectObject(dc, old);
+                    cap
+                } else {
+                    None
+                };
+                inner
             } else {
                 None
             };
-            SelectObject(dc, old);
             let _ = DeleteObject(bm.into());
             res
         });
@@ -300,6 +337,9 @@ fn capture_via_progman(strip: RECT) -> Option<Pixmap> {
         return None;
     }
     let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 || w as u32 > MAX_WALLPAPER_DIM || h as u32 > MAX_WALLPAPER_DIM {
+        return None;
+    }
     let x0 = (strip.left - r.left).clamp(0, w);
     let y0 = (strip.top - r.top).clamp(0, h);
     let x1 = (strip.right - r.left).clamp(x0, w);
@@ -308,9 +348,20 @@ fn capture_via_progman(strip: RECT) -> Option<Pixmap> {
     if cw == 0 || ch == 0 {
         return None;
     }
+    let src_bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let dst_bytes = (cw as usize).checked_mul(ch as usize)?.checked_mul(4)?;
+    let expect_non_black = spi_wallpaper().is_some_and(|p| !p.is_empty())
+        || unsafe { GetSysColor(COLOR_BACKGROUND) } != 0;
     unsafe {
         let sdc = GetDC(None);
+        if sdc.0.is_null() {
+            return None;
+        }
         let dc = CreateCompatibleDC(Some(sdc));
+        if dc.0.is_null() {
+            ReleaseDC(None, sdc);
+            return None;
+        }
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -324,27 +375,41 @@ fn capture_via_progman(strip: RECT) -> Option<Pixmap> {
         };
         let mut bits = std::ptr::null_mut();
         let out = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok().and_then(|bm| {
-            let old = SelectObject(dc, bm.into());
-            let ok = PrintWindow(host, dc, PRINT_WINDOW_FLAGS(2)).as_bool();
-            let _ = GdiFlush();
-            let res = if ok {
-                let src = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
-                let mut v = vec![0u8; (cw * ch * 4) as usize];
-                let src_stride = w as usize * 4;
-                let dst_stride = cw as usize * 4;
-                for row in 0..ch as usize {
-                    let s_off = (y0 as usize + row) * src_stride + x0 as usize * 4;
-                    let d_off = row * dst_stride;
-                    v[d_off..d_off + dst_stride].copy_from_slice(&src[s_off..s_off + dst_stride]);
-                }
-                for p in v.chunks_exact_mut(4) {
-                    p[3] = 255;
-                }
-                has_rgb(&v).then(|| Pixmap::from_vec(v, IntSize::from_wh(cw, ch)?)).flatten()
+            let res = if !bits.is_null() {
+                let old = SelectObject(dc, bm.into());
+                let inner = if !old.is_invalid() {
+                    let ok = PrintWindow(host, dc, PRINT_WINDOW_FLAGS(2)).as_bool();
+                    let _ = GdiFlush();
+                    let cap = if ok {
+                        let src = std::slice::from_raw_parts(bits as *const u8, src_bytes);
+                        let mut v = vec![0u8; dst_bytes];
+                        let src_stride = w as usize * 4;
+                        let dst_stride = cw as usize * 4;
+                        for row in 0..ch as usize {
+                            let s_off = (y0 as usize + row) * src_stride + x0 as usize * 4;
+                            let d_off = row * dst_stride;
+                            v[d_off..d_off + dst_stride].copy_from_slice(&src[s_off..s_off + dst_stride]);
+                        }
+                        for p in v.chunks_exact_mut(4) {
+                            p[3] = 255;
+                        }
+                        if !expect_non_black || has_rgb(&v) {
+                            IntSize::from_wh(cw, ch).and_then(|sz| Pixmap::from_vec(v, sz))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    SelectObject(dc, old);
+                    cap
+                } else {
+                    None
+                };
+                inner
             } else {
                 None
             };
-            SelectObject(dc, old);
             let _ = DeleteObject(bm.into());
             res
         });
@@ -356,7 +421,7 @@ fn capture_via_progman(strip: RECT) -> Option<Pixmap> {
 
 fn spi_wallpaper() -> Option<String> {
     unsafe {
-        let mut buf = [0u16; 520];
+        let mut buf = [0u16; 1024];
         SystemParametersInfoW(
             SPI_GETDESKWALLPAPER,
             buf.len() as u32,
@@ -365,13 +430,23 @@ fn spi_wallpaper() -> Option<String> {
         )
         .ok()?;
         let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        Some(String::from_utf16_lossy(&buf[..n]))
+        let s = String::from_utf16_lossy(&buf[..n]);
+        if crate::shell::is_unc_path(&s) {
+            return None;
+        }
+        Some(s)
     }
 }
 
 fn capture_via_file(mw: u32, mh: u32, sx: i32, sy: i32, sw: u32, sh: u32) -> Option<Pixmap> {
-    let mut path = spi_wallpaper()?;
-    if path.is_empty() || !std::path::Path::new(&path).is_file() {
+    if mw == 0 || mh == 0 || sw == 0 || sh == 0 || sw > MAX_WALLPAPER_DIM || sh > MAX_WALLPAPER_DIM {
+        return None;
+    }
+    let out_bytes = (sw as usize).checked_mul(sh as usize)?.checked_mul(4)?;
+    let out_stride = sw.checked_mul(4)?;
+
+    let mut path = spi_wallpaper().unwrap_or_default();
+    if path.is_empty() || crate::shell::is_unc_path(&path) || !std::path::Path::new(&path).is_file() {
         let fallback = format!(
             r"{}\Microsoft\Windows\Themes\TranscodedWallpaper",
             std::env::var("APPDATA").ok()?
@@ -382,6 +457,7 @@ fn capture_via_file(mw: u32, mh: u32, sx: i32, sy: i32, sw: u32, sh: u32) -> Opt
             return None;
         }
     }
+    let _com = ComGuard::init_sta();
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let wp = wide(&path);
@@ -396,12 +472,20 @@ fn capture_via_file(mw: u32, mh: u32, sx: i32, sy: i32, sw: u32, sh: u32) -> Opt
         let frame: IWICBitmapSource = dec.GetFrame(0).ok()?.cast().ok()?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || w > MAX_WALLPAPER_DIM || h > MAX_WALLPAPER_DIM {
             return None;
         }
         let s = (mw as f64 / w as f64).max(mh as f64 / h as f64);
-        let dw = ((w as f64 * s).ceil() as u32).max(mw);
-        let dh = ((h as f64 * s).ceil() as u32).max(mh);
+        let dw_f = (w as f64 * s).ceil();
+        let dh_f = (h as f64 * s).ceil();
+        if !dw_f.is_finite() || !dh_f.is_finite() || dw_f > MAX_WALLPAPER_DIM as f64 || dh_f > MAX_WALLPAPER_DIM as f64 {
+            return None;
+        }
+        let dw = (dw_f as u32).max(mw);
+        let dh = (dh_f as u32).max(mh);
+        if (dw as usize).checked_mul(dh as usize).is_none_or(|px| px > MAX_WALLPAPER_PIXELS) {
+            return None;
+        }
         let sc = f.CreateBitmapScaler().ok()?;
         sc.Initialize(&frame, dw, dh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
         let cv = f.CreateFormatConverter().ok()?;
@@ -422,15 +506,19 @@ fn capture_via_file(mw: u32, mh: u32, sx: i32, sy: i32, sw: u32, sh: u32) -> Opt
             Width: sw as i32,
             Height: sh as i32,
         };
-        let mut v = vec![0u8; (sw * sh * 4) as usize];
-        cv.CopyPixels(&rc, sw * 4, &mut v).ok()?;
+        let mut v = vec![0u8; out_bytes];
+        cv.CopyPixels(&rc, out_stride, &mut v).ok()?;
         Pixmap::from_vec(v, IntSize::from_wh(sw, sh)?)
     }
 }
 
 fn solid_background(w: u32, h: u32) -> Pixmap {
     let c = unsafe { GetSysColor(COLOR_BACKGROUND) };
-    let mut pm = Pixmap::new(w.max(1), h.max(1)).expect("solid wallpaper pixmap");
+    let cw = w.clamp(1, MAX_WALLPAPER_DIM);
+    let ch = h.clamp(1, MAX_WALLPAPER_DIM);
+    let mut pm = Pixmap::new(cw, ch)
+        .or_else(|| Pixmap::new(1, 1))
+        .expect("1x1 fallback wallpaper pixmap");
     let (r, g, b) = ((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8);
     // BGRA buffer layout
     for px in pm.data_mut().chunks_exact_mut(4) {

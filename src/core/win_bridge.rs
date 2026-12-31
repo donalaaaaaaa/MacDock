@@ -13,6 +13,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
 };
+use windows::Win32::UI::Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, RegisterWindowMessageW, WM_APP, WM_CLOSE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_QUERYENDSESSION, WNDCLASSW,
@@ -27,6 +28,8 @@ const HOTKEY_EXIT_ID: i32 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BridgeEvent {
     TaskbarCreated,
+    AppBarPosChanged,
+    AppBarFullscreen(bool),
     HotkeyWinX,
     HotkeyWinA,
     HotkeyWinN,
@@ -140,6 +143,12 @@ unsafe extern "system" fn bridge_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 hotkeys::HOTKEY_WIN_X => Some(BridgeEvent::HotkeyWinX),
                 hotkeys::HOTKEY_WIN_A => Some(BridgeEvent::HotkeyWinA),
                 hotkeys::HOTKEY_WIN_N => Some(BridgeEvent::HotkeyWinN),
+                _ => None,
+            }
+        } else if msg == CB_APPBAR {
+            match wp.0 as u32 {
+                ABN_POSCHANGED => Some(BridgeEvent::AppBarPosChanged),
+                ABN_FULLSCREENAPP => Some(BridgeEvent::AppBarFullscreen(lp.0 != 0)),
                 _ => None,
             }
         } else if msg == tray::WM_TRAY_DATA {

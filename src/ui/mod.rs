@@ -495,6 +495,19 @@ impl WorkspaceState {
                     );
                 }
             }
+            BridgeEvent::AppBarPosChanged => {
+                if !self.core.fullscreen_hidden {
+                    let _ = taskbar::reserve_bottom(
+                        self.ctrl_hwnd(),
+                        self.core.display.rect,
+                        self.core.geom.reserve_px,
+                        CB_APPBAR,
+                    );
+                }
+            }
+            BridgeEvent::AppBarFullscreen(_) => {
+                self.poll_tick(cx);
+            }
             BridgeEvent::HotkeyWinX => self.toggle_flyout(OpenFlyout::StartMenu, cx),
             BridgeEvent::HotkeyWinA => self.toggle_flyout(OpenFlyout::QuickControl, cx),
             BridgeEvent::HotkeyWinN => self.toggle_flyout(OpenFlyout::NotifyCalendar, cx),
@@ -799,6 +812,8 @@ impl WorkspaceState {
             return;
         }
         self.shutting_down = true;
+        self.core.focus_timer.stop();
+        notify_cal::restore_focus_dnd_on_exit();
         hotkeys::stop();
         self.close_flyout(cx);
         self.close_winlist(cx);

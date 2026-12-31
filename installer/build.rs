@@ -110,12 +110,24 @@ fn main() {
     println!("cargo:rerun-if-changed={}", payload_exe.display());
     println!("cargo:rerun-if-changed=build.rs");
 
-    assert!(
-        payload_exe.is_file(),
-        "Payload binary not found at {}. Run `cargo build --release` first.",
-        payload_exe.display()
-    );
-    println!("cargo:rustc-env=MACDOCK_EMBED_EXE={}", payload_exe.display());
+    let embed_path = if payload_exe.is_file() {
+        payload_exe
+    } else if env::var("PROFILE").as_deref() != Ok("release") {
+        let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+        let dummy = out.join("macdock-debug-placeholder.bin");
+        fs::write(&dummy, b"").expect("write debug placeholder payload");
+        println!(
+            "cargo:warning=Payload {} missing; using empty debug/test placeholder (release builds require winbar-a.exe)",
+            payload_exe.display()
+        );
+        dummy
+    } else {
+        panic!(
+            "Payload binary not found at {}. Run `cargo build --release` first.",
+            payload_exe.display()
+        );
+    };
+    println!("cargo:rustc-env=MACDOCK_EMBED_EXE={}", embed_path.display());
 
     if env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let target = env::var("TARGET").unwrap_or_default();

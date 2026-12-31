@@ -28,9 +28,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindow, PostMessageW, WM_CLOSE};
 
 fn run_smoke_test() -> i32 {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
     let result = (|| -> Result<(), String> {
         let st = core::CoreState::new(true);
         let mon = st.display.rect;
@@ -99,8 +97,10 @@ fn run_smoke_test() -> i32 {
         );
         Ok(())
     })();
-    unsafe {
-        CoUninitialize();
+    if com_ok {
+        unsafe {
+            CoUninitialize();
+        }
     }
     match result {
         Ok(()) => 0,
@@ -153,8 +153,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "--restore") {
         let _ = quit_running_instance();
+        notify_cal::restore_focus_dnd_on_exit();
         tray::restore_on_panic();
         taskbar::restore(true);
+        tray::notify_taskbar_restored();
         println!("WinBarA: native Windows taskbar restored.");
         return;
     }
@@ -164,6 +166,7 @@ fn main() {
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        notify_cal::restore_focus_dnd_on_exit();
         tray::restore_on_panic();
         taskbar::restore(false);
         prev_hook(info);
@@ -180,6 +183,7 @@ fn main() {
         Ok(p) => Rc::new(p),
         Err(e) => {
             eprintln!("MacDock GPUI WindowsPlatform init error: {e}");
+            notify_cal::restore_focus_dnd_on_exit();
             taskbar::restore(false);
             return;
         }
@@ -189,6 +193,7 @@ fn main() {
         ui::WorkspaceState::bootstrap(cx);
     });
 
+    notify_cal::restore_focus_dnd_on_exit();
     tray::stop();
     taskbar::restore(false);
 }

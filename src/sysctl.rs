@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use windows::core::{w, BSTR, GUID, HSTRING, PCSTR, PCWSTR};
@@ -22,7 +22,7 @@ use windows::Win32::NetworkManagement::WiFi::{
     WlanGetAvailableNetworkList, WlanOpenHandle, WlanRegisterNotification, WlanScan, DOT11_BSS_TYPE,
     L2_NOTIFICATION_DATA, WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_CONNECTED,
     WLAN_AVAILABLE_NETWORK_HAS_PROFILE, WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS,
-    WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE,
+    WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -40,11 +40,44 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
+
+const WMI_NEXT_TIMEOUT_MS: i32 = 3_000;
+
+static WIFI_GEN: AtomicU64 = AtomicU64::new(0);
+static BT_GEN: AtomicU64 = AtomicU64::new(0);
+static POWER_SAVER_GEN: AtomicU64 = AtomicU64::new(0);
+static DARK_MODE_GEN: AtomicU64 = AtomicU64::new(0);
+static REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct ComMtaGuard(bool);
+
+impl ComMtaGuard {
+    fn init() -> Self {
+        let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        Self(ok)
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct FlagResetGuard(&'static AtomicBool);
+
+impl Drop for FlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SysState {
@@ -174,10 +207,14 @@ pub fn read_wifi_connection() -> (bool, String) {
         level,
         Some(NetworkConnectivityLevel::InternetAccess | NetworkConnectivityLevel::LocalAccess)
     );
+    let is_wlan = profile.IsWlanConnectionProfile().unwrap_or(false);
     let name = profile
         .ProfileName()
         .map(|s| s.to_string())
-        .unwrap_or_else(|_| "已连接".to_string());
+        .unwrap_or_else(|_| if is_wlan { "Wi-Fi".to_string() } else { "以太网".to_string() });
+    if !is_wlan {
+        return (false, if connected { name } else { "未连接".to_string() });
+    }
     (connected, name)
 }
 
@@ -189,8 +226,13 @@ fn first_wlan_interface(client: HANDLE) -> Option<(GUID, bool)> {
         }
         let count = (*list_ptr).dwNumberOfItems as usize;
         let out = if count > 0 {
-            let first = &*(*list_ptr).InterfaceInfo.as_ptr();
-            Some((first.InterfaceGuid, first.isState == wlan_interface_state_connected))
+            let base = std::ptr::addr_of!((*list_ptr).InterfaceInfo) as *const WLAN_INTERFACE_INFO;
+            let ifaces = std::slice::from_raw_parts(base, count);
+            let chosen = ifaces
+                .iter()
+                .find(|i| i.isState == wlan_interface_state_connected)
+                .unwrap_or(&ifaces[0]);
+            Some((chosen.InterfaceGuid, chosen.isState == wlan_interface_state_connected))
         } else {
             None
         };
@@ -495,14 +537,20 @@ pub fn read_radio_on(kind: RadioKind) -> Option<bool> {
 }
 
 pub fn set_radio_on(kind: RadioKind, on: bool) {
-    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+    match kind {
+        RadioKind::WiFi => {
+            WIFI_GEN.fetch_add(1, Ordering::AcqRel);
+        }
+        RadioKind::Bluetooth => {
+            BT_GEN.fetch_add(1, Ordering::AcqRel);
+        }
+        _ => {}
+    }
+    let _com = ComMtaGuard::init();
     if let Some(r) = find_radio(kind) {
         let _ = r
             .SetStateAsync(if on { RadioState::On } else { RadioState::Off })
             .and_then(|o| o.join());
-    }
-    if com {
-        unsafe { CoUninitialize() };
     }
 }
 
@@ -544,19 +592,28 @@ fn extract_bt_mac_hex(s: &str) -> Option<String> {
             return Some(hex[..12].to_string());
         }
     }
-    // Match colon-separated MAC like `f1:7c:b1:4b:ab:40` in WinRT DeviceInformation.Id
-    // Use the LAST match because WinRT IDs embed `<adapter_mac>-<device_mac>`.
+    // Match colon-separated MAC like `f1:7c:b1:4b:ab:40` purely on ASCII bytes (UTF-8 boundary safe).
+    // Scan from the end because WinRT IDs embed `<adapter_mac>-<device_mac>`.
     let bytes = lower.as_bytes();
-    for i in (0..bytes.len().saturating_sub(16)).rev() {
-        if bytes[i + 2] == b':'
-            && bytes[i + 5] == b':'
-            && bytes[i + 8] == b':'
-            && bytes[i + 11] == b':'
-            && bytes[i + 14] == b':'
-        {
-            let slice = &lower[i..i + 17];
-            let hex: String = slice.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-            if hex.len() == 12 {
+    if bytes.len() < 17 {
+        return None;
+    }
+    for i in (0..=bytes.len() - 17).rev() {
+        let w = &bytes[i..i + 17];
+        if w[2] == b':' && w[5] == b':' && w[8] == b':' && w[11] == b':' && w[14] == b':' {
+            let mut hex = String::with_capacity(12);
+            let mut all_hex = true;
+            for (idx, &b) in w.iter().enumerate() {
+                if matches!(idx, 2 | 5 | 8 | 11 | 14) {
+                    continue;
+                }
+                if !b.is_ascii_hexdigit() {
+                    all_hex = false;
+                    break;
+                }
+                hex.push(b as char);
+            }
+            if all_hex && hex.len() == 12 {
                 return Some(hex);
             }
         }
@@ -660,13 +717,13 @@ fn read_bluetooth_battery_maps() -> (HashMap<GUID, u8>, HashMap<String, u8>) {
 /// `BluetoothDevice` + `BluetoothLEDevice` paired selectors (avoids 30s active AEP discovery stalls),
 /// enriched with live Windows PnP Bluetooth battery percentages.
 pub fn list_bluetooth_devices() -> Vec<BtDevice> {
-    use std::collections::HashSet;
     use windows::core::Interface;
     use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
 
+    let _com = ComMtaGuard::init();
     let (bat_by_container, bat_by_mac) = read_bluetooth_battery_maps();
-    let mut out = Vec::new();
-    let mut seen = HashSet::<String>::new();
+    let mut out: Vec<BtDevice> = Vec::new();
+    let mut idx_by_name = HashMap::<String, usize>::new();
     let props = IIterable::<HSTRING>::from(vec![
         HSTRING::from("System.Devices.Aep.IsConnected"),
         HSTRING::from("System.Devices.ContainerId"),
@@ -689,7 +746,7 @@ pub fn list_bluetooth_devices() -> Vec<BtDevice> {
         for dev in coll {
             let Ok(name) = dev.Name().map(|s| s.to_string()) else { continue };
             let name = name.trim().to_string();
-            if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
+            if name.is_empty() {
                 continue;
             }
             let id = dev.Id().map(|s| s.to_string()).unwrap_or_default();
@@ -715,7 +772,17 @@ pub fn list_bluetooth_devices() -> Vec<BtDevice> {
             let battery_pct = container_id
                 .and_then(|cid| bat_by_container.get(&cid).copied())
                 .or_else(|| extract_bt_mac_hex(&id).and_then(|mac| bat_by_mac.get(&mac).copied()));
+            let key = name.to_ascii_lowercase();
+            if let Some(&idx) = idx_by_name.get(&key) {
+                // Merge dual-mode Classic + BLE entries so connected status & battery are never dropped
+                out[idx].connected |= connected;
+                if out[idx].battery_pct.is_none() {
+                    out[idx].battery_pct = battery_pct;
+                }
+                continue;
+            }
             let category = classify_bt_device(&name, &id);
+            idx_by_name.insert(key, out.len());
             out.push(BtDevice {
                 name,
                 connected,
@@ -770,7 +837,7 @@ fn wmi_first(svc: &IWbemServices, query: &str) -> Option<IWbemClassObject> {
             .ok()?;
         let mut objs = [None];
         let mut n = 0u32;
-        if en.Next(WBEM_INFINITE, &mut objs, &mut n).is_ok() && n > 0 {
+        if en.Next(WMI_NEXT_TIMEOUT_MS, &mut objs, &mut n).is_ok() && n > 0 {
             objs[0].take()
         } else {
             None
@@ -819,6 +886,7 @@ fn set_brightness_ioctl(pct: u8) -> bool {
         ) else {
             return false;
         };
+        let mut bytes_returned = 0u32;
         let ok = DeviceIoControl(
             h,
             IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
@@ -826,7 +894,7 @@ fn set_brightness_ioctl(pct: u8) -> bool {
             buf.len() as u32,
             None,
             0,
-            None,
+            Some(&mut bytes_returned),
             None,
         )
         .is_ok();
@@ -891,18 +959,14 @@ fn set_brightness_wmi_on_svc(svc: &IWbemServices, pct: u8) -> bool {
     }
 }
 
-/// Synchronously apply display brightness (ensures COM is initialized for WMI on any thread).
-#[allow(dead_code)]
-pub fn set_brightness(pct: u8) -> bool {
+/// Synchronously apply display brightness (test helper).
+#[cfg(test)]
+fn set_brightness(pct: u8) -> bool {
     if set_brightness_ioctl(pct) {
         return true;
     }
-    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-    let ok = connect_wmi().is_some_and(|svc| set_brightness_wmi_on_svc(&svc, pct));
-    if com {
-        unsafe { CoUninitialize() };
-    }
-    ok
+    let _com = ComMtaGuard::init();
+    connect_wmi().is_some_and(|svc| set_brightness_wmi_on_svc(&svc, pct))
 }
 
 struct BrightnessQueue {
@@ -917,7 +981,7 @@ static BRIGHTNESS_WORKER: LazyLock<Arc<BrightnessQueue>> = LazyLock::new(|| {
     });
     let worker_q = q.clone();
     std::thread::spawn(move || {
-        let _com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        let _com = ComMtaGuard::init();
         let mut cached_svc = connect_wmi();
         loop {
             let pct = {
@@ -990,6 +1054,7 @@ pub fn read_power_saver() -> bool {
 }
 
 pub fn set_power_saver(on: bool) {
+    POWER_SAVER_GEN.fetch_add(1, Ordering::AcqRel);
     let Some(set_fn) = powrprof_api().set else { return };
     let g = if on { GUID_BETTER_BATTERY } else { GUID_BALANCED };
     unsafe {
@@ -1024,6 +1089,7 @@ pub fn read_dark_mode() -> bool {
 }
 
 pub fn set_dark_mode(dark: bool) {
+    DARK_MODE_GEN.fetch_add(1, Ordering::AcqRel);
     unsafe {
         let mut hk = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, THEME_KEY, Some(0), KEY_SET_VALUE, &mut hk).is_err() {
@@ -1034,17 +1100,22 @@ pub fn set_dark_mode(dark: bool) {
         let _ = RegSetValueExW(hk, w!("AppsUseLightTheme"), Some(0), REG_DWORD, Some(&bytes));
         let _ = RegSetValueExW(hk, w!("SystemUsesLightTheme"), Some(0), REG_DWORD, Some(&bytes));
         let _ = RegCloseKey(hk);
-        let msg = w!("ImmersiveColorSet");
-        let _ = SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            WPARAM(0),
-            LPARAM(msg.as_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            150,
-            None,
-        );
     }
+    // Broadcast theme change off the UI thread so unresponsive top-level windows never stall GPUI.
+    let _ = std::thread::Builder::new()
+        .name("macdock-theme-bcast".into())
+        .spawn(|| unsafe {
+            let msg = w!("ImmersiveColorSet");
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(msg.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                150,
+                None,
+            );
+        });
 }
 
 /// Fast synchronous poll for lightweight telemetry (audio + battery + dark mode + wifi profile).
@@ -1070,39 +1141,61 @@ pub fn read_fast_snapshot(prev: &SysState) -> SysState {
 }
 
 /// Spawn an async worker refresh for slow WMI/Radio queries so the UI thread never stalls.
-/// Preserves any user-modified brightness changed while this refresh was in flight.
+/// Bounded to a single in-flight worker and preserves any user-modified toggles changed while in flight.
 pub fn spawn_full_refresh(slot: Arc<Mutex<SysState>>) {
+    if REFRESH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
     let start_b_gen = BRIGHTNESS_GEN.load(Ordering::Acquire);
-    std::thread::spawn(move || {
-        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-        let (volume, muted) = read_volume();
-        let (battery_pct, charging) = read_battery();
-        let (wifi_connected, wifi_name) = read_wifi_connection();
-        let wifi_on = read_radio_on(RadioKind::WiFi).unwrap_or(wifi_connected);
-        let bt_opt = read_radio_on(RadioKind::Bluetooth);
-        let brightness = read_brightness();
-        let power_saver = read_power_saver();
-        let dark_mode = read_dark_mode();
-        if let Ok(mut s) = slot.lock() {
-            s.volume = volume;
-            s.muted = muted;
-            s.battery_pct = battery_pct;
-            s.charging = charging;
-            s.wifi_connected = wifi_connected;
-            s.wifi_on = wifi_on;
-            s.wifi_name = wifi_name;
-            s.bt_available = bt_opt.is_some();
-            s.bt_on = bt_opt.unwrap_or(false);
-            if BRIGHTNESS_GEN.load(Ordering::Acquire) == start_b_gen && brightness.is_some() {
-                s.brightness = brightness;
+    let start_wifi_gen = WIFI_GEN.load(Ordering::Acquire);
+    let start_bt_gen = BT_GEN.load(Ordering::Acquire);
+    let start_ps_gen = POWER_SAVER_GEN.load(Ordering::Acquire);
+    let start_dark_gen = DARK_MODE_GEN.load(Ordering::Acquire);
+
+    let spawn_res = std::thread::Builder::new()
+        .name("macdock-sys-refresh".into())
+        .spawn(move || {
+            let _flag = FlagResetGuard(&REFRESH_IN_FLIGHT);
+            let _com = ComMtaGuard::init();
+            let (volume, muted) = read_volume();
+            let (battery_pct, charging) = read_battery();
+            let (wifi_connected, wifi_name) = read_wifi_connection();
+            let wifi_on = read_radio_on(RadioKind::WiFi).unwrap_or(wifi_connected);
+            let bt_opt = read_radio_on(RadioKind::Bluetooth);
+            let brightness = read_brightness();
+            let power_saver = read_power_saver();
+            let dark_mode = read_dark_mode();
+            if let Ok(mut s) = slot.lock() {
+                s.volume = volume;
+                s.muted = muted;
+                s.battery_pct = battery_pct;
+                s.charging = charging;
+                s.wifi_connected = wifi_connected;
+                s.wifi_name = wifi_name;
+                if WIFI_GEN.load(Ordering::Acquire) == start_wifi_gen {
+                    s.wifi_on = wifi_on;
+                }
+                if BT_GEN.load(Ordering::Acquire) == start_bt_gen {
+                    s.bt_available = bt_opt.is_some();
+                    s.bt_on = bt_opt.unwrap_or(false);
+                }
+                if BRIGHTNESS_GEN.load(Ordering::Acquire) == start_b_gen && brightness.is_some() {
+                    s.brightness = brightness;
+                }
+                if POWER_SAVER_GEN.load(Ordering::Acquire) == start_ps_gen {
+                    s.power_saver = power_saver;
+                }
+                if DARK_MODE_GEN.load(Ordering::Acquire) == start_dark_gen {
+                    s.dark_mode = dark_mode;
+                }
             }
-            s.power_saver = power_saver;
-            s.dark_mode = dark_mode;
-        }
-        if com {
-            unsafe { CoUninitialize() };
-        }
-    });
+        });
+    if spawn_res.is_err() {
+        REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(test)]
@@ -1129,6 +1222,12 @@ mod tests {
         assert_eq!(
             extract_bt_mac_hex("BluetoothLE#BluetoothLEa0:b1:c2:d3:e4:f5-f1:7c:b1:4b:ab:40"),
             Some("f17cb14bab40".to_string())
+        );
+        // Must never panic on multi-byte UTF-8 characters adjacent to colons
+        assert_eq!(extract_bt_mac_hex("蓝牙设备：a:b:c:d:e:f中文"), None);
+        assert_eq!(
+            extract_bt_mac_hex("蓝牙耳机_aa:bb:cc:dd:ee:ff_测试"),
+            Some("aabbccddeeff".to_string())
         );
     }
 

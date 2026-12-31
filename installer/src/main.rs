@@ -20,7 +20,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Controls::{
@@ -29,9 +30,9 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, FileOpenDialog, IFileOpenDialog, IShellLinkW,
-    SHGetKnownFolderPath, ShellExecuteW, ShellLink, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, KNOWN_FOLDER_FLAG,
-    SIGDN_FILESYSPATH,
+    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Programs,
+    FileOpenDialog, IFileOpenDialog, IShellLinkW, SHGetKnownFolderPath, ShellExecuteW, ShellLink,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, KNOWN_FOLDER_FLAG, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, FindWindowW,
@@ -40,8 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
     BS_PUSHBUTTON, DI_NORMAL, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, HMENU, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR,
     MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_NCDESTROY, WM_PAINT, WM_SETFONT,
+    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const APP_NAME: &str = "MacDock";
@@ -85,12 +86,33 @@ fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
     }
 }
 
+struct ComStaGuard(bool);
+
+impl ComStaGuard {
+    fn init() -> Self {
+        let ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        Self(ok)
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 fn default_install_dir() -> PathBuf {
     if let Some(existing) = read_existing_install_dir() {
         return existing;
     }
     known_folder(&FOLDERID_LocalAppData)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Local"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("MacDockLocal"))
         .join("Programs")
         .join(APP_NAME)
 }
@@ -99,9 +121,10 @@ fn read_reg_sz(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
     unsafe {
         let mut hkey = HKEY::default();
         RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_READ, &mut hkey).ok().ok()?;
+        let mut ty = REG_VALUE_TYPE(0);
         let mut len = 0u32;
-        let res = RegQueryValueExW(hkey, value_name, None, None, None, Some(&mut len));
-        if res.is_err() || len < 2 {
+        let res = RegQueryValueExW(hkey, value_name, None, Some(&mut ty), None, Some(&mut len));
+        if res.is_err() || len < 2 || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
             let _ = RegCloseKey(hkey);
             return None;
         }
@@ -110,17 +133,19 @@ fn read_reg_sz(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
             hkey,
             value_name,
             None,
-            None,
+            Some(&mut ty),
             Some(buf.as_mut_ptr() as *mut u8),
             Some(&mut len),
         )
         .is_ok();
         let _ = RegCloseKey(hkey);
-        if !ok {
+        if !ok || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
             return None;
         }
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let s = String::from_utf16_lossy(&buf[..n]).trim().to_string();
+        let units = (len as usize / 2).min(buf.len());
+        let slice = &buf[..units];
+        let n = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let s = String::from_utf16_lossy(&slice[..n]).trim().to_string();
         (!s.is_empty()).then_some(s)
     }
 }
@@ -231,6 +256,9 @@ struct InstallOpts {
 }
 
 fn perform_install(opts: &InstallOpts) -> Result<(), String> {
+    if PAYLOAD_EXE.is_empty() {
+        return Err("调试占位安装包不包含 MacDock.exe 载荷，请先执行 Release 构建。".to_string());
+    }
     stop_running_macdock();
 
     fs::create_dir_all(&opts.dir).map_err(|e| format!("创建安装目录失败: {e}"))?;
@@ -390,6 +418,11 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
 }
 
 fn is_safe_uninstall_dir(dir: &Path) -> bool {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return false;
+    }
     let Ok(canon) = fs::canonicalize(dir) else {
         return false;
     };
@@ -405,11 +438,15 @@ fn is_safe_uninstall_dir(dir: &Path) -> bool {
     }
     let forbidden = [
         known_folder(&FOLDERID_Desktop),
+        known_folder(&FOLDERID_Downloads),
+        known_folder(&FOLDERID_Documents),
         known_folder(&FOLDERID_LocalAppData),
         known_folder(&FOLDERID_Programs),
         std::env::var_os("USERPROFILE").map(PathBuf::from),
         std::env::var_os("SystemRoot").map(PathBuf::from),
         std::env::var_os("ProgramFiles").map(PathBuf::from),
+        std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
+        Some(std::env::temp_dir()),
     ];
     for f in forbidden.into_iter().flatten() {
         if let Ok(fc) = fs::canonicalize(f) {
@@ -717,7 +754,21 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_COMMAND => {
             let id = wp.0 & 0xFFFF;
-            if let Some(st) = ptr.as_mut() {
+            if !ptr.is_null() {
+                // Copy only Win32 control handles by value BEFORE any modal dialog or DestroyWindow
+                // so no Rust reference to `UiState` is alive across re-entrant window messages.
+                let (h_edit_dir, h_chk_desktop, h_chk_startmenu, h_chk_autostart, h_chk_launch, h_btn_install, h_btn_uninstall) = {
+                    let st = &*ptr;
+                    (
+                        st.h_edit_dir,
+                        st.h_chk_desktop,
+                        st.h_chk_startmenu,
+                        st.h_chk_autostart,
+                        st.h_chk_launch,
+                        st.h_btn_install,
+                        st.h_btn_uninstall,
+                    )
+                };
                 match id {
                     ID_BTN_BROWSE => {
                         if let Some(mut picked) = pick_folder_dialog(hwnd) {
@@ -728,23 +779,23 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                                 picked = picked.join(APP_NAME);
                             }
                             let wtxt = to_wide(&picked.to_string_lossy());
-                            let _ = SetWindowTextW(st.h_edit_dir, PCWSTR(wtxt.as_ptr()));
+                            let _ = SetWindowTextW(h_edit_dir, PCWSTR(wtxt.as_ptr()));
                         }
                     }
                     ID_BTN_INSTALL => {
-                        let dir_txt = get_edit_text(st.h_edit_dir);
+                        let dir_txt = get_edit_text(h_edit_dir);
                         if dir_txt.is_empty() {
                             msg_box(hwnd, "请选择有效的安装目录。", "提示", MB_OK | MB_ICONINFORMATION);
                             return LRESULT(0);
                         }
-                        let _ = EnableWindow(st.h_btn_install, false);
-                        let _ = EnableWindow(st.h_btn_uninstall, false);
+                        let _ = EnableWindow(h_btn_install, false);
+                        let _ = EnableWindow(h_btn_uninstall, false);
                         let opts = InstallOpts {
                             dir: PathBuf::from(&dir_txt),
-                            desktop_shortcut: is_checked(st.h_chk_desktop),
-                            startmenu_shortcuts: is_checked(st.h_chk_startmenu),
-                            autostart: is_checked(st.h_chk_autostart),
-                            launch_after: is_checked(st.h_chk_launch),
+                            desktop_shortcut: is_checked(h_chk_desktop),
+                            startmenu_shortcuts: is_checked(h_chk_startmenu),
+                            autostart: is_checked(h_chk_autostart),
+                            launch_after: is_checked(h_chk_launch),
                             register_windows: true,
                         };
                         match perform_install(&opts) {
@@ -757,8 +808,8 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                                 let _ = DestroyWindow(hwnd);
                             }
                             Err(e) => {
-                                let _ = EnableWindow(st.h_btn_install, true);
-                                let _ = EnableWindow(st.h_btn_uninstall, read_existing_install_dir().is_some());
+                                let _ = EnableWindow(h_btn_install, true);
+                                let _ = EnableWindow(h_btn_uninstall, read_existing_install_dir().is_some());
                                 msg_box(hwnd, &format!("安装失败：\n{e}"), "安装错误", MB_OK | MB_ICONERROR);
                             }
                         }
@@ -800,11 +851,15 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             LRESULT(0)
         }
         WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            // Free GDI fonts/brushes/icons only after all child controls are already destroyed.
             if !ptr.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(ptr));
             }
-            PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -910,179 +965,16 @@ fn run_gui() -> i32 {
         let existing = read_existing_install_dir();
         let init_dir = default_install_dir();
 
-        // Install location label + edit + browse button
-        let lbl_dir = CreateWindowExW(
-            Default::default(),
-            w!("STATIC"),
-            w!("安装位置："),
-            WS_CHILD | WS_VISIBLE,
-            s_px(24, dpi),
-            s_px(102, dpi),
-            s_px(100, dpi),
-            s_px(20, dpi),
-            Some(hwnd),
-            None,
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap();
-        set_ctrl_font(lbl_dir, font_ui);
-
-        let init_dir_w = to_wide(&init_dir.to_string_lossy());
-        let h_edit_dir = CreateWindowExW(
-            WS_EX_CLIENTEDGE,
-            w!("EDIT"),
-            PCWSTR(init_dir_w.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-            s_px(24, dpi),
-            s_px(124, dpi),
-            s_px(382, dpi),
-            s_px(28, dpi),
-            Some(hwnd),
-            Some(HMENU(ID_EDIT_DIR as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap();
-        set_ctrl_font(h_edit_dir, font_ui);
-
-        let h_btn_browse = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("浏览..."),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            s_px(416, dpi),
-            s_px(124, dpi),
-            s_px(80, dpi),
-            s_px(28, dpi),
-            Some(hwnd),
-            Some(HMENU(ID_BTN_BROWSE as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap();
-        set_ctrl_font(h_btn_browse, font_ui);
-
-        let mk_check = |id: usize, y: i32, text: PCWSTR, checked: bool| -> HWND {
-            let h = CreateWindowExW(
-                Default::default(),
-                w!("BUTTON"),
-                text,
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                s_px(24, dpi),
-                s_px(y, dpi),
-                s_px(470, dpi),
-                s_px(22, dpi),
-                Some(hwnd),
-                Some(HMENU(id as *mut _)),
-                Some(hinst.into()),
-                None,
-            )
-            .unwrap();
-            set_ctrl_font(h, font_ui);
-            let _ = SendMessageW(
-                h,
-                BM_SETCHECK,
-                Some(WPARAM(if checked { BST_CHECKED_VAL } else { BST_UNCHECKED_VAL })),
-                Some(LPARAM(0)),
-            );
-            h
-        };
-
-        let h_chk_desktop = mk_check(ID_CHK_DESKTOP, 166, w!("创建桌面快捷方式"), true);
-        let h_chk_startmenu = mk_check(
-            ID_CHK_STARTMENU,
-            194,
-            w!("创建开始菜单程序组（含「恢复原生任务栏」与「卸载」）"),
-            true,
-        );
-        let h_chk_autostart = mk_check(ID_CHK_AUTOSTART, 222, w!("开机自动启动 MacDock"), true);
-        let h_chk_launch = mk_check(ID_CHK_LAUNCH, 250, w!("安装完成后立即启动 MacDock"), true);
-
-        let lbl_hint = CreateWindowExW(
-            Default::default(),
-            w!("STATIC"),
-            w!("安全兜底：随时按 Ctrl+Alt+Shift+Q 或运行「恢复原生任务栏」即可无损恢复系统任务栏。"),
-            WS_CHILD | WS_VISIBLE,
-            s_px(24, dpi),
-            s_px(282, dpi),
-            s_px(472, dpi),
-            s_px(20, dpi),
-            Some(hwnd),
-            None,
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap();
-        set_ctrl_font(lbl_hint, font_hint);
-
-        let install_lbl = if existing.is_some() {
-            w!("升级覆盖安装")
-        } else {
-            w!("立即安装")
-        };
-        let h_btn_install = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            install_lbl,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-            s_px(282, dpi),
-            s_px(308, dpi),
-            s_px(120, dpi),
-            s_px(32, dpi),
-            Some(hwnd),
-            Some(HMENU(ID_BTN_INSTALL as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap();
-        set_ctrl_font(h_btn_install, font_ui);
-
-        let h_btn_uninstall = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("卸载已安装版本"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            s_px(24, dpi),
-            s_px(308, dpi),
-            s_px(122, dpi),
-            s_px(32, dpi),
-            Some(hwnd),
-            Some(HMENU(ID_BTN_UNINSTALL as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap();
-        set_ctrl_font(h_btn_uninstall, font_ui);
-        let _ = EnableWindow(h_btn_uninstall, existing.is_some());
-
-        let h_btn_cancel = CreateWindowExW(
-            Default::default(),
-            w!("BUTTON"),
-            w!("取消"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            s_px(412, dpi),
-            s_px(308, dpi),
-            s_px(84, dpi),
-            s_px(32, dpi),
-            Some(hwnd),
-            Some(HMENU(ID_BTN_CANCEL as *mut _)),
-            Some(hinst.into()),
-            None,
-        )
-        .unwrap();
-        set_ctrl_font(h_btn_cancel, font_ui);
-
-        let state = Box::new(UiState {
+        let mut state = Box::new(UiState {
             _hwnd: hwnd,
             dpi,
-            h_edit_dir,
-            h_chk_desktop,
-            h_chk_startmenu,
-            h_chk_autostart,
-            h_chk_launch,
-            h_btn_install,
-            h_btn_uninstall,
+            h_edit_dir: HWND::default(),
+            h_chk_desktop: HWND::default(),
+            h_chk_startmenu: HWND::default(),
+            h_chk_autostart: HWND::default(),
+            h_chk_launch: HWND::default(),
+            h_btn_install: HWND::default(),
+            h_btn_uninstall: HWND::default(),
             font_title,
             font_sub,
             font_ui,
@@ -1091,13 +983,209 @@ fn run_gui() -> i32 {
             header_brush: CreateSolidBrush(COLORREF(0x00FCF6F0)), // soft ice-blue tint (BGR)
             divider_brush: CreateSolidBrush(COLORREF(0x00EBE2D8)),
         });
+
+        let mut init_controls = || -> Result<(), ()> {
+            // Install location label + edit + browse button
+            let lbl_dir = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("安装位置："),
+                WS_CHILD | WS_VISIBLE,
+                s_px(24, dpi),
+                s_px(102, dpi),
+                s_px(100, dpi),
+                s_px(20, dpi),
+                Some(hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .map_err(|_| ())?;
+            set_ctrl_font(lbl_dir, font_ui);
+
+            let init_dir_w = to_wide(&init_dir.to_string_lossy());
+            state.h_edit_dir = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                w!("EDIT"),
+                PCWSTR(init_dir_w.as_ptr()),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | WS_BORDER
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                s_px(24, dpi),
+                s_px(124, dpi),
+                s_px(382, dpi),
+                s_px(28, dpi),
+                Some(hwnd),
+                Some(HMENU(ID_EDIT_DIR as *mut _)),
+                Some(hinst.into()),
+                None,
+            )
+            .map_err(|_| ())?;
+            set_ctrl_font(state.h_edit_dir, font_ui);
+
+            let h_btn_browse = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!("浏览..."),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                s_px(416, dpi),
+                s_px(124, dpi),
+                s_px(80, dpi),
+                s_px(28, dpi),
+                Some(hwnd),
+                Some(HMENU(ID_BTN_BROWSE as *mut _)),
+                Some(hinst.into()),
+                None,
+            )
+            .map_err(|_| ())?;
+            set_ctrl_font(h_btn_browse, font_ui);
+
+            let mk_check = |id: usize, y: i32, text: PCWSTR, checked: bool| -> Result<HWND, ()> {
+                let h = CreateWindowExW(
+                    Default::default(),
+                    w!("BUTTON"),
+                    text,
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_TABSTOP
+                        | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                    s_px(24, dpi),
+                    s_px(y, dpi),
+                    s_px(470, dpi),
+                    s_px(22, dpi),
+                    Some(hwnd),
+                    Some(HMENU(id as *mut _)),
+                    Some(hinst.into()),
+                    None,
+                )
+                .map_err(|_| ())?;
+                set_ctrl_font(h, font_ui);
+                let _ = SendMessageW(
+                    h,
+                    BM_SETCHECK,
+                    Some(WPARAM(if checked { BST_CHECKED_VAL } else { BST_UNCHECKED_VAL })),
+                    Some(LPARAM(0)),
+                );
+                Ok(h)
+            };
+
+            state.h_chk_desktop = mk_check(ID_CHK_DESKTOP, 166, w!("创建桌面快捷方式"), true)?;
+            state.h_chk_startmenu = mk_check(
+                ID_CHK_STARTMENU,
+                194,
+                w!("创建开始菜单程序组（含「恢复原生任务栏」与「卸载」）"),
+                true,
+            )?;
+            state.h_chk_autostart = mk_check(ID_CHK_AUTOSTART, 222, w!("开机自动启动 MacDock"), true)?;
+            state.h_chk_launch = mk_check(ID_CHK_LAUNCH, 250, w!("安装完成后立即启动 MacDock"), true)?;
+
+            let lbl_hint = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("安全兜底：随时按 Ctrl+Alt+Shift+Q 或运行「恢复原生任务栏」即可无损恢复系统任务栏。"),
+                WS_CHILD | WS_VISIBLE,
+                s_px(24, dpi),
+                s_px(282, dpi),
+                s_px(472, dpi),
+                s_px(20, dpi),
+                Some(hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .map_err(|_| ())?;
+            set_ctrl_font(lbl_hint, font_hint);
+
+            let install_lbl = if existing.is_some() {
+                w!("升级覆盖安装")
+            } else {
+                w!("立即安装")
+            };
+            state.h_btn_install = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                install_lbl,
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                s_px(282, dpi),
+                s_px(308, dpi),
+                s_px(120, dpi),
+                s_px(32, dpi),
+                Some(hwnd),
+                Some(HMENU(ID_BTN_INSTALL as *mut _)),
+                Some(hinst.into()),
+                None,
+            )
+            .map_err(|_| ())?;
+            set_ctrl_font(state.h_btn_install, font_ui);
+
+            state.h_btn_uninstall = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!("卸载已安装版本"),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                s_px(24, dpi),
+                s_px(308, dpi),
+                s_px(122, dpi),
+                s_px(32, dpi),
+                Some(hwnd),
+                Some(HMENU(ID_BTN_UNINSTALL as *mut _)),
+                Some(hinst.into()),
+                None,
+            )
+            .map_err(|_| ())?;
+            set_ctrl_font(state.h_btn_uninstall, font_ui);
+            let _ = EnableWindow(state.h_btn_uninstall, existing.is_some());
+
+            let h_btn_cancel = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!("取消"),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                s_px(412, dpi),
+                s_px(308, dpi),
+                s_px(84, dpi),
+                s_px(32, dpi),
+                Some(hwnd),
+                Some(HMENU(ID_BTN_CANCEL as *mut _)),
+                Some(hinst.into()),
+                None,
+            )
+            .map_err(|_| ())?;
+            set_ctrl_font(h_btn_cancel, font_ui);
+            Ok(())
+        };
+
+        if init_controls().is_err() {
+            let _ = DestroyWindow(hwnd);
+            drop(state);
+            return 1;
+        }
+
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = InvalidateRect(Some(hwnd), None, true);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -1106,13 +1194,15 @@ fn run_gui() -> i32 {
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].trim())
+        .filter(|v| !v.is_empty() && !v.starts_with("--"))
+        .map(ToOwned::to_owned)
 }
 
 fn main() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _com = ComStaGuard::init();
     let args: Vec<String> = std::env::args().collect();
     let silent = args.iter().any(|a| a == "--silent");
     let explicit_dir = arg_value(&args, "--dir").map(PathBuf::from);
@@ -1184,8 +1274,49 @@ fn main() {
         run_gui()
     };
 
-    unsafe {
-        CoUninitialize();
-    }
+    drop(_com);
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arg_value_rejects_missing_or_adjacent_flags() {
+        let a = vec!["setup.exe".into(), "--dir".into(), "--silent".into()];
+        assert_eq!(arg_value(&a, "--dir"), None);
+
+        let b = vec!["setup.exe".into(), "--dir".into(), "   ".into()];
+        assert_eq!(arg_value(&b, "--dir"), None);
+
+        let c = vec!["setup.exe".into(), "--dir".into(), r"C:\Tools\MacDock".into(), "--silent".into()];
+        assert_eq!(arg_value(&c, "--dir").as_deref(), Some(r"C:\Tools\MacDock"));
+    }
+
+    #[test]
+    fn contains_cmd_metachars_blocks_shell_injection() {
+        assert!(contains_cmd_metachars(r#"C:\Apps\Mac&calc.exe"#));
+        assert!(contains_cmd_metachars(r#"C:\Apps\Mac"Dock"#));
+        assert!(contains_cmd_metachars(r#"C:\Apps\%TEMP%\MacDock"#));
+        assert!(contains_cmd_metachars("C:\\Apps\\Mac|Dock"));
+        assert!(!contains_cmd_metachars(r"C:\Users\Alice\AppData\Local\Programs\MacDock"));
+    }
+
+    #[test]
+    fn is_safe_uninstall_dir_rejects_roots_unc_and_unmarked_dirs() {
+        assert!(!is_safe_uninstall_dir(Path::new(r"C:\")));
+        assert!(!is_safe_uninstall_dir(Path::new(r"\\attacker\share\MacDock")));
+        assert!(!is_safe_uninstall_dir(&std::env::temp_dir()));
+
+        // A freshly created deep temp subfolder WITHOUT markers is rejected,
+        // and WITH MacDock.exe marker is accepted.
+        let probe = std::env::temp_dir().join(format!("macdock_uninst_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&probe);
+        fs::create_dir_all(&probe).unwrap();
+        assert!(!is_safe_uninstall_dir(&probe));
+        fs::write(probe.join("MacDock.exe"), b"marker").unwrap();
+        assert!(is_safe_uninstall_dir(&probe));
+        let _ = fs::remove_dir_all(&probe);
+    }
 }

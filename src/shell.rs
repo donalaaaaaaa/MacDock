@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::time::{Duration, Instant};
 
 use tiny_skia::{IntSize, Pixmap};
 use windows::core::{w, Interface, BOOL, PCWSTR, PWSTR};
@@ -76,6 +77,45 @@ pub fn window_pid(h: HWND) -> u32 {
     pid
 }
 
+/// Reject remote UNC/device paths (`\\server\share`, `//server/share`, `\\?\UNC\...`) to prevent
+/// automatic outbound NTLM credential leaks and network hangs. Local extended drive paths
+/// (`\\?\C:\...`) are still permitted.
+pub(crate) fn is_unc_path(s: &str) -> bool {
+    let t = s.trim();
+    if t.starts_with(r"\\") || t.starts_with("//") {
+        if let Some(rest) = t.strip_prefix(r"\\?\").or_else(|| t.strip_prefix(r"\\.\")) {
+            let b = rest.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Validate that a raw serialized PIDL byte slice has well-formed `SHITEMID` length framing
+/// so `SHCreateItemFromIDList` can never over-read past the buffer.
+pub(crate) fn validate_pidl_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 2 || bytes.len() > 65_536 {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut items = 0usize;
+    while pos + 2 <= bytes.len() {
+        let cb = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if cb == 0 {
+            return items > 0;
+        }
+        if cb < 2 || pos.checked_add(cb).is_none_or(|end| end > bytes.len()) {
+            return false;
+        }
+        pos += cb;
+        items += 1;
+    }
+    items > 0 && pos == bytes.len()
+}
+
 fn store_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
     unsafe {
         let pv = store.GetValue(key).ok()?;
@@ -87,15 +127,21 @@ fn store_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
 }
 
 pub fn link_target(parsing: &str) -> Option<String> {
+    if is_unc_path(parsing) {
+        return None;
+    }
     unsafe {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
         let store: IPropertyStore = item.BindToHandler(None, &BHID_PropertyStore).ok()?;
-        store_string(&store, &PKEY_LINK_TARGET)
+        store_string(&store, &PKEY_LINK_TARGET).filter(|s| !is_unc_path(s))
     }
 }
 
 pub fn link_arguments(parsing: &str) -> Option<String> {
+    if is_unc_path(parsing) {
+        return None;
+    }
     unsafe {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
@@ -111,7 +157,7 @@ pub fn link_arguments(parsing: &str) -> Option<String> {
 ///    so the pin survives even if the desktop shortcut is moved or deleted.
 /// 3) Otherwise keep the original `.lnk` path so custom CLI arguments or custom `.ico` stay intact.
 pub fn normalize_shortcut_target(path: &str) -> String {
-    if !path.to_ascii_lowercase().ends_with(".lnk") {
+    if is_unc_path(path) || !path.to_ascii_lowercase().ends_with(".lnk") {
         return path.to_string();
     }
     if let Some(aumid) = item_aumid(path) {
@@ -122,7 +168,9 @@ pub fn normalize_shortcut_target(path: &str) -> String {
     }
     let has_args = link_arguments(path).is_some_and(|a| !a.trim().is_empty());
     if !has_args {
-        if let Some(exe) = link_target(path).filter(|e| std::path::Path::new(e).is_file()) {
+        if let Some(exe) = link_target(path)
+            .filter(|e| !is_unc_path(e) && std::path::Path::new(e).is_file())
+        {
             return exe;
         }
     }
@@ -194,6 +242,9 @@ pub fn heal_broken_pinned_targets(pinned: &mut [String]) -> bool {
 }
 
 pub fn item_aumid(parsing: &str) -> Option<String> {
+    if is_unc_path(parsing) {
+        return None;
+    }
     unsafe {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
@@ -203,6 +254,9 @@ pub fn item_aumid(parsing: &str) -> Option<String> {
 }
 
 pub fn display_name(parsing: &str) -> Option<String> {
+    if is_unc_path(parsing) {
+        return None;
+    }
     unsafe {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
@@ -284,6 +338,9 @@ fn read_taskband_favorites_raw() -> Option<Vec<u8>> {
 }
 
 fn resolve_pidl_to_target(pidl_bytes: &[u8]) -> Option<String> {
+    if !validate_pidl_bytes(pidl_bytes) {
+        return None;
+    }
     // Copy into an aligned buffer with guaranteed 2-byte zero terminator for SHCreateItemFromIDList
     let mut aligned = Vec::<u16>::with_capacity(pidl_bytes.len().div_ceil(2) + 2);
     let mut padded = pidl_bytes.to_vec();
@@ -297,36 +354,44 @@ fn resolve_pidl_to_target(pidl_bytes: &[u8]) -> Option<String> {
         if let Ok(p) = item.GetDisplayName(SIGDN_FILESYSPATH) {
             let s = p.to_string().ok();
             CoTaskMemFree(Some(p.0 as *const c_void));
-            if let Some(path) = s.filter(|s| !s.is_empty() && std::path::Path::new(s).exists()) {
-                if let Some(aumid) = item_aumid(&path) {
-                    return Some(format!(r"shell:AppsFolder\{aumid}"));
-                }
-                return Some(path);
+            if let Some(path) =
+                s.filter(|s| !s.is_empty() && !is_unc_path(s) && std::path::Path::new(s).exists())
+            {
+                return Some(normalize_shortcut_target(&path));
             }
         }
         // 2. Check PropertyStore AUMID (for MSIX / Store / UWP pinned apps like ChatGPT/Codex)
         if let Ok(store) = item.BindToHandler::<_, IPropertyStore>(None, &BHID_PropertyStore) {
             if let Some(aumid) = store_string(&store, &PKEY_AUMID) {
-                return Some(format!(r"shell:AppsFolder\{aumid}"));
+                let apps = format!(r"shell:AppsFolder\{aumid}");
+                if display_name(&apps).is_some() {
+                    return Some(apps);
+                }
             }
         }
         // 3. Fallback: desktop absolute parsing name (e.g. shell:AppsFolder\...)
         if let Ok(p) = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) {
             let s = p.to_string().ok();
             CoTaskMemFree(Some(p.0 as *const c_void));
-            if let Some(spec) = s.filter(|s| !s.is_empty()) {
+            if let Some(spec) = s.filter(|s| !s.is_empty() && !is_unc_path(s)) {
                 let lower = spec.to_ascii_lowercase();
                 if let Some(rest) = lower
                     .strip_prefix(r"::{4234d49b-0245-4df3-b780-3893943456e1}\")
                     .and_then(|_| spec.split_once('\\').map(|(_, r)| r))
                 {
-                    return Some(format!(r"shell:AppsFolder\{rest}"));
+                    let apps = format!(r"shell:AppsFolder\{rest}");
+                    if display_name(&apps).is_some() {
+                        return Some(apps);
+                    }
                 }
                 if lower.starts_with("shell:") || std::path::Path::new(&spec).exists() {
                     return Some(spec);
                 }
                 if spec.contains('!') || spec.contains('.') {
-                    return Some(format!(r"shell:AppsFolder\{spec}"));
+                    let apps = format!(r"shell:AppsFolder\{spec}");
+                    if display_name(&apps).is_some() {
+                        return Some(apps);
+                    }
                 }
             }
         }
@@ -405,16 +470,28 @@ pub struct AppWindow {
 
 #[derive(Default)]
 pub struct ShellTracker {
-    procs: HashMap<u32, (Option<String>, Option<String>)>,
+    procs: HashMap<u32, (Option<String>, Option<String>, Instant)>,
 }
 
 impl ShellTracker {
     pub fn process_info(&mut self, pid: u32) -> (Option<String>, Option<String>) {
-        if let Some(c) = self.procs.get(&pid) {
-            return c.clone();
+        let now = Instant::now();
+        if let Some((exe, aumid, ts)) = self.procs.get(&pid) {
+            let ttl = if exe.is_some() || aumid.is_some() {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(2)
+            };
+            if now.duration_since(*ts) < ttl {
+                return (exe.clone(), aumid.clone());
+            }
         }
         if self.procs.len() > 400 {
-            self.procs.clear();
+            self.procs
+                .retain(|_, (_, _, ts)| now.duration_since(*ts) < Duration::from_secs(15));
+            if self.procs.len() > 400 {
+                self.procs.clear();
+            }
         }
         let mut r = (None, None);
         unsafe {
@@ -432,7 +509,7 @@ impl ShellTracker {
                 let _ = CloseHandle(h);
             }
         }
-        self.procs.insert(pid, r.clone());
+        self.procs.insert(pid, (r.0.clone(), r.1.clone(), now));
         r
     }
 
@@ -600,6 +677,23 @@ pub fn resolve_target_identity(target: &str) -> AppIdentity {
     }
 }
 
+pub(crate) fn aumid_matches_exe_stem(aumid: &str, exe_stem: &str) -> bool {
+    let stem = exe_stem.trim().to_ascii_lowercase();
+    if stem.len() < 4 {
+        return false;
+    }
+    if matches!(
+        stem.as_str(),
+        "app" | "host" | "main" | "client" | "launcher" | "update" | "runtime" | "helper" | "shell" | "windows"
+    ) {
+        return false;
+    }
+    let a = aumid.to_ascii_lowercase();
+    a == stem
+        || a.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| !tok.is_empty() && tok == stem)
+}
+
 impl AppIdentity {
     pub fn matches_window(&self, w: &AppWindow) -> bool {
         if let (Some(ref a1), Some(ref a2)) = (&self.aumid, &w.aumid) {
@@ -618,10 +712,10 @@ impl AppIdentity {
                     return true;
                 }
             }
-            // Also match Electron / Chrome / Edge AUMID shortcuts whose name contains the exe stem
+            // Token-anchored match for Electron / Squirrel / Edge AUMIDs against exe stems
             if let (Some(ref a1), Some(n2)) = (&self.aumid, file_name_lower(we)) {
                 let stem = n2.trim_end_matches(".exe");
-                if stem.len() >= 3 && a1.contains(stem) {
+                if aumid_matches_exe_stem(a1, stem) {
                     return true;
                 }
             }
@@ -632,43 +726,109 @@ impl AppIdentity {
 
 // ---- Actions & Native Win11 Panel Triggers
 
+fn system32_tool_path(name: &str) -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let cand = std::path::PathBuf::from(&root).join("System32").join(name);
+    if cand.is_file() {
+        return cand.to_string_lossy().into_owned();
+    }
+    let win_cand = std::path::PathBuf::from(&root).join(name);
+    if win_cand.is_file() {
+        return win_cand.to_string_lossy().into_owned();
+    }
+    let fallback = std::path::PathBuf::from(r"C:\Windows\System32").join(name);
+    if fallback.is_file() {
+        return fallback.to_string_lossy().into_owned();
+    }
+    name.to_string()
+}
+
+pub(crate) fn resolve_safe_launch(target: &str) -> Option<(String, Option<String>)> {
+    let t = target.trim();
+    if t.is_empty() || is_unc_path(t) || t.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("shell:") {
+        if t.contains('"')
+            || t.contains(';')
+            || t.contains('&')
+            || t.contains('|')
+            || t.contains('<')
+            || t.contains('>')
+            || t.contains('`')
+        {
+            return None;
+        }
+        let explorer = system32_tool_path("explorer.exe");
+        return Some((explorer, Some(format!("\"{t}\""))));
+    }
+    if lower.starts_with("ms-settings:") {
+        if t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '/' | '?' | '=' | '&'))
+        {
+            return Some((t.to_string(), None));
+        }
+        return None;
+    }
+    if !t.contains(['\\', '/', ':']) {
+        match lower.as_str() {
+            "explorer.exe" | "taskmgr.exe" | "devmgmt.msc" | "diskmgmt.msc" | "shutdown.exe" => {
+                return Some((system32_tool_path(&lower), None));
+            }
+            "wt.exe" => {
+                if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                    let wt = std::path::PathBuf::from(local)
+                        .join("Microsoft")
+                        .join("WindowsApps")
+                        .join("wt.exe");
+                    if wt.is_file() {
+                        return Some((wt.to_string_lossy().into_owned(), None));
+                    }
+                }
+                return Some(("wt.exe".to_string(), None));
+            }
+            _ => {}
+        }
+    }
+    if std::path::Path::new(t).exists() {
+        return Some((t.to_string(), None));
+    }
+    None
+}
+
 pub fn launch(target: &str) {
+    let Some((file, args)) = resolve_safe_launch(target) else {
+        return;
+    };
     unsafe {
         let open = wide("open");
-        if target.to_ascii_lowercase().starts_with("shell:") {
-            let exe = wide("explorer.exe");
-            let arg = wide(target);
-            ShellExecuteW(
-                None,
-                PCWSTR(open.as_ptr()),
-                PCWSTR(exe.as_ptr()),
-                PCWSTR(arg.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        } else {
-            let t = wide(target);
-            ShellExecuteW(
-                None,
-                PCWSTR(open.as_ptr()),
-                PCWSTR(t.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
+        let f = wide(&file);
+        let a = args.as_deref().map(wide);
+        ShellExecuteW(
+            None,
+            PCWSTR(open.as_ptr()),
+            PCWSTR(f.as_ptr()),
+            a.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 
 pub fn launch_elevated(target: &str) {
+    let Some((file, args)) = resolve_safe_launch(target) else {
+        return;
+    };
     unsafe {
         let verb = wide("runas");
-        let t = wide(target);
+        let f = wide(&file);
+        let a = args.as_deref().map(wide);
         ShellExecuteW(
             None,
             PCWSTR(verb.as_ptr()),
-            PCWSTR(t.as_ptr()),
-            PCWSTR::null(),
+            PCWSTR(f.as_ptr()),
+            a.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
             PCWSTR::null(),
             SW_SHOWNORMAL,
         );
@@ -771,9 +931,18 @@ pub fn open_run_dialog() {
 }
 
 pub fn launch_with_args(exe: &str, args: &str) {
+    let exe_t = exe.trim();
+    if exe_t.is_empty() || is_unc_path(exe_t) || exe_t.chars().any(|c| c.is_control()) {
+        return;
+    }
+    let resolved = if !exe_t.contains(['\\', '/', ':']) {
+        system32_tool_path(exe_t)
+    } else {
+        exe_t.to_string()
+    };
     unsafe {
         let open = wide("open");
-        let e = wide(exe);
+        let e = wide(&resolved);
         let a = wide(args);
         ShellExecuteW(
             None,
@@ -799,11 +968,11 @@ pub fn sleep_pc() {
 }
 
 pub fn restart_pc() {
-    launch_with_args("shutdown.exe", "/r /t 0");
+    launch_with_args(&system32_tool_path("shutdown.exe"), "/r /t 0");
 }
 
 pub fn shutdown_pc() {
-    launch_with_args("shutdown.exe", "/s /t 0");
+    launch_with_args(&system32_tool_path("shutdown.exe"), "/s /t 0");
 }
 
 fn kbd(vk: VIRTUAL_KEY, up: bool) -> INPUT {
@@ -821,26 +990,38 @@ fn kbd(vk: VIRTUAL_KEY, up: bool) -> INPUT {
 
 // ---- Icon Extraction (Premultiplied BGRA Pixmap)
 
+const MAX_LNK_ICON_DEPTH: u8 = 3;
+
 /// Extract crisp premultiplied BGRA app icon at exact physical size `target_px` via single-pass Lanczos-3 resampling.
 pub fn extract_icon(parsing: &str, target_px: u32) -> Option<Pixmap> {
+    if is_unc_path(parsing) {
+        return None;
+    }
     // Request native 256px frame so .exe/.ico files yield their original PNG layer instead of GDI-upscaled 48px
-    let raw = extract_icon_hi_res(parsing, target_px.max(256))?;
+    let raw = extract_icon_hi_res(parsing, target_px.max(256), 0)?;
     if raw.width() == target_px && raw.height() == target_px {
         return Some(raw);
     }
     crate::draw::resize_lanczos3(&raw, target_px, target_px).or(Some(raw))
 }
 
-fn extract_icon_hi_res(parsing: &str, ask_px: u32) -> Option<Pixmap> {
+fn extract_icon_hi_res(parsing: &str, ask_px: u32, depth: u8) -> Option<Pixmap> {
+    if depth > MAX_LNK_ICON_DEPTH || is_unc_path(parsing) {
+        return None;
+    }
     unsafe {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
         if let Some(pm) = resource_icon(&item, parsing, ask_px) {
             return Some(pm);
         }
-        if parsing.to_ascii_lowercase().ends_with(".lnk") {
-            if let Some(exe) = link_target(parsing).filter(|e| std::path::Path::new(e).is_file()) {
-                if let Some(pm) = extract_icon_hi_res(&exe, ask_px) {
+        if depth < MAX_LNK_ICON_DEPTH && parsing.to_ascii_lowercase().ends_with(".lnk") {
+            if let Some(exe) = link_target(parsing).filter(|e| {
+                !is_unc_path(e)
+                    && !e.eq_ignore_ascii_case(parsing)
+                    && std::path::Path::new(e).is_file()
+            }) {
+                if let Some(pm) = extract_icon_hi_res(&exe, ask_px, depth + 1) {
                     return Some(pm);
                 }
             }
@@ -862,6 +1043,9 @@ unsafe fn resource_icon(item: &IShellItem, parsing: &str, max_px: u32) -> Option
     let (mut idx, mut flags) = (0i32, 0u32);
     x.GetIconLocation(0, &mut buf, &mut idx, &mut flags).ok()?;
     let loc = from_wide(&buf);
+    if is_unc_path(&loc) {
+        return None;
+    }
     let lower = loc.to_ascii_lowercase();
     if let Some(cut) = lower.rfind(".png") {
         let base = &loc[..cut + 4];
@@ -933,6 +1117,9 @@ fn best_mrt_png(png: &str, want: u32) -> Option<String> {
 }
 
 fn decode_image_file(path: &str, max_px: u32) -> Option<Pixmap> {
+    if is_unc_path(path) || max_px == 0 {
+        return None;
+    }
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let wp = wide(path);
@@ -942,12 +1129,14 @@ fn decode_image_file(path: &str, max_px: u32) -> Option<Pixmap> {
         let frame = dec.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || w > 16_384 || h > 16_384 {
             return None;
         }
-        let s = (max_px as f64 / w.max(h) as f64).min(1.0);
-        let dw = ((w as f64 * s).round() as u32).max(1);
-        let dh = ((h as f64 * s).round() as u32).max(1);
+        let s = (max_px.min(2048) as f64 / w.max(h) as f64).min(1.0);
+        let dw = ((w as f64 * s).round() as u32).clamp(1, 2048);
+        let dh = ((h as f64 * s).round() as u32).clamp(1, 2048);
+        let stride = dw.checked_mul(4)?;
+        let total = (dw as usize).checked_mul(dh as usize)?.checked_mul(4)?;
         let sc = f.CreateBitmapScaler().ok()?;
         sc.Initialize(&frame, dw, dh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
         let cv = f.CreateFormatConverter().ok()?;
@@ -960,8 +1149,8 @@ fn decode_image_file(path: &str, max_px: u32) -> Option<Pixmap> {
             WICBitmapPaletteTypeCustom,
         )
         .ok()?;
-        let mut v = vec![0u8; (dw * dh * 4) as usize];
-        cv.CopyPixels(std::ptr::null(), dw * 4, &mut v).ok()?;
+        let mut v = vec![0u8; total];
+        cv.CopyPixels(std::ptr::null(), stride, &mut v).ok()?;
         Pixmap::from_vec(v, IntSize::from_wh(dw, dh)?)
     }
 }
@@ -1076,9 +1265,10 @@ pub fn hicon_native_pixmap(h: HICON, fallback: u32) -> Option<Pixmap> {
 }
 
 pub fn hicon_to_pixmap(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {
-    if h.0.is_null() || w == 0 || ht == 0 {
+    if h.0.is_null() || w == 0 || ht == 0 || w > 1024 || ht > 1024 {
         return None;
     }
+    let byte_len = (w as usize).checked_mul(ht as usize)?.checked_mul(4)?;
     let draw = |bg: u8| -> Option<Vec<u8>> {
         unsafe {
             let dc = CreateCompatibleDC(None);
@@ -1102,15 +1292,25 @@ pub fn hicon_to_pixmap(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {
                 let _ = DeleteDC(dc);
                 return None;
             };
+            if bits.is_null() {
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(dc);
+                return None;
+            }
             let old = SelectObject(dc, bmp.into());
-            std::ptr::write_bytes(bits as *mut u8, bg, (w * ht * 4) as usize);
-            let ok = DrawIconEx(dc, 0, 0, h, w as i32, ht as i32, 0, None, DI_NORMAL).is_ok();
-            let _ = GdiFlush();
-            let v = std::slice::from_raw_parts(bits as *const u8, (w * ht * 4) as usize).to_vec();
-            SelectObject(dc, old);
+            let v = if !old.is_invalid() {
+                std::ptr::write_bytes(bits as *mut u8, bg, byte_len);
+                let ok = DrawIconEx(dc, 0, 0, h, w as i32, ht as i32, 0, None, DI_NORMAL).is_ok();
+                let _ = GdiFlush();
+                let buf = std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec();
+                SelectObject(dc, old);
+                ok.then_some(buf)
+            } else {
+                None
+            };
             let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(dc);
-            ok.then_some(v)
+            v
         }
     };
     let (b, wh) = (draw(0)?, draw(255)?);
@@ -1129,23 +1329,76 @@ pub fn hicon_to_pixmap(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {
 unsafe fn hbitmap_pixels(hbm: HBITMAP) -> Option<Pixmap> {
     let mut bm = BITMAP::default();
     if GetObjectW(hbm.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0
-        || bm.bmBits.is_null()
-        || bm.bmBitsPixel != 32
+        || bm.bmWidth <= 0
+        || bm.bmHeight == 0
     {
         return None;
     }
-    let (w, h, stride) = (bm.bmWidth as usize, bm.bmHeight.unsigned_abs() as usize, bm.bmWidthBytes as usize);
-    let mut v = vec![0u8; w * h * 4];
-    let src = bm.bmBits as *const u8;
-    for y in 0..h {
-        let sy = if bm.bmHeight > 0 { h - 1 - y } else { y };
-        std::ptr::copy_nonoverlapping(src.add(sy * stride), v.as_mut_ptr().add(y * w * 4), w * 4);
+    let w = bm.bmWidth as usize;
+    let h = bm.bmHeight.unsigned_abs() as usize;
+    if w > 4096 || h > 4096 {
+        return None;
     }
-    for p in v.chunks_exact_mut(4) {
-        let a = p[3];
-        p[0] = p[0].min(a);
-        p[1] = p[1].min(a);
-        p[2] = p[2].min(a);
+    let row_bytes = w.checked_mul(4)?;
+    let total_bytes = row_bytes.checked_mul(h)?;
+    let mut v = vec![0u8; total_bytes];
+
+    if !bm.bmBits.is_null() && bm.bmBitsPixel == 32 && bm.bmWidthBytes > 0 {
+        let stride = bm.bmWidthBytes as usize;
+        if stride < row_bytes || stride.checked_mul(h).is_none() {
+            return None;
+        }
+        let src = bm.bmBits as *const u8;
+        for y in 0..h {
+            let sy = if bm.bmHeight > 0 { h - 1 - y } else { y };
+            std::ptr::copy_nonoverlapping(src.add(sy * stride), v.as_mut_ptr().add(y * row_bytes), row_bytes);
+        }
+    } else {
+        // Fallback for device-dependent or non-32bpp HBITMAPs via GetDIBits
+        let dc = CreateCompatibleDC(None);
+        if dc.0.is_null() {
+            return None;
+        }
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lines = GetDIBits(
+            dc,
+            hbm,
+            0,
+            h as u32,
+            Some(v.as_mut_ptr() as *mut c_void),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(dc);
+        if lines <= 0 {
+            return None;
+        }
+    }
+
+    let has_alpha = v.chunks_exact(4).any(|p| p[3] != 0);
+    let has_rgb = v.chunks_exact(4).any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0);
+    if !has_alpha && has_rgb {
+        for p in v.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+    } else {
+        for p in v.chunks_exact_mut(4) {
+            let a = p[3];
+            p[0] = p[0].min(a);
+            p[1] = p[1].min(a);
+            p[2] = p[2].min(a);
+        }
     }
     Pixmap::from_vec(v, IntSize::from_wh(w as u32, h as u32)?)
 }
@@ -1171,5 +1424,54 @@ mod tests {
         assert_eq!(blobs.len(), 2);
         assert_eq!(blobs[0], &[0x11, 0x22, 0x00, 0x00]);
         assert_eq!(blobs[1], &[0xAA, 0xBB, 0xCC, 0xDD, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn unc_path_filter_blocks_remote_shares_but_allows_local_extended_paths() {
+        assert!(is_unc_path(r"\\evil.example\share\app.exe"));
+        assert!(is_unc_path("//evil.example/share/app.exe"));
+        assert!(is_unc_path(r"\\?\UNC\evil.example\share\app.exe"));
+        assert!(!is_unc_path(r"\\?\C:\Program Files\App\app.exe"));
+        assert!(!is_unc_path(r"C:\Windows\System32\notepad.exe"));
+        assert!(!is_unc_path(r"shell:AppsFolder\Microsoft.Windows.Explorer"));
+    }
+
+    #[test]
+    fn pidl_validator_accepts_well_formed_and_rejects_truncated_buffers() {
+        // Two valid SHITEMID records (len 4 + len 6) + 2-byte zero terminator
+        let valid = [4, 0, 0xAA, 0xBB, 6, 0, 1, 2, 3, 4, 0, 0];
+        assert!(validate_pidl_bytes(&valid));
+        // Empty / terminator-only
+        assert!(!validate_pidl_bytes(&[]));
+        assert!(!validate_pidl_bytes(&[0, 0]));
+        // Truncated item length claims 20 bytes inside a 4-byte slice
+        assert!(!validate_pidl_bytes(&[20, 0, 0xAA, 0xBB]));
+        // Invalid cb == 1 (smaller than 2-byte header)
+        assert!(!validate_pidl_bytes(&[1, 0, 0, 0]));
+    }
+
+    #[test]
+    fn aumid_stem_matching_is_token_anchored() {
+        assert!(aumid_matches_exe_stem("com.squirrel.Discord.Discord", "Discord"));
+        assert!(aumid_matches_exe_stem("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", "spotify"));
+        assert!(aumid_matches_exe_stem("MSEdge", "msedge"));
+        // Reject unanchored substrings and generic/short stems
+        assert!(!aumid_matches_exe_stem("WhatsAppDesktop", "app"));
+        assert!(!aumid_matches_exe_stem("com.example.VSCodium", "code"));
+        assert!(!aumid_matches_exe_stem("Microsoft.WindowsTerminal", "win"));
+    }
+
+    #[test]
+    fn safe_launch_blocks_unc_and_arg_injection_while_resolving_system_tools() {
+        assert!(resolve_safe_launch(r"\\attacker\share\evil.exe").is_none());
+        assert!(resolve_safe_launch("shell:AppsFolder\\App\" & calc.exe").is_none());
+        assert!(resolve_safe_launch("ms-settings:wifi;calc").is_none());
+        assert_eq!(
+            resolve_safe_launch("ms-settings:network-wifi"),
+            Some(("ms-settings:network-wifi".to_string(), None))
+        );
+        let (exp, arg) = resolve_safe_launch(r"shell:AppsFolder\Microsoft.Windows.Explorer").unwrap();
+        assert!(exp.to_ascii_lowercase().ends_with("explorer.exe"));
+        assert_eq!(arg.as_deref(), Some(r#""shell:AppsFolder\Microsoft.Windows.Explorer""#));
     }
 }

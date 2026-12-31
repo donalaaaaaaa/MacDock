@@ -9,9 +9,6 @@ license = "MIT"
 name = "macdock-setup"
 path = "src/main.rs"
 
-[dependencies]
-windows-core = "0.62"
-
 [dependencies.windows]
 version = "0.62"
 features = [
@@ -22,8 +19,6 @@ features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
-    "Win32_UI_Shell_Common",
-    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",

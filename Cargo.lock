@@ -1453,7 +1453,6 @@ version = "0.1.0"
 dependencies = [
  "embed-manifest",
  "windows",
- "windows-core",
 ]
 
 [[package]]
@@ -2779,7 +2778,6 @@ dependencies = [
  "tiny-skia 0.11.4",
  "windows",
  "windows-collections",
- "windows-core",
 ]
 
 [[package]]
