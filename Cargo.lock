@@ -85,6 +85,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "macexplorer"
+version = "0.1.0"
+dependencies = [
+ "embed-manifest",
+ "macdock-glass",
+ "macdock-ipc",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "mactaskmgr"
 version = "0.1.0"
 dependencies = [

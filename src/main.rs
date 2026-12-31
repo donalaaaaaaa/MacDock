@@ -888,6 +888,7 @@ impl App {
         taskbar::hide();
         let _ = taskbar::reserve_bottom(self.ctrl_hwnd, self.display.rect, self.geom.reserve_px, CB_APPBAR);
         hotkeys::set_taskmgr_intercept(find_mactaskmgr_exe().is_some());
+        hotkeys::set_explorer_intercept(find_macexplorer_exe().is_some());
         hotkeys::start(self.ctrl_hwnd);
         unsafe {
             let _ = RegisterHotKey(
@@ -4880,7 +4881,7 @@ impl App {
             }
             4 => {
                 self.close_flyout();
-                shell::launch("explorer.exe");
+                launch_macexplorer_or_stock(None);
             }
             5 => {
                 self.close_flyout();
@@ -6076,6 +6077,7 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
             hotkeys::HOTKEY_WIN_A => app.toggle_flyout(OpenFlyout::QuickControl),
             hotkeys::HOTKEY_WIN_N => app.toggle_flyout(OpenFlyout::NotifyCalendar),
             hotkeys::HOTKEY_TASKMGR => launch_mactaskmgr_or_stock(),
+            hotkeys::HOTKEY_WIN_E => launch_macexplorer_or_stock(None),
             _ => {}
         }
         return;
@@ -6419,6 +6421,40 @@ fn launch_mactaskmgr_or_stock() {
         shell::launch(&exe.to_string_lossy());
     } else {
         shell::launch("taskmgr.exe");
+    }
+}
+
+fn find_macexplorer_exe() -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    for name in ["MacExplorer.exe", "macexplorer.exe"] {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn launch_macexplorer_or_stock(path: Option<&str>) {
+    let pipe = macdock_ipc::pipe::pipe_path("MacExplorer");
+    let cmd = macdock_ipc::pipe::IpcCommand::OpenPath {
+        path: path.unwrap_or("").to_string(),
+        new_tab: true,
+    };
+    if macdock_ipc::pipe::try_send(&pipe, &cmd, 80).is_ok() {
+        return;
+    }
+    if let Some(exe) = find_macexplorer_exe() {
+        let exe_s = exe.to_string_lossy();
+        if let Some(p) = path.filter(|s| !s.is_empty()) {
+            shell::launch_with_args(&exe_s, &format!("\"{p}\""));
+        } else {
+            shell::launch(&exe_s);
+        }
+    } else if let Some(p) = path.filter(|s| !s.is_empty()) {
+        shell::launch_with_args("explorer.exe", &format!("\"{p}\""));
+    } else {
+        shell::launch("explorer.exe");
     }
 }
 

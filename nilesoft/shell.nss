@@ -1,7 +1,7 @@
 ﻿settings
 {
 	priority = 1
-	exclude.where = !process.is_explorer
+	exclude.where = !process.is_explorer && process.name != 'macexplorer' && process.name != 'macexplorer.exe'
 	showdelay = 120
 	modify.remove.duplicate = 1
 	tip.enabled = true

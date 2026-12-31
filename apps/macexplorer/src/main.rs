@@ -1,0 +1,2937 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! MacExplorer — Standalone on-demand Crystal Liquid Glass Windows 11 File Explorer.
+//! Zero resident overhead when closed; shares `macdock-glass` and `macdock-ipc`.
+
+mod fs_engine;
+
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use fs_engine::{
+    breadcrumbs, create_new_folder, delete_items, enumerate_dir, enumerate_drives, enumerate_zip_entries,
+    filter_and_sort, format_drive_gb, format_size, is_zip_path, open_in_native_explorer, open_recycle_bin,
+    open_terminal_here, open_with_shell, paste_items, quick_places, rename_item, resolve_user_location,
+    show_properties, ClipboardMode, DirWatcher, DriveInfo, FileClipboard, FsEntry, Location, QuickPlace,
+    QuickTarget, SortKey,
+};
+use macdock_glass::display::Display;
+use macdock_glass::gpu::{GlassSurface, PlateParams, SharedBackdrop};
+use macdock_glass::text::DirectWriteCache;
+use macdock_glass::virtual_list::VirtualViewport;
+use macdock_glass::wallpaper;
+use macdock_ipc::pipe::{pipe_path, try_send, IpcCommand, PipeServer};
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetMessageW, GetWindowRect, IsZoomed, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, HMENU, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCHITTEST, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+};
+
+const WM_IPC_CMD: u32 = WM_APP + 1;
+const WM_FS_CHANGED: u32 = WM_APP + 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+// Context menu command IDs
+const IDM_OPEN: u32 = 1001;
+const IDM_OPEN_NEWTAB: u32 = 1002;
+const IDM_COPY: u32 = 1003;
+const IDM_CUT: u32 = 1004;
+const IDM_PASTE: u32 = 1005;
+const IDM_RENAME: u32 = 1006;
+const IDM_DELETE: u32 = 1007;
+const IDM_NEW_FOLDER: u32 = 1008;
+const IDM_TERMINAL: u32 = 1009;
+const IDM_NATIVE_EXPLORER: u32 = 1010;
+const IDM_PROPERTIES: u32 = 1011;
+
+#[derive(Clone, Copy, Default)]
+struct RectF {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl RectF {
+    fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewDensity {
+    Comfortable,
+    Compact,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InputFocus {
+    None,
+    AddressBar { buf: String },
+    SearchBox,
+    Rename { old_path: PathBuf, buf: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HitId {
+    Tab(usize),
+    TabClose(usize),
+    NewTab,
+    WinMin,
+    WinMax,
+    WinClose,
+    NavBack,
+    NavForward,
+    NavUp,
+    NavRefresh,
+    Breadcrumb(usize),
+    AddressBarBlank,
+    SearchBox,
+    ClearSearch,
+    ActNewFolder,
+    ActRename,
+    ActCopy,
+    ActPaste,
+    ActDelete,
+    ActProperties,
+    ActTerminal,
+    ActToggleHidden,
+    ActToggleDensity,
+    ActOpenExternal,
+    ActNativeExplorer,
+    SidebarPlace(usize),
+    SidebarDrive(usize),
+    DriveCard(usize),
+    QuickCard(usize),
+    Sort(SortKey),
+}
+
+struct ExplorerTab {
+    location: Location,
+    history: Vec<Location>,
+    history_idx: usize,
+    entries: Vec<FsEntry>,
+    filtered: Vec<usize>,
+    search: String,
+    sort_key: SortKey,
+    sort_desc: bool,
+    scroll_y: f32,
+    selected_names: HashSet<String>,
+    anchor_row: Option<usize>,
+    cursor_row: Option<usize>,
+    load_error: Option<String>,
+}
+
+impl ExplorerTab {
+    fn new(loc: Location, show_hidden: bool) -> Self {
+        let mut tab = Self {
+            location: loc.clone(),
+            history: vec![loc],
+            history_idx: 0,
+            entries: Vec::new(),
+            filtered: Vec::new(),
+            search: String::new(),
+            sort_key: SortKey::Name,
+            sort_desc: false,
+            scroll_y: 0.0,
+            selected_names: HashSet::new(),
+            anchor_row: None,
+            cursor_row: None,
+            load_error: None,
+        };
+        tab.reload(show_hidden);
+        tab
+    }
+
+    fn reload(&mut self, show_hidden: bool) {
+        self.load_error = None;
+        match &self.location {
+            Location::ThisPc => {
+                self.entries.clear();
+                self.filtered.clear();
+            }
+            Location::Dir(dir) => match enumerate_dir(dir) {
+                Ok(list) => self.entries = list,
+                Err(e) => {
+                    self.entries.clear();
+                    self.load_error = Some(e);
+                }
+            },
+            Location::ZipArchive(zip) => match enumerate_zip_entries(zip) {
+                Ok(list) => self.entries = list,
+                Err(e) => {
+                    self.entries.clear();
+                    self.load_error = Some(e);
+                }
+            },
+        }
+        self.rebuild_filter(show_hidden);
+    }
+
+    fn rebuild_filter(&mut self, show_hidden: bool) {
+        self.filtered = filter_and_sort(
+            &self.entries,
+            show_hidden,
+            &self.search,
+            self.sort_key,
+            self.sort_desc,
+        );
+        // Prune vanished selections
+        if !self.selected_names.is_empty() {
+            let valid: HashSet<&str> = self
+                .filtered
+                .iter()
+                .map(|&idx| self.entries[idx].name.as_str())
+                .collect();
+            self.selected_names.retain(|n| valid.contains(n.as_str()));
+        }
+        if let Some(cur) = self.cursor_row {
+            if self.filtered.is_empty() {
+                self.cursor_row = None;
+            } else if cur >= self.filtered.len() {
+                self.cursor_row = Some(self.filtered.len() - 1);
+            }
+        }
+    }
+
+    fn navigate(&mut self, loc: Location, show_hidden: bool, push_history: bool) {
+        if push_history && self.location != loc {
+            self.history.truncate(self.history_idx + 1);
+            self.history.push(loc.clone());
+            self.history_idx = self.history.len() - 1;
+        }
+        self.location = loc;
+        self.search.clear();
+        self.scroll_y = 0.0;
+        self.selected_names.clear();
+        self.anchor_row = None;
+        self.cursor_row = None;
+        self.reload(show_hidden);
+    }
+
+    fn can_back(&self) -> bool {
+        self.history_idx > 0
+    }
+
+    fn can_forward(&self) -> bool {
+        self.history_idx + 1 < self.history.len()
+    }
+
+    fn go_back(&mut self, show_hidden: bool) -> bool {
+        if self.can_back() {
+            self.history_idx -= 1;
+            let target = self.history[self.history_idx].clone();
+            self.navigate(target, show_hidden, false);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn go_forward(&mut self, show_hidden: bool) -> bool {
+        if self.can_forward() {
+            self.history_idx += 1;
+            let target = self.history[self.history_idx].clone();
+            self.navigate(target, show_hidden, false);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn selected_entries(&self) -> Vec<&FsEntry> {
+        self.filtered
+            .iter()
+            .map(|&idx| &self.entries[idx])
+            .filter(|e| self.selected_names.contains(&e.name))
+            .collect()
+    }
+}
+
+struct ExplorerApp {
+    hwnd: HWND,
+    surface: GlassSurface,
+    backdrop: Option<SharedBackdrop>,
+    backdrop_mon: isize,
+    backdrop_dpi: f32,
+    dark_mode: bool,
+    dpi: f32,
+    width: u32,
+    height: u32,
+    smoke_only: bool,
+
+    text: DirectWriteCache,
+    show_hidden: bool,
+    density: ViewDensity,
+    places: Vec<QuickPlace>,
+    drives: Vec<DriveInfo>,
+    tabs: Vec<ExplorerTab>,
+    active_tab: usize,
+    clipboard: Option<FileClipboard>,
+    focus: InputFocus,
+    watcher: Option<DirWatcher>,
+
+    viewport: VirtualViewport,
+    list_rect: RectF,
+    scrollbar_track: RectF,
+    scrollbar_thumb: Option<RectF>,
+    dragging_scrollbar: Option<(f32, f32)>,
+
+    hover_hit: Option<HitId>,
+    hover_row: Option<usize>,
+    tracking_mouse: bool,
+    hit_spots: Vec<(HitId, RectF)>,
+    current_crumbs: Vec<(String, Location)>,
+    status_msg: Option<(String, Instant)>,
+
+    ipc_queue: Arc<Mutex<VecDeque<IpcCommand>>>,
+    _ipc_server: Option<PipeServer>,
+}
+
+thread_local! {
+    static APP: RefCell<Option<ExplorerApp>> = const { RefCell::new(None) };
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
+fn key_down(vk: u16) -> bool {
+    unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+impl ExplorerApp {
+    fn new(hwnd: HWND, initial_loc: Location, smoke_only: bool) -> windows::core::Result<Self> {
+        let disp = Display::from_hwnd(hwnd);
+        let dpi = disp.scale;
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let w = (rc.right - rc.left).max(1) as u32;
+        let h = (rc.bottom - rc.top).max(1) as u32;
+
+        let mut surface = GlassSurface::attach_hwnd(hwnd)?;
+        surface.resize(w, h)?;
+
+        let ipc_queue = Arc::new(Mutex::new(VecDeque::new()));
+        let ipc_server = if smoke_only {
+            None
+        } else {
+            let raw_hwnd = hwnd.0 as isize;
+            let q = ipc_queue.clone();
+            Some(PipeServer::start(pipe_path("MacExplorer"), move |cmd| {
+                if let Ok(mut guard) = q.lock() {
+                    guard.push_back(cmd);
+                }
+                unsafe {
+                    let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_IPC_CMD, WPARAM(0), LPARAM(0));
+                }
+            }))
+        };
+
+        let places = quick_places();
+        let drives = enumerate_drives();
+        let first_tab = ExplorerTab::new(initial_loc, false);
+
+        let mut app = Self {
+            hwnd,
+            surface,
+            backdrop: None,
+            backdrop_mon: 0,
+            backdrop_dpi: 0.0,
+            dark_mode: true,
+            dpi,
+            width: w,
+            height: h,
+            smoke_only,
+            text: DirectWriteCache::with_capacity(512),
+            show_hidden: false,
+            density: ViewDensity::Comfortable,
+            places,
+            drives,
+            tabs: vec![first_tab],
+            active_tab: 0,
+            clipboard: None,
+            focus: InputFocus::None,
+            watcher: None,
+            viewport: VirtualViewport::new(0, 32.0 * dpi, 420.0),
+            list_rect: RectF::default(),
+            scrollbar_track: RectF::default(),
+            scrollbar_thumb: None,
+            dragging_scrollbar: None,
+            hover_hit: None,
+            hover_row: None,
+            tracking_mouse: false,
+            hit_spots: Vec::new(),
+            current_crumbs: Vec::new(),
+            status_msg: None,
+            ipc_queue,
+            _ipc_server: ipc_server,
+        };
+        app.ensure_backdrop(true);
+        app.sync_watcher();
+        Ok(app)
+    }
+
+    /// Clean wallpaper-backed live refraction: captures the full monitor wallpaper once per monitor/DPI
+    /// (via Progman/wallpaper file — never self-captures our own glass window!), then updates window origin
+    /// on every `WM_MOVE` for smooth, mud-free live refraction during dragging.
+    fn ensure_backdrop(&mut self, force: bool) {
+        let mut wr = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_err() {
+            return;
+        }
+        self.surface.set_origin(wr.left, wr.top);
+        let disp = Display::from_hwnd(self.hwnd);
+        let mon_id = disp.id.0 as isize;
+        if !force
+            && self.backdrop.is_some()
+            && self.backdrop_mon == mon_id
+            && (self.backdrop_dpi - disp.scale).abs() < 0.01
+        {
+            return;
+        }
+        self.dpi = disp.scale;
+        self.backdrop_mon = mon_id;
+        self.backdrop_dpi = disp.scale;
+
+        let blur_r = (9.0 * self.dpi).round().max(6.0) as usize;
+        let mut strip = wallpaper::capture_bottom_band(disp.rect, disp.height_px() as u32);
+        wallpaper::blur_pixmap_separable(&mut strip.pixmap, blur_r);
+        self.dark_mode = strip.is_dark();
+        self.backdrop = SharedBackdrop::upload(&strip).ok();
+    }
+
+    fn sync_watcher(&mut self) {
+        if self.smoke_only {
+            self.watcher = None;
+            return;
+        }
+        let target_dir = match &self.tabs[self.active_tab].location {
+            Location::Dir(d) => Some(d.clone()),
+            _ => None,
+        };
+        if let Some(ref existing) = self.watcher {
+            if target_dir.as_deref() == Some(existing.watched_dir.as_path()) {
+                return;
+            }
+        }
+        self.watcher = target_dir.and_then(|d| DirWatcher::start(d, self.hwnd, WM_FS_CHANGED));
+    }
+
+    fn tab(&self) -> &ExplorerTab {
+        &self.tabs[self.active_tab]
+    }
+
+    fn tab_mut(&mut self) -> &mut ExplorerTab {
+        &mut self.tabs[self.active_tab]
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_msg = Some((msg.into(), Instant::now()));
+    }
+
+    fn open_new_tab(&mut self, loc: Location) {
+        let show_hidden = self.show_hidden;
+        self.tabs.push(ExplorerTab::new(loc, show_hidden));
+        self.active_tab = self.tabs.len() - 1;
+        self.focus = InputFocus::None;
+        self.sync_watcher();
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if self.tabs.len() <= 1 {
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        if idx < self.tabs.len() {
+            self.tabs.remove(idx);
+            if self.active_tab >= self.tabs.len() {
+                self.active_tab = self.tabs.len() - 1;
+            } else if idx < self.active_tab {
+                self.active_tab -= 1;
+            }
+            self.focus = InputFocus::None;
+            self.sync_watcher();
+        }
+    }
+
+    fn navigate_current(&mut self, loc: Location) {
+        let show_hidden = self.show_hidden;
+        if matches!(loc, Location::ThisPc) {
+            self.drives = enumerate_drives();
+        }
+        self.tab_mut().navigate(loc, show_hidden, true);
+        self.focus = InputFocus::None;
+        self.sync_watcher();
+    }
+
+    fn refresh_current(&mut self) {
+        let show_hidden = self.show_hidden;
+        self.drives = enumerate_drives();
+        self.tab_mut().reload(show_hidden);
+        self.sync_watcher();
+    }
+
+    fn process_ipc_queue(&mut self) {
+        let cmds: Vec<IpcCommand> = self
+            .ipc_queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        if cmds.is_empty() {
+            return;
+        }
+        for cmd in cmds {
+            match cmd {
+                IpcCommand::OpenPath { path, new_tab } => {
+                    let loc = if path.trim().is_empty() {
+                        Location::ThisPc
+                    } else {
+                        resolve_user_location(&path).unwrap_or(Location::ThisPc)
+                    };
+                    if new_tab {
+                        self.open_new_tab(loc);
+                    } else {
+                        self.navigate_current(loc);
+                    }
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(self.hwnd);
+                    }
+                }
+                IpcCommand::Activate | IpcCommand::Ping => unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(self.hwnd);
+                },
+                IpcCommand::ThemeSync { dark_mode } => {
+                    self.dark_mode = dark_mode;
+                }
+                IpcCommand::Shutdown => unsafe {
+                    let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                },
+            }
+        }
+        self.render();
+    }
+
+    fn ink(&self) -> [u8; 3] {
+        if self.dark_mode {
+            [248, 250, 255]
+        } else {
+            [18, 22, 30]
+        }
+    }
+
+    fn muted(&self) -> [u8; 3] {
+        if self.dark_mode {
+            [188, 198, 218]
+        } else {
+            [72, 82, 98]
+        }
+    }
+
+    fn surface_fill(&self, alpha: f32) -> [f32; 4] {
+        if self.dark_mode {
+            [1.0, 1.0, 1.0, alpha]
+        } else {
+            [0.06, 0.08, 0.14, alpha]
+        }
+    }
+
+    fn draw_text(&mut self, s: &str, px: u32, weight: i32, x: f32, y: f32, rgb: [u8; 3], alpha: f32) -> f32 {
+        if let Some(m) = self.text.get_or_rasterize(s, px, weight) {
+            self.surface.push_text_ct(&m, x, y, rgb, alpha);
+            m.w as f32
+        } else {
+            0.0
+        }
+    }
+
+    fn draw_text_right(&mut self, s: &str, px: u32, weight: i32, right_x: f32, y: f32, rgb: [u8; 3], alpha: f32) {
+        if let Some(m) = self.text.get_or_rasterize(s, px, weight) {
+            self.surface.push_text_ct(&m, right_x - m.w as f32, y, rgb, alpha);
+        }
+    }
+
+    fn draw_icon(&mut self, glyph: &str, px: u32, x: f32, y: f32, rgb: [u8; 3], alpha: f32) -> f32 {
+        if let Some(m) = self.text.get_fluent_icon(glyph, px) {
+            self.surface.push_text_ct(&m, x, y, rgb, alpha);
+            m.w as f32
+        } else {
+            0.0
+        }
+    }
+
+    fn draw_icon_centered(&mut self, glyph: &str, px: u32, r: RectF, rgb: [u8; 3], alpha: f32) {
+        if let Some(m) = self.text.get_fluent_icon(glyph, px) {
+            self.surface.push_text_ct(
+                &m,
+                r.x + (r.w - m.w as f32) * 0.5,
+                r.y + (r.h - m.h as f32) * 0.5,
+                rgb,
+                alpha,
+            );
+        }
+    }
+
+    fn row_height_px(&self) -> f32 {
+        match self.density {
+            ViewDensity::Comfortable => (32.0 * self.dpi).round(),
+            ViewDensity::Compact => (24.0 * self.dpi).round(),
+        }
+    }
+
+    fn render(&mut self) {
+        let dpi = self.dpi;
+        let w = self.width as f32;
+        let h = self.height as f32;
+        if w < 32.0 || h < 32.0 {
+            return;
+        }
+
+        if self
+            .status_msg
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4))
+        {
+            self.status_msg = None;
+        }
+
+        self.hit_spots.clear();
+        self.scrollbar_thumb = None;
+        self.surface.begin_frame();
+
+        let (wx, wy) = self.surface.origin();
+        let (bd_xform, has_bd) = match self.backdrop.as_ref() {
+            Some(b) => (b.xform_for_window(wx, wy), 1.0),
+            None => ([0.0, 0.0, 1.0, 1.0], 0.0),
+        };
+        let plate = PlateParams {
+            win_size: [w, h],
+            plate_pos: [0.0, 0.0],
+            plate_size: [w, h],
+            plate_radius: 14.0 * dpi,
+            dpi,
+            tint_rgba: if self.dark_mode {
+                [0.05, 0.07, 0.11, 0.44]
+            } else {
+                [0.97, 0.98, 1.0, 0.44]
+            },
+            lens_pos: [w * 0.5, 0.0],
+            lens_power: 0.0,
+            plate_alpha: 1.0,
+            bd_xform,
+            has_backdrop: has_bd,
+            dark_mode: if self.dark_mode { 1.0 } else { 0.0 },
+            frost_strength: 0.64,
+            bevel_scale: 0.68,
+            shadow_scale: 0.0,
+            shadow_alpha: 0.0,
+            _plate_pad: [0.0, 0.0],
+        };
+
+        let ink = self.ink();
+        let muted = self.muted();
+        let pad = (12.0 * dpi).round();
+        let tabbar_h = (42.0 * dpi).round();
+        let nav_h = (40.0 * dpi).round();
+        let act_h = (34.0 * dpi).round();
+        let status_h = (28.0 * dpi).round();
+
+        let font_xs = (10.5 * dpi).round() as u32;
+        let font_sm = (11.5 * dpi).round() as u32;
+        let font_md = (12.5 * dpi).round() as u32;
+        let font_lg = (14.0 * dpi).round() as u32;
+        let ico_sm = (13.0 * dpi).round() as u32;
+        let ico_md = (15.0 * dpi).round() as u32;
+
+        // =========================================================================
+        // 1. Titlebar + Multi-Tab Bar
+        // =========================================================================
+        let btn_w = (32.0 * dpi).round();
+        let btn_h = (26.0 * dpi).round();
+        let btn_y = ((tabbar_h - btn_h) * 0.5).round();
+        let mut bx = w - pad - btn_w;
+        for (id, glyph, danger) in [
+            (HitId::WinClose, "×", true),
+            (HitId::WinMax, "□", false),
+            (HitId::WinMin, "—", false),
+        ] {
+            let r = RectF { x: bx, y: btn_y, w: btn_w, h: btn_h };
+            let hov = self.hover_hit == Some(id);
+            let bg = if hov && danger {
+                [0.86, 0.22, 0.26, 0.88]
+            } else if hov {
+                self.surface_fill(0.16)
+            } else {
+                [0.0, 0.0, 0.0, 0.0]
+            };
+            self.surface.push_rrect(r.x, r.y, r.w, r.h, 7.0 * dpi, bg, 0.0, 0.0);
+            let col = if hov && danger { [255, 255, 255] } else { ink };
+            if let Some(m) = self.text.get_or_rasterize(glyph, font_lg, 500) {
+                self.surface.push_text_ct(
+                    &m,
+                    r.x + (r.w - m.w as f32) * 0.5,
+                    r.y + (r.h - m.h as f32) * 0.5,
+                    col,
+                    1.0,
+                );
+            }
+            self.hit_spots.push((id, r));
+            bx -= btn_w + (4.0 * dpi).round();
+        }
+
+        // App icon on top-left
+        self.draw_icon("\u{E8B7}", ico_md, pad + (2.0 * dpi).round(), (13.0 * dpi).round(), [246, 196, 83], 1.0);
+        let tabs_start_x = pad + (26.0 * dpi).round();
+        let tabs_max_x = bx - (42.0 * dpi).round();
+        let tab_h = (28.0 * dpi).round();
+        let tab_y = ((tabbar_h - tab_h) * 0.5).round();
+        let tab_gap = (6.0 * dpi).round();
+        let tab_count = self.tabs.len().max(1);
+        let avail_tabs_w = (tabs_max_x - tabs_start_x).max(80.0 * dpi);
+        let tab_w = ((avail_tabs_w - tab_gap * tab_count as f32) / tab_count as f32)
+            .clamp(92.0 * dpi, 188.0 * dpi)
+            .floor();
+
+        let mut tx = tabs_start_x;
+        let tab_meta: Vec<(String, &'static str, [u8; 3])> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let (ico, col) = match &t.location {
+                    Location::ThisPc => ("\u{E7F4}", [96, 185, 255]),
+                    Location::Dir(_) => ("\u{E8B7}", [246, 196, 83]),
+                    Location::ZipArchive(_) => ("\u{F012}", [192, 148, 255]),
+                };
+                (t.location.title(), ico, col)
+            })
+            .collect();
+
+        for (i, (title, ico, accent)) in tab_meta.into_iter().enumerate() {
+            if tx + tab_w > tabs_max_x + (10.0 * dpi) {
+                break;
+            }
+            let r = RectF { x: tx, y: tab_y, w: tab_w, h: tab_h };
+            let active = i == self.active_tab;
+            let hov = self.hover_hit == Some(HitId::Tab(i));
+            let bg = if active {
+                if self.dark_mode {
+                    [1.0, 1.0, 1.0, 0.16]
+                } else {
+                    [1.0, 1.0, 1.0, 0.52]
+                }
+            } else if hov {
+                self.surface_fill(0.11)
+            } else {
+                self.surface_fill(0.05)
+            };
+            self.surface.push_rrect(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                9.0 * dpi,
+                bg,
+                if active { 1.0 } else { 0.5 },
+                if active { 0.24 } else { 0.10 },
+            );
+            self.draw_icon(ico, ico_sm, r.x + (8.0 * dpi).round(), r.y + (7.0 * dpi).round(), accent, 1.0);
+            let max_c = ((r.w - 48.0 * dpi) / (7.5 * dpi)).max(4.0) as usize;
+            let lbl = truncate_str(&title, max_c);
+            self.draw_text(
+                &lbl,
+                font_sm,
+                if active { 600 } else { 400 },
+                r.x + (26.0 * dpi).round(),
+                r.y + (6.0 * dpi).round(),
+                if active { ink } else { muted },
+                1.0,
+            );
+            self.hit_spots.push((HitId::Tab(i), r));
+
+            // Close button inside tab
+            let cr = RectF {
+                x: r.x + r.w - (22.0 * dpi).round(),
+                y: r.y + (4.0 * dpi).round(),
+                w: (18.0 * dpi).round(),
+                h: r.h - (8.0 * dpi).round(),
+            };
+            let chov = self.hover_hit == Some(HitId::TabClose(i));
+            if chov {
+                self.surface
+                    .push_rrect(cr.x, cr.y, cr.w, cr.h, 5.0 * dpi, self.surface_fill(0.18), 0.0, 0.0);
+            }
+            if let Some(m) = self.text.get_or_rasterize("×", font_sm, 500) {
+                self.surface.push_text_ct(
+                    &m,
+                    cr.x + (cr.w - m.w as f32) * 0.5,
+                    cr.y + (cr.h - m.h as f32) * 0.5,
+                    if chov { ink } else { muted },
+                    0.9,
+                );
+            }
+            self.hit_spots.push((HitId::TabClose(i), cr));
+
+            tx += tab_w + tab_gap;
+        }
+
+        // `+` New Tab button
+        let new_r = RectF { x: tx, y: tab_y, w: tab_h, h: tab_h };
+        let new_hov = self.hover_hit == Some(HitId::NewTab);
+        self.surface.push_rrect(
+            new_r.x,
+            new_r.y,
+            new_r.w,
+            new_r.h,
+            8.0 * dpi,
+            self.surface_fill(if new_hov { 0.16 } else { 0.07 }),
+            1.0,
+            0.12,
+        );
+        if let Some(m) = self.text.get_or_rasterize("+", font_lg, 500) {
+            self.surface.push_text_ct(
+                &m,
+                new_r.x + (new_r.w - m.w as f32) * 0.5,
+                new_r.y + (new_r.h - m.h as f32) * 0.5,
+                ink,
+                1.0,
+            );
+        }
+        self.hit_spots.push((HitId::NewTab, new_r));
+
+        // =========================================================================
+        // 2. Navigation + Breadcrumb Address Bar + Live Search Box
+        // =========================================================================
+        let nav_y = tabbar_h + (2.0 * dpi).round();
+        let nav_btn = (30.0 * dpi).round();
+        let nav_by = nav_y + ((nav_h - nav_btn) * 0.5).round();
+        let mut nx = pad;
+
+        let can_back = self.tab().can_back();
+        let can_fwd = self.tab().can_forward();
+        let can_up = self.tab().location.parent().is_some();
+
+        for (id, glyph, enabled) in [
+            (HitId::NavBack, "\u{E72B}", can_back),
+            (HitId::NavForward, "\u{E72A}", can_fwd),
+            (HitId::NavUp, "\u{E74A}", can_up),
+            (HitId::NavRefresh, "\u{E72C}", true),
+        ] {
+            let r = RectF { x: nx, y: nav_by, w: nav_btn, h: nav_btn };
+            let hov = enabled && self.hover_hit == Some(id);
+            self.surface.push_rrect(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                8.0 * dpi,
+                self.surface_fill(if hov { 0.16 } else { 0.06 }),
+                1.0,
+                0.10,
+            );
+            self.draw_icon_centered(glyph, ico_sm, r, if enabled { ink } else { muted }, if enabled { 1.0 } else { 0.42 });
+            if enabled {
+                self.hit_spots.push((id, r));
+            }
+            nx += nav_btn + (4.0 * dpi).round();
+        }
+
+        // Right-aligned live search box
+        let search_w = (220.0 * dpi).min((w * 0.25).max(140.0 * dpi)).round();
+        let search_r = RectF {
+            x: w - pad - search_w,
+            y: nav_by,
+            w: search_w,
+            h: nav_btn,
+        };
+        let search_active = self.focus == InputFocus::SearchBox;
+        self.surface.push_rrect(
+            search_r.x,
+            search_r.y,
+            search_r.w,
+            search_r.h,
+            9.0 * dpi,
+            self.surface_fill(if search_active { 0.14 } else { 0.08 }),
+            1.0,
+            if search_active { 0.42 } else { 0.14 },
+        );
+        self.draw_icon(
+            "\u{E721}",
+            ico_sm,
+            search_r.x + (9.0 * dpi).round(),
+            search_r.y + (8.0 * dpi).round(),
+            muted,
+            0.9,
+        );
+        let search_q = self.tab().search.clone();
+        let (s_txt, s_col) = if search_q.is_empty() {
+            (
+                if search_active { "输入关键字筛选|".to_string() } else { "筛选当前文件夹… (Ctrl+F)".to_string() },
+                muted,
+            )
+        } else if search_active {
+            (format!("{}|", truncate_str(&search_q, 20)), ink)
+        } else {
+            (truncate_str(&search_q, 20), ink)
+        };
+        self.draw_text(
+            &s_txt,
+            font_sm,
+            400,
+            search_r.x + (28.0 * dpi).round(),
+            search_r.y + (7.0 * dpi).round(),
+            s_col,
+            1.0,
+        );
+        self.hit_spots.push((HitId::SearchBox, search_r));
+        if !search_q.is_empty() {
+            let clr = RectF {
+                x: search_r.x + search_r.w - (24.0 * dpi).round(),
+                y: search_r.y,
+                w: (24.0 * dpi).round(),
+                h: search_r.h,
+            };
+            self.draw_text("×", font_md, 500, clr.x + (7.0 * dpi).round(), clr.y + (6.0 * dpi).round(), muted, 1.0);
+            self.hit_spots.push((HitId::ClearSearch, clr));
+        }
+
+        // Address Breadcrumb Bar (fills between nav buttons and search box)
+        let addr_x = nx + (4.0 * dpi).round();
+        let addr_w = (search_r.x - addr_x - (8.0 * dpi).round()).max(120.0 * dpi);
+        let addr_r = RectF { x: addr_x, y: nav_by, w: addr_w, h: nav_btn };
+        let addr_editing = matches!(self.focus, InputFocus::AddressBar { .. });
+        self.surface.push_rrect(
+            addr_r.x,
+            addr_r.y,
+            addr_r.w,
+            addr_r.h,
+            9.0 * dpi,
+            self.surface_fill(if addr_editing { 0.15 } else { 0.08 }),
+            1.0,
+            if addr_editing { 0.48 } else { 0.14 },
+        );
+        self.hit_spots.push((HitId::AddressBarBlank, addr_r));
+
+        if let InputFocus::AddressBar { ref buf } = self.focus {
+            let display = format!("{}|", truncate_str(buf, 86));
+            self.draw_text(
+                &display,
+                font_sm,
+                500,
+                addr_r.x + (10.0 * dpi).round(),
+                addr_r.y + (7.0 * dpi).round(),
+                ink,
+                1.0,
+            );
+        } else {
+            self.current_crumbs = breadcrumbs(&self.tab().location);
+            let crumbs = self.current_crumbs.clone();
+            self.surface
+                .push_scissor(addr_r.x + (4.0 * dpi), addr_r.y, addr_r.w - (8.0 * dpi), addr_r.h);
+            let mut cx = addr_r.x + (6.0 * dpi).round();
+            let crumb_h = addr_r.h - (6.0 * dpi).round();
+            let crumb_y = addr_r.y + (3.0 * dpi).round();
+            for (ci, (lbl, _)) in crumbs.iter().enumerate() {
+                if ci > 0 {
+                    let sep_w = self.draw_text("›", font_sm, 400, cx, crumb_y + (3.0 * dpi).round(), muted, 0.7);
+                    cx += sep_w + (4.0 * dpi).round();
+                }
+                let text_w = self
+                    .text
+                    .get_or_rasterize(&truncate_str(lbl, 22), font_sm, 500)
+                    .map(|m| m.w as f32)
+                    .unwrap_or(32.0 * dpi);
+                let cw = text_w + (12.0 * dpi).round();
+                let cr = RectF { x: cx, y: crumb_y, w: cw, h: crumb_h };
+                let is_last = ci + 1 == crumbs.len();
+                let hov = self.hover_hit == Some(HitId::Breadcrumb(ci));
+                if hov {
+                    self.surface
+                        .push_rrect(cr.x, cr.y, cr.w, cr.h, 6.0 * dpi, self.surface_fill(0.16), 0.0, 0.0);
+                }
+                self.draw_text(
+                    &truncate_str(lbl, 22),
+                    font_sm,
+                    if is_last { 600 } else { 400 },
+                    cr.x + (6.0 * dpi).round(),
+                    cr.y + (4.0 * dpi).round(),
+                    if is_last { ink } else { muted },
+                    1.0,
+                );
+                if cr.x + cr.w <= addr_r.x + addr_r.w {
+                    self.hit_spots.push((HitId::Breadcrumb(ci), cr));
+                }
+                cx += cw + (3.0 * dpi).round();
+                if cx > addr_r.x + addr_r.w - (12.0 * dpi) {
+                    break;
+                }
+            }
+            self.surface.pop_scissor();
+        }
+
+        // =========================================================================
+        // 3. Action Toolbar Strip
+        // =========================================================================
+        let act_y = nav_y + nav_h + (2.0 * dpi).round();
+        let act_bh = (26.0 * dpi).round();
+        let act_by = act_y + ((act_h - act_bh) * 0.5).round();
+        let in_dir = matches!(self.tab().location, Location::Dir(_));
+        let in_zip = matches!(self.tab().location, Location::ZipArchive(_));
+        let has_sel = !self.tab().selected_names.is_empty();
+        let has_clip = self.clipboard.as_ref().is_some_and(|c| !c.paths.is_empty());
+
+        let mut ax = pad;
+        let mut push_act = |this: &mut Self, id: HitId, icon: &str, label: &str, enabled: bool, active: bool, danger: bool| {
+            let tw = this
+                .text
+                .get_or_rasterize(label, font_xs, 500)
+                .map(|m| m.w as f32)
+                .unwrap_or(40.0 * dpi);
+            let bw = tw + (28.0 * dpi).round();
+            let r = RectF { x: ax, y: act_by, w: bw, h: act_bh };
+            let hov = enabled && this.hover_hit == Some(id);
+            let bg = if !enabled {
+                this.surface_fill(0.03)
+            } else if active {
+                [0.18, 0.56, 0.98, 0.55]
+            } else if danger && hov {
+                [0.86, 0.24, 0.28, 0.85]
+            } else if hov {
+                this.surface_fill(0.15)
+            } else {
+                this.surface_fill(0.07)
+            };
+            this.surface.push_rrect(r.x, r.y, r.w, r.h, 7.0 * dpi, bg, 1.0, if active { 0.26 } else { 0.11 });
+            let col = if !enabled {
+                muted
+            } else if active || (danger && hov) {
+                [255, 255, 255]
+            } else {
+                ink
+            };
+            let alpha = if enabled { 1.0 } else { 0.42 };
+            this.draw_icon(icon, (12.0 * dpi).round() as u32, r.x + (7.0 * dpi).round(), r.y + (6.0 * dpi).round(), col, alpha);
+            this.draw_text(label, font_xs, 500, r.x + (23.0 * dpi).round(), r.y + (6.0 * dpi).round(), col, alpha);
+            if enabled {
+                this.hit_spots.push((id, r));
+            }
+            ax += bw + (6.0 * dpi).round();
+        };
+
+        if in_zip {
+            push_act(self, HitId::ActOpenExternal, "\u{E8A7}", "用默认程序打开/解压", true, true, false);
+        } else {
+            push_act(self, HitId::ActNewFolder, "\u{E8F4}", "新建文件夹", in_dir, false, false);
+            push_act(self, HitId::ActRename, "\u{E8AC}", "重命名", in_dir && has_sel, false, false);
+            push_act(self, HitId::ActCopy, "\u{E8C8}", "复制", in_dir && has_sel, false, false);
+            push_act(self, HitId::ActPaste, "\u{E77F}", "粘贴", in_dir && has_clip, false, false);
+            push_act(self, HitId::ActDelete, "\u{E74D}", "删除", in_dir && has_sel, false, true);
+            push_act(self, HitId::ActProperties, "\u{E946}", "属性", in_dir && has_sel, false, false);
+            push_act(self, HitId::ActTerminal, "\u{E756}", "终端", in_dir, false, false);
+        }
+        push_act(
+            self,
+            HitId::ActToggleHidden,
+            "\u{ED1A}",
+            if self.show_hidden { "隐藏项:开" } else { "隐藏项:关" },
+            true,
+            self.show_hidden,
+            false,
+        );
+        push_act(
+            self,
+            HitId::ActToggleDensity,
+            "\u{E8FD}",
+            match self.density {
+                ViewDensity::Comfortable => "舒适",
+                ViewDensity::Compact => "紧凑",
+            },
+            true,
+            self.density == ViewDensity::Compact,
+            false,
+        );
+
+        // Right-aligned escape hatch: Open in Native Explorer
+        let nat_lbl = "原生资源管理器";
+        let nat_tw = self
+            .text
+            .get_or_rasterize(nat_lbl, font_xs, 500)
+            .map(|m| m.w as f32)
+            .unwrap_or(76.0 * dpi);
+        let nat_w = nat_tw + (28.0 * dpi).round();
+        let nat_r = RectF {
+            x: w - pad - nat_w,
+            y: act_by,
+            w: nat_w,
+            h: act_bh,
+        };
+        if nat_r.x > ax + (6.0 * dpi) {
+            let nhov = self.hover_hit == Some(HitId::ActNativeExplorer);
+            self.surface.push_rrect(
+                nat_r.x,
+                nat_r.y,
+                nat_r.w,
+                nat_r.h,
+                7.0 * dpi,
+                self.surface_fill(if nhov { 0.16 } else { 0.07 }),
+                1.0,
+                0.12,
+            );
+            self.draw_icon(
+                "\u{E8A7}",
+                (12.0 * dpi).round() as u32,
+                nat_r.x + (7.0 * dpi).round(),
+                nat_r.y + (6.0 * dpi).round(),
+                muted,
+                1.0,
+            );
+            self.draw_text(
+                nat_lbl,
+                font_xs,
+                500,
+                nat_r.x + (23.0 * dpi).round(),
+                nat_r.y + (6.0 * dpi).round(),
+                muted,
+                1.0,
+            );
+            self.hit_spots.push((HitId::ActNativeExplorer, nat_r));
+        }
+
+        // =========================================================================
+        // 4. Main Split Body: Left Sidebar + Right Content Pane
+        // =========================================================================
+        let body_y = act_y + act_h + (6.0 * dpi).round();
+        let body_h = (h - body_y - status_h - (6.0 * dpi).round()).max(100.0);
+        let side_w = (212.0 * dpi).min((w * 0.28).max(168.0 * dpi)).round();
+        let gap = (10.0 * dpi).round();
+
+        let side_r = RectF { x: pad, y: body_y, w: side_w, h: body_h };
+        let main_r = RectF {
+            x: side_r.x + side_r.w + gap,
+            y: body_y,
+            w: (w - pad * 2.0 - side_w - gap).max(200.0),
+            h: body_h,
+        };
+
+        self.surface
+            .push_rrect(side_r.x, side_r.y, side_r.w, side_r.h, 12.0 * dpi, self.surface_fill(0.06), 1.0, 0.13);
+        self.surface
+            .push_rrect(main_r.x, main_r.y, main_r.w, main_r.h, 12.0 * dpi, self.surface_fill(0.06), 1.0, 0.13);
+
+        self.render_sidebar(side_r);
+
+        match self.tab().location {
+            Location::ThisPc => self.render_this_pc(main_r),
+            Location::Dir(_) | Location::ZipArchive(_) => self.render_file_list(main_r),
+        }
+
+        // =========================================================================
+        // 5. Bottom Status Bar
+        // =========================================================================
+        let sy = h - status_h;
+        let status_left = self.build_status_left();
+        self.draw_text(&status_left, font_xs, 400, pad + (4.0 * dpi).round(), sy + (6.0 * dpi).round(), muted, 0.95);
+
+        if let InputFocus::Rename { ref buf, .. } = self.focus {
+            let prompt = format!("重命名: {buf}|  (Enter 确认 / Esc 取消)");
+            self.draw_text_right(&prompt, font_xs, 600, w - pad - (4.0 * dpi).round(), sy + (6.0 * dpi).round(), [96, 185, 255], 1.0);
+        } else if let Some((ref msg, _)) = self.status_msg {
+            let msg_copy = msg.clone();
+            self.draw_text_right(&msg_copy, font_xs, 500, w - pad - (4.0 * dpi).round(), sy + (6.0 * dpi).round(), ink, 0.95);
+        } else if let Some(right_info) = self.build_status_right() {
+            self.draw_text_right(&right_info, font_xs, 400, w - pad - (4.0 * dpi).round(), sy + (6.0 * dpi).round(), muted, 0.85);
+        }
+
+        let _ = self.surface.present(&[plate], self.backdrop.as_ref());
+    }
+
+    fn build_status_left(&self) -> String {
+        let tab = self.tab();
+        match &tab.location {
+            Location::ThisPc => format!("共 {} 个驱动器 · {} 个快速访问", self.drives.len(), self.places.len()),
+            Location::Dir(_) => {
+                let total = tab.filtered.len();
+                let sel_entries = tab.selected_entries();
+                let watch_tag = if self.watcher.is_some() { " · ● 实时监控" } else { "" };
+                if sel_entries.is_empty() {
+                    format!("共 {total} 项{watch_tag}")
+                } else {
+                    let sel_bytes: u64 = sel_entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
+                    if sel_bytes > 0 {
+                        format!("共 {total} 项 · 已选 {} 项 ({}){watch_tag}", sel_entries.len(), format_size(sel_bytes))
+                    } else {
+                        format!("共 {total} 项 · 已选 {} 项{watch_tag}", sel_entries.len())
+                    }
+                }
+            }
+            Location::ZipArchive(_) => {
+                let total = tab.filtered.len();
+                let total_bytes: u64 = tab.entries.iter().map(|e| e.size).sum();
+                format!("ZIP 压缩包只读预览 · 共 {total} 项 · 解压后约 {}", format_size(total_bytes))
+            }
+        }
+    }
+
+    fn build_status_right(&self) -> Option<String> {
+        if let Location::Dir(ref dir) = self.tab().location {
+            let ds = dir.to_string_lossy().to_ascii_uppercase();
+            if let Some(drv) = self.drives.iter().find(|d| ds.starts_with(&d.letter.to_ascii_uppercase())) {
+                return Some(format!(
+                    "{} 可用 / 共 {} ({:.0}% 已用)",
+                    format_drive_gb(drv.free_bytes),
+                    format_drive_gb(drv.total_bytes),
+                    drv.used_pct
+                ));
+            }
+        }
+        if let Some(ref clip) = self.clipboard {
+            let verb = match clip.mode {
+                ClipboardMode::Copy => "已复制",
+                ClipboardMode::Cut => "已剪切",
+            };
+            return Some(format!("{verb} {} 项 (Ctrl+V 粘贴)", clip.paths.len()));
+        }
+        None
+    }
+
+    fn render_sidebar(&mut self, r: RectF) {
+        let dpi = self.dpi;
+        let ink = self.ink();
+        let muted = self.muted();
+        let font_hdr = (10.5 * dpi).round() as u32;
+        let font_item = (12.0 * dpi).round() as u32;
+        let font_sub = (10.0 * dpi).round() as u32;
+        let ico_px = (14.0 * dpi).round() as u32;
+
+        self.surface.push_scissor(r.x, r.y, r.w, r.h);
+
+        let mut y = r.y + (10.0 * dpi).round();
+        let ix = r.x + (8.0 * dpi).round();
+        let iw = r.w - (16.0 * dpi).round();
+
+        self.draw_text("快速访问", font_hdr, 600, ix + (6.0 * dpi).round(), y, muted, 0.85);
+        y += (19.0 * dpi).round();
+
+        let active_loc = self.tab().location.clone();
+        let places = self.places.clone();
+        let item_h = (28.0 * dpi).round();
+        for (idx, p) in places.iter().enumerate() {
+            if y + item_h > r.y + r.h - (6.0 * dpi) {
+                break;
+            }
+            let ir = RectF { x: ix, y, w: iw, h: item_h };
+            let is_active = matches!(&p.target, QuickTarget::Location(l) if l == &active_loc);
+            let hov = self.hover_hit == Some(HitId::SidebarPlace(idx));
+            if is_active {
+                self.surface
+                    .push_rrect(ir.x, ir.y, ir.w, ir.h, 8.0 * dpi, [0.18, 0.56, 0.98, 0.44], 1.0, 0.22);
+            } else if hov {
+                self.surface
+                    .push_rrect(ir.x, ir.y, ir.w, ir.h, 8.0 * dpi, self.surface_fill(0.11), 0.0, 0.0);
+            }
+            self.draw_icon(
+                p.icon_glyph,
+                ico_px,
+                ir.x + (8.0 * dpi).round(),
+                ir.y + (7.0 * dpi).round(),
+                if is_active { [255, 255, 255] } else { p.accent },
+                1.0,
+            );
+            self.draw_text(
+                &p.label,
+                font_item,
+                if is_active { 600 } else { 400 },
+                ir.x + (29.0 * dpi).round(),
+                ir.y + (6.0 * dpi).round(),
+                if is_active { [255, 255, 255] } else { ink },
+                1.0,
+            );
+            self.hit_spots.push((HitId::SidebarPlace(idx), ir));
+            y += item_h + (2.0 * dpi).round();
+        }
+
+        // Divider + Drives section
+        y += (6.0 * dpi).round();
+        self.surface
+            .push_rrect(ix + (4.0 * dpi), y, iw - (8.0 * dpi), 1.0, 0.0, self.surface_fill(0.12), 0.0, 0.0);
+        y += (9.0 * dpi).round();
+        self.draw_text("此电脑 · 驱动器", font_hdr, 600, ix + (6.0 * dpi).round(), y, muted, 0.85);
+        y += (19.0 * dpi).round();
+
+        let drives = self.drives.clone();
+        let drv_h = (44.0 * dpi).round();
+        for (idx, d) in drives.iter().enumerate() {
+            if y + drv_h > r.y + r.h - (6.0 * dpi) {
+                break;
+            }
+            let dr = RectF { x: ix, y, w: iw, h: drv_h };
+            let is_active = matches!(&active_loc, Location::Dir(p) if p.to_string_lossy().eq_ignore_ascii_case(&d.root));
+            let hov = self.hover_hit == Some(HitId::SidebarDrive(idx));
+            if is_active {
+                self.surface
+                    .push_rrect(dr.x, dr.y, dr.w, dr.h, 8.0 * dpi, [0.18, 0.56, 0.98, 0.40], 1.0, 0.20);
+            } else if hov {
+                self.surface
+                    .push_rrect(dr.x, dr.y, dr.w, dr.h, 8.0 * dpi, self.surface_fill(0.11), 0.0, 0.0);
+            }
+            self.draw_icon(
+                d.kind.icon_glyph(),
+                ico_px,
+                dr.x + (8.0 * dpi).round(),
+                dr.y + (7.0 * dpi).round(),
+                [96, 185, 255],
+                1.0,
+            );
+            self.draw_text(
+                &truncate_str(&d.display_name, 16),
+                (11.5 * dpi).round() as u32,
+                500,
+                dr.x + (28.0 * dpi).round(),
+                dr.y + (5.0 * dpi).round(),
+                ink,
+                1.0,
+            );
+
+            // Compact drive capacity bar
+            let bar_x = dr.x + (28.0 * dpi).round();
+            let bar_y = dr.y + (23.0 * dpi).round();
+            let bar_w = (dr.w - (36.0 * dpi).round()).max(20.0);
+            let bar_h = (4.0 * dpi).round().max(3.0);
+            self.surface
+                .push_rrect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, self.surface_fill(0.14), 0.0, 0.0);
+            let fill_w = (bar_w * (d.used_pct / 100.0)).max(if d.used_pct > 0.0 { 4.0 } else { 0.0 });
+            let bar_col = drive_bar_color(d.used_pct);
+            if fill_w > 0.5 {
+                self.surface
+                    .push_rrect(bar_x, bar_y, fill_w, bar_h, bar_h * 0.5, bar_col, 0.0, 0.0);
+            }
+
+            let cap_txt = if d.total_bytes > 0 {
+                format!("{} 可用 / {}", format_drive_gb(d.free_bytes), format_drive_gb(d.total_bytes))
+            } else {
+                "未就绪".to_string()
+            };
+            self.draw_text(&cap_txt, font_sub, 400, bar_x, dr.y + (29.0 * dpi).round(), muted, 0.9);
+            self.hit_spots.push((HitId::SidebarDrive(idx), dr));
+            y += drv_h + (4.0 * dpi).round();
+        }
+
+        self.surface.pop_scissor();
+    }
+
+    fn render_this_pc(&mut self, body: RectF) {
+        let dpi = self.dpi;
+        let ink = self.ink();
+        let muted = self.muted();
+        let pad = (16.0 * dpi).round();
+        let gap = (12.0 * dpi).round();
+        let font_sec = (13.0 * dpi).round() as u32;
+        let font_title = (12.5 * dpi).round() as u32;
+        let font_sub = (11.0 * dpi).round() as u32;
+        let ico_big = (24.0 * dpi).round() as u32;
+
+        self.list_rect = RectF::default();
+        self.surface.push_scissor(body.x, body.y, body.w, body.h);
+
+        let mut y = body.y + pad;
+        self.draw_text("设备和驱动器", font_sec, 600, body.x + pad, y, ink, 1.0);
+        y += (26.0 * dpi).round();
+
+        let inner_w = body.w - pad * 2.0;
+        let cols = if inner_w >= 680.0 * dpi {
+            3
+        } else if inner_w >= 420.0 * dpi {
+            2
+        } else {
+            1
+        };
+        let card_w = ((inner_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        let card_h = (88.0 * dpi).round();
+        let drives = self.drives.clone();
+
+        for (i, d) in drives.iter().enumerate() {
+            let col = i % cols;
+            let row = i / cols;
+            let cx = body.x + pad + col as f32 * (card_w + gap);
+            let cy = y + row as f32 * (card_h + gap);
+            let cr = RectF { x: cx, y: cy, w: card_w, h: card_h };
+            let hov = self.hover_hit == Some(HitId::DriveCard(i));
+            self.surface.push_rrect(
+                cr.x,
+                cr.y,
+                cr.w,
+                cr.h,
+                12.0 * dpi,
+                self.surface_fill(if hov { 0.14 } else { 0.08 }),
+                1.0,
+                if hov { 0.24 } else { 0.14 },
+            );
+
+            self.draw_icon(
+                d.kind.icon_glyph(),
+                ico_big,
+                cr.x + (14.0 * dpi).round(),
+                cr.y + (16.0 * dpi).round(),
+                [96, 185, 255],
+                1.0,
+            );
+            let tx = cr.x + (48.0 * dpi).round();
+            let title = if d.fs_name.is_empty() {
+                d.display_name.clone()
+            } else {
+                format!("{} · {}", d.display_name, d.fs_name)
+            };
+            self.draw_text(&truncate_str(&title, 26), font_title, 600, tx, cr.y + (14.0 * dpi).round(), ink, 1.0);
+
+            let bar_w = (cr.w - (62.0 * dpi).round()).max(40.0);
+            let bar_y = cr.y + (40.0 * dpi).round();
+            let bar_h = (7.0 * dpi).round();
+            self.surface
+                .push_rrect(tx, bar_y, bar_w, bar_h, bar_h * 0.5, self.surface_fill(0.14), 0.0, 0.0);
+            let fill_w = (bar_w * (d.used_pct / 100.0)).max(if d.used_pct > 0.0 { 6.0 } else { 0.0 });
+            if fill_w > 0.5 {
+                self.surface
+                    .push_rrect(tx, bar_y, fill_w, bar_h, bar_h * 0.5, drive_bar_color(d.used_pct), 0.0, 0.0);
+            }
+
+            let cap = if d.total_bytes > 0 {
+                format!(
+                    "{} 可用，共 {} ({:.0}%)",
+                    format_drive_gb(d.free_bytes),
+                    format_drive_gb(d.total_bytes),
+                    d.used_pct
+                )
+            } else {
+                "驱动器未就绪".to_string()
+            };
+            self.draw_text(&cap, font_sub, 400, tx, cr.y + (56.0 * dpi).round(), muted, 0.92);
+            self.hit_spots.push((HitId::DriveCard(i), cr));
+        }
+
+        let drv_rows = drives.len().div_ceil(cols).max(1);
+        y += drv_rows as f32 * (card_h + gap) + (12.0 * dpi).round();
+
+        // Quick folders section
+        if y + (80.0 * dpi) < body.y + body.h {
+            self.draw_text("常用文件夹", font_sec, 600, body.x + pad, y, ink, 1.0);
+            y += (26.0 * dpi).round();
+
+            let q_cols = if inner_w >= 620.0 * dpi { 4 } else { 3 };
+            let q_w = ((inner_w - gap * (q_cols as f32 - 1.0)) / q_cols as f32).floor();
+            let q_h = (56.0 * dpi).round();
+            let places = self.places.clone();
+            let mut qi = 0usize;
+            for (orig_idx, p) in places.iter().enumerate() {
+                if matches!(p.target, QuickTarget::Location(Location::ThisPc)) {
+                    continue;
+                }
+                let col = qi % q_cols;
+                let row = qi / q_cols;
+                let qx = body.x + pad + col as f32 * (q_w + gap);
+                let qy = y + row as f32 * (q_h + gap);
+                if qy + q_h > body.y + body.h - (6.0 * dpi) {
+                    break;
+                }
+                let qr = RectF { x: qx, y: qy, w: q_w, h: q_h };
+                let hov = self.hover_hit == Some(HitId::QuickCard(orig_idx));
+                self.surface.push_rrect(
+                    qr.x,
+                    qr.y,
+                    qr.w,
+                    qr.h,
+                    11.0 * dpi,
+                    self.surface_fill(if hov { 0.14 } else { 0.08 }),
+                    1.0,
+                    0.13,
+                );
+                self.draw_icon(
+                    p.icon_glyph,
+                    (19.0 * dpi).round() as u32,
+                    qr.x + (14.0 * dpi).round(),
+                    qr.y + (18.0 * dpi).round(),
+                    p.accent,
+                    1.0,
+                );
+                self.draw_text(
+                    &p.label,
+                    font_title,
+                    500,
+                    qr.x + (42.0 * dpi).round(),
+                    qr.y + (19.0 * dpi).round(),
+                    ink,
+                    1.0,
+                );
+                self.hit_spots.push((HitId::QuickCard(orig_idx), qr));
+                qi += 1;
+            }
+        }
+
+        self.surface.pop_scissor();
+    }
+
+    fn render_file_list(&mut self, body: RectF) {
+        let dpi = self.dpi;
+        let hdr_h = (30.0 * dpi).round();
+        let row_h = self.row_height_px();
+        let sb_w = (10.0 * dpi).round();
+        let inner_w = (body.w - sb_w - (8.0 * dpi).round()).max(160.0);
+        let ink = self.ink();
+        let muted = self.muted();
+        let font_hdr = (11.5 * dpi).round() as u32;
+        let font_row = match self.density {
+            ViewDensity::Comfortable => (12.0 * dpi).round() as u32,
+            ViewDensity::Compact => (11.2 * dpi).round() as u32,
+        };
+        let ico_px = match self.density {
+            ViewDensity::Comfortable => (15.0 * dpi).round() as u32,
+            ViewDensity::Compact => (13.0 * dpi).round() as u32,
+        };
+
+        let cols = [
+            (SortKey::Name, "名称", 0.48, false),
+            (SortKey::Modified, "修改日期", 0.21, false),
+            (SortKey::Type, "类型", 0.19, false),
+            (SortKey::Size, "大小", 0.12, true),
+        ];
+
+        // Column header strip
+        self.surface
+            .push_rrect(body.x, body.y, body.w, hdr_h, 10.0 * dpi, self.surface_fill(0.08), 0.0, 0.0);
+        let sort_key = self.tab().sort_key;
+        let sort_desc = self.tab().sort_desc;
+        let mut cx = body.x + (10.0 * dpi).round();
+        for (key, label, frac, align_r) in cols {
+            let cw = (inner_w * frac).floor();
+            let hr = RectF { x: cx, y: body.y, w: cw, h: hdr_h };
+            let txt = if sort_key == key {
+                format!("{label} {}", if sort_desc { "▼" } else { "▲" })
+            } else {
+                label.to_string()
+            };
+            let hcol = if sort_key == key { ink } else { muted };
+            if align_r {
+                self.draw_text_right(
+                    &txt,
+                    font_hdr,
+                    600,
+                    hr.x + hr.w - (8.0 * dpi).round(),
+                    hr.y + (7.0 * dpi).round(),
+                    hcol,
+                    1.0,
+                );
+            } else {
+                self.draw_text(&txt, font_hdr, 600, hr.x + (4.0 * dpi).round(), hr.y + (7.0 * dpi).round(), hcol, 1.0);
+            }
+            self.hit_spots.push((HitId::Sort(key), hr));
+            cx += cw;
+        }
+
+        let list_r = RectF {
+            x: body.x,
+            y: body.y + hdr_h,
+            w: body.w,
+            h: (body.h - hdr_h).max(1.0),
+        };
+        self.list_rect = list_r;
+
+        if let Some(err) = self.tab().load_error.clone() {
+            self.draw_text(
+                &err,
+                (13.0 * dpi).round() as u32,
+                500,
+                list_r.x + (20.0 * dpi).round(),
+                list_r.y + (24.0 * dpi).round(),
+                [248, 128, 128],
+                1.0,
+            );
+            return;
+        }
+
+        let total_rows = self.tab().filtered.len();
+        if total_rows == 0 {
+            let empty_txt = if self.tab().search.is_empty() {
+                "此文件夹为空"
+            } else {
+                "没有匹配筛选条件的文件"
+            };
+            self.draw_text(
+                empty_txt,
+                (13.0 * dpi).round() as u32,
+                400,
+                list_r.x + (20.0 * dpi).round(),
+                list_r.y + (24.0 * dpi).round(),
+                muted,
+                0.85,
+            );
+            return;
+        }
+
+        self.viewport.row_height = row_h;
+        self.viewport.viewport_height = list_r.h;
+        self.viewport.total_rows = total_rows;
+        self.viewport.set_scroll(self.tab().scroll_y);
+        self.tab_mut().scroll_y = self.viewport.scroll_y;
+
+        let vis = self.viewport.visible_rows();
+        let rename_target = match &self.focus {
+            InputFocus::Rename { old_path, buf } => Some((old_path.clone(), buf.clone())),
+            _ => None,
+        };
+
+        self.surface.push_scissor(list_r.x, list_r.y, list_r.w, list_r.h);
+        for row_idx in vis.first..vis.end {
+            let Some(&eidx) = self.tab().filtered.get(row_idx) else { continue };
+            let entry = self.tab().entries[eidx].clone();
+            let selected = self.tab().selected_names.contains(&entry.name);
+            let hovered = self.hover_row == Some(row_idx);
+            let ry = list_r.y + self.viewport.row_y(row_idx);
+
+            let row_bg = if selected {
+                [0.18, 0.56, 0.98, 0.42]
+            } else if hovered {
+                self.surface_fill(0.11)
+            } else if row_idx % 2 == 1 {
+                self.surface_fill(0.03)
+            } else {
+                [0.0, 0.0, 0.0, 0.0]
+            };
+            if row_bg[3] > 0.001 {
+                self.surface.push_rrect(
+                    list_r.x + (4.0 * dpi).round(),
+                    ry + 1.0,
+                    inner_w,
+                    row_h - 2.0,
+                    6.0 * dpi,
+                    row_bg,
+                    if selected { 0.8 } else { 0.0 },
+                    if selected { 0.25 } else { 0.0 },
+                );
+            }
+
+            let mut rx = body.x + (10.0 * dpi).round();
+            let ty = ry + ((row_h - (15.0 * dpi)) * 0.5).round();
+            let iy = ry + ((row_h - ico_px as f32) * 0.5).round();
+            let alpha = if entry.is_hidden { 0.62 } else { 1.0 };
+
+            // Col 0: Fluent Icon + Name (or inline rename box)
+            let w0 = (inner_w * cols[0].2).floor();
+            self.draw_icon(entry.icon_glyph, ico_px, rx + (4.0 * dpi).round(), iy, entry.icon_accent, alpha);
+            let name_x = rx + (26.0 * dpi).round();
+            let is_renaming = rename_target
+                .as_ref()
+                .is_some_and(|(p, _)| p == &entry.path);
+            if let Some((_, ref rbuf)) = rename_target.as_ref().filter(|_| is_renaming) {
+                self.surface.push_rrect(
+                    name_x - (4.0 * dpi),
+                    ry + (3.0 * dpi),
+                    (w0 - (30.0 * dpi)).max(80.0),
+                    row_h - (6.0 * dpi),
+                    5.0 * dpi,
+                    [0.10, 0.34, 0.68, 0.72],
+                    1.0,
+                    0.55,
+                );
+                let disp = format!("{}|", truncate_str(rbuf, 42));
+                self.draw_text(&disp, font_row, 600, name_x, ty, [255, 255, 255], 1.0);
+            } else {
+                let max_c = ((w0 - 34.0 * dpi) / (7.2 * dpi)).max(10.0) as usize;
+                let name_txt = truncate_str(&entry.name, max_c);
+                self.draw_text(
+                    &name_txt,
+                    font_row,
+                    if selected { 600 } else { 400 },
+                    name_x,
+                    ty,
+                    ink,
+                    alpha,
+                );
+            }
+            rx += w0;
+
+            // Col 1: Modified date
+            let w1 = (inner_w * cols[1].2).floor();
+            self.draw_text(&entry.modified_str, font_row, 400, rx + (4.0 * dpi).round(), ty, muted, alpha);
+            rx += w1;
+
+            // Col 2: Type label
+            let w2 = (inner_w * cols[2].2).floor();
+            let max_tc = ((w2 - 10.0 * dpi) / (7.5 * dpi)).max(6.0) as usize;
+            self.draw_text(
+                &truncate_str(&entry.type_label, max_tc),
+                font_row,
+                400,
+                rx + (4.0 * dpi).round(),
+                ty,
+                muted,
+                alpha,
+            );
+            rx += w2;
+
+            // Col 3: Size
+            let w3 = (inner_w * cols[3].2).floor();
+            let size_txt = if entry.is_dir {
+                "--".to_string()
+            } else {
+                format_size(entry.size)
+            };
+            self.draw_text_right(
+                &size_txt,
+                font_row,
+                400,
+                rx + w3 - (8.0 * dpi).round(),
+                ty,
+                if entry.is_dir { muted } else { ink },
+                alpha,
+            );
+        }
+        self.surface.pop_scissor();
+
+        // Interactive scrollbar
+        let track_pad = (4.0 * dpi).round();
+        let track_w = (8.0 * dpi).round();
+        let track_r = RectF {
+            x: list_r.x + list_r.w - track_w - (3.0 * dpi).round(),
+            y: list_r.y + track_pad,
+            w: track_w,
+            h: (list_r.h - track_pad * 2.0).max(12.0),
+        };
+        self.scrollbar_track = track_r;
+        if let Some((ty, th)) = self.viewport.scrollbar_thumb(track_r.h, 28.0 * dpi) {
+            let thumb_r = RectF {
+                x: track_r.x + 1.0,
+                y: track_r.y + ty,
+                w: (track_r.w - 2.0).max(4.0),
+                h: th,
+            };
+            let active = self.dragging_scrollbar.is_some();
+            self.surface.push_rrect(
+                thumb_r.x,
+                thumb_r.y,
+                thumb_r.w,
+                thumb_r.h,
+                thumb_r.w * 0.5,
+                self.surface_fill(if active { 0.55 } else { 0.34 }),
+                0.0,
+                0.0,
+            );
+            self.scrollbar_thumb = Some(thumb_r);
+        }
+    }
+
+    fn activate_entry(&mut self, entry: &FsEntry) {
+        if entry.is_dir {
+            if matches!(self.tab().location, Location::Dir(_)) {
+                self.navigate_current(Location::Dir(entry.path.clone()));
+            }
+        } else if matches!(self.tab().location, Location::ZipArchive(_)) {
+            if open_with_shell(&entry.path) {
+                self.set_status("已用系统默认程序打开压缩包");
+            }
+        } else if is_zip_path(&entry.path) {
+            self.navigate_current(Location::ZipArchive(entry.path.clone()));
+        } else if open_with_shell(&entry.path) {
+            self.set_status(format!("正在打开 {}", entry.name));
+        } else {
+            self.set_status(format!("无法打开 {}", entry.name));
+        }
+    }
+
+    fn begin_rename(&mut self) {
+        if !matches!(self.tab().location, Location::Dir(_)) {
+            return;
+        }
+        let target = self.tab().selected_entries().first().map(|e| (e.path.clone(), e.name.clone()));
+        if let Some((path, name)) = target {
+            self.focus = InputFocus::Rename {
+                old_path: path,
+                buf: name,
+            };
+        } else {
+            self.set_status("请先选中一个文件或文件夹");
+        }
+    }
+
+    fn commit_rename(&mut self) {
+        let InputFocus::Rename { old_path, buf } = std::mem::replace(&mut self.focus, InputFocus::None) else {
+            return;
+        };
+        match rename_item(&old_path, &buf) {
+            Ok(new_path) => {
+                let new_name = new_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.refresh_current();
+                self.tab_mut().selected_names.clear();
+                if !new_name.is_empty() {
+                    self.tab_mut().selected_names.insert(new_name.clone());
+                }
+                self.set_status(format!("已重命名为 {new_name}"));
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn action_new_folder(&mut self) {
+        let Location::Dir(dir) = self.tab().location.clone() else {
+            return;
+        };
+        match create_new_folder(&dir) {
+            Ok(created) => {
+                let name = created
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("新建文件夹")
+                    .to_string();
+                self.refresh_current();
+                self.tab_mut().selected_names.clear();
+                self.tab_mut().selected_names.insert(name.clone());
+                self.focus = InputFocus::Rename {
+                    old_path: created,
+                    buf: name,
+                };
+                self.set_status("已创建新文件夹（可直接输入名称并按 Enter）");
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn action_copy(&mut self, mode: ClipboardMode) {
+        if !matches!(self.tab().location, Location::Dir(_)) {
+            return;
+        }
+        let paths: Vec<PathBuf> = self.tab().selected_entries().into_iter().map(|e| e.path.clone()).collect();
+        if paths.is_empty() {
+            self.set_status("请先选中要操作的文件");
+            return;
+        }
+        let n = paths.len();
+        self.clipboard = Some(FileClipboard { mode, paths });
+        let verb = match mode {
+            ClipboardMode::Copy => "已复制",
+            ClipboardMode::Cut => "已剪切",
+        };
+        self.set_status(format!("{verb} {n} 项"));
+    }
+
+    fn action_paste(&mut self) {
+        let Location::Dir(dest) = self.tab().location.clone() else {
+            return;
+        };
+        let Some(clip) = self.clipboard.clone() else {
+            self.set_status("剪贴板为空");
+            return;
+        };
+        match paste_items(self.hwnd, &clip, &dest) {
+            Ok(()) => {
+                if clip.mode == ClipboardMode::Cut {
+                    self.clipboard = None;
+                }
+                self.refresh_current();
+                self.set_status(format!("已粘贴 {} 项", clip.paths.len()));
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn action_delete(&mut self, permanent: bool) {
+        if !matches!(self.tab().location, Location::Dir(_)) {
+            return;
+        }
+        let paths: Vec<PathBuf> = self.tab().selected_entries().into_iter().map(|e| e.path.clone()).collect();
+        if paths.is_empty() {
+            self.set_status("请先选中要删除的项目");
+            return;
+        }
+        let n = paths.len();
+        match delete_items(self.hwnd, &paths, !permanent) {
+            Ok(()) => {
+                self.tab_mut().selected_names.clear();
+                self.refresh_current();
+                self.set_status(if permanent {
+                    format!("已永久删除 {n} 项")
+                } else {
+                    format!("已将 {n} 项移至回收站")
+                });
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn action_properties(&mut self) {
+        let target = self
+            .tab()
+            .selected_entries()
+            .first()
+            .map(|e| e.path.clone())
+            .or_else(|| match &self.tab().location {
+                Location::Dir(d) | Location::ZipArchive(d) => Some(d.clone()),
+                Location::ThisPc => None,
+            });
+        if let Some(p) = target {
+            if !show_properties(self.hwnd, &p) {
+                self.set_status("无法打开属性对话框");
+            }
+        }
+    }
+
+    fn action_terminal(&mut self) {
+        match &self.tab().location {
+            Location::Dir(d) => open_terminal_here(d),
+            Location::ZipArchive(p) => {
+                if let Some(parent) = p.parent() {
+                    open_terminal_here(parent);
+                }
+            }
+            Location::ThisPc => {
+                if let Ok(home) = std::env::var("USERPROFILE") {
+                    open_terminal_here(PathBuf::from(home).as_path());
+                }
+            }
+        }
+    }
+
+    fn action_native_explorer(&mut self) {
+        let sel = self.tab().selected_entries().first().map(|e| e.path.clone());
+        let cur = match &self.tab().location {
+            Location::Dir(d) => Some(d.clone()),
+            Location::ZipArchive(p) => Some(p.clone()),
+            Location::ThisPc => None,
+        };
+        open_in_native_explorer(sel.as_deref(), cur.as_deref());
+    }
+
+    fn select_row(&mut self, row: usize, ctrl: bool, shift: bool) {
+        let Some(&eidx) = self.tab().filtered.get(row) else { return };
+        let name = self.tab().entries[eidx].name.clone();
+        if shift {
+            let anchor = self.tab().anchor_row.unwrap_or(row);
+            let (lo, hi) = if anchor <= row { (anchor, row) } else { (row, anchor) };
+            let names: Vec<String> = (lo..=hi)
+                .filter_map(|r| self.tab().filtered.get(r).map(|&i| self.tab().entries[i].name.clone()))
+                .collect();
+            if !ctrl {
+                self.tab_mut().selected_names.clear();
+            }
+            for n in names {
+                self.tab_mut().selected_names.insert(n);
+            }
+            self.tab_mut().cursor_row = Some(row);
+        } else if ctrl {
+            if !self.tab_mut().selected_names.remove(&name) {
+                self.tab_mut().selected_names.insert(name);
+            }
+            self.tab_mut().anchor_row = Some(row);
+            self.tab_mut().cursor_row = Some(row);
+        } else {
+            self.tab_mut().selected_names.clear();
+            self.tab_mut().selected_names.insert(name);
+            self.tab_mut().anchor_row = Some(row);
+            self.tab_mut().cursor_row = Some(row);
+        }
+    }
+
+    fn on_lbutton_down(&mut self, x: f32, y: f32) {
+        // 1. Check interactive scrollbar first
+        if self.scrollbar_thumb.is_some() && self.scrollbar_track.contains(x, y) {
+            let track = self.scrollbar_track;
+            if let Some(thumb) = self.scrollbar_thumb {
+                if thumb.contains(x, y) {
+                    self.dragging_scrollbar = Some((y, self.viewport.scroll_y));
+                } else {
+                    let frac = ((y - track.y - thumb.h * 0.5) / (track.h - thumb.h).max(1.0)).clamp(0.0, 1.0);
+                    let target = frac * self.viewport.max_scroll();
+                    self.viewport.set_scroll(target);
+                    self.tab_mut().scroll_y = self.viewport.scroll_y;
+                    self.dragging_scrollbar = Some((y, self.viewport.scroll_y));
+                }
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+                self.render();
+                return;
+            }
+        }
+
+        // 2. Hit spots
+        let hit = self
+            .hit_spots
+            .iter()
+            .rev()
+            .find(|(_, r)| r.contains(x, y))
+            .map(|(id, _)| *id);
+
+        if let Some(id) = hit {
+            match id {
+                HitId::Tab(i) => {
+                    if i < self.tabs.len() {
+                        self.active_tab = i;
+                        self.focus = InputFocus::None;
+                        self.sync_watcher();
+                    }
+                }
+                HitId::TabClose(i) => self.close_tab(i),
+                HitId::NewTab => self.open_new_tab(Location::ThisPc),
+                HitId::WinMin => unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                },
+                HitId::WinMax => unsafe {
+                    let cmd = if IsZoomed(self.hwnd).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    };
+                    let _ = ShowWindow(self.hwnd, cmd);
+                    self.ensure_backdrop(false);
+                },
+                HitId::WinClose => unsafe {
+                    let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                },
+                HitId::NavBack => {
+                    let sh = self.show_hidden;
+                    if self.tab_mut().go_back(sh) {
+                        self.sync_watcher();
+                    }
+                }
+                HitId::NavForward => {
+                    let sh = self.show_hidden;
+                    if self.tab_mut().go_forward(sh) {
+                        self.sync_watcher();
+                    }
+                }
+                HitId::NavUp => {
+                    if let Some(parent) = self.tab().location.parent() {
+                        self.navigate_current(parent);
+                    }
+                }
+                HitId::NavRefresh => {
+                    self.refresh_current();
+                    self.set_status("已刷新");
+                }
+                HitId::Breadcrumb(ci) => {
+                    if let Some((_, loc)) = self.current_crumbs.get(ci).cloned() {
+                        self.navigate_current(loc);
+                    }
+                }
+                HitId::AddressBarBlank => {
+                    let cur = self.tab().location.display_path();
+                    self.focus = InputFocus::AddressBar { buf: cur };
+                }
+                HitId::SearchBox => {
+                    self.focus = InputFocus::SearchBox;
+                }
+                HitId::ClearSearch => {
+                    let sh = self.show_hidden;
+                    self.tab_mut().search.clear();
+                    self.tab_mut().rebuild_filter(sh);
+                    self.focus = InputFocus::None;
+                }
+                HitId::ActNewFolder => self.action_new_folder(),
+                HitId::ActRename => self.begin_rename(),
+                HitId::ActCopy => self.action_copy(ClipboardMode::Copy),
+                HitId::ActPaste => self.action_paste(),
+                HitId::ActDelete => self.action_delete(key_down(VK_SHIFT.0)),
+                HitId::ActProperties => self.action_properties(),
+                HitId::ActTerminal => self.action_terminal(),
+                HitId::ActToggleHidden => {
+                    self.show_hidden = !self.show_hidden;
+                    let sh = self.show_hidden;
+                    for t in &mut self.tabs {
+                        t.rebuild_filter(sh);
+                    }
+                    self.set_status(if self.show_hidden { "已显示隐藏文件和系统项" } else { "已隐藏系统及隐藏项" });
+                }
+                HitId::ActToggleDensity => {
+                    self.density = match self.density {
+                        ViewDensity::Comfortable => ViewDensity::Compact,
+                        ViewDensity::Compact => ViewDensity::Comfortable,
+                    };
+                }
+                HitId::ActOpenExternal => {
+                    if let Location::ZipArchive(ref p) = self.tab().location {
+                        open_with_shell(p);
+                    }
+                }
+                HitId::ActNativeExplorer => self.action_native_explorer(),
+                HitId::SidebarPlace(i) | HitId::QuickCard(i) => {
+                    if let Some(p) = self.places.get(i).cloned() {
+                        match p.target {
+                            QuickTarget::Location(loc) => self.navigate_current(loc),
+                            QuickTarget::RecycleBin => open_recycle_bin(),
+                        }
+                    }
+                }
+                HitId::SidebarDrive(i) | HitId::DriveCard(i) => {
+                    if let Some(d) = self.drives.get(i).cloned() {
+                        self.navigate_current(Location::Dir(PathBuf::from(d.root)));
+                    }
+                }
+                HitId::Sort(k) => {
+                    let sh = self.show_hidden;
+                    let t = self.tab_mut();
+                    if t.sort_key == k {
+                        t.sort_desc = !t.sort_desc;
+                    } else {
+                        t.sort_key = k;
+                        t.sort_desc = k == SortKey::Modified || k == SortKey::Size;
+                    }
+                    t.rebuild_filter(sh);
+                }
+            }
+            self.render();
+            return;
+        }
+
+        // 3. File list row click
+        if !matches!(self.tab().location, Location::ThisPc) && self.list_rect.contains(x, y) {
+            if matches!(self.focus, InputFocus::Rename { .. }) {
+                self.commit_rename();
+            } else {
+                self.focus = InputFocus::None;
+            }
+            if let Some(row) = self.viewport.hit_test(y - self.list_rect.y) {
+                self.select_row(row, key_down(VK_CONTROL.0), key_down(VK_SHIFT.0));
+            } else {
+                self.tab_mut().selected_names.clear();
+            }
+            self.render();
+        } else if self.focus != InputFocus::None {
+            self.focus = InputFocus::None;
+            self.render();
+        }
+    }
+
+    fn on_lbutton_dblclk(&mut self, x: f32, y: f32) {
+        if !matches!(self.tab().location, Location::ThisPc) && self.list_rect.contains(x, y) {
+            if let Some(row) = self.viewport.hit_test(y - self.list_rect.y) {
+                if let Some(&eidx) = self.tab().filtered.get(row) {
+                    let entry = self.tab().entries[eidx].clone();
+                    self.activate_entry(&entry);
+                    self.render();
+                }
+            }
+        }
+    }
+
+    fn on_mbutton_up(&mut self, x: f32, y: f32) {
+        // Middle-click a tab to close it, or middle-click a folder to open in a new tab!
+        if let Some((HitId::Tab(i), _)) = self.hit_spots.iter().rev().find(|(_, r)| r.contains(x, y)) {
+            let idx = *i;
+            self.close_tab(idx);
+            self.render();
+            return;
+        }
+        if matches!(self.tab().location, Location::Dir(_)) && self.list_rect.contains(x, y) {
+            if let Some(row) = self.viewport.hit_test(y - self.list_rect.y) {
+                if let Some(&eidx) = self.tab().filtered.get(row) {
+                    let entry = self.tab().entries[eidx].clone();
+                    if entry.is_dir {
+                        self.open_new_tab(Location::Dir(entry.path));
+                        self.render();
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_rbutton_up(&mut self, x: f32, y: f32) {
+        if !matches!(self.tab().location, Location::Dir(_)) || !self.list_rect.contains(x, y) {
+            return;
+        }
+        let clicked_entry = self.viewport.hit_test(y - self.list_rect.y).and_then(|row| {
+            let &eidx = self.tab().filtered.get(row)?;
+            let name = self.tab().entries[eidx].name.clone();
+            if !self.tab().selected_names.contains(&name) {
+                self.select_row(row, false, false);
+                self.render();
+            }
+            Some(self.tab().entries[eidx].clone())
+        });
+
+        let has_sel = !self.tab().selected_names.is_empty();
+        let has_clip = self.clipboard.as_ref().is_some_and(|c| !c.paths.is_empty());
+
+        let cmd = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            let add = |id: u32, text: &str, enabled: bool| {
+                let w = wide_z(text);
+                let flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+                let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(w.as_ptr()));
+            };
+            let sep = || {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            };
+
+            if let Some(ref e) = clicked_entry {
+                add(IDM_OPEN, if e.is_dir { "打开文件夹" } else { "打开" }, true);
+                if e.is_dir {
+                    add(IDM_OPEN_NEWTAB, "在新标签页中打开", true);
+                }
+                sep();
+                add(IDM_COPY, "复制\tCtrl+C", has_sel);
+                add(IDM_CUT, "剪切\tCtrl+X", has_sel);
+                add(IDM_PASTE, "粘贴\tCtrl+V", has_clip);
+                sep();
+                add(IDM_RENAME, "重命名\tF2", has_sel);
+                add(IDM_DELETE, "删除到回收站\tDel", has_sel);
+                sep();
+            } else {
+                add(IDM_NEW_FOLDER, "新建文件夹\tCtrl+Shift+N", true);
+                add(IDM_PASTE, "粘贴\tCtrl+V", has_clip);
+                sep();
+            }
+            add(IDM_TERMINAL, "在此打开终端", true);
+            add(IDM_NATIVE_EXPLORER, "在原生资源管理器中显示", true);
+            add(IDM_PROPERTIES, "属性", true);
+
+            let mut pt = POINT { x: x as i32, y: y as i32 };
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            let chosen = TrackPopupMenuEx(
+                menu,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+                pt.x,
+                pt.y,
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            chosen.0 as u32
+        };
+
+        match cmd {
+            IDM_OPEN => {
+                if let Some(e) = clicked_entry {
+                    self.activate_entry(&e);
+                }
+            }
+            IDM_OPEN_NEWTAB => {
+                if let Some(e) = clicked_entry {
+                    if e.is_dir {
+                        self.open_new_tab(Location::Dir(e.path));
+                    }
+                }
+            }
+            IDM_COPY => self.action_copy(ClipboardMode::Copy),
+            IDM_CUT => self.action_copy(ClipboardMode::Cut),
+            IDM_PASTE => self.action_paste(),
+            IDM_RENAME => self.begin_rename(),
+            IDM_DELETE => self.action_delete(false),
+            IDM_NEW_FOLDER => self.action_new_folder(),
+            IDM_TERMINAL => self.action_terminal(),
+            IDM_NATIVE_EXPLORER => self.action_native_explorer(),
+            IDM_PROPERTIES => self.action_properties(),
+            _ => return,
+        }
+        self.render();
+    }
+
+    fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if let Some((start_y, start_scroll)) = self.dragging_scrollbar {
+            if let Some(thumb) = self.scrollbar_thumb {
+                let travel = (self.scrollbar_track.h - thumb.h).max(1.0);
+                let delta_scroll = (y - start_y) / travel * self.viewport.max_scroll();
+                self.viewport.set_scroll(start_scroll + delta_scroll);
+                self.tab_mut().scroll_y = self.viewport.scroll_y;
+                self.render();
+            }
+            return;
+        }
+
+        if !self.tracking_mouse {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            self.tracking_mouse = true;
+        }
+
+        let next_hit = self
+            .hit_spots
+            .iter()
+            .rev()
+            .find(|(_, r)| r.contains(x, y))
+            .map(|(id, _)| *id);
+        let next_row = if !matches!(self.tab().location, Location::ThisPc) && self.list_rect.contains(x, y) {
+            self.viewport.hit_test(y - self.list_rect.y)
+        } else {
+            None
+        };
+        if next_hit != self.hover_hit || next_row != self.hover_row {
+            self.hover_hit = next_hit;
+            self.hover_row = next_row;
+            self.render();
+        }
+    }
+
+    fn on_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        match &mut self.focus {
+            InputFocus::AddressBar { buf } => {
+                if buf.chars().count() < 260 {
+                    buf.push(ch);
+                    self.render();
+                }
+            }
+            InputFocus::Rename { buf, .. } => {
+                if buf.chars().count() < 180 {
+                    buf.push(ch);
+                    self.render();
+                }
+            }
+            InputFocus::SearchBox | InputFocus::None => {
+                if !key_down(VK_CONTROL.0) && !key_down(VK_MENU.0) && !matches!(self.tab().location, Location::ThisPc) {
+                    if self.tab().search.chars().count() < 48 {
+                        let sh = self.show_hidden;
+                        self.tab_mut().search.push(ch);
+                        self.tab_mut().rebuild_filter(sh);
+                        self.render();
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_keydown(&mut self, vk: u16) {
+        let ctrl = key_down(VK_CONTROL.0);
+        let shift = key_down(VK_SHIFT.0);
+        let alt = key_down(VK_MENU.0);
+
+        // Text-edit focus handling first
+        match &mut self.focus {
+            InputFocus::AddressBar { buf } => {
+                if vk == VK_RETURN.0 {
+                    let raw = buf.clone();
+                    self.focus = InputFocus::None;
+                    if let Some(loc) = resolve_user_location(&raw) {
+                        self.navigate_current(loc);
+                    } else {
+                        self.set_status(format!("路径不存在：{raw}"));
+                    }
+                    self.render();
+                    return;
+                } else if vk == VK_ESCAPE.0 {
+                    self.focus = InputFocus::None;
+                    self.render();
+                    return;
+                } else if vk == VK_BACK.0 {
+                    buf.pop();
+                    self.render();
+                    return;
+                }
+                return;
+            }
+            InputFocus::Rename { buf, .. } => {
+                if vk == VK_RETURN.0 {
+                    self.commit_rename();
+                    self.render();
+                    return;
+                } else if vk == VK_ESCAPE.0 {
+                    self.focus = InputFocus::None;
+                    self.set_status("已取消重命名");
+                    self.render();
+                    return;
+                } else if vk == VK_BACK.0 {
+                    buf.pop();
+                    self.render();
+                    return;
+                }
+                return;
+            }
+            InputFocus::SearchBox => {
+                if vk == VK_ESCAPE.0 {
+                    let sh = self.show_hidden;
+                    self.tab_mut().search.clear();
+                    self.tab_mut().rebuild_filter(sh);
+                    self.focus = InputFocus::None;
+                    self.render();
+                    return;
+                } else if vk == VK_BACK.0 {
+                    let sh = self.show_hidden;
+                    self.tab_mut().search.pop();
+                    self.tab_mut().rebuild_filter(sh);
+                    self.render();
+                    return;
+                } else if vk == VK_RETURN.0 {
+                    self.focus = InputFocus::None;
+                    self.render();
+                    return;
+                }
+                if !ctrl && !alt {
+                    return;
+                }
+            }
+            InputFocus::None => {}
+        }
+
+        // Global shortcuts
+        if ctrl {
+            match vk as u8 as char {
+                'T' => {
+                    self.open_new_tab(Location::ThisPc);
+                    self.render();
+                    return;
+                }
+                'W' => {
+                    let idx = self.active_tab;
+                    self.close_tab(idx);
+                    self.render();
+                    return;
+                }
+                'L' => {
+                    let cur = self.tab().location.display_path();
+                    self.focus = InputFocus::AddressBar { buf: cur };
+                    self.render();
+                    return;
+                }
+                'F' => {
+                    self.focus = InputFocus::SearchBox;
+                    self.render();
+                    return;
+                }
+                'A' => {
+                    let all: Vec<String> = self
+                        .tab()
+                        .filtered
+                        .iter()
+                        .map(|&i| self.tab().entries[i].name.clone())
+                        .collect();
+                    let t = self.tab_mut();
+                    t.selected_names.clear();
+                    for n in all {
+                        t.selected_names.insert(n);
+                    }
+                    self.render();
+                    return;
+                }
+                'C' => {
+                    self.action_copy(ClipboardMode::Copy);
+                    self.render();
+                    return;
+                }
+                'X' => {
+                    self.action_copy(ClipboardMode::Cut);
+                    self.render();
+                    return;
+                }
+                'V' => {
+                    self.action_paste();
+                    self.render();
+                    return;
+                }
+                'H' => {
+                    self.show_hidden = !self.show_hidden;
+                    let sh = self.show_hidden;
+                    for t in &mut self.tabs {
+                        t.rebuild_filter(sh);
+                    }
+                    self.render();
+                    return;
+                }
+                'N' if shift => {
+                    self.action_new_folder();
+                    self.render();
+                    return;
+                }
+                _ if vk == VK_TAB.0 => {
+                    if self.tabs.len() > 1 {
+                        self.active_tab = if shift {
+                            (self.active_tab + self.tabs.len() - 1) % self.tabs.len()
+                        } else {
+                            (self.active_tab + 1) % self.tabs.len()
+                        };
+                        self.sync_watcher();
+                        self.render();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if alt {
+            if vk == VK_LEFT.0 {
+                let sh = self.show_hidden;
+                if self.tab_mut().go_back(sh) {
+                    self.sync_watcher();
+                    self.render();
+                }
+                return;
+            }
+            if vk == VK_RIGHT.0 {
+                let sh = self.show_hidden;
+                if self.tab_mut().go_forward(sh) {
+                    self.sync_watcher();
+                    self.render();
+                }
+                return;
+            }
+            if vk == VK_UP.0 {
+                if let Some(p) = self.tab().location.parent() {
+                    self.navigate_current(p);
+                    self.render();
+                }
+                return;
+            }
+            if vk == b'D' as u16 {
+                let cur = self.tab().location.display_path();
+                self.focus = InputFocus::AddressBar { buf: cur };
+                self.render();
+                return;
+            }
+        }
+
+        match vk {
+            x if x == VK_F5.0 => {
+                self.refresh_current();
+                self.set_status("已刷新");
+                self.render();
+            }
+            x if x == VK_F2.0 => {
+                self.begin_rename();
+                self.render();
+            }
+            x if x == VK_DELETE.0 => {
+                self.action_delete(shift);
+                self.render();
+            }
+            x if x == VK_BACK.0 => {
+                if !self.tab().search.is_empty() {
+                    let sh = self.show_hidden;
+                    self.tab_mut().search.pop();
+                    self.tab_mut().rebuild_filter(sh);
+                    self.render();
+                } else if let Some(parent) = self.tab().location.parent() {
+                    self.navigate_current(parent);
+                    self.render();
+                }
+            }
+            x if x == VK_ESCAPE.0 => {
+                if !self.tab().search.is_empty() {
+                    let sh = self.show_hidden;
+                    self.tab_mut().search.clear();
+                    self.tab_mut().rebuild_filter(sh);
+                } else {
+                    self.tab_mut().selected_names.clear();
+                }
+                self.render();
+            }
+            x if x == VK_RETURN.0 => {
+                if let Some(entry) = self.tab().selected_entries().first().cloned().cloned() {
+                    self.activate_entry(&entry);
+                    self.render();
+                }
+            }
+            x if x == VK_UP.0 || x == VK_DOWN.0 || x == VK_HOME.0 || x == VK_END.0 || x == VK_PRIOR.0 || x == VK_NEXT.0 => {
+                let len = self.tab().filtered.len();
+                if len == 0 {
+                    return;
+                }
+                let page = (self.viewport.viewport_height / self.viewport.row_height).floor().max(1.0) as usize;
+                let cur = self.tab().cursor_row.unwrap_or(0);
+                let next = if x == VK_UP.0 {
+                    cur.saturating_sub(1)
+                } else if x == VK_DOWN.0 {
+                    (cur + 1).min(len - 1)
+                } else if x == VK_HOME.0 {
+                    0
+                } else if x == VK_END.0 {
+                    len - 1
+                } else if x == VK_PRIOR.0 {
+                    cur.saturating_sub(page)
+                } else {
+                    (cur + page).min(len - 1)
+                };
+                self.select_row(next, false, shift);
+                self.viewport.ensure_row_visible(next);
+                self.tab_mut().scroll_y = self.viewport.scroll_y;
+                self.render();
+            }
+            _ => {}
+        }
+    }
+
+    fn hit_test_nc(&self, screen_x: i32, screen_y: i32) -> isize {
+        let mut pt = POINT { x: screen_x, y: screen_y };
+        unsafe {
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        let x = pt.x as f32;
+        let y = pt.y as f32;
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let b = (7.0 * self.dpi).round();
+
+        let left = x < b;
+        let right = x >= w - b;
+        let top = y < b;
+        let bottom = y >= h - b;
+
+        if top && left {
+            return HTTOPLEFT as isize;
+        }
+        if top && right {
+            return HTTOPRIGHT as isize;
+        }
+        if bottom && left {
+            return HTBOTTOMLEFT as isize;
+        }
+        if bottom && right {
+            return HTBOTTOMRIGHT as isize;
+        }
+        if left {
+            return HTLEFT as isize;
+        }
+        if right {
+            return HTRIGHT as isize;
+        }
+        if top {
+            return HTTOP as isize;
+        }
+        if bottom {
+            return HTBOTTOM as isize;
+        }
+
+        let tabbar_h = (42.0 * self.dpi).round();
+        if y < tabbar_h && !self.hit_spots.iter().any(|(_, r)| r.contains(x, y)) {
+            return HTCAPTION as isize;
+        }
+        HTCLIENT as isize
+    }
+}
+
+fn drive_bar_color(used_pct: f32) -> [f32; 4] {
+    if used_pct >= 90.0 {
+        [0.94, 0.30, 0.32, 0.92]
+    } else if used_pct >= 78.0 {
+        [0.96, 0.70, 0.22, 0.92]
+    } else {
+        [0.20, 0.62, 0.98, 0.92]
+    }
+}
+
+fn lparam_xy(lp: LPARAM) -> (f32, f32) {
+    let x = (lp.0 & 0xFFFF) as i16 as f32;
+    let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
+    (x, y)
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        let sx = (lp.0 & 0xFFFF) as i16 as i32;
+        let sy = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+        let res = APP.with(|c| c.borrow().as_ref().map(|a| a.hit_test_nc(sx, sy)));
+        if let Some(code) = res {
+            return LRESULT(code);
+        }
+    }
+    if msg == WM_GETMINMAXINFO {
+        let mmi = lp.0 as *mut MINMAXINFO;
+        if !mmi.is_null() {
+            (*mmi).ptMinTrackSize.x = 760;
+            (*mmi).ptMinTrackSize.y = 480;
+        }
+        return LRESULT(0);
+    }
+
+    APP.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(app) = guard.as_mut() else { return };
+        match msg {
+            WM_MOVE => {
+                // Live wallpaper-backed refraction without self-capture mud!
+                app.ensure_backdrop(false);
+                app.render();
+            }
+            WM_SIZE => {
+                let w = (lp.0 & 0xFFFF) as u32;
+                let h = ((lp.0 >> 16) & 0xFFFF) as u32;
+                if w > 0 && h > 0 {
+                    app.width = w;
+                    app.height = h;
+                    let _ = app.surface.resize(w, h);
+                    app.ensure_backdrop(false);
+                    app.render();
+                }
+            }
+            WM_EXITSIZEMOVE => {
+                app.ensure_backdrop(false);
+                app.render();
+            }
+            WM_DPICHANGED => {
+                app.ensure_backdrop(true);
+                app.render();
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lp);
+                app.on_mouse_move(x, y);
+            }
+            WM_MOUSELEAVE => {
+                app.tracking_mouse = false;
+                app.hover_hit = None;
+                app.hover_row = None;
+                app.render();
+            }
+            WM_LBUTTONDOWN => {
+                let (x, y) = lparam_xy(lp);
+                app.on_lbutton_down(x, y);
+            }
+            WM_LBUTTONUP => {
+                if app.dragging_scrollbar.take().is_some() {
+                    let _ = ReleaseCapture();
+                    app.render();
+                }
+            }
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = lparam_xy(lp);
+                app.on_lbutton_dblclk(x, y);
+            }
+            WM_MBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                app.on_mbutton_up(x, y);
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                app.on_rbutton_up(x, y);
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+                app.viewport.scroll_by(-delta / 120.0 * app.viewport.row_height * 3.0);
+                app.tab_mut().scroll_y = app.viewport.scroll_y;
+                app.render();
+            }
+            WM_CHAR => {
+                if let Some(ch) = char::from_u32(wp.0 as u32) {
+                    app.on_char(ch);
+                }
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                app.on_keydown(wp.0 as u16);
+            }
+            WM_IPC_CMD => {
+                app.process_ipc_queue();
+            }
+            WM_FS_CHANGED => {
+                app.refresh_current();
+                app.render();
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+            }
+            _ => {}
+        }
+    });
+
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
+fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
+    let disp = Display::primary();
+    let w = (1080.0 * disp.scale).round() as i32;
+    let h = (680.0 * disp.scale).round() as i32;
+    let x = disp.rect.left + (disp.width_px() - w) / 2;
+    let y = disp.rect.top + (disp.height_px() - h) / 2;
+
+    unsafe {
+        let hinst = GetModuleHandleW(None)?;
+        let cls = w!("MacExplorerGlassWnd");
+        let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
+            cls,
+            w!("MacExplorer"),
+            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
+            x,
+            y,
+            w,
+            h,
+            HWND::default(),
+            HMENU::default(),
+            hinst,
+            None,
+        )?;
+        if visible {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        Ok(hwnd)
+    }
+}
+
+fn run_smoke_test() -> i32 {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let res = (|| -> Result<(), String> {
+        let hwnd = create_main_window(false).map_err(|e| format!("create_main_window: {e}"))?;
+        let mut app = ExplorerApp::new(hwnd, Location::ThisPc, true)
+            .map_err(|e| format!("ExplorerApp::new: {e}"))?;
+
+        let drive_count = app.drives.len();
+        if drive_count == 0 {
+            return Err("enumerate_drives returned 0 drives".into());
+        }
+        // Render "此电脑" view through macdock-glass
+        app.render();
+
+        // Navigate to a real local directory (%USERPROFILE%) and render virtualized file list
+        let home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\".to_string());
+        let home_loc = resolve_user_location(&home).unwrap_or_else(|| Location::Dir(PathBuf::from(&home)));
+        app.open_new_tab(home_loc);
+        app.render();
+        let entry_count = app.tab().entries.len();
+        if entry_count == 0 {
+            return Err(format!("enumerate_dir({home}) returned 0 entries"));
+        }
+
+        // Exercise compact density + sort toggle render path
+        app.density = ViewDensity::Compact;
+        app.tab_mut().sort_key = SortKey::Size;
+        app.tab_mut().sort_desc = true;
+        let sh = app.show_hidden;
+        app.tab_mut().rebuild_filter(sh);
+        app.render();
+
+        println!("SMOKE_OK macexplorer drives={drive_count} entries={entry_count}");
+
+        drop(app);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        Ok(())
+    })();
+    unsafe {
+        CoUninitialize();
+    }
+    match res {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("SMOKE_FAIL: {e}");
+            1
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--smoke-test") {
+        std::process::exit(run_smoke_test());
+    }
+
+    let req_new_tab = args.iter().any(|a| a == "--new-tab");
+    let raw_path = args.iter().find(|a| !a.starts_with("--")).cloned();
+
+    // Single-instance check: if MacExplorer is already open, send OpenPath / Activate and exit in <5ms.
+    let ipc_cmd = if let Some(ref p) = raw_path {
+        IpcCommand::OpenPath {
+            path: p.clone(),
+            new_tab: true,
+        }
+    } else if req_new_tab {
+        IpcCommand::OpenPath {
+            path: String::new(),
+            new_tab: true,
+        }
+    } else {
+        IpcCommand::Activate
+    };
+    if try_send(&pipe_path("MacExplorer"), &ipc_cmd, 120).is_ok() {
+        return;
+    }
+
+    let initial_loc = raw_path
+        .as_deref()
+        .and_then(resolve_user_location)
+        .unwrap_or(Location::ThisPc);
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    let Ok(hwnd) = create_main_window(true) else {
+        unsafe { CoUninitialize() };
+        return;
+    };
+    let Ok(mut app) = ExplorerApp::new(hwnd, initial_loc, false) else {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            CoUninitialize();
+        }
+        return;
+    };
+    app.render();
+
+    APP.with(|cell| {
+        *cell.borrow_mut() = Some(app);
+    });
+
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    APP.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+    unsafe {
+        CoUninitialize();
+    }
+}

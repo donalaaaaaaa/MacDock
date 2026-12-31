@@ -24,15 +24,17 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
     }
 
-    Write-Host "[2/5] Building release MacDock + MacTaskMgr + IFEO shim binaries..." -ForegroundColor Yellow
-    cargo build --release -p winbar-a -p mactaskmgr -p macdock-ifeo-shim
+    Write-Host "[2/5] Building release MacDock + MacTaskMgr + MacExplorer + IFEO shim binaries..." -ForegroundColor Yellow
+    cargo build --release -p winbar-a -p mactaskmgr -p macexplorer -p macdock-ifeo-shim
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 
     $RawExe = Join-Path $Root "target\release\winbar-a.exe"
     $TaskMgrExe = Join-Path $Root "target\release\mactaskmgr.exe"
+    $ExplorerExe = Join-Path $Root "target\release\macexplorer.exe"
     $IfeoShimExe = Join-Path $Root "target\release\macdock-ifeo-shim.exe"
     if (-not (Test-Path $RawExe)) { throw "Missing release binary: $RawExe" }
     if (-not (Test-Path $TaskMgrExe)) { throw "Missing release binary: $TaskMgrExe" }
+    if (-not (Test-Path $ExplorerExe)) { throw "Missing release binary: $ExplorerExe" }
     if (-not (Test-Path $IfeoShimExe)) { throw "Missing release binary: $IfeoShimExe" }
 
     $DistDir = Join-Path $Root "dist"
@@ -47,6 +49,7 @@ try {
 
     Copy-Item $RawExe (Join-Path $PortableDir "MacDock.exe") -Force
     Copy-Item $TaskMgrExe (Join-Path $PortableDir "MacTaskMgr.exe") -Force
+    Copy-Item $ExplorerExe (Join-Path $PortableDir "MacExplorer.exe") -Force
     Copy-Item $IfeoShimExe (Join-Path $PortableDir "macdock-ifeo-shim.exe") -Force
     Set-Content -Path (Join-Path $PortableDir "portable.flag") -Value "portable=1" -Encoding Ascii
     Copy-Item (Join-Path $Root "nilesoft\*.nss") (Join-Path $PortableDir "nilesoft\") -Force
@@ -84,7 +87,11 @@ try {
             }
             $shimProc = Start-Process -FilePath (Join-Path $PortableDir "macdock-ifeo-shim.exe") -ArgumentList "--smoke-test" -Wait -PassThru
             if ($shimProc.ExitCode -ne 0) { throw "macdock-ifeo-shim smoke-test failed (exit=$($shimProc.ExitCode))" }
-            Write-Host "      Portable smoke test, IFEO shim smoke test & local data\config.json verified OK." -ForegroundColor DarkGreen
+            $tmProc = Start-Process -FilePath (Join-Path $PortableDir "MacTaskMgr.exe") -ArgumentList "--smoke-test" -Wait -PassThru
+            if ($tmProc.ExitCode -ne 0) { throw "MacTaskMgr smoke-test failed (exit=$($tmProc.ExitCode))" }
+            $exProc = Start-Process -FilePath (Join-Path $PortableDir "MacExplorer.exe") -ArgumentList "--smoke-test" -Wait -PassThru
+            if ($exProc.ExitCode -ne 0) { throw "MacExplorer smoke-test failed (exit=$($exProc.ExitCode))" }
+            Write-Host "      All 4 binaries (MacDock/MacTaskMgr/MacExplorer/IFEO shim) smoke tests & data\config.json verified OK." -ForegroundColor DarkGreen
         } finally {
             if (Test-Path $SmokeDir) { Remove-Item $SmokeDir -Recurse -Force -ErrorAction SilentlyContinue }
         }
