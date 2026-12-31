@@ -47,8 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, MSG, SW_MAXIMIZE,
     SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
+    WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const TIMER_TELEMETRY: usize = 1;
@@ -98,15 +98,36 @@ enum HitId {
     SearchBox,
     ClearSearch,
     ActCleanRam,
-    ActTrimSel,
-    ActKill,
-    ActEco,
-    ActLocate,
-    ActToggleStartup,
-    ActStartSvc,
-    ActStopSvc,
     ActElevate,
     ActStockTaskMgr,
+    CtxAction(CtxCmd),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtxCmd {
+    ToggleExpand,
+    TrimSel,
+    EcoMode,
+    OpenLocation,
+    KillTask,
+    ToggleStartup,
+    StartService,
+    StopService,
+}
+
+#[derive(Clone)]
+struct CtxMenuItem {
+    cmd: CtxCmd,
+    icon: &'static str,
+    label: &'static str,
+    danger: bool,
+    separator_before: bool,
+}
+
+struct ContextMenuState {
+    x: f32,
+    y: f32,
+    items: Vec<CtxMenuItem>,
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +198,7 @@ struct TaskMgrApp {
     table_rect: RectF,
     chevron_rects: Vec<(String, RectF)>,
     hit_spots: Vec<(HitId, RectF)>,
+    ctx_menu: Option<ContextMenuState>,
     status_msg: Option<(String, bool, Instant)>,
     _ipc_server: Option<PipeServer>,
 }
@@ -318,6 +340,7 @@ impl TaskMgrApp {
             table_rect: RectF::default(),
             chevron_rects: Vec::new(),
             hit_spots: Vec::new(),
+            ctx_menu: None,
             status_msg: None,
             _ipc_server: ipc_server,
         };
@@ -963,26 +986,8 @@ impl TaskMgrApp {
             ax += bw + (6.0 * dpi).round();
         };
 
-        // 1-Click RAM Cleanup is ALWAYS accessible on Processes & Performance tabs
-        match self.tab {
-            Tab::Processes => {
-                push_action(self, HitId::ActCleanRam, "\u{E74D}", "一键清理内存", [88, 226, 166]);
-                push_action(self, HitId::ActTrimSel, "\u{E945}", "释放选中内存", [112, 198, 255]);
-                push_action(self, HitId::ActKill, "\u{E711}", "结束任务", [255, 118, 118]);
-                push_action(self, HitId::ActEco, "\u{EA80}", "效能模式", ink);
-                push_action(self, HitId::ActLocate, "\u{E8DA}", "打开位置", ink);
-            }
-            Tab::Performance => {
-                push_action(self, HitId::ActCleanRam, "\u{E74D}", "一键清理内存", [88, 226, 166]);
-            }
-            Tab::Startup => {
-                push_action(self, HitId::ActToggleStartup, "\u{E7E8}", "切换启用 / 禁用", ink);
-            }
-            Tab::Services => {
-                push_action(self, HitId::ActStartSvc, "\u{E768}", "启动服务", [88, 226, 166]);
-                push_action(self, HitId::ActStopSvc, "\u{E71A}", "停止服务", [255, 118, 118]);
-            }
-        }
+        // Global cleanup action only on the bottom bar; per-item actions live in the right-click context menu!
+        push_action(self, HitId::ActCleanRam, "\u{E74D}", "一键清理内存", [88, 226, 166]);
 
         // Right-aligned open actions: Elevate (if non-admin) + Stock TaskMgr
         let mut right_x = w - pad;
@@ -1035,21 +1040,138 @@ impl TaskMgrApp {
             right_x = er.x - (8.0 * dpi).round();
         }
 
-        // Inline status message or selected process path right in the open middle gap
+        // Inline status message, selected process path, or right-click hint in the open middle gap
         if right_x > ax + (40.0 * dpi) {
             if let Some((ref msg, is_err, _)) = self.status_msg {
-                let msg_copy = truncate_str(msg, 44);
+                let msg_copy = truncate_str(msg, 56);
                 let scol = if is_err { [255, 138, 132] } else { [98, 232, 168] };
-                self.draw_text(&msg_copy, font_sm, 500, ax + (8.0 * dpi).round(), fy + (7.0 * dpi).round(), scol, 1.0);
+                self.draw_text(&msg_copy, font_sm, 500, ax + (10.0 * dpi).round(), fy + (7.0 * dpi).round(), scol, 1.0);
             } else if let Some(pid) = self.selected_primary_pid() {
                 if let Some((_, Some(ref pth))) = self.selected_path_cache.as_ref().filter(|(p, _)| *p == pid) {
-                    let s = truncate_str(pth, 42);
-                    self.draw_text(&s, font_xs, 400, ax + (8.0 * dpi).round(), fy + (8.0 * dpi).round(), muted, 0.85);
+                    let s = format!("右键操作  ·  {}", truncate_str(pth, 56));
+                    self.draw_text(&s, font_xs, 400, ax + (10.0 * dpi).round(), fy + (8.0 * dpi).round(), muted, 0.85);
+                } else {
+                    self.draw_text(
+                        "右键行可释放内存 · 效能模式 · 打开位置 · 结束任务",
+                        font_xs,
+                        400,
+                        ax + (10.0 * dpi).round(),
+                        fy + (8.0 * dpi).round(),
+                        muted,
+                        0.78,
+                    );
                 }
+            } else {
+                let hint = match self.tab {
+                    Tab::Processes => "右键应用或进程可释放内存 · 效能模式 · 打开位置 · 结束任务",
+                    Tab::Startup => "右键启动项可快速切换启用 / 禁用",
+                    Tab::Services => "右键服务项可快速启动或停止服务",
+                    Tab::Performance => "每 1 秒实时刷新 · 60 秒硬件遥测历史",
+                };
+                self.draw_text(hint, font_xs, 400, ax + (10.0 * dpi).round(), fy + (8.0 * dpi).round(), muted, 0.78);
             }
         }
 
+        // ---- 5. Floating Liquid Glass Context Menu (rendered above all layers)
+        self.render_context_menu(w, h);
+
         let _ = self.surface.present(&[plate], self.backdrop.as_ref());
+    }
+
+    fn render_context_menu(&mut self, win_w: f32, win_h: f32) {
+        let Some(menu) = self.ctx_menu.as_ref() else {
+            return;
+        };
+        let dpi = self.dpi;
+        let items = menu.items.clone();
+        let pad_x = (6.0 * dpi).round();
+        let pad_y = (6.0 * dpi).round();
+        let row_h = (32.0 * dpi).round();
+        let sep_h = (9.0 * dpi).round();
+        let menu_w = (168.0 * dpi).round();
+        let menu_h = pad_y * 2.0
+            + items.len() as f32 * row_h
+            + items.iter().filter(|i| i.separator_before).count() as f32 * sep_h;
+
+        let mx = menu.x.clamp(8.0 * dpi, (win_w - menu_w - 8.0 * dpi).max(8.0 * dpi));
+        let my = menu.y.clamp(8.0 * dpi, (win_h - menu_h - 8.0 * dpi).max(8.0 * dpi));
+
+        // Soft grounded elevation shadow + frosted dark/light glass floating card
+        let sh = (10.0 * dpi).round();
+        self.surface.push_rrect(
+            mx - sh * 0.35,
+            my + (4.0 * dpi).round(),
+            menu_w + sh * 0.7,
+            menu_h + sh * 0.45,
+            13.0 * dpi,
+            [0.0, 0.0, 0.0, if self.dark_mode { 0.46 } else { 0.22 }],
+            0.0,
+            0.0,
+        );
+        let bg = if self.dark_mode {
+            [0.11, 0.13, 0.18, 0.94]
+        } else {
+            [0.98, 0.99, 1.0, 0.95]
+        };
+        self.surface
+            .push_rrect(mx, my, menu_w, menu_h, 11.0 * dpi, bg, 1.0, if self.dark_mode { 0.20 } else { 0.16 });
+
+        let ink = self.ink();
+        let font_sm = (12.0 * dpi).round() as u32;
+        let ico_px = (12.5 * dpi).round() as u32;
+        let mut cy = my + pad_y;
+
+        for item in items {
+            if item.separator_before {
+                self.surface.push_rrect(
+                    mx + (12.0 * dpi).round(),
+                    cy + (sep_h * 0.5).round(),
+                    menu_w - (24.0 * dpi).round(),
+                    1.0,
+                    0.0,
+                    self.subtle(0.12),
+                    0.0,
+                    0.0,
+                );
+                cy += sep_h;
+            }
+            let r = RectF {
+                x: mx + pad_x,
+                y: cy,
+                w: menu_w - pad_x * 2.0,
+                h: row_h,
+            };
+            let hit_id = HitId::CtxAction(item.cmd);
+            let hov = self.hover_hit == Some(hit_id);
+            if hov {
+                let hbg = if item.danger {
+                    [0.86, 0.24, 0.28, 0.85]
+                } else {
+                    [0.18, 0.56, 0.98, 0.82]
+                };
+                self.surface.push_rrect(r.x, r.y, r.w, r.h, 7.0 * dpi, hbg, 0.0, 0.0);
+            }
+            let col = if hov {
+                [255, 255, 255]
+            } else if item.danger {
+                [255, 118, 118]
+            } else {
+                ink
+            };
+            let ix = r.x + (10.0 * dpi).round();
+            let iw = self.draw_icon(item.icon, ico_px, ix, r.y + ((r.h - ico_px as f32) * 0.5).round(), col, 1.0);
+            if let Some(m) = self.text.get_or_rasterize(item.label, font_sm, 500) {
+                self.surface.push_text_ct(
+                    &m,
+                    ix + iw + (8.0 * dpi).round(),
+                    r.y + (r.h - m.h as f32) * 0.5,
+                    col,
+                    1.0,
+                );
+            }
+            self.hit_spots.push((hit_id, r));
+            cy += row_h;
+        }
     }
 
     fn render_processes_tab(&mut self, body: RectF) {
@@ -1835,7 +1957,215 @@ impl TaskMgrApp {
         }
     }
 
+    fn execute_ctx_cmd(&mut self, cmd: CtxCmd) {
+        self.ctx_menu = None;
+        match cmd {
+            CtxCmd::ToggleExpand => {
+                if let Some(ProcSelection::Group(ref key)) = self.selection.clone() {
+                    self.toggle_group_expand(key);
+                    return;
+                }
+            }
+            CtxCmd::TrimSel => self.trigger_trim_selected(),
+            CtxCmd::EcoMode => {
+                let pids = self.selected_target_pids();
+                if pids.is_empty() {
+                    self.set_status("请先选中一个应用或进程", true);
+                } else {
+                    let ok = pids.iter().filter(|&&p| set_efficiency_mode(p, true) == ActionResult::Ok).count();
+                    if ok > 0 {
+                        self.set_status(format!("已为 {ok} 个进程开启效能模式 (EcoQoS)"), false);
+                    } else {
+                        self.set_status("权限不足：请点击「管理员提权」后重试", true);
+                    }
+                }
+            }
+            CtxCmd::OpenLocation => {
+                if let Some(pid) = self.selected_primary_pid() {
+                    if open_process_location(pid) != ActionResult::Ok {
+                        self.set_status("无法读取该系统进程路径（可能需要管理员权限）", true);
+                    }
+                }
+            }
+            CtxCmd::KillTask => self.trigger_kill_selected(),
+            CtxCmd::ToggleStartup => {
+                if let Some(ref name) = self.selected_startup.clone() {
+                    if let Some(item) = self.startup_items.iter().find(|i| &i.name == name).cloned() {
+                        if set_startup_enabled(&item, !item.enabled) {
+                            self.startup_items = list_startup_items();
+                            self.rebuild_rows();
+                            self.set_status(
+                                format!(
+                                    "已{}启动项 {}",
+                                    if !item.enabled { "启用" } else { "禁用" },
+                                    item.name
+                                ),
+                                false,
+                            );
+                        } else {
+                            self.set_status("修改启动项失败（系统级项需管理员权限）", true);
+                        }
+                    }
+                }
+            }
+            CtxCmd::StartService => {
+                if let Some(ref name) = self.selected_service.clone() {
+                    if start_service(name) {
+                        self.services = list_services();
+                        self.rebuild_rows();
+                        self.set_status(format!("已请求启动服务 {name}"), false);
+                    } else {
+                        self.set_status("启动服务失败（需管理员权限）", true);
+                    }
+                }
+            }
+            CtxCmd::StopService => {
+                if let Some(ref name) = self.selected_service.clone() {
+                    if stop_service(name) {
+                        self.services = list_services();
+                        self.rebuild_rows();
+                        self.set_status(format!("已请求停止服务 {name}"), false);
+                    } else {
+                        self.set_status("停止服务失败（需管理员权限）", true);
+                    }
+                }
+            }
+        }
+        self.render();
+    }
+
+    fn on_right_click(&mut self, x: f32, y: f32) {
+        self.ctx_menu = None;
+        if self.tab == Tab::Performance || !self.table_rect.contains(x, y) {
+            self.render();
+            return;
+        }
+        let Some(row) = self.viewport.hit_test(y - self.table_rect.y) else {
+            self.render();
+            return;
+        };
+        let mut items = Vec::new();
+        match self.tab {
+            Tab::Processes => {
+                let mut is_multi_group = false;
+                let mut is_expanded = false;
+                match self.rows.get(row) {
+                    Some(ProcRow::Group { group_idx }) => {
+                        if let Some(g) = self.groups.get(*group_idx) {
+                            is_multi_group = g.member_indices.len() > 1;
+                            is_expanded = self.expanded_groups.contains(&g.key);
+                            self.selection = Some(ProcSelection::Group(g.key.clone()));
+                            self.update_selected_path_cache();
+                        } else {
+                            return;
+                        }
+                    }
+                    Some(ProcRow::Child { proc_idx }) => {
+                        if let Some(p) = self.processes.get(*proc_idx) {
+                            self.selection = Some(ProcSelection::Pid(p.pid));
+                            self.update_selected_path_cache();
+                        } else {
+                            return;
+                        }
+                    }
+                    _ => return,
+                }
+                if is_multi_group {
+                    items.push(CtxMenuItem {
+                        cmd: CtxCmd::ToggleExpand,
+                        icon: if is_expanded { "\u{E70D}" } else { "\u{E76C}" },
+                        label: if is_expanded { "折叠子进程" } else { "展开子进程" },
+                        danger: false,
+                        separator_before: false,
+                    });
+                }
+                items.push(CtxMenuItem {
+                    cmd: CtxCmd::TrimSel,
+                    icon: "\u{E945}",
+                    label: "释放选中内存",
+                    danger: false,
+                    separator_before: is_multi_group,
+                });
+                items.push(CtxMenuItem {
+                    cmd: CtxCmd::EcoMode,
+                    icon: "\u{EA80}",
+                    label: "开启效能模式",
+                    danger: false,
+                    separator_before: false,
+                });
+                items.push(CtxMenuItem {
+                    cmd: CtxCmd::OpenLocation,
+                    icon: "\u{E8DA}",
+                    label: "打开文件位置",
+                    danger: false,
+                    separator_before: false,
+                });
+                items.push(CtxMenuItem {
+                    cmd: CtxCmd::KillTask,
+                    icon: "\u{E711}",
+                    label: "结束任务",
+                    danger: true,
+                    separator_before: true,
+                });
+            }
+            Tab::Startup => {
+                if let Some(&idx) = self.filtered_startup.get(row) {
+                    let enabled = self.startup_items[idx].enabled;
+                    self.selected_startup = Some(self.startup_items[idx].name.clone());
+                    items.push(CtxMenuItem {
+                        cmd: CtxCmd::ToggleStartup,
+                        icon: "\u{E7E8}",
+                        label: if enabled { "禁用此启动项" } else { "启用此启动项" },
+                        danger: enabled,
+                        separator_before: false,
+                    });
+                }
+            }
+            Tab::Services => {
+                if let Some(&idx) = self.filtered_services.get(row) {
+                    self.selected_service = Some(self.services[idx].name.clone());
+                    items.push(CtxMenuItem {
+                        cmd: CtxCmd::StartService,
+                        icon: "\u{E768}",
+                        label: "启动服务",
+                        danger: false,
+                        separator_before: false,
+                    });
+                    items.push(CtxMenuItem {
+                        cmd: CtxCmd::StopService,
+                        icon: "\u{E71A}",
+                        label: "停止服务",
+                        danger: true,
+                        separator_before: false,
+                    });
+                }
+            }
+            Tab::Performance => {}
+        }
+        if !items.is_empty() {
+            self.ctx_menu = Some(ContextMenuState { x, y, items });
+        }
+        self.render();
+    }
+
     fn on_left_down(&mut self, x: f32, y: f32) {
+        // If floating context menu is open, handle click on menu item or dismiss cleanly
+        if self.ctx_menu.is_some() {
+            let ctx_hit = self
+                .hit_spots
+                .iter()
+                .rev()
+                .find(|(id, r)| matches!(id, HitId::CtxAction(_)) && r.contains(x, y))
+                .map(|(id, _)| *id);
+            if let Some(HitId::CtxAction(cmd)) = ctx_hit {
+                self.execute_ctx_cmd(cmd);
+                return;
+            }
+            self.ctx_menu = None;
+            self.render();
+            return;
+        }
+
         if self.tab != Tab::Performance && self.scrollbar_track.w > 0.0 && self.scrollbar_track.contains(x, y) {
             if self.scrollbar_thumb.h > 0.0 && self.scrollbar_thumb.contains(x, y) {
                 self.scrollbar_dragging = true;
@@ -1914,74 +2244,6 @@ impl TaskMgrApp {
                     self.rebuild_rows();
                 }
                 HitId::ActCleanRam => self.trigger_clean_ram(),
-                HitId::ActTrimSel => self.trigger_trim_selected(),
-                HitId::ActKill => self.trigger_kill_selected(),
-                HitId::ActEco => {
-                    let pids = self.selected_target_pids();
-                    if pids.is_empty() {
-                        self.set_status("请先选中一个应用或进程", true);
-                    } else {
-                        let ok = pids.iter().filter(|&&p| set_efficiency_mode(p, true) == ActionResult::Ok).count();
-                        if ok > 0 {
-                            self.set_status(format!("已为 {ok} 个进程开启效能模式 (EcoQoS)"), false);
-                        } else {
-                            self.set_status("权限不足：请点击「管理员提权」后重试", true);
-                        }
-                    }
-                }
-                HitId::ActLocate => {
-                    if let Some(pid) = self.selected_primary_pid() {
-                        if open_process_location(pid) != ActionResult::Ok {
-                            self.set_status("无法读取该系统进程路径（可能需要管理员权限）", true);
-                        }
-                    } else {
-                        self.set_status("请先选中一个应用或进程", true);
-                    }
-                }
-                HitId::ActToggleStartup => {
-                    if let Some(ref name) = self.selected_startup.clone() {
-                        if let Some(item) = self.startup_items.iter().find(|i| &i.name == name).cloned() {
-                            if set_startup_enabled(&item, !item.enabled) {
-                                self.startup_items = list_startup_items();
-                                self.rebuild_rows();
-                                self.set_status(
-                                    format!(
-                                        "已{}启动项 {}",
-                                        if !item.enabled { "启用" } else { "禁用" },
-                                        item.name
-                                    ),
-                                    false,
-                                );
-                            } else {
-                                self.set_status("修改启动项失败（系统级项需管理员权限）", true);
-                            }
-                        }
-                    } else {
-                        self.set_status("请先选中一个启动项", true);
-                    }
-                }
-                HitId::ActStartSvc => {
-                    if let Some(ref name) = self.selected_service.clone() {
-                        if start_service(name) {
-                            self.services = list_services();
-                            self.rebuild_rows();
-                            self.set_status(format!("已请求启动服务 {name}"), false);
-                        } else {
-                            self.set_status("启动服务失败（需管理员权限）", true);
-                        }
-                    }
-                }
-                HitId::ActStopSvc => {
-                    if let Some(ref name) = self.selected_service.clone() {
-                        if stop_service(name) {
-                            self.services = list_services();
-                            self.rebuild_rows();
-                            self.set_status(format!("已请求停止服务 {name}"), false);
-                        } else {
-                            self.set_status("停止服务失败（需管理员权限）", true);
-                        }
-                    }
-                }
                 HitId::ActElevate => {
                     if relaunch_elevated("") {
                         unsafe {
@@ -1992,6 +2254,10 @@ impl TaskMgrApp {
                     }
                 }
                 HitId::ActStockTaskMgr => launch_stock_taskmgr(),
+                HitId::CtxAction(cmd) => {
+                    self.execute_ctx_cmd(cmd);
+                    return;
+                }
             }
             self.render();
             return;
@@ -2194,7 +2460,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_LBUTTONUP => {
                 app.on_left_up();
             }
+            WM_RBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                app.on_right_click(x, y);
+            }
             WM_MOUSEWHEEL => {
+                app.ctx_menu = None;
                 let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
                 app.viewport.scroll_by(-delta / 120.0 * app.viewport.row_height * 3.0);
                 app.render();
@@ -2206,11 +2477,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         app.rebuild_rows();
                         app.render();
                     } else if ch == '\u{1b}' {
-                        app.search.clear();
-                        app.search_focused = false;
-                        app.rebuild_rows();
+                        if app.ctx_menu.is_some() {
+                            app.ctx_menu = None;
+                        } else {
+                            app.search.clear();
+                            app.search_focused = false;
+                            app.rebuild_rows();
+                        }
                         app.render();
                     } else if !ch.is_control() && app.search.chars().count() < 48 {
+                        app.ctx_menu = None;
                         app.search.push(ch);
                         app.rebuild_rows();
                         app.render();
