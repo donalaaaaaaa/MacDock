@@ -17,9 +17,15 @@ pub fn hash_key(tag: &str, parts: &[u64]) -> u64 {
     h.finish()
 }
 
+const MAX_RESIZE_DIM: u32 = 8192;
+const MAX_ICON_DIM: u32 = 1024;
+
 /// High-clarity separable Lanczos-3 resampler for premultiplied BGRA icons.
 /// Produces noticeably crisper icon edges than bilinear/mipmaps at 150% DPI.
 pub fn resize_lanczos3(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pixmap> {
+    if dst_w == 0 || dst_h == 0 || dst_w > MAX_RESIZE_DIM || dst_h > MAX_RESIZE_DIM {
+        return None;
+    }
     let (sw, sh) = (src.width() as usize, src.height() as usize);
     let (dw, dh) = (dst_w as usize, dst_h as usize);
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
@@ -28,6 +34,8 @@ pub fn resize_lanczos3(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pixmap> {
     if sw == dw && sh == dh {
         return Some(src.clone());
     }
+    let tmp_len = sh.checked_mul(dw)?.checked_mul(4)?;
+    let out_len = dh.checked_mul(dw)?.checked_mul(4)?;
     const A: f32 = 3.0;
     let lanczos = |x: f32| -> f32 {
         let ax = x.abs();
@@ -69,7 +77,7 @@ pub fn resize_lanczos3(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pixmap> {
     let y_taps = build_taps(sh, dh);
     let sdata = src.data();
 
-    let mut tmp = vec![0.0f32; sh * dw * 4];
+    let mut tmp = vec![0.0f32; tmp_len];
     for y in 0..sh {
         let srow = y * sw * 4;
         let trow = y * dw * 4;
@@ -90,7 +98,7 @@ pub fn resize_lanczos3(src: &Pixmap, dst_w: u32, dst_h: u32) -> Option<Pixmap> {
         }
     }
 
-    let mut out = vec![0u8; dh * dw * 4];
+    let mut out = vec![0u8; out_len];
     for (y, (top, weights)) in y_taps.iter().enumerate() {
         let orow = y * dw * 4;
         for x in 0..dw {
@@ -164,7 +172,7 @@ fn stroke_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, width: 
 
 /// Windows 11 crisp pixel-grid-aligned 4-pane blue Start logo (premultiplied BGRA).
 pub fn start_logo(px: u32) -> Pixmap {
-    let s = px.max(24);
+    let s = px.clamp(24, MAX_ICON_DIM);
     let mut pm = Pixmap::new(s, s).unwrap();
     let pad = ((s as f32) * 0.12).round();
     let gap = ((s as f32) * 0.065).round().max(2.0);
@@ -185,8 +193,8 @@ pub fn start_logo(px: u32) -> Pixmap {
 /// sleek translucent rounded capsule, D-shaped terminal nub, generous Apple semantic fill bar,
 /// and clean pure-white interior charging bolt (zero muddy halo).
 pub fn battery_icon(w: u32, h: u32, pct: u8, charging: bool, rgb: [u8; 3]) -> Pixmap {
-    let w = w.max(24);
-    let h = h.max(14);
+    let w = w.clamp(24, MAX_ICON_DIM);
+    let h = h.clamp(14, MAX_ICON_DIM);
     let mut pm = Pixmap::new(w, h).unwrap();
     let (fw, fh) = (w as f32, h as f32);
 
@@ -289,8 +297,8 @@ pub fn battery_icon(w: u32, h: u32, pct: u8, charging: bool, rgb: [u8; 3]) -> Pi
 /// Crisp, vivid Bluetooth peripheral battery pill icon (unified macOS / Liquid Glass language):
 /// clean translucent capsule shell + D-shaped nub + generous semantic emerald/amber/red fill bar.
 pub fn bt_battery_icon(w: u32, h: u32, pct: u8, dark: bool) -> Pixmap {
-    let w = w.max(22);
-    let h = h.max(12);
+    let w = w.clamp(22, MAX_ICON_DIM);
+    let h = h.clamp(12, MAX_ICON_DIM);
     let mut pm = Pixmap::new(w, h).unwrap();
     let (fw, fh) = (w as f32, h as f32);
 
@@ -364,7 +372,7 @@ pub fn bt_battery_icon(w: u32, h: u32, pct: u8, dark: bool) -> Pixmap {
 
 /// Simple fallback app tile if an app's icon fails to extract.
 pub fn fallback_app_icon(px: u32) -> Pixmap {
-    let s = px.max(24);
+    let s = px.clamp(24, MAX_ICON_DIM);
     let mut pm = Pixmap::new(s, s).unwrap();
     let f = s as f32;
     fill_rrect(&mut pm, f * 0.1, f * 0.1, f * 0.8, f * 0.8, f * 0.22, Color::from_rgba8(100, 116, 139, 235));
@@ -450,5 +458,24 @@ mod tests {
             }
             let _ = std::fs::write(out_path, ppm);
         }
+    }
+
+    #[test]
+    fn resize_lanczos3_rejects_zero_and_huge_dimensions_without_oom() {
+        let pm = Pixmap::new(16, 16).unwrap();
+        assert!(resize_lanczos3(&pm, 0, 16).is_none());
+        assert!(resize_lanczos3(&pm, 16, 0).is_none());
+        assert!(resize_lanczos3(&pm, u32::MAX, 16).is_none());
+        assert!(resize_lanczos3(&pm, 16, MAX_RESIZE_DIM + 1).is_none());
+        let ok = resize_lanczos3(&pm, 32, 32).expect("valid resize");
+        assert_eq!((ok.width(), ok.height()), (32, 32));
+    }
+
+    #[test]
+    fn icon_generators_clamp_extreme_dimensions() {
+        let logo = start_logo(u32::MAX);
+        assert_eq!((logo.width(), logo.height()), (MAX_ICON_DIM, MAX_ICON_DIM));
+        let fb = fallback_app_icon(0);
+        assert_eq!((fb.width(), fb.height()), (24, 24));
     }
 }

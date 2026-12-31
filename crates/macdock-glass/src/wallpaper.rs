@@ -21,6 +21,47 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
+const MAX_WALLPAPER_DIM: u32 = 16384;
+const MAX_WALLPAPER_PIXELS: usize = 64 * 1024 * 1024; // 256 MiB max BGRA
+
+fn checked_bgra_len(w: u32, h: u32) -> Option<usize> {
+    if w == 0 || h == 0 || w > MAX_WALLPAPER_DIM || h > MAX_WALLPAPER_DIM {
+        return None;
+    }
+    let pixels = (w as usize).checked_mul(h as usize)?;
+    if pixels > MAX_WALLPAPER_PIXELS {
+        return None;
+    }
+    pixels.checked_mul(4)
+}
+
+fn compute_wallpaper_scale(src_w: u32, src_h: u32, mw: u32, mh: u32) -> Option<(u32, u32)> {
+    if src_w == 0
+        || src_h == 0
+        || mw == 0
+        || mh == 0
+        || src_w > MAX_WALLPAPER_DIM
+        || src_h > MAX_WALLPAPER_DIM
+        || mw > MAX_WALLPAPER_DIM
+        || mh > MAX_WALLPAPER_DIM
+    {
+        return None;
+    }
+    let s = (mw as f64 / src_w as f64).max(mh as f64 / src_h as f64);
+    if !s.is_finite() || s <= 0.0 {
+        return None;
+    }
+    let dw_f = (src_w as f64 * s).ceil();
+    let dh_f = (src_h as f64 * s).ceil();
+    if !dw_f.is_finite() || !dh_f.is_finite() || dw_f > MAX_WALLPAPER_DIM as f64 || dh_f > MAX_WALLPAPER_DIM as f64 {
+        return None;
+    }
+    let dw = (dw_f as u32).max(mw);
+    let dh = (dh_f as u32).max(mh);
+    checked_bgra_len(dw, dh)?;
+    Some((dw, dh))
+}
+
 pub struct WallpaperStrip {
     pub pixmap: Pixmap,
     pub origin_x: i32,
@@ -64,15 +105,15 @@ fn average_luma(pm: &Pixmap) -> f32 {
 
 /// Capture the bottom `band_px` of `mon` at crisp 1:1 native pixels (for both dock/tray & flyout glass).
 pub fn capture_bottom_band(mon: RECT, band_px: u32) -> WallpaperStrip {
-    let mw = (mon.right - mon.left).max(1) as u32;
-    let mh = (mon.bottom - mon.top).max(1) as u32;
+    let mw = (mon.right.saturating_sub(mon.left).max(1) as u32).min(MAX_WALLPAPER_DIM);
+    let mh = (mon.bottom.saturating_sub(mon.top).max(1) as u32).min(MAX_WALLPAPER_DIM);
     let sh = band_px.clamp(1, mh);
     let oy = mh - sh;
     let strip_rect = RECT {
         left: mon.left,
-        top: mon.top + oy as i32,
-        right: mon.right,
-        bottom: mon.bottom,
+        top: mon.top.saturating_add(oy as i32),
+        right: mon.left.saturating_add(mw as i32),
+        bottom: mon.top.saturating_add(mh as i32),
     };
 
     let pm = capture_via_progman(strip_rect)
@@ -163,11 +204,9 @@ pub fn blur_pixmap_separable(pm: &mut Pixmap, radius: usize) {
 /// Capture the real-time live desktop pixels under `rect` (including open app windows & text)
 /// right before a Liquid Glass flyout appears, pre-smoothed with true separable Gaussian-approx blur.
 pub fn capture_live_rect(rect: RECT, blur_radius: usize) -> Option<WallpaperStrip> {
-    let w = (rect.right - rect.left).max(0) as u32;
-    let h = (rect.bottom - rect.top).max(0) as u32;
-    if w == 0 || h == 0 {
-        return None;
-    }
+    let w = rect.right.saturating_sub(rect.left).max(0) as u32;
+    let h = rect.bottom.saturating_sub(rect.top).max(0) as u32;
+    let byte_len = checked_bgra_len(w, h)?;
     unsafe {
         let sdc = GetDC(None);
         if sdc.0.is_null() {
@@ -195,7 +234,7 @@ pub fn capture_live_rect(rect: RECT, blur_radius: usize) -> Option<WallpaperStri
             let ok = BitBlt(dc, 0, 0, w as i32, h as i32, sdc, rect.left, rect.top, SRCCOPY).is_ok();
             let _ = GdiFlush();
             let res = if ok && !bits.is_null() {
-                let mut v = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+                let mut v = std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec();
                 for p in v.chunks_exact_mut(4) {
                     p[3] = 255;
                 }
@@ -251,6 +290,23 @@ mod tests {
         let mid_r = step.data()[(8 * 32 + 16) * 4];
         assert!(mid_l > 40 && mid_l < 215 && mid_r > 40 && mid_r < 215);
     }
+
+    #[test]
+    fn checked_bgra_len_and_wallpaper_scale_prevent_overflow_and_oom() {
+        // Overflow / zero / oversized dimensions rejected
+        assert!(checked_bgra_len(0, 100).is_none());
+        assert!(checked_bgra_len(100, 0).is_none());
+        assert!(checked_bgra_len(u32::MAX, 2).is_none());
+        assert!(checked_bgra_len(20000, 20000).is_none());
+        assert_eq!(checked_bgra_len(1920, 1080), Some(1920 * 1080 * 4));
+
+        // Extreme aspect-ratio wallpaper (1x16000 scaled to 3840x2160 -> would OOM at 61M px tall) rejected
+        assert!(compute_wallpaper_scale(1, 16000, 3840, 2160).is_none());
+        assert!(compute_wallpaper_scale(32768, 32768, 1920, 1080).is_none());
+
+        // Normal 4K wallpaper on 1080p monitor scales cleanly
+        assert_eq!(compute_wallpaper_scale(3840, 2160, 1920, 1080), Some((1920, 1080)));
+    }
 }
 
 pub fn wallpaper_fingerprint() -> u64 {
@@ -299,18 +355,28 @@ fn capture_via_progman(strip: RECT) -> Option<Pixmap> {
     if unsafe { IsHungAppWindow(host) }.as_bool() {
         return None;
     }
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    let x0 = (strip.left - r.left).clamp(0, w);
-    let y0 = (strip.top - r.top).clamp(0, h);
-    let x1 = (strip.right - r.left).clamp(x0, w);
-    let y1 = (strip.bottom - r.top).clamp(y0, h);
-    let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
-    if cw == 0 || ch == 0 {
+    let w = r.right.saturating_sub(r.left);
+    let h = r.bottom.saturating_sub(r.top);
+    if w <= 0 || h <= 0 {
         return None;
     }
+    let src_byte_len = checked_bgra_len(w as u32, h as u32)?;
+    let x0 = strip.left.saturating_sub(r.left).clamp(0, w);
+    let y0 = strip.top.saturating_sub(r.top).clamp(0, h);
+    let x1 = strip.right.saturating_sub(r.left).clamp(x0, w);
+    let y1 = strip.bottom.saturating_sub(r.top).clamp(y0, h);
+    let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    let dst_byte_len = checked_bgra_len(cw, ch)?;
     unsafe {
         let sdc = GetDC(None);
+        if sdc.0.is_null() {
+            return None;
+        }
         let dc = CreateCompatibleDC(sdc);
+        if dc.0.is_null() {
+            ReleaseDC(None, sdc);
+            return None;
+        }
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -327,9 +393,9 @@ fn capture_via_progman(strip: RECT) -> Option<Pixmap> {
             let old = SelectObject(dc, bm);
             let ok = PrintWindow(host, dc, PRINT_WINDOW_FLAGS(2)).as_bool();
             let _ = GdiFlush();
-            let res = if ok {
-                let src = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
-                let mut v = vec![0u8; (cw * ch * 4) as usize];
+            let res = if ok && !bits.is_null() {
+                let src = std::slice::from_raw_parts(bits as *const u8, src_byte_len);
+                let mut v = vec![0u8; dst_byte_len];
                 let src_stride = w as usize * 4;
                 let dst_stride = cw as usize * 4;
                 for row in 0..ch as usize {
@@ -396,12 +462,9 @@ fn capture_via_file(mw: u32, mh: u32, sx: i32, sy: i32, sw: u32, sh: u32) -> Opt
         let frame: IWICBitmapSource = dec.GetFrame(0).ok()?.cast().ok()?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let s = (mw as f64 / w as f64).max(mh as f64 / h as f64);
-        let dw = ((w as f64 * s).ceil() as u32).max(mw);
-        let dh = ((h as f64 * s).ceil() as u32).max(mh);
+        let (dw, dh) = compute_wallpaper_scale(w, h, mw, mh)?;
+        let out_bytes = checked_bgra_len(sw, sh)?;
+        let stride = sw.checked_mul(4)?;
         let sc = f.CreateBitmapScaler().ok()?;
         sc.Initialize(&frame, dw, dh, WICBitmapInterpolationModeHighQualityCubic).ok()?;
         let cv = f.CreateFormatConverter().ok()?;
@@ -422,15 +485,17 @@ fn capture_via_file(mw: u32, mh: u32, sx: i32, sy: i32, sw: u32, sh: u32) -> Opt
             Width: sw as i32,
             Height: sh as i32,
         };
-        let mut v = vec![0u8; (sw * sh * 4) as usize];
-        cv.CopyPixels(&rc, sw * 4, &mut v).ok()?;
+        let mut v = vec![0u8; out_bytes];
+        cv.CopyPixels(&rc, stride, &mut v).ok()?;
         Pixmap::from_vec(v, IntSize::from_wh(sw, sh)?)
     }
 }
 
 fn solid_background(w: u32, h: u32) -> Pixmap {
     let c = unsafe { GetSysColor(COLOR_BACKGROUND) };
-    let mut pm = Pixmap::new(w.max(1), h.max(1)).expect("solid wallpaper pixmap");
+    let w = w.clamp(1, MAX_WALLPAPER_DIM);
+    let h = h.clamp(1, MAX_WALLPAPER_DIM);
+    let mut pm = Pixmap::new(w, h).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 fallback pixmap"));
     let (r, g, b) = ((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8);
     // BGRA buffer layout
     for px in pm.data_mut().chunks_exact_mut(4) {

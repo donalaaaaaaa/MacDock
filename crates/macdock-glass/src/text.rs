@@ -17,6 +17,19 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 
+const MAX_GLYPH_MASK_DIM: usize = 4096;
+const MAX_GLYPH_MASK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FONT_PX: u32 = 256;
+
+fn checked_rect_wh(r: RECT) -> Option<(usize, usize)> {
+    let w = (r.right as i64).checked_sub(r.left as i64)?;
+    let h = (r.bottom as i64).checked_sub(r.top as i64)?;
+    if w <= 0 || h <= 0 || w > MAX_GLYPH_MASK_DIM as i64 || h > MAX_GLYPH_MASK_DIM as i64 {
+        return None;
+    }
+    Some((w as usize, h as usize))
+}
+
 #[derive(Clone)]
 pub struct GlyphMask {
     pub key: u64,
@@ -125,23 +138,24 @@ impl IDWriteTextRenderer_Impl for ClearTypeRenderer_Impl {
                     let Ok(r) = analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1) else {
                         return Ok(());
                     };
-                    if r.right <= r.left || r.bottom <= r.top {
+                    let Some((bw, bh)) = checked_rect_wh(r) else {
                         return Ok(());
-                    }
-                    let bw = (r.right - r.left) as usize;
-                    let bh = (r.bottom - r.top) as usize;
-                    let mut buf = vec![0u8; bw * bh];
+                    };
+                    let Some(buf_len) = bw.checked_mul(bh).filter(|&n| n <= MAX_GLYPH_MASK_BYTES) else {
+                        return Ok(());
+                    };
+                    let mut buf = vec![0u8; buf_len];
                     if analysis.CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1, &r, &mut buf).is_err() {
                         return Ok(());
                     }
-                    let mut c = self.canvas.lock().unwrap();
+                    let mut c = self.canvas.lock().unwrap_or_else(|e| e.into_inner());
                     for py in 0..bh {
-                        let dy = r.top + py as i32;
+                        let dy = r.top.saturating_add(py as i32);
                         if dy < 0 || dy >= c.h as i32 {
                             continue;
                         }
                         for px in 0..bw {
-                            let dx = r.left + px as i32;
+                            let dx = r.left.saturating_add(px as i32);
                             if dx < 0 || dx >= c.w as i32 {
                                 continue;
                             }
@@ -160,23 +174,31 @@ impl IDWriteTextRenderer_Impl for ClearTypeRenderer_Impl {
                 }
             };
 
-            let bw = (bounds.right - bounds.left) as usize;
-            let bh = (bounds.bottom - bounds.top) as usize;
-            let mut rgb = vec![0u8; bw * bh * 3];
+            let Some((bw, bh)) = checked_rect_wh(bounds) else {
+                return Ok(());
+            };
+            let Some(rgb_len) = bw
+                .checked_mul(bh)
+                .and_then(|n| n.checked_mul(3))
+                .filter(|&n| n <= MAX_GLYPH_MASK_BYTES)
+            else {
+                return Ok(());
+            };
+            let mut rgb = vec![0u8; rgb_len];
             if analysis.CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut rgb).is_err() {
                 return Ok(());
             }
 
-            let mut c = self.canvas.lock().unwrap();
+            let mut c = self.canvas.lock().unwrap_or_else(|e| e.into_inner());
             let cw = c.w as i32;
             let ch = c.h as i32;
             for py in 0..bh {
-                let dy = bounds.top + py as i32;
+                let dy = bounds.top.saturating_add(py as i32);
                 if dy < 0 || dy >= ch {
                     continue;
                 }
                 for px in 0..bw {
-                    let dx = bounds.left + px as i32;
+                    let dx = bounds.left.saturating_add(px as i32);
                     if dx < 0 || dx >= cw {
                         continue;
                     }
@@ -283,6 +305,11 @@ impl DirectWriteCache {
         if self.map.len() <= max_keep {
             return;
         }
+        if max_keep == 0 {
+            self.map.clear();
+            self.map.shrink_to_fit();
+            return;
+        }
         let mut ages: Vec<u64> = self.map.values().map(|(_, t)| *t).collect();
         ages.sort_unstable();
         let cutoff = ages[ages.len().saturating_sub(max_keep)];
@@ -301,7 +328,7 @@ impl DirectWriteCache {
         if text.is_empty() {
             return None;
         }
-        let px = px.max(9);
+        let px = px.clamp(9, MAX_FONT_PX);
         self.tick = self.tick.wrapping_add(1);
         let now_tick = self.tick;
         let key_t = (face.to_string(), text.to_string(), px, weight, grayscale_only);
@@ -349,19 +376,28 @@ fn rasterize_uncached(face: &str, text: &str, px: u32, weight: i32, grayscale_on
     unsafe { layout.GetMetrics(&mut metrics).ok()? };
     let overhang = unsafe { layout.GetOverhangMetrics() }.unwrap_or_default();
 
-    let pad_l = (overhang.left.max(0.0).ceil() as i32 + 1).min(4);
-    let pad_r = (overhang.right.max(0.0).ceil() as i32 + 1).min(4);
-    let pad_y = (overhang.top.max(overhang.bottom).max(0.0).ceil() as i32 + 1).min(4);
+    let pad_l = (overhang.left.max(0.0).ceil() as i32 + 1).clamp(0, 4);
+    let pad_r = (overhang.right.max(0.0).ceil() as i32 + 1).clamp(0, 4);
+    let pad_y = (overhang.top.max(overhang.bottom).max(0.0).ceil() as i32 + 1).clamp(0, 4);
 
-    let base_w = metrics.widthIncludingTrailingWhitespace.max(metrics.width).ceil().max(1.0) as i32;
-    let base_h = metrics.height.ceil().max(1.0) as i32;
-    let w = (base_w + pad_l + pad_r).max(1) as usize;
-    let h = (base_h + pad_y * 2).max(1) as usize;
+    let raw_w = metrics.widthIncludingTrailingWhitespace.max(metrics.width);
+    let raw_h = metrics.height;
+    if !raw_w.is_finite() || !raw_h.is_finite() {
+        return None;
+    }
+    let base_w = raw_w.ceil().clamp(1.0, MAX_GLYPH_MASK_DIM as f32) as usize;
+    let base_h = raw_h.ceil().clamp(1.0, MAX_GLYPH_MASK_DIM as f32) as usize;
+    let w = (base_w + pad_l as usize + pad_r as usize).clamp(1, MAX_GLYPH_MASK_DIM);
+    let h = (base_h + pad_y as usize * 2).clamp(1, MAX_GLYPH_MASK_DIM);
+    let byte_len = w
+        .checked_mul(h)?
+        .checked_mul(4)
+        .filter(|&n| n <= MAX_GLYPH_MASK_BYTES)?;
 
     let canvas = Arc::new(Mutex::new(MaskCanvas {
         w,
         h,
-        bgra: vec![0u8; w * h * 4],
+        bgra: vec![0u8; byte_len],
     }));
     let renderer: IDWriteTextRenderer = ClearTypeRenderer {
         factory: fac.clone(),
@@ -382,7 +418,7 @@ fn rasterize_uncached(face: &str, text: &str, px: u32, weight: i32, grayscale_on
     weight.hash(&mut hasher);
     grayscale_only.hash(&mut hasher);
 
-    let bgra = canvas.lock().unwrap().bgra.split_off(0);
+    let bgra = canvas.lock().unwrap_or_else(|e| e.into_inner()).bgra.split_off(0);
     Some(GlyphMask {
         key: hasher.finish(),
         w: w as u32,
@@ -410,5 +446,15 @@ mod tests {
         let _ = cache.get_or_rasterize("Wi-Fi", 12, 500).expect("wifi glyph");
         cache.trim_to(2);
         assert!(cache.map.len() <= 2);
+        // Regression test: trim_to(0) must clear without panicking on ages[ages.len()]
+        cache.trim_to(0);
+        assert!(cache.map.is_empty());
+    }
+
+    #[test]
+    fn checked_rect_wh_rejects_inverted_and_oversized_rects() {
+        assert!(checked_rect_wh(RECT { left: 10, top: 0, right: 10, bottom: 5 }).is_none());
+        assert!(checked_rect_wh(RECT { left: i32::MIN, top: 0, right: i32::MAX, bottom: 5 }).is_none());
+        assert_eq!(checked_rect_wh(RECT { left: -4, top: -2, right: 12, bottom: 14 }), Some((16, 16)));
     }
 }

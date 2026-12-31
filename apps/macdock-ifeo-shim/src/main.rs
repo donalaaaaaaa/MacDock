@@ -34,8 +34,8 @@ const WAIT_OBJECT_0: u32 = 0x0000_0000;
 const WAIT_TIMEOUT: u32 = 0x0000_0102;
 const CRASH_FALLBACK_WINDOW_MS: u32 = 300;
 
-const PATH_CAP: usize = 520;
-const CMD_CAP: usize = 1024;
+const PATH_CAP: usize = 1024;
+const CMD_CAP: usize = 4096;
 
 #[repr(C)]
 struct StartupInfoW {
@@ -126,6 +126,7 @@ extern "system" {
     fn DebugSetProcessKillOnExit(kill_on_exit: i32) -> i32;
     fn DebugActiveProcessStop(dw_process_id: u32) -> i32;
     fn ResumeThread(h_thread: *mut c_void) -> u32;
+    fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
     #[allow(dead_code)]
     fn ExitProcess(u_exit_code: u32) -> !;
@@ -219,15 +220,64 @@ fn ends_with_ascii_ci(slice: &[u16], suffix: &[u8]) -> bool {
     eq_ascii_ci(&slice[slice.len() - suffix.len()..], suffix)
 }
 
+fn eq_u16_ascii_ci(a: &[u16], b: &[u16]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn contains_u16(slice: &[u16], needle: u16) -> bool {
+    let mut i = 0;
+    while i < slice.len() {
+        if slice[i] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn basename_u16(path: &[u16]) -> &[u16] {
+    let mut last_sep = None;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == b'\\' as u16 || path[i] == b'/' as u16 {
+            last_sep = Some(i);
+        }
+        i += 1;
+    }
+    match last_sep {
+        Some(idx) => &path[idx + 1..],
+        None => path,
+    }
+}
+
+fn is_taskmgr_image_token(tok: &[u16]) -> bool {
+    let base = basename_u16(tok);
+    eq_ascii_ci(base, b"taskmgr.exe") || eq_ascii_ci(base, b"taskmgr")
+}
+
 /// Checks if any token in `args` equals `--smoke-test` (case-insensitive).
 fn has_smoke_test_flag(mut args: &[u16]) -> bool {
     loop {
-        let (tok, rest) = split_first_token(args);
-        if tok.is_empty() {
+        let trimmed = trim_leading_ws(args);
+        if trimmed.is_empty() {
             return false;
         }
+        let (tok, rest) = split_first_token(trimmed);
         if eq_ascii_ci(tok, b"--smoke-test") {
             return true;
+        }
+        if rest.len() >= trimmed.len() {
+            return false;
         }
         args = rest;
     }
@@ -240,7 +290,7 @@ fn extract_passthrough_args(after_argv0: &[u16]) -> &[u16] {
     if first.is_empty() {
         return &[];
     }
-    if ends_with_ascii_ci(first, b"taskmgr.exe") {
+    if is_taskmgr_image_token(first) {
         rest
     } else {
         trim_leading_ws(after_argv0)
@@ -293,6 +343,9 @@ fn build_sibling_mactaskmgr_path<'a>(self_exe: &[u16], out: &'a mut [u16]) -> Op
 
 /// Builds `<system_dir>\taskmgr.exe\0` in `out`, returning the slice without the NUL.
 fn build_stock_taskmgr_path<'a>(sys_dir: &[u16], out: &'a mut [u16]) -> Option<&'a [u16]> {
+    if sys_dir.is_empty() || contains_u16(sys_dir, 0) {
+        return None;
+    }
     let mut pos = push_u16s(out, 0, sys_dir)?;
     if pos > 0 && out[pos - 1] != b'\\' as u16 && out[pos - 1] != b'/' as u16 {
         pos = push_ascii(out, pos, b"\\")?;
@@ -303,11 +356,18 @@ fn build_stock_taskmgr_path<'a>(sys_dir: &[u16], out: &'a mut [u16]) -> Option<&
 }
 
 /// Builds `"<exe_path>" [extra_args]\0` in `out`, returning total length including NUL.
+/// Rejects empty `exe_path`, embedded quotes or NULs in `exe_path`, and embedded NULs in `extra_args`.
 fn build_quoted_cmdline(exe_path: &[u16], extra_args: &[u16], out: &mut [u16]) -> Option<usize> {
+    if exe_path.is_empty() || contains_u16(exe_path, b'"' as u16) || contains_u16(exe_path, 0) {
+        return None;
+    }
+    let extra = trim_leading_ws(extra_args);
+    if contains_u16(extra, 0) {
+        return None;
+    }
     let mut pos = push_ascii(out, 0, b"\"")?;
     pos = push_u16s(out, pos, exe_path)?;
     pos = push_ascii(out, pos, b"\"")?;
-    let extra = trim_leading_ws(extra_args);
     if !extra.is_empty() {
         pos = push_ascii(out, pos, b" ")?;
         pos = push_u16s(out, pos, extra)?;
@@ -328,6 +388,9 @@ unsafe fn wide_ptr_as_slice<'a>(ptr: *const u16, max_len: usize) -> &'a [u16] {
 }
 
 fn file_exists(path_z: &[u16]) -> bool {
+    if path_z.last() != Some(&0) {
+        return false;
+    }
     let attrs = unsafe { GetFileAttributesW(path_z.as_ptr()) };
     attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
 }
@@ -367,12 +430,18 @@ fn try_launch_mactaskmgr(extra_args: &[u16]) -> bool {
     let Some(target_len) = build_sibling_mactaskmgr_path(self_exe, &mut target_buf).map(|s| s.len()) else {
         return false;
     };
+    // Guard against self-recursion if the shim binary was ever renamed to MacTaskMgr.exe.
+    if eq_u16_ascii_ci(self_exe, &target_buf[..target_len]) {
+        return false;
+    }
     if !file_exists(&target_buf[..=target_len]) {
         return false;
     }
 
     let mut cmd_buf = [0u16; CMD_CAP];
-    if build_quoted_cmdline(&target_buf[..target_len], extra_args, &mut cmd_buf).is_none() {
+    if build_quoted_cmdline(&target_buf[..target_len], extra_args, &mut cmd_buf).is_none()
+        && build_quoted_cmdline(&target_buf[..target_len], &[], &mut cmd_buf).is_none()
+    {
         return false;
     }
 
@@ -400,6 +469,9 @@ fn try_launch_mactaskmgr(extra_args: &[u16]) -> bool {
         if !pi.h_thread.is_null() {
             let _ = CloseHandle(pi.h_thread);
         }
+        if pi.h_process.is_null() {
+            return false;
+        }
         let wait = WaitForSingleObject(pi.h_process, CRASH_FALLBACK_WINDOW_MS);
         let healthy = match wait {
             WAIT_TIMEOUT => true, // Still running stably after 300 ms
@@ -413,11 +485,50 @@ fn try_launch_mactaskmgr(extra_args: &[u16]) -> bool {
             }
             _ => false,
         };
-        if !pi.h_process.is_null() {
-            let _ = CloseHandle(pi.h_process);
-        }
+        let _ = CloseHandle(pi.h_process);
         healthy
     }
+}
+
+/// Pure testable finalizer for the suspended-debug anti-recursion launch sequence.
+/// Guarantees that on any partial failure (`DebugActiveProcessStop` failing, null thread handle,
+/// or `ResumeThread` returning `u32::MAX`), the suspended child process is terminated and both
+/// handles are always closed with zero leaks or orphan suspended processes.
+fn finalize_bypass_launch<F1, F2, F3, F4, F5>(
+    has_thread: bool,
+    has_process: bool,
+    mut set_kill_on_exit: F1,
+    mut stop_debug: F2,
+    mut resume_thread: F3,
+    mut terminate_process: F4,
+    mut close_handle: F5,
+) -> bool
+where
+    F1: FnMut() -> bool,
+    F2: FnMut() -> bool,
+    F3: FnMut() -> bool,
+    F4: FnMut(),
+    F5: FnMut(bool), // true = thread handle, false = process handle
+{
+    // Best-effort: prevent OS from killing child when shim exits.
+    let _ = set_kill_on_exit();
+    // Detach debugger while child is suspended; if detach fails, abort & terminate child.
+    let detached = stop_debug();
+    let resumed = if detached && has_thread {
+        resume_thread()
+    } else {
+        false
+    };
+    if !resumed && has_process {
+        terminate_process();
+    }
+    if has_thread {
+        close_handle(true);
+    }
+    if has_process {
+        close_handle(false);
+    }
+    resumed
 }
 
 /// Spawns stock `%SystemRoot%\System32\taskmgr.exe` without triggering IFEO recursion:
@@ -429,7 +540,11 @@ fn launch_stock_taskmgr_bypass(extra_args: &[u16]) -> bool {
         return false;
     };
     let mut cmd_buf = [0u16; CMD_CAP];
-    if build_quoted_cmdline(&stock_buf[..stock_len], extra_args, &mut cmd_buf).is_none() {
+    // Never lock the user out of Task Manager if passthrough args exceed CMD_CAP or contain NULs:
+    // fall back cleanly to launching stock taskmgr.exe with no extra arguments.
+    if build_quoted_cmdline(&stock_buf[..stock_len], extra_args, &mut cmd_buf).is_none()
+        && build_quoted_cmdline(&stock_buf[..stock_len], &[], &mut cmd_buf).is_none()
+    {
         return false;
     }
 
@@ -453,20 +568,23 @@ fn launch_stock_taskmgr_bypass(extra_args: &[u16]) -> bool {
         return false;
     }
 
-    unsafe {
-        // Prevent Windows from terminating stock taskmgr.exe when our shim exits.
-        let _ = DebugSetProcessKillOnExit(0);
-        // Detach debugger while child is suspended so IFEO was bypassed without leaving a debugger attached.
-        let _ = DebugActiveProcessStop(pi.dw_process_id);
-        let _ = ResumeThread(pi.h_thread);
-        if !pi.h_thread.is_null() {
-            let _ = CloseHandle(pi.h_thread);
-        }
-        if !pi.h_process.is_null() {
-            let _ = CloseHandle(pi.h_process);
-        }
-    }
-    true
+    let h_thread = pi.h_thread;
+    let h_process = pi.h_process;
+    let pid = pi.dw_process_id;
+    finalize_bypass_launch(
+        !h_thread.is_null(),
+        !h_process.is_null(),
+        || unsafe { DebugSetProcessKillOnExit(0) != 0 },
+        || unsafe { DebugActiveProcessStop(pid) != 0 },
+        || unsafe { ResumeThread(h_thread) != u32::MAX },
+        || unsafe {
+            let _ = TerminateProcess(h_process, 1);
+        },
+        |is_thread| unsafe {
+            let h = if is_thread { h_thread } else { h_process };
+            let _ = CloseHandle(h);
+        },
+    )
 }
 
 /// Non-mutating `--smoke-test` self-check: verifies bypass predicate, anti-recursion flags,
@@ -649,5 +767,119 @@ mod tests {
     #[test]
     fn smoke_test_passes_without_mutating_system() {
         assert_eq!(run_smoke_test(), 0);
+    }
+
+    #[test]
+    fn smoke_test_flag_survives_empty_quoted_tokens() {
+        let cmd = to_u16(r#""" "" --smoke-test"#);
+        assert!(has_smoke_test_flag(&cmd));
+        let cmd_none = to_u16(r#""" "" /7"#);
+        assert!(!has_smoke_test_flag(&cmd_none));
+    }
+
+    #[test]
+    fn passthrough_args_strip_exact_taskmgr_basename_only() {
+        // Without .exe suffix
+        let cmd_no_ext = to_u16(r#"C:\Windows\System32\taskmgr /7"#);
+        assert_eq!(from_u16(extract_passthrough_args(&cmd_no_ext)), "/7");
+
+        // Non-matching prefix must NOT be stripped as taskmgr.exe
+        let cmd_spoof = to_u16(r#"C:\evil\not_taskmgr.exe /7"#);
+        assert_eq!(from_u16(extract_passthrough_args(&cmd_spoof)), r#"C:\evil\not_taskmgr.exe /7"#);
+
+        // Forward-slash path
+        let cmd_slash = to_u16(r#"C:/Windows/System32/TaskMgr.exe /4"#);
+        assert_eq!(from_u16(extract_passthrough_args(&cmd_slash)), "/4");
+    }
+
+    #[test]
+    fn build_quoted_cmdline_rejects_injection_and_empty_or_nul() {
+        let mut out = [0u16; 64];
+        // Empty exe path rejected
+        assert!(build_quoted_cmdline(&[], &[], &mut out).is_none());
+        // Embedded quote in exe path rejected (prevents argument injection)
+        let bad_exe = to_u16(r#"C:\bad"path\taskmgr.exe"#);
+        assert!(build_quoted_cmdline(&bad_exe, &[], &mut out).is_none());
+        // Embedded NUL in exe path rejected
+        let mut nul_exe = to_u16(r"C:\Windows\System32\taskmgr.exe");
+        nul_exe.push(0);
+        assert!(build_quoted_cmdline(&nul_exe, &[], &mut out).is_none());
+        // Embedded NUL in extra args rejected
+        let good_exe = to_u16(r"C:\Windows\System32\taskmgr.exe");
+        let nul_args = [b'/' as u16, 0, b'7' as u16];
+        assert!(build_quoted_cmdline(&good_exe, &nul_args, &mut out).is_none());
+        // Tiny buffer overflow rejected safely
+        let mut tiny = [0u16; 8];
+        assert!(build_quoted_cmdline(&good_exe, &[], &mut tiny).is_none());
+    }
+
+    #[test]
+    fn build_stock_taskmgr_rejects_empty_sysdir_and_self_recursion_check() {
+        let mut out = [0u16; PATH_CAP];
+        assert!(build_stock_taskmgr_path(&[], &mut out).is_none());
+
+        let self_as_target = to_u16(r"C:\MacDock\MacTaskMgr.exe");
+        let mut sib = [0u16; PATH_CAP];
+        let target = build_sibling_mactaskmgr_path(&self_as_target, &mut sib).unwrap();
+        assert!(eq_u16_ascii_ci(&self_as_target, target));
+    }
+
+    #[test]
+    fn finalize_bypass_launch_cleans_up_on_partial_failure() {
+        // Happy path: no terminate, both handles closed, returns true
+        let mut terminated = false;
+        let mut closed_t = false;
+        let mut closed_p = false;
+        let ok = finalize_bypass_launch(
+            true,
+            true,
+            || true,
+            || true,
+            || true,
+            || terminated = true,
+            |is_t| if is_t { closed_t = true } else { closed_p = true },
+        );
+        assert!(ok);
+        assert!(!terminated);
+        assert!(closed_t && closed_p);
+
+        // DebugActiveProcessStop fails: must NOT resume, MUST terminate child, close both handles
+        let mut resumed = false;
+        let mut terminated = false;
+        let mut closed_t = false;
+        let mut closed_p = false;
+        let ok = finalize_bypass_launch(
+            true,
+            true,
+            || true,
+            || false,
+            || {
+                resumed = true;
+                true
+            },
+            || terminated = true,
+            |is_t| if is_t { closed_t = true } else { closed_p = true },
+        );
+        assert!(!ok);
+        assert!(!resumed);
+        assert!(terminated);
+        assert!(closed_t && closed_p);
+
+        // ResumeThread fails: MUST terminate child, close both handles
+        let mut terminated = false;
+        let mut closed_t = false;
+        let mut closed_p = false;
+        let ok = finalize_bypass_launch(
+            true,
+            true,
+            || true,
+            || true,
+            || false,
+            || terminated = true,
+            |is_t| if is_t { closed_t = true } else { closed_p = true },
+        );
+        assert!(!ok);
+        assert!(terminated);
+        assert!(closed_t && closed_p);
     }
 }

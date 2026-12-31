@@ -22,8 +22,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -36,6 +37,43 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const FMT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const DEFAULT_TEX_CACHE: usize = 96;
 const INTERACTIVE_TEX_CACHE: usize = 512;
+const MAX_FRAME_VERTS: usize = 65_536 * 6;
+const MAX_TEX_DIM: u32 = 16_384;
+
+#[inline]
+fn is_device_lost_hr(hr: windows::core::HRESULT) -> bool {
+    hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
+}
+
+#[inline]
+fn is_device_lost_err(err: &windows::core::Error) -> bool {
+    is_device_lost_hr(err.code())
+}
+
+fn validate_bgra_upload(w: u32, h: u32, data_len: usize) -> Option<u32> {
+    if w == 0 || h == 0 || w > MAX_TEX_DIM || h > MAX_TEX_DIM {
+        return None;
+    }
+    let pitch = w.checked_mul(4)?;
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if data_len < expected {
+        return None;
+    }
+    Some(pitch)
+}
+
+/// Select the oldest texture cache key strictly older than `current_frame`, preserving
+/// the same-frame no-evict invariant so queued draw batches never lose their SRV before present.
+fn select_eviction_victim<I>(entries: I, current_frame: u64) -> Option<u64>
+where
+    I: IntoIterator<Item = (u64, u64)>,
+{
+    entries
+        .into_iter()
+        .filter(|&(_, last_frame)| last_frame < current_frame)
+        .min_by_key(|&(_, last_frame)| last_frame)
+        .map(|(k, _)| k)
+}
 
 #[derive(Clone)]
 struct GpuCore {
@@ -408,8 +446,10 @@ pub struct SharedBackdrop {
 impl SharedBackdrop {
     pub fn upload(strip: &crate::wallpaper::WallpaperStrip) -> windows::core::Result<Self> {
         let (dev, _ctx) = shared_d3d()?;
-        let w = strip.pixmap.width().max(1);
-        let h = strip.pixmap.height().max(1);
+        let w = strip.pixmap.width();
+        let h = strip.pixmap.height();
+        let pitch = validate_bgra_upload(w, h, strip.pixmap.data().len())
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
@@ -423,7 +463,7 @@ impl SharedBackdrop {
         };
         let init = D3D11_SUBRESOURCE_DATA {
             pSysMem: strip.pixmap.data().as_ptr().cast(),
-            SysMemPitch: w * 4,
+            SysMemPitch: pitch,
             SysMemSlicePitch: 0,
         };
         let mut tex = None;
@@ -444,8 +484,8 @@ impl SharedBackdrop {
 
     pub fn xform_for_window(&self, win_x: i32, win_y: i32) -> [f32; 4] {
         [
-            (win_x - self.origin_x) as f32,
-            (win_y - self.origin_y) as f32,
+            (win_x as i64 - self.origin_x as i64) as f32,
+            (win_y as i64 - self.origin_y as i64) as f32,
             1.0 / self.width.max(1) as f32,
             1.0 / self.height.max(1) as f32,
         ]
@@ -604,9 +644,42 @@ impl GlassSurface {
         })
     }
 
+    fn recover_device_lost(&mut self) -> windows::core::Result<()> {
+        let prev_size = self.size;
+        self.release_swapchain(false);
+        {
+            let mut slot = SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(shared) = slot.as_ref() {
+                if shared.dev == self.core.dev || unsafe { shared.dev.GetDeviceRemovedReason() }.is_err() {
+                    *slot = None;
+                }
+            }
+        }
+        self.core = shared_core()?;
+        if prev_size.0 > 0 && prev_size.1 > 0 && !self.vis_hwnd.0.is_null() {
+            self.ensure_swapchain_inner(prev_size.0, prev_size.1)?;
+        }
+        Ok(())
+    }
+
     fn ensure_swapchain(&mut self, w: u32, h: u32) -> windows::core::Result<()> {
+        match self.ensure_swapchain_inner(w, h) {
+            Ok(()) => Ok(()),
+            Err(e) if is_device_lost_err(&e) => {
+                self.recover_device_lost()?;
+                self.ensure_swapchain_inner(w, h)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn ensure_swapchain_inner(&mut self, w: u32, h: u32) -> windows::core::Result<()> {
         if self.vis_hwnd.0.is_null() {
-            self.vis_hwnd = create_visual_window()?;
+            if self.owns_hwnd {
+                self.vis_hwnd = create_visual_window()?;
+            } else {
+                return Err(windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG));
+            }
         }
         unsafe {
             if self.swap.is_none() {
@@ -740,7 +813,7 @@ impl GlassSurface {
     }
 
     pub fn begin_frame(&mut self) {
-        self.frame_id += 1;
+        self.frame_id = self.frame_id.wrapping_add(1);
         self.verts.clear();
         self.batches.clear();
         self.scissor_stack.clear();
@@ -748,10 +821,14 @@ impl GlassSurface {
 
     /// Push a hardware D3D11 scissor clip rectangle (intersected with any active parent clip).
     pub fn push_scissor(&mut self, x: f32, y: f32, w: f32, h: f32) {
-        let l = x.floor().max(0.0) as i32;
-        let t = y.floor().max(0.0) as i32;
-        let r = (x + w.max(0.0)).ceil().max(l as f32) as i32;
-        let b = (y + h.max(0.0)).ceil().max(t as f32) as i32;
+        let sx = if x.is_finite() { x } else { 0.0 };
+        let sy = if y.is_finite() { y } else { 0.0 };
+        let sw = if w.is_finite() { w.max(0.0) } else { 0.0 };
+        let sh = if h.is_finite() { h.max(0.0) } else { 0.0 };
+        let l = sx.floor().clamp(0.0, i32::MAX as f32) as i32;
+        let t = sy.floor().clamp(0.0, i32::MAX as f32) as i32;
+        let r = (sx + sw).ceil().clamp(l as f32, i32::MAX as f32) as i32;
+        let b = (sy + sh).ceil().clamp(t as f32, i32::MAX as f32) as i32;
         let rect = ScissorRect {
             left: l,
             top: t,
@@ -774,6 +851,15 @@ impl GlassSurface {
 
     /// Draw an analytically anti-aliased rounded-cap line segment at any angle (zero extra shaders).
     pub fn push_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4]) {
+        if !x0.is_finite()
+            || !y0.is_finite()
+            || !x1.is_finite()
+            || !y1.is_finite()
+            || !thickness.is_finite()
+            || self.verts.len().saturating_add(6) > MAX_FRAME_VERTS
+        {
+            return;
+        }
         let dx = x1 - x0;
         let dy = y1 - y0;
         let len = (dx * dx + dy * dy).sqrt();
@@ -944,20 +1030,17 @@ impl GlassSurface {
             entry.last_frame = self.frame_id;
             return;
         }
+        let Some(pitch) = validate_bgra_upload(w, h, data.len()) else {
+            return;
+        };
         if self.textures.len() >= self.max_tex_cache {
             // Never evict a texture referenced in the current frame (would drop draw calls before present!).
-            if let Some(oldest) = self
-                .textures
-                .iter()
-                .filter(|(_, v)| v.last_frame < self.frame_id)
-                .min_by_key(|(_, v)| v.last_frame)
-                .map(|(k, _)| *k)
+            if let Some(oldest) =
+                select_eviction_victim(self.textures.iter().map(|(&k, v)| (k, v.last_frame)), self.frame_id)
             {
                 self.textures.remove(&oldest);
             }
         }
-        let w = w.max(1);
-        let h = h.max(1);
         unsafe {
             let (tex, srv) = if mipmap {
                 let desc = D3D11_TEXTURE2D_DESC {
@@ -977,7 +1060,7 @@ impl GlassSurface {
                     return;
                 }
                 let tex = tex.unwrap();
-                self.core.ctx.UpdateSubresource(&tex, 0, None, data.as_ptr().cast(), w * 4, 0);
+                self.core.ctx.UpdateSubresource(&tex, 0, None, data.as_ptr().cast(), pitch, 0);
                 let mut srv = None;
                 if self.core.dev.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_err() {
                     return;
@@ -999,7 +1082,7 @@ impl GlassSurface {
                 };
                 let init = D3D11_SUBRESOURCE_DATA {
                     pSysMem: data.as_ptr().cast(),
-                    SysMemPitch: w * 4,
+                    SysMemPitch: pitch,
                     SysMemSlicePitch: 0,
                 };
                 let mut tex = None;
@@ -1036,7 +1119,14 @@ impl GlassSurface {
         tex_key: Option<u64>,
         cleartype: bool,
     ) {
-        if w <= 0.0 || h <= 0.0 {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+            || self.verts.len().saturating_add(6) > MAX_FRAME_VERTS
+        {
             return;
         }
         let start = self.verts.len() as u32;
@@ -1138,7 +1228,9 @@ impl GlassSurface {
                     .Map(&self.core.plate_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
                     .is_ok()
                 {
-                    *(mapped.pData as *mut PlateParams) = *plate;
+                    if !mapped.pData.is_null() {
+                        *(mapped.pData as *mut PlateParams) = *plate;
+                    }
                     ctx.Unmap(&self.core.plate_cb, 0);
                 }
                 let cb = [Some(self.core.plate_cb.clone())];
@@ -1151,11 +1243,15 @@ impl GlassSurface {
             if !self.verts.is_empty() {
                 let mut vb_guard = self.core.vbuf.lock().unwrap_or_else(|e| e.into_inner());
                 if self.verts.len() > vb_guard.1 {
-                    let next_cap = self.verts.len().next_power_of_two();
+                    let next_cap = self.verts.len().checked_next_power_of_two().unwrap_or(MAX_FRAME_VERTS);
+                    let byte_width = next_cap
+                        .checked_mul(size_of::<SpriteVertex>())
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
                     let mut nb = None;
                     self.core.dev.CreateBuffer(
                         &D3D11_BUFFER_DESC {
-                            ByteWidth: (next_cap * size_of::<SpriteVertex>()) as u32,
+                            ByteWidth: byte_width,
                             Usage: D3D11_USAGE_DYNAMIC,
                             BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
                             CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
@@ -1168,84 +1264,93 @@ impl GlassSurface {
                     vb_guard.1 = next_cap;
                 }
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                let mut vb_uploaded = false;
                 if ctx
                     .Map(&vb_guard.0, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
                     .is_ok()
                 {
-                    std::ptr::copy_nonoverlapping(
-                        self.verts.as_ptr(),
-                        mapped.pData as *mut SpriteVertex,
-                        self.verts.len(),
-                    );
+                    if !mapped.pData.is_null() && self.verts.len() <= vb_guard.1 {
+                        std::ptr::copy_nonoverlapping(
+                            self.verts.as_ptr(),
+                            mapped.pData as *mut SpriteVertex,
+                            self.verts.len(),
+                        );
+                        vb_uploaded = true;
+                    }
                     ctx.Unmap(&vb_guard.0, 0);
                 }
                 let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
-                if ctx
-                    .Map(&self.core.sprite_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped_cb))
-                    .is_ok()
+                if vb_uploaded
+                    && ctx
+                        .Map(&self.core.sprite_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped_cb))
+                        .is_ok()
                 {
-                    *(mapped_cb.pData as *mut SpriteCB) = SpriteCB {
-                        win_size: [w as f32, h as f32],
-                        pad: [0.0, 0.0],
-                    };
+                    if !mapped_cb.pData.is_null() {
+                        *(mapped_cb.pData as *mut SpriteCB) = SpriteCB {
+                            win_size: [w as f32, h as f32],
+                            pad: [0.0, 0.0],
+                        };
+                    }
                     ctx.Unmap(&self.core.sprite_cb, 0);
                 }
 
                 let stride = size_of::<SpriteVertex>() as u32;
                 let offset = 0u32;
-                ctx.IASetInputLayout(&self.core.layout);
-                ctx.IASetVertexBuffers(0, 1, Some(&Some(vb_guard.0.clone())), Some(&stride), Some(&offset));
-                ctx.VSSetShader(&self.core.vs_sprite, None);
-                let scb = [Some(self.core.sprite_cb.clone())];
-                ctx.VSSetConstantBuffers(1, Some(&scb));
-                ctx.PSSetConstantBuffers(1, Some(&scb));
+                if vb_uploaded {
+                    ctx.IASetInputLayout(&self.core.layout);
+                    ctx.IASetVertexBuffers(0, 1, Some(&Some(vb_guard.0.clone())), Some(&stride), Some(&offset));
+                    ctx.VSSetShader(&self.core.vs_sprite, None);
+                    let scb = [Some(self.core.sprite_cb.clone())];
+                    ctx.VSSetConstantBuffers(1, Some(&scb));
+                    ctx.PSSetConstantBuffers(1, Some(&scb));
 
-                let mut ct_active = false;
-                let mut active_scissor = full_scissor;
-                ctx.PSSetShader(&self.core.ps_sprite, None);
-                ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
+                    let mut ct_active = false;
+                    let mut active_scissor = full_scissor;
+                    ctx.PSSetShader(&self.core.ps_sprite, None);
+                    ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
 
-                for b in &self.batches {
-                    let want_scissor = match *b {
-                        Batch::Solid { scissor, .. }
-                        | Batch::Textured { scissor, .. }
-                        | Batch::ClearType { scissor, .. } => scissor.unwrap_or(full_scissor),
-                    };
-                    if want_scissor != active_scissor {
-                        ctx.RSSetScissorRects(Some(&[want_scissor.to_win32()]));
-                        active_scissor = want_scissor;
-                    }
-                    match *b {
-                        Batch::Solid { start, count, .. } => {
-                            if ct_active {
-                                ctx.PSSetShader(&self.core.ps_sprite, None);
-                                ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
-                                ct_active = false;
-                            }
-                            ctx.Draw(count, start);
+                    for b in &self.batches {
+                        let want_scissor = match *b {
+                            Batch::Solid { scissor, .. }
+                            | Batch::Textured { scissor, .. }
+                            | Batch::ClearType { scissor, .. } => scissor.unwrap_or(full_scissor),
+                        };
+                        if want_scissor != active_scissor {
+                            ctx.RSSetScissorRects(Some(&[want_scissor.to_win32()]));
+                            active_scissor = want_scissor;
                         }
-                        Batch::Textured { key, start, count, .. } => {
-                            if ct_active {
-                                ctx.PSSetShader(&self.core.ps_sprite, None);
-                                ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
-                                ct_active = false;
-                            }
-                            if let Some(t) = self.textures.get(&key) {
-                                let srv = [Some(t.srv.clone())];
-                                ctx.PSSetShaderResources(0, Some(&srv));
+                        match *b {
+                            Batch::Solid { start, count, .. } => {
+                                if ct_active {
+                                    ctx.PSSetShader(&self.core.ps_sprite, None);
+                                    ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
+                                    ct_active = false;
+                                }
                                 ctx.Draw(count, start);
                             }
-                        }
-                        Batch::ClearType { key, start, count, .. } => {
-                            if !ct_active {
-                                ctx.PSSetShader(&self.core.ps_text_ct, None);
-                                ctx.OMSetBlendState(&self.core.blend_ct, None, 0xFFFF_FFFF);
-                                ct_active = true;
+                            Batch::Textured { key, start, count, .. } => {
+                                if ct_active {
+                                    ctx.PSSetShader(&self.core.ps_sprite, None);
+                                    ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
+                                    ct_active = false;
+                                }
+                                if let Some(t) = self.textures.get(&key) {
+                                    let srv = [Some(t.srv.clone())];
+                                    ctx.PSSetShaderResources(0, Some(&srv));
+                                    ctx.Draw(count, start);
+                                }
                             }
-                            if let Some(t) = self.textures.get(&key) {
-                                let srv = [Some(t.srv.clone())];
-                                ctx.PSSetShaderResources(0, Some(&srv));
-                                ctx.Draw(count, start);
+                            Batch::ClearType { key, start, count, .. } => {
+                                if !ct_active {
+                                    ctx.PSSetShader(&self.core.ps_text_ct, None);
+                                    ctx.OMSetBlendState(&self.core.blend_ct, None, 0xFFFF_FFFF);
+                                    ct_active = true;
+                                }
+                                if let Some(t) = self.textures.get(&key) {
+                                    let srv = [Some(t.srv.clone())];
+                                    ctx.PSSetShaderResources(0, Some(&srv));
+                                    ctx.Draw(count, start);
+                                }
                             }
                         }
                     }
@@ -1254,9 +1359,63 @@ impl GlassSurface {
 
             let none_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
             ctx.PSSetShaderResources(0, Some(&none_srv));
-            swap.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)).ok()?;
-            self.core.dcomp.Commit()?;
+            let present_hr = swap.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+            if is_device_lost_hr(present_hr) {
+                let _ = self.recover_device_lost();
+                return Err(windows::core::Error::from(present_hr));
+            }
+            present_hr.ok()?;
+            if let Err(e) = self.core.dcomp.Commit() {
+                if is_device_lost_err(&e) {
+                    let _ = self.recover_device_lost();
+                }
+                return Err(e);
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texture_eviction_never_evicts_same_frame_entries() {
+        let all_current = [(1u64, 10u64), (2, 10), (3, 10)];
+        assert_eq!(select_eviction_victim(all_current, 10), None);
+
+        let mixed = [(1u64, 10u64), (2, 7), (3, 9), (4, 10)];
+        assert_eq!(select_eviction_victim(mixed, 10), Some(2));
+    }
+
+    #[test]
+    fn validate_bgra_upload_rejects_zero_truncated_and_overflow() {
+        assert_eq!(validate_bgra_upload(0, 16, 64), None);
+        assert_eq!(validate_bgra_upload(16, 0, 64), None);
+        assert_eq!(validate_bgra_upload(16, 16, 16 * 16 * 4 - 1), None);
+        assert_eq!(validate_bgra_upload(MAX_TEX_DIM + 1, 1, usize::MAX), None);
+        assert_eq!(validate_bgra_upload(16, 16, 16 * 16 * 4), Some(64));
+    }
+
+    #[test]
+    fn scissor_rect_intersection_clamps_disjoint_regions() {
+        let a = ScissorRect { left: 10, top: 20, right: 100, bottom: 80 };
+        let b = ScissorRect { left: 50, top: 10, right: 150, bottom: 60 };
+        let ab = a.intersect(b);
+        assert_eq!((ab.left, ab.top, ab.right, ab.bottom), (50, 20, 100, 60));
+
+        // Disjoint rects collapse to an empty valid scissor (right == left, bottom == top)
+        let c = ScissorRect { left: 200, top: 200, right: 300, bottom: 300 };
+        let ac = a.intersect(c);
+        assert_eq!(ac.left, ac.right);
+        assert_eq!(ac.top, ac.bottom);
+    }
+
+    #[test]
+    fn device_lost_hr_detector_matches_removed_and_reset() {
+        assert!(is_device_lost_hr(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(is_device_lost_hr(DXGI_ERROR_DEVICE_RESET));
+        assert!(!is_device_lost_hr(windows::Win32::Foundation::S_OK));
     }
 }

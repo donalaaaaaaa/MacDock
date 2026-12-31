@@ -40,6 +40,10 @@ PlateVOut vs_plate(uint vid : SV_VertexID) {
     return o;
 }
 
+float sq(float x) {
+    return x * x;
+}
+
 float sd_rrect(float2 p, float2 half_sz, float r) {
     float2 q = abs(p) - half_sz + r;
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
@@ -86,7 +90,7 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
     float2 center = plate_pos + plate_size * 0.5;
     float2 half_sz = plate_size * 0.5;
     float2 p = i.px - center;
-    float r = min(plate_radius, min(half_sz.x, half_sz.y));
+    float r = clamp(plate_radius, 0.0, min(half_sz.x, half_sz.y));
     float d = sd_rrect(p, half_sz, r);
 
     // 1. Soft grounded ambient shadow outside the capsule
@@ -123,7 +127,7 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
 
     float2 q = abs(p) - half_sz + r;
     float2 n_grad = (q.x > 0.0 && q.y > 0.0)
-        ? normalize(q) * sign(p)
+        ? (q / max(length(q), 1e-6)) * sign(p)
         : (q.x > q.y ? float2(sign(p.x), 0.0) : float2(0.0, sign(p.y)));
 
     // Keep |d(pull)/d(depth)| < 0.55 everywhere so UV never folds or mirrors pixels into vertical streaks
@@ -139,7 +143,7 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
         float rad = 115.0 * d_scale;
         float2 ld = i.px - lens_pos;
         float u2 = dot(ld, ld) / (rad * rad);
-        lens_fall = pow(saturate(1.0 - u2), 2.0) * lens_power;
+        lens_fall = sq(saturate(1.0 - u2)) * lens_power;
         lens_shift = -ld * float2(0.06, 0.09) * lens_fall;
     }
 
@@ -152,13 +156,13 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
     // 4. Physical rolled-edge Fresnel specular + top highlight lip
     float t = saturate(depth_in / band);
     float key = saturate(-n_grad.y * 0.86 - n_grad.x * 0.14);
-    float glint = pow(saturate(2.0 * n_grad.x * n_grad.y), 4.0);
+    float glint = sq(sq(saturate(2.0 * n_grad.x * n_grad.y)));
     float lit = saturate(0.30 + 0.70 * key + 0.48 * glint);
 
-    float crown  = pow(saturate(1.0 - t * 4.4), 2.0);
-    float trough = pow(saturate(1.0 - pow((t - 0.21) * 5.0, 2.0)), 2.0);
-    float lip    = pow(saturate(1.0 - pow((t - 0.12) * 7.0, 2.0)), 2.0);
-    float roll   = pow(saturate(1.0 - pow((t - 0.48) * 2.2, 2.0)), 2.0);
+    float crown  = sq(saturate(1.0 - t * 4.4));
+    float trough = sq(saturate(1.0 - sq((t - 0.21) * 5.0)));
+    float lip    = sq(saturate(1.0 - sq((t - 0.12) * 7.0)));
+    float roll   = sq(saturate(1.0 - sq((t - 0.48) * 2.2)));
 
     float shine = crown * (0.045 + 0.34 * lit);
     float ret_light = lip * 0.125 * (1.0 - lit) + roll * (0.012 + 0.03 * lit);
@@ -168,15 +172,16 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
 
     float v = saturate((i.px.y - plate_pos.y) / plate_size.y);
     float u = saturate((i.px.x - plate_pos.x) / plate_size.x);
-    float edge_ring = exp(-pow((d + 0.65) / 0.56, 2.0));
-    float end_boost = 0.48 + 0.52 * pow(abs(u * 2.0 - 1.0), 2.2);
+    float edge_ring = exp(-sq((d + 0.65) / 0.56));
+    float u_edge = abs(u * 2.0 - 1.0);
+    float end_boost = 0.48 + 0.52 * (u_edge > 1e-6 ? pow(max(u_edge, 1e-6), 2.2) : 0.0);
     float top_bias = lerp(0.22, 1.0, saturate(-n_grad.y * 0.5 + 0.5));
-    float corner_bounce = pow(saturate(abs(n_grad.x)), 2.0) * 0.22;
-    float lens_gleam = lens_fall * (0.12 + pow(saturate(1.0 - depth_in / (6.0 * d_scale)), 2.0) * 0.32);
+    float corner_bounce = sq(saturate(abs(n_grad.x))) * 0.22;
+    float lens_gleam = lens_fall * (0.12 + sq(saturate(1.0 - depth_in / (6.0 * d_scale))) * 0.32);
     float rim_spec = edge_ring * ((0.08 + 0.32 * top_bias + corner_bounce) * end_boost) + lens_gleam;
 
-    float top_kiss = pow(saturate(1.0 - v * 5.0), 2.0) * (dark_mode > 0.5 ? 0.08 : 0.12);
-    float outer_line = exp(-pow((d - 0.45) / 0.60, 2.0)) * (dark_mode > 0.5 ? 0.18 : 0.32);
+    float top_kiss = sq(saturate(1.0 - v * 5.0)) * (dark_mode > 0.5 ? 0.08 : 0.12);
+    float outer_line = exp(-sq((d - 0.45) / 0.60)) * (dark_mode > 0.5 ? 0.18 : 0.32);
 
     if (has_backdrop > 0.5) {
         // When flyout backdrop is pre-smoothed (frost_strength <= 0.20), single smooth bilinear sample = zero ghosting
@@ -198,7 +203,7 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
 
         // Subtle refractive glass contour darkening right on the outer edge for clear separation on white windows
         float light_edge_cut = (dark_mode <= 0.5)
-            ? exp(-pow((d + 0.20) / 0.85, 2.0)) * 0.10
+            ? exp(-sq((d + 0.20) / 0.85)) * 0.10
             : 0.0;
 
         float3 shoulder = max(bg - 0.78, 0.0) * max(1.0 - gain, 0.0) * 0.20;
@@ -242,7 +247,8 @@ struct SpriteVOut {
 
 SpriteVOut vs_sprite(SpriteVIn v) {
     SpriteVOut o;
-    o.pos = float4(v.pos.x / s_win_size.x * 2.0 - 1.0, 1.0 - v.pos.y / s_win_size.y * 2.0, 0.0, 1.0);
+    float2 safe_win = max(s_win_size, float2(1.0, 1.0));
+    o.pos = float4(v.pos.x / safe_win.x * 2.0 - 1.0, 1.0 - v.pos.y / safe_win.y * 2.0, 0.0, 1.0);
     o.uv = v.uv;
     o.color = v.color;
     o.params = v.params;
@@ -255,13 +261,13 @@ float4 ps_sprite(SpriteVOut i) : SV_TARGET {
     if (mode > 2.5) {
         // Mode 3: 1:1 exact physical-pixel point-sampled crisp system icon (zero bilinear blur)
         float4 t = tex0.SampleLevel(smp_point, i.uv, 0.0);
-        float dim = 1.0 - i.extra.z;
+        float dim = saturate(1.0 - i.extra.z);
         return float4(t.rgb * dim, t.a) * i.color.a;
     }
     if (mode > 1.5) {
         // Mode 2: Hardware-mipmapped premultiplied BGRA app icon (smooth hover scaling)
         float4 t = tex0.Sample(smp_linear, i.uv);
-        float dim = 1.0 - i.extra.z;
+        float dim = saturate(1.0 - i.extra.z);
         return float4(t.rgb * dim, t.a) * i.color.a;
     }
     if (mode > 0.5) {
@@ -273,10 +279,10 @@ float4 ps_sprite(SpriteVOut i) : SV_TARGET {
         return float4(i.color.rgb * a, a);
     }
     // Mode 0: Analytical SDF rounded rect / pill / circle with optional hairline border
-    float2 sz = i.params.xy;
+    float2 sz = max(i.params.xy, float2(0.0, 0.0));
     float2 half_sz = sz * 0.5;
     float2 p = (i.uv - 0.5) * sz;
-    float r = min(i.params.z, min(half_sz.x, half_sz.y));
+    float r = clamp(i.params.z, 0.0, min(half_sz.x, half_sz.y));
     float d = sd_rrect(p, half_sz, r);
     float aa = max(fwidth(d), 0.75);
     float inside = saturate(0.5 - d / aa);
@@ -312,8 +318,9 @@ CtOut ps_text_ct(SpriteVOut i) {
 
     float3 fg = i.color.rgb;
     float fg_luma = dot(fg, float3(0.2126, 0.7152, 0.0722));
-    float3 cov_dark  = pow(cov, 1.38);
-    float3 cov_light = 1.0 - pow(1.0 - cov, 1.52);
+    float3 cov_dark  = pow(max(cov, 1e-6), 1.38) * step(1e-6, cov);
+    float3 inv_cov   = saturate(1.0 - cov);
+    float3 cov_light = 1.0 - pow(max(inv_cov, 1e-6), 1.52) * step(1e-6, inv_cov);
     float3 eff = lerp(cov_dark, cov_light, saturate(fg_luma)) * i.color.a;
     float eff_a = max(eff.r, max(eff.g, eff.b));
 

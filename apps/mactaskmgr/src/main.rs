@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -201,7 +202,14 @@ struct TaskMgrApp {
     hit_spots: Vec<(HitId, RectF)>,
     ctx_menu: Option<ContextMenuState>,
     status_msg: Option<(String, bool, Instant)>,
+    ipc_alive: Arc<AtomicBool>,
     _ipc_server: Option<PipeServer>,
+}
+
+impl Drop for TaskMgrApp {
+    fn drop(&mut self) {
+        self.ipc_alive.store(false, Ordering::SeqCst);
+    }
 }
 
 thread_local! {
@@ -264,6 +272,68 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Clamp a floating context menu's top-left `(x, y)` inside `(win_w, win_h)` cleanly even on
+/// small windows or non-finite input coordinates.
+fn clamp_context_menu_pos(
+    x: f32,
+    y: f32,
+    menu_w: f32,
+    menu_h: f32,
+    win_w: f32,
+    win_h: f32,
+    margin: f32,
+) -> (f32, f32) {
+    let sx = if x.is_finite() { x } else { 0.0 };
+    let sy = if y.is_finite() { y } else { 0.0 };
+    let m = if margin.is_finite() { margin.max(0.0) } else { 0.0 };
+    let avail_x = (win_w - menu_w).max(0.0);
+    let avail_y = (win_h - menu_h).max(0.0);
+    let mx_min = m.min(avail_x * 0.5);
+    let my_min = m.min(avail_y * 0.5);
+    let mx_max = (avail_x - mx_min).max(mx_min);
+    let my_max = (avail_y - my_min).max(my_min);
+    (sx.clamp(mx_min, mx_max), sy.clamp(my_min, my_max))
+}
+
+/// Compute the next selectable (non-Section) row index when navigating with keyboard arrows / PageUp / PageDown.
+fn compute_next_selectable_row(rows: &[ProcRow], cur: usize, delta: isize) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    let last = rows.len() - 1;
+    let clamped_cur = cur.min(last);
+    let mut next = (clamped_cur as isize + delta).clamp(0, last as isize) as usize;
+    if !matches!(rows[next], ProcRow::Section { .. }) {
+        return Some(next);
+    }
+    let step: isize = if delta >= 0 { 1 } else { -1 };
+    // Try scanning in the requested direction first
+    let mut probe = next as isize + step;
+    while probe >= 0 && (probe as usize) <= last {
+        if !matches!(rows[probe as usize], ProcRow::Section { .. }) {
+            return Some(probe as usize);
+        }
+        probe += step;
+    }
+    // Otherwise fall back to scanning in the opposite direction (e.g. hit Section at index 0 going up)
+    probe = next as isize - step;
+    while probe >= 0 && (probe as usize) <= last {
+        if !matches!(rows[probe as usize], ProcRow::Section { .. }) {
+            return Some(probe as usize);
+        }
+        probe -= step;
+    }
+    next = clamped_cur;
+    (!matches!(rows[next], ProcRow::Section { .. })).then_some(next)
+}
+
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
 impl TaskMgrApp {
     fn new(hwnd: HWND, smoke_only: bool) -> windows::core::Result<Self> {
         let disp = Display::from_hwnd(hwnd);
@@ -278,18 +348,25 @@ impl TaskMgrApp {
         let mut surface = GlassSurface::attach_hwnd(hwnd)?;
         surface.resize(w, h)?;
 
+        let ipc_alive = Arc::new(AtomicBool::new(true));
         let ipc_server = if smoke_only {
             None
         } else {
             let raw_hwnd = hwnd.0 as isize;
-            Some(PipeServer::start(pipe_path("MacTaskMgr"), move |cmd| match cmd {
-                IpcCommand::Activate | IpcCommand::Ping => unsafe {
-                    let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_IPC_ACTIVATE, WPARAM(0), LPARAM(0));
-                },
-                IpcCommand::Shutdown => unsafe {
-                    let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
-                },
-                _ => {}
+            let alive_flag = ipc_alive.clone();
+            Some(PipeServer::start(pipe_path("MacTaskMgr"), move |cmd| {
+                if !alive_flag.load(Ordering::SeqCst) {
+                    return;
+                }
+                match cmd {
+                    IpcCommand::Activate | IpcCommand::Ping => unsafe {
+                        let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_IPC_ACTIVATE, WPARAM(0), LPARAM(0));
+                    },
+                    IpcCommand::Shutdown => unsafe {
+                        let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    },
+                    _ => {}
+                }
             }))
         };
 
@@ -343,6 +420,7 @@ impl TaskMgrApp {
             hit_spots: Vec::new(),
             ctx_menu: None,
             status_msg: None,
+            ipc_alive,
             _ipc_server: ipc_server,
         };
         app.refresh_wallpaper_backdrop(true);
@@ -403,9 +481,15 @@ impl TaskMgrApp {
     }
 
     fn rebuild_rows(&mut self) {
-        let q = self.search.trim().to_ascii_lowercase();
+        let q = self.search.trim().to_lowercase();
         let col = self.sort_col;
         let desc = self.sort_desc;
+
+        // Prune dead expanded group keys so long-running sessions don't leak memory
+        if !self.expanded_groups.is_empty() && !self.groups.is_empty() {
+            let live_keys: HashSet<&str> = self.groups.iter().map(|g| g.key.as_str()).collect();
+            self.expanded_groups.retain(|k| live_keys.contains(k.as_str()));
+        }
 
         // Filter matching groups (match group name, exe key, or any child PID)
         let mut matched_indices: Vec<usize> = (0..self.groups.len())
@@ -414,11 +498,11 @@ impl TaskMgrApp {
                     return true;
                 }
                 let g = &self.groups[gi];
-                g.display_name.to_ascii_lowercase().contains(&q)
-                    || g.key.contains(&q)
+                contains_ci(&g.display_name, &q)
+                    || contains_ci(&g.key, &q)
                     || g.member_indices
                         .iter()
-                        .any(|&pi| self.processes[pi].pid.to_string().contains(&q))
+                        .any(|&pi| self.processes.get(pi).is_some_and(|p| p.pid.to_string().contains(&q)))
             })
             .collect();
 
@@ -433,8 +517,8 @@ impl TaskMgrApp {
                     let ord = match col {
                         SortCol::Name => ga
                             .display_name
-                            .to_ascii_lowercase()
-                            .cmp(&gb.display_name.to_ascii_lowercase()),
+                            .to_lowercase()
+                            .cmp(&gb.display_name.to_lowercase()),
                         SortCol::Pid => ga.primary_pid.cmp(&gb.primary_pid),
                         SortCol::Cpu => ga
                             .total_cpu_pct
@@ -468,8 +552,13 @@ impl TaskMgrApp {
                 self.rows.push(ProcRow::Group { group_idx: gi });
                 let g = &self.groups[gi];
                 if g.member_indices.len() > 1 && self.expanded_groups.contains(&g.key) {
-                    let mut children = g.member_indices.clone();
                     let procs = &self.processes;
+                    let mut children: Vec<usize> = g
+                        .member_indices
+                        .iter()
+                        .copied()
+                        .filter(|&pi| pi < procs.len())
+                        .collect();
                     children.sort_by(|&a, &b| {
                         let pa = &procs[a];
                         let pb = &procs[b];
@@ -495,10 +584,7 @@ impl TaskMgrApp {
         // Startup
         self.filtered_startup.clear();
         for (i, s) in self.startup_items.iter().enumerate() {
-            if q.is_empty()
-                || s.name.to_ascii_lowercase().contains(&q)
-                || s.command.to_ascii_lowercase().contains(&q)
-            {
+            if q.is_empty() || contains_ci(&s.name, &q) || contains_ci(&s.command, &q) {
                 self.filtered_startup.push(i);
             }
         }
@@ -506,10 +592,7 @@ impl TaskMgrApp {
         // Services
         self.filtered_services.clear();
         for (i, s) in self.services.iter().enumerate() {
-            if q.is_empty()
-                || s.name.to_ascii_lowercase().contains(&q)
-                || s.display_name.to_ascii_lowercase().contains(&q)
-            {
+            if q.is_empty() || contains_ci(&s.name, &q) || contains_ci(&s.display_name, &q) {
                 self.filtered_services.push(i);
             }
         }
@@ -522,14 +605,19 @@ impl TaskMgrApp {
         };
         self.viewport.total_rows = count;
         self.viewport.set_scroll(self.viewport.scroll_y);
+        self.hover_row = self.hover_row.filter(|&r| r < count);
     }
 
     fn group_icon(&mut self, key: &str, primary_pid: u32) -> Option<(u64, Arc<Pixmap>)> {
         if let Some(cached) = self.icon_cache.get(key) {
             return cached.clone();
         }
-        if self.icon_cache.len() > 220 {
-            self.icon_cache.clear();
+        if self.icon_cache.len() >= 220 {
+            let live_keys: HashSet<&str> = self.groups.iter().map(|g| g.key.as_str()).collect();
+            self.icon_cache.retain(|k, _| live_keys.contains(k.as_str()));
+            if self.icon_cache.len() >= 220 {
+                self.icon_cache.clear();
+            }
         }
         let icon = query_process_path(primary_pid).and_then(|path| {
             let (w, h, bgra) = extract_exe_icon_bgra(&path)?;
@@ -560,7 +648,12 @@ impl TaskMgrApp {
                 .groups
                 .iter()
                 .find(|g| &g.key == key)
-                .map(|g| g.member_indices.iter().map(|&i| self.processes[i].pid).collect())
+                .map(|g| {
+                    g.member_indices
+                        .iter()
+                        .filter_map(|&i| self.processes.get(i).map(|p| p.pid))
+                        .collect()
+                })
                 .unwrap_or_default(),
             None => Vec::new(),
         }
@@ -1094,8 +1187,7 @@ impl TaskMgrApp {
             + items.len() as f32 * row_h
             + items.iter().filter(|i| i.separator_before).count() as f32 * sep_h;
 
-        let mx = menu.x.clamp(8.0 * dpi, (win_w - menu_w - 8.0 * dpi).max(8.0 * dpi));
-        let my = menu.y.clamp(8.0 * dpi, (win_h - menu_h - 8.0 * dpi).max(8.0 * dpi));
+        let (mx, my) = clamp_context_menu_pos(menu.x, menu.y, menu_w, menu_h, win_w, win_h, 8.0 * dpi);
 
         // Soft grounded elevation shadow + frosted dark/light glass floating card
         let sh = (10.0 * dpi).round();
@@ -1713,7 +1805,7 @@ impl TaskMgrApp {
         self.surface.push_scissor(list_r.x, list_r.y, list_r.w, list_r.h);
         for row_idx in vis.first..vis.end {
             let Some(&idx) = self.filtered_startup.get(row_idx) else { continue };
-            let item = self.startup_items[idx].clone();
+            let Some(item) = self.startup_items.get(idx).cloned() else { continue };
             let ry = list_r.y + self.viewport.row_y(row_idx);
             let selected = self.selected_startup.as_deref() == Some(item.name.as_str());
             let hovered = self.hover_row == Some(row_idx);
@@ -1780,7 +1872,7 @@ impl TaskMgrApp {
         self.surface.push_scissor(list_r.x, list_r.y, list_r.w, list_r.h);
         for row_idx in vis.first..vis.end {
             let Some(&idx) = self.filtered_services.get(row_idx) else { continue };
-            let svc = self.services[idx].clone();
+            let Some(svc) = self.services.get(idx).cloned() else { continue };
             let ry = list_r.y + self.viewport.row_y(row_idx);
             let selected = self.selected_service.as_deref() == Some(svc.name.as_str());
             let hovered = self.hover_row == Some(row_idx);
@@ -1910,11 +2002,9 @@ impl TaskMgrApp {
             })
             .unwrap_or(0);
 
-        let mut next = (cur as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize;
-        if matches!(self.rows.get(next), Some(ProcRow::Section { .. })) {
-            let step = if delta >= 0 { 1isize } else { -1isize };
-            next = (next as isize + step).clamp(0, self.rows.len() as isize - 1) as usize;
-        }
+        let Some(next) = compute_next_selectable_row(&self.rows, cur, delta) else {
+            return;
+        };
         match self.rows.get(next) {
             Some(ProcRow::Group { group_idx }) => {
                 if let Some(g) = self.groups.get(*group_idx) {
@@ -2111,34 +2201,38 @@ impl TaskMgrApp {
             }
             Tab::Startup => {
                 if let Some(&idx) = self.filtered_startup.get(row) {
-                    let enabled = self.startup_items[idx].enabled;
-                    self.selected_startup = Some(self.startup_items[idx].name.clone());
-                    items.push(CtxMenuItem {
-                        cmd: CtxCmd::ToggleStartup,
-                        icon: "\u{E7E8}",
-                        label: if enabled { "禁用此启动项" } else { "启用此启动项" },
-                        danger: enabled,
-                        separator_before: false,
-                    });
+                    if let Some(item) = self.startup_items.get(idx) {
+                        let enabled = item.enabled;
+                        self.selected_startup = Some(item.name.clone());
+                        items.push(CtxMenuItem {
+                            cmd: CtxCmd::ToggleStartup,
+                            icon: "\u{E7E8}",
+                            label: if enabled { "禁用此启动项" } else { "启用此启动项" },
+                            danger: enabled,
+                            separator_before: false,
+                        });
+                    }
                 }
             }
             Tab::Services => {
                 if let Some(&idx) = self.filtered_services.get(row) {
-                    self.selected_service = Some(self.services[idx].name.clone());
-                    items.push(CtxMenuItem {
-                        cmd: CtxCmd::StartService,
-                        icon: "\u{E768}",
-                        label: "启动服务",
-                        danger: false,
-                        separator_before: false,
-                    });
-                    items.push(CtxMenuItem {
-                        cmd: CtxCmd::StopService,
-                        icon: "\u{E71A}",
-                        label: "停止服务",
-                        danger: true,
-                        separator_before: false,
-                    });
+                    if let Some(svc) = self.services.get(idx) {
+                        self.selected_service = Some(svc.name.clone());
+                        items.push(CtxMenuItem {
+                            cmd: CtxCmd::StartService,
+                            icon: "\u{E768}",
+                            label: "启动服务",
+                            danger: false,
+                            separator_before: false,
+                        });
+                        items.push(CtxMenuItem {
+                            cmd: CtxCmd::StopService,
+                            icon: "\u{E71A}",
+                            label: "停止服务",
+                            danger: true,
+                            separator_before: false,
+                        });
+                    }
                 }
             }
             Tab::Performance => {}
@@ -2204,6 +2298,8 @@ impl TaskMgrApp {
                 HitId::SearchBox => {}
                 HitId::Tab(t) => {
                     self.tab = t;
+                    self.hover_row = None;
+                    self.ctx_menu = None;
                     self.viewport.set_scroll(0.0);
                     if t == Tab::Startup {
                         self.startup_items = list_startup_items();
@@ -2214,6 +2310,8 @@ impl TaskMgrApp {
                 }
                 HitId::Kpi(_) => {
                     self.tab = Tab::Performance;
+                    self.hover_row = None;
+                    self.ctx_menu = None;
                     self.rebuild_rows();
                 }
                 HitId::WinMin => unsafe {
@@ -2285,12 +2383,16 @@ impl TaskMgrApp {
                     },
                     Tab::Startup => {
                         if let Some(&idx) = self.filtered_startup.get(row) {
-                            self.selected_startup = Some(self.startup_items[idx].name.clone());
+                            if let Some(item) = self.startup_items.get(idx) {
+                                self.selected_startup = Some(item.name.clone());
+                            }
                         }
                     }
                     Tab::Services => {
                         if let Some(&idx) = self.filtered_services.get(row) {
-                            self.selected_service = Some(self.services[idx].name.clone());
+                            if let Some(svc) = self.services.get(idx) {
+                                self.selected_service = Some(svc.name.clone());
+                            }
                         }
                     }
                     Tab::Performance => {}
@@ -2696,5 +2798,57 @@ fn main() {
     });
     unsafe {
         CoUninitialize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_str_and_unicode_search_never_panic_on_multibyte_utf8() {
+        let cjk = "微信客户端🚀任务管理器测试";
+        assert_eq!(truncate_str(cjk, 4), "微信客户…");
+        assert_eq!(truncate_str(cjk, 0), "…");
+        assert_eq!(truncate_str("abc", 10), "abc");
+
+        assert!(contains_ci("CaféApp.exe", "café"));
+        assert!(contains_ci("任务管理器", "管理"));
+        assert!(contains_ci("anything", ""));
+    }
+
+    #[test]
+    fn context_menu_clamping_stays_within_small_windows_and_sanitizes_nan() {
+        // Normal window, near bottom-right corner
+        let (x, y) = clamp_context_menu_pos(980.0, 660.0, 168.0, 180.0, 1040.0, 680.0, 8.0);
+        assert!(x >= 8.0 && x + 168.0 <= 1040.0 - 8.0 + 0.01);
+        assert!(y >= 8.0 && y + 180.0 <= 680.0 - 8.0 + 0.01);
+
+        // Tiny window smaller than menu itself: never panics, clamps to 0.0
+        let (sx, sy) = clamp_context_menu_pos(500.0, 500.0, 200.0, 240.0, 120.0, 100.0, 8.0);
+        assert_eq!((sx, sy), (0.0, 0.0));
+
+        // NaN coordinates sanitized cleanly
+        let (nx, ny) = clamp_context_menu_pos(f32::NAN, f32::INFINITY, 168.0, 180.0, 800.0, 600.0, 8.0);
+        assert!(nx.is_finite() && ny.is_finite());
+        assert!(nx >= 8.0 && ny <= 600.0 - 180.0);
+    }
+
+    #[test]
+    fn step_selection_skips_section_headers_including_index_zero() {
+        let rows = vec![
+            ProcRow::Section { category: ProcessCategory::App, group_count: 1 },
+            ProcRow::Group { group_idx: 0 },
+            ProcRow::Section { category: ProcessCategory::Background, group_count: 1 },
+            ProcRow::Group { group_idx: 1 },
+        ];
+        // Moving up from row 1 hits Section at index 0 -> must recover to row 1 (not stay stuck on Section)
+        assert_eq!(compute_next_selectable_row(&rows, 1, -1), Some(1));
+        // Moving down from row 1 hits Section at index 2 -> skips to row 3
+        assert_eq!(compute_next_selectable_row(&rows, 1, 1), Some(3));
+        // Moving up from row 3 hits Section at index 2 -> skips to row 1
+        assert_eq!(compute_next_selectable_row(&rows, 3, -1), Some(1));
+        // Empty rows returns None safely
+        assert_eq!(compute_next_selectable_row(&[], 0, 1), None);
     }
 }
