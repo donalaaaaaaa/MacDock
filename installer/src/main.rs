@@ -245,6 +245,10 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
     write_file_retry(&nilesoft_dir.join("archive.nss"), PAYLOAD_NILESOFT_ARCHIVE)?;
     write_file_retry(&opts.dir.join("使用说明.md"), PAYLOAD_GUIDE_MD.as_bytes())?;
     write_file_retry(&opts.dir.join("恢复原生任务栏.cmd"), RESTORE_CMD.as_bytes())?;
+    write_file_retry(
+        &opts.dir.join(macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME),
+        macdock_ipc::ifeo::generate_offline_recovery_reg().as_bytes(),
+    )?;
 
     // Copy self as Uninstall.exe inside the install directory
     let uninst_dst = opts.dir.join("Uninstall.exe");
@@ -422,11 +426,18 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
             }
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_SUBKEY);
         }
+
+        // Best-effort dual-view (64-bit + WOW6432Node) HKLM IFEO cleanup for taskmgr.exe
+        let manifest_path = std::env::var_os("APPDATA")
+            .map(|a| macdock_ipc::restore::RestoreManifest::manifest_path(&PathBuf::from(a).join("WinBarA")))
+            .unwrap_or_else(|| install_dir.join("data").join("restore_manifest.json"));
+        let _ = macdock_ipc::ifeo::disable_taskmgr_ifeo(&manifest_path);
     }
 
     // Delete installed payload files immediately
     let _ = fs::remove_file(install_dir.join("MacDock.exe"));
     let _ = fs::remove_file(install_dir.join("恢复原生任务栏.cmd"));
+    let _ = fs::remove_file(install_dir.join(macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME));
     let _ = fs::remove_file(install_dir.join("使用说明.md"));
     let _ = fs::remove_dir_all(install_dir.join("nilesoft"));
 

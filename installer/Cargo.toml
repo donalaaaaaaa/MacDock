@@ -10,6 +10,7 @@ name = "macdock-setup"
 path = "src/main.rs"
 
 [dependencies]
+macdock-ipc = { path = "../crates/macdock-ipc" }
 windows-core = "0.58"
 
 [dependencies.windows]

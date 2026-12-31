@@ -6474,8 +6474,63 @@ fn main() {
                 let _ = manifest.save_atomic(&mpath);
                 println!("WinBarA: restore manifest replayed (restored={ok_n}, remaining={fail_n}).");
             }
+            match macdock_ipc::ifeo::disable_taskmgr_ifeo(&mpath) {
+                Ok(report) => {
+                    if report.manifest_restored > 0 || report.cleared_native64 || report.cleared_wow6432 {
+                        println!(
+                            "WinBarA: Task Manager IFEO cleaned (manifest_restored={}, cleared64={}, cleared32={}).",
+                            report.manifest_restored, report.cleared_native64, report.cleared_wow6432
+                        );
+                    }
+                    if report.needs_elevation || macdock_ipc::ifeo::is_taskmgr_ifeo_enabled() {
+                        eprintln!(
+                            "WinBarA: HKLM Task Manager IFEO is still active and requires Administrator elevation. \
+                             Re-run `MacDock.exe --restore` as Administrator, or run `--generate-ifeo-recovery` and import `{}`.",
+                            macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("WinBarA: Task Manager IFEO cleanup warning: {e}");
+                }
+            }
         }
         println!("WinBarA: native Windows taskbar restored.");
+        return;
+    }
+    if let Some(pos) = args
+        .iter()
+        .position(|a| a == "--generate-ifeo-recovery" || a.starts_with("--generate-ifeo-recovery="))
+    {
+        let custom_out = args[pos]
+            .strip_prefix("--generate-ifeo-recovery=")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                args.get(pos + 1)
+                    .filter(|next| !next.starts_with('-'))
+                    .map(std::path::PathBuf::from)
+            });
+        let out_path = custom_out.unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join(macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME)))
+                .unwrap_or_else(|| std::path::PathBuf::from(macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME))
+        });
+        match macdock_ipc::ifeo::write_offline_recovery_reg(&out_path) {
+            Ok(()) => {
+                println!(
+                    "WinBarA: offline IFEO recovery script written to {}",
+                    out_path.display()
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "WinBarA: failed to write offline IFEO recovery script to {}: {e}",
+                    out_path.display()
+                );
+                std::process::exit(1);
+            }
+        }
         return;
     }
     if args.iter().any(|a| a == "--smoke-test") {

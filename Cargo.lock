@@ -54,6 +54,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "macdock-ifeo-shim"
+version = "0.1.0"
+
+[[package]]
 name = "macdock-ipc"
 version = "0.1.0"
 dependencies = [
@@ -67,6 +71,7 @@ name = "macdock-setup"
 version = "0.1.0"
 dependencies = [
  "embed-manifest",
+ "macdock-ipc",
  "windows",
  "windows-core",
 ]
