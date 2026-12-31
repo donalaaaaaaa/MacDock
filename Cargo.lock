@@ -45,6 +45,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "macdock-glass"
+version = "0.1.0"
+dependencies = [
+ "tiny-skia",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "macdock-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "macdock-setup"
 version = "0.1.0"
 dependencies = [
@@ -183,6 +201,8 @@ name = "winbar-a"
 version = "0.1.0"
 dependencies = [
  "embed-manifest",
+ "macdock-glass",
+ "macdock-ipc",
  "serde_json",
  "tiny-skia",
  "windows",

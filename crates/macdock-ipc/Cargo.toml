@@ -1,0 +1,20 @@
+[package]
+name = "macdock-ipc"
+version = "0.1.0"
+edition = "2021"
+description = "Shared single-instance Named Pipe IPC, Safe-Mode/crash-loop BootGuard, and atomic RestoreManifest for the MacDock suite"
+license = "MIT"
+
+[dependencies]
+serde_json = "1"
+windows-core = "0.58"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+]

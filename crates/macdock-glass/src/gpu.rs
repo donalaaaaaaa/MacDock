@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use tiny_skia::Pixmap;
 use windows::core::{s, w, Interface};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
     D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -254,6 +254,7 @@ fn build_gpu_core(dev: ID3D11Device, ctx: ID3D11DeviceContext) -> windows::core:
             &D3D11_RASTERIZER_DESC {
                 FillMode: D3D11_FILL_SOLID,
                 CullMode: D3D11_CULL_NONE,
+                ScissorEnable: true.into(),
                 ..Default::default()
             },
             Some(&mut raster),
@@ -349,10 +350,42 @@ struct SpriteVertex {
     extra: [f32; 4],
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScissorRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl ScissorRect {
+    fn to_win32(self) -> RECT {
+        RECT {
+            left: self.left,
+            top: self.top,
+            right: self.right,
+            bottom: self.bottom,
+        }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        let l = self.left.max(other.left);
+        let t = self.top.max(other.top);
+        let r = self.right.min(other.right).max(l);
+        let b = self.bottom.min(other.bottom).max(t);
+        Self {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        }
+    }
+}
+
 enum Batch {
-    Solid { start: u32, count: u32 },
-    Textured { key: u64, start: u32, count: u32 },
-    ClearType { key: u64, start: u32, count: u32 },
+    Solid { start: u32, count: u32, scissor: Option<ScissorRect> },
+    Textured { key: u64, start: u32, count: u32, scissor: Option<ScissorRect> },
+    ClearType { key: u64, start: u32, count: u32, scissor: Option<ScissorRect> },
 }
 
 struct CachedTex {
@@ -463,6 +496,7 @@ fn create_visual_window() -> windows::core::Result<HWND> {
 
 pub struct GlassSurface {
     pub vis_hwnd: HWND,
+    owns_hwnd: bool,
     ephemeral: bool,
     core: GpuCore,
     swap: Option<IDXGISwapChain1>,
@@ -477,12 +511,13 @@ pub struct GlassSurface {
     frame_id: u64,
     verts: Vec<SpriteVertex>,
     batches: Vec<Batch>,
+    scissor_stack: Vec<ScissorRect>,
 }
 
 impl Drop for GlassSurface {
     fn drop(&mut self) {
         self.release_swapchain(false);
-        if !self.vis_hwnd.0.is_null() {
+        if self.owns_hwnd && !self.vis_hwnd.0.is_null() {
             unsafe {
                 let _ = DestroyWindow(self.vis_hwnd);
             }
@@ -492,14 +527,50 @@ impl Drop for GlassSurface {
 }
 
 impl GlassSurface {
-    /// Persistent surface (Dock / Tray capsule): keeps its visual HWND ready, shares GpuCore.
+    /// Persistent overlay surface (Dock / Tray capsule): keeps its visual HWND ready, shares GpuCore.
     pub fn new() -> windows::core::Result<Self> {
         Self::new_with_mode(false)
     }
 
-    /// Ephemeral surface (Flyouts / Tooltip / WinList): zero SwapChain/VRAM/handles while hidden.
+    /// Ephemeral overlay surface (Flyouts / Tooltip / WinList): zero SwapChain/VRAM/handles while hidden.
     pub fn new_ephemeral() -> windows::core::Result<Self> {
         Self::new_with_mode(true)
+    }
+
+    /// Attach a DirectComposition Liquid Glass surface to a caller-owned interactive, focusable,
+    /// resizable Win32 window (used by MacTaskMgr and MacExplorer).
+    pub fn attach_hwnd(hwnd: HWND) -> windows::core::Result<Self> {
+        let core = shared_core()?;
+        Ok(Self {
+            vis_hwnd: hwnd,
+            owns_hwnd: false,
+            ephemeral: false,
+            core,
+            swap: None,
+            target: None,
+            visual: None,
+            rtv: None,
+            size: (0, 0),
+            win_origin: (0, 0),
+            visible: true,
+            textures: HashMap::new(),
+            frame_id: 0,
+            verts: Vec::with_capacity(512),
+            batches: Vec::with_capacity(64),
+            scissor_stack: Vec::with_capacity(8),
+        })
+    }
+
+    /// Resize an attached interactive window's swapchain cleanly without moving its HWND.
+    pub fn resize(&mut self, w: u32, h: u32) -> windows::core::Result<()> {
+        let w = w.max(1);
+        let h = h.max(1);
+        self.ensure_swapchain(w, h)
+    }
+
+    /// Update cached screen-space window origin for backdrop UV alignment on interactive windows.
+    pub fn set_origin(&mut self, x: i32, y: i32) {
+        self.win_origin = (x, y);
     }
 
     fn new_with_mode(ephemeral: bool) -> windows::core::Result<Self> {
@@ -511,6 +582,7 @@ impl GlassSurface {
         };
         Ok(Self {
             vis_hwnd,
+            owns_hwnd: true,
             ephemeral,
             core,
             swap: None,
@@ -524,6 +596,7 @@ impl GlassSurface {
             frame_id: 0,
             verts: if ephemeral { Vec::new() } else { Vec::with_capacity(256) },
             batches: if ephemeral { Vec::new() } else { Vec::with_capacity(32) },
+            scissor_stack: Vec::new(),
         })
     }
 
@@ -666,6 +739,148 @@ impl GlassSurface {
         self.frame_id += 1;
         self.verts.clear();
         self.batches.clear();
+        self.scissor_stack.clear();
+    }
+
+    /// Push a hardware D3D11 scissor clip rectangle (intersected with any active parent clip).
+    pub fn push_scissor(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let l = x.floor().max(0.0) as i32;
+        let t = y.floor().max(0.0) as i32;
+        let r = (x + w.max(0.0)).ceil().max(l as f32) as i32;
+        let b = (y + h.max(0.0)).ceil().max(t as f32) as i32;
+        let rect = ScissorRect {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        };
+        let next = self
+            .scissor_stack
+            .last()
+            .copied()
+            .map(|parent| parent.intersect(rect))
+            .unwrap_or(rect);
+        self.scissor_stack.push(next);
+    }
+
+    /// Pop the most recently pushed hardware scissor clip rectangle.
+    pub fn pop_scissor(&mut self) {
+        self.scissor_stack.pop();
+    }
+
+    /// Draw an analytically anti-aliased rounded-cap line segment at any angle (zero extra shaders).
+    pub fn push_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4]) {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.01 || thickness <= 0.0 {
+            return;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let nx = -uy;
+        let ny = ux;
+        let half_t = (thickness * 0.5).max(0.5);
+        // Extend slightly along tangent for rounded end-caps + AA margin
+        let pad_t = half_t + 0.75;
+        let ext = half_t + 0.75;
+        let total_w = len + ext * 2.0;
+        let total_h = pad_t * 2.0;
+
+        let ax = x0 - ux * ext;
+        let ay = y0 - uy * ext;
+        let bx = x1 + ux * ext;
+        let by = y1 + uy * ext;
+
+        let p0 = [ax + nx * pad_t, ay + ny * pad_t];
+        let p1 = [bx + nx * pad_t, by + ny * pad_t];
+        let p2 = [bx - nx * pad_t, by - ny * pad_t];
+        let p3 = [ax - nx * pad_t, ay - ny * pad_t];
+
+        let params = [total_w, total_h, half_t, 0.0];
+        let extra = [0.0, 0.0, 0.0, 0.0];
+        let start = self.verts.len() as u32;
+        let v = |pos, uv| SpriteVertex {
+            pos,
+            uv,
+            color,
+            params,
+            extra,
+        };
+        self.verts.extend_from_slice(&[
+            v(p0, [0.0, 0.0]),
+            v(p1, [1.0, 0.0]),
+            v(p2, [1.0, 1.0]),
+            v(p0, [0.0, 0.0]),
+            v(p2, [1.0, 1.0]),
+            v(p3, [0.0, 1.0]),
+        ]);
+        let cur_scissor = self.scissor_stack.last().copied();
+        match self.batches.last_mut() {
+            Some(Batch::Solid { count, scissor, .. }) if *scissor == cur_scissor => *count += 6,
+            _ => self.batches.push(Batch::Solid {
+                start,
+                count: 6,
+                scissor: cur_scissor,
+            }),
+        }
+    }
+
+    /// Draw a multi-segment anti-aliased polyline (for real-time Task Manager telemetry graphs).
+    pub fn push_polyline(&mut self, pts: &[(f32, f32)], thickness: f32, color: [f32; 4]) {
+        for pair in pts.windows(2) {
+            self.push_line(pair[0].0, pair[0].1, pair[1].0, pair[1].1, thickness, color);
+        }
+    }
+
+    /// Render a hardware-clipped sparkline / area chart from normalized or bounded samples.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_sparkline(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        samples: &[f32],
+        max_val: f32,
+        thickness: f32,
+        stroke: [f32; 4],
+        fill: Option<[f32; 4]>,
+    ) {
+        if samples.len() < 2 || w <= 2.0 || h <= 2.0 {
+            return;
+        }
+        let denom = max_val.max(1e-5);
+        let step_x = w / (samples.len() - 1) as f32;
+        self.push_scissor(x, y, w, h);
+        if let Some(fill_col) = fill {
+            for i in 0..(samples.len() - 1) {
+                let f0 = (samples[i] / denom).clamp(0.0, 1.0);
+                let f1 = (samples[i + 1] / denom).clamp(0.0, 1.0);
+                let avg = (f0 + f1) * 0.5;
+                let bar_h = avg * h;
+                if bar_h > 0.5 {
+                    self.push_rrect(
+                        x + i as f32 * step_x,
+                        y + h - bar_h,
+                        step_x + 0.5,
+                        bar_h,
+                        0.0,
+                        fill_col,
+                        0.0,
+                        0.0,
+                    );
+                }
+            }
+        }
+        for i in 0..(samples.len() - 1) {
+            let x0 = x + i as f32 * step_x;
+            let y0 = y + h * (1.0 - (samples[i] / denom).clamp(0.0, 1.0));
+            let x1 = x + (i + 1) as f32 * step_x;
+            let y1 = y + h * (1.0 - (samples[i + 1] / denom).clamp(0.0, 1.0));
+            self.push_line(x0, y0, x1, y1, thickness, stroke);
+        }
+        self.pop_scissor();
     }
 
     pub fn push_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: [f32; 4], border_w: f32, border_a: f32) {
@@ -836,20 +1051,35 @@ impl GlassSurface {
             v(x2, y2, 1.0, 1.0),
             v(x, y2, 0.0, 1.0),
         ]);
+        let cur_scissor = self.scissor_stack.last().copied();
         match (self.batches.last_mut(), tex_key, cleartype) {
-            (Some(Batch::Solid { count, .. }), None, _) => *count += 6,
-            (Some(Batch::Textured { key, count, .. }), Some(k), false) if *key == k => *count += 6,
-            (Some(Batch::ClearType { key, count, .. }), Some(k), true) if *key == k => *count += 6,
-            (_, None, _) => self.batches.push(Batch::Solid { start, count: 6 }),
+            (Some(Batch::Solid { count, scissor, .. }), None, _) if *scissor == cur_scissor => *count += 6,
+            (Some(Batch::Textured { key, count, scissor, .. }), Some(k), false)
+                if *key == k && *scissor == cur_scissor =>
+            {
+                *count += 6
+            }
+            (Some(Batch::ClearType { key, count, scissor, .. }), Some(k), true)
+                if *key == k && *scissor == cur_scissor =>
+            {
+                *count += 6
+            }
+            (_, None, _) => self.batches.push(Batch::Solid {
+                start,
+                count: 6,
+                scissor: cur_scissor,
+            }),
             (_, Some(k), false) => self.batches.push(Batch::Textured {
                 key: k,
                 start,
                 count: 6,
+                scissor: cur_scissor,
             }),
             (_, Some(k), true) => self.batches.push(Batch::ClearType {
                 key: k,
                 start,
                 count: 6,
+                scissor: cur_scissor,
             }),
         }
     }
@@ -872,8 +1102,15 @@ impl GlassSurface {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
+            let full_scissor = ScissorRect {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            };
             ctx.RSSetViewports(Some(&[vp]));
             ctx.RSSetState(&self.core.raster);
+            ctx.RSSetScissorRects(Some(&[full_scissor.to_win32()]));
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
             ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
@@ -958,12 +1195,22 @@ impl GlassSurface {
                 ctx.PSSetConstantBuffers(1, Some(&scb));
 
                 let mut ct_active = false;
+                let mut active_scissor = full_scissor;
                 ctx.PSSetShader(&self.core.ps_sprite, None);
                 ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
 
                 for b in &self.batches {
+                    let want_scissor = match *b {
+                        Batch::Solid { scissor, .. }
+                        | Batch::Textured { scissor, .. }
+                        | Batch::ClearType { scissor, .. } => scissor.unwrap_or(full_scissor),
+                    };
+                    if want_scissor != active_scissor {
+                        ctx.RSSetScissorRects(Some(&[want_scissor.to_win32()]));
+                        active_scissor = want_scissor;
+                    }
                     match *b {
-                        Batch::Solid { start, count } => {
+                        Batch::Solid { start, count, .. } => {
                             if ct_active {
                                 ctx.PSSetShader(&self.core.ps_sprite, None);
                                 ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
@@ -971,7 +1218,7 @@ impl GlassSurface {
                             }
                             ctx.Draw(count, start);
                         }
-                        Batch::Textured { key, start, count } => {
+                        Batch::Textured { key, start, count, .. } => {
                             if ct_active {
                                 ctx.PSSetShader(&self.core.ps_sprite, None);
                                 ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
@@ -983,7 +1230,7 @@ impl GlassSurface {
                                 ctx.Draw(count, start);
                             }
                         }
-                        Batch::ClearType { key, start, count } => {
+                        Batch::ClearType { key, start, count, .. } => {
                             if !ct_active {
                                 ctx.PSSetShader(&self.core.ps_text_ct, None);
                                 ctx.OMSetBlendState(&self.core.blend_ct, None, 0xFFFF_FFFF);

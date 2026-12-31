@@ -1,0 +1,33 @@
+[package]
+name = "macdock-glass"
+version = "0.1.0"
+edition = "2021"
+description = "Shared Crystal Liquid Glass Win32 + Direct3D 11 + DirectComposition + DirectWrite rendering engine for MacDock suite"
+license = "MIT"
+
+[dependencies]
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+windows-core = "0.58"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Imaging",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+]
+
+[target.'cfg(windows)'.build-dependencies]
+windows = { version = "0.58", features = ["Win32_Graphics_Direct3D_Fxc"] }

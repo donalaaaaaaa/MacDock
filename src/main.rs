@@ -1,18 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
-mod display;
-mod draw;
-mod gpu;
 mod hotkeys;
 mod ime;
 mod notify_cal;
 mod shell;
 mod sysctl;
 mod taskbar;
-mod text;
 mod tray;
-mod wallpaper;
+
+pub(crate) use macdock_glass::{display, draw, gpu, text, wallpaper};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -614,6 +611,8 @@ struct App {
     last_wallpaper_poll: Instant,
     last_activity_at: Instant,
     last_ws_trim_at: Option<Instant>,
+    started_at: Instant,
+    boot_guard: Option<macdock_ipc::safety::BootGuard>,
     sys_force_poll: bool,
     last_bright_apply: Instant,
     prev_mouse_down: bool,
@@ -804,6 +803,8 @@ impl App {
             last_wallpaper_poll: now,
             last_activity_at: now,
             last_ws_trim_at: None,
+            started_at: now,
+            boot_guard: None,
             sys_force_poll: false,
             last_bright_apply: now,
             prev_mouse_down: false,
@@ -903,6 +904,9 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        if let Some(ref mut g) = self.boot_guard {
+            g.mark_healthy();
+        }
         hotkeys::stop();
         self.close_flyout();
         self.close_winlist();
@@ -1804,6 +1808,11 @@ impl App {
     }
 
     fn poll_tick(&mut self) {
+        if self.started_at.elapsed() >= Duration::from_secs(10) {
+            if let Some(ref mut g) = self.boot_guard {
+                g.mark_healthy();
+            }
+        }
         taskbar::keep_hidden();
         if !self.fullscreen_hidden {
             taskbar::ensure_bottom_reserved(self.ctrl_hwnd, self.display.rect, self.geom.reserve_px, CB_APPBAR);
@@ -6432,11 +6441,41 @@ fn main() {
         let _ = quit_running_instance();
         tray::restore_on_panic();
         taskbar::restore(true);
+        if let Some(dir) = config::data_dir() {
+            let mpath = macdock_ipc::restore::RestoreManifest::manifest_path(&dir);
+            if mpath.is_file() {
+                let mut manifest = macdock_ipc::restore::RestoreManifest::load(&mpath);
+                let (ok_n, fail_n) = manifest.replay_rollback(None);
+                let _ = manifest.save_atomic(&mpath);
+                println!("WinBarA: restore manifest replayed (restored={ok_n}, remaining={fail_n}).");
+            }
+        }
         println!("WinBarA: native Windows taskbar restored.");
         return;
     }
     if args.iter().any(|a| a == "--smoke-test") {
         std::process::exit(run_smoke_test());
+    }
+
+    // Safe-Mode bypass (SM_CLEANBOOT != 0): never hide taskbar or hook keyboard in Windows Safe Mode.
+    if macdock_ipc::safety::is_safe_mode() {
+        tray::restore_on_panic();
+        taskbar::restore(true);
+        eprintln!("WinBarA: Windows Safe Mode detected; skipping shell hooks and restoring native taskbar.");
+        return;
+    }
+
+    // Persistent crash-loop watchdog (boot_guard.json): auto-rollback if >=3 unclean starts in 60s.
+    let mut boot_guard = config::data_dir().map(|d| macdock_ipc::safety::BootGuard::new(&d));
+    if let Some(ref mut g) = boot_guard {
+        if let macdock_ipc::safety::BootDecision::CrashLoopRollback { recent_failures } = g.record_startup() {
+            tray::restore_on_panic();
+            taskbar::restore(true);
+            eprintln!(
+                "WinBarA: detected {recent_failures} consecutive unclean startups in 60s; restored native taskbar."
+            );
+            return;
+        }
     }
 
     let prev_hook = std::panic::take_hook();
@@ -6455,7 +6494,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    let app = match App::new(false) {
+    let mut app = match App::new(false) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("WinBarA init error: {e}");
@@ -6464,6 +6503,7 @@ fn main() {
             return;
         }
     };
+    app.boot_guard = boot_guard;
 
     APP.with(|slot| *slot.borrow_mut() = Some(app));
     APP.with(|slot| {

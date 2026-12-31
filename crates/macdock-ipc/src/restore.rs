@@ -1,0 +1,399 @@
+//! Write-ahead transactional registry snapshot (`restore_manifest.json`) for atomic L2 rollback
+//! (supports HKCU/HKLM and dual 64-bit / WOW6432Node views for Explorer & Task Manager takeover).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use windows::core::PCWSTR;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegRoot {
+    Hkcu,
+    Hklm,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegView {
+    Native64,
+    Wow6432,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegValue {
+    Absent,
+    Sz(String),
+    ExpandSz(String),
+    Dword(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegEntrySnapshot {
+    pub tag: String,
+    pub root: RegRoot,
+    pub view: RegView,
+    pub subkey: String,
+    pub value_name: String,
+    pub previous: RegValue,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreManifest {
+    pub entries: Vec<RegEntrySnapshot>,
+}
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn hkey_of(root: RegRoot) -> HKEY {
+    match root {
+        RegRoot::Hkcu => HKEY_CURRENT_USER,
+        RegRoot::Hklm => HKEY_LOCAL_MACHINE,
+    }
+}
+
+fn view_flags(view: RegView) -> REG_SAM_FLAGS {
+    match view {
+        RegView::Native64 => KEY_WOW64_64KEY,
+        RegView::Wow6432 => KEY_WOW64_32KEY,
+    }
+}
+
+/// Read the current registry value so it can be snapshotted prior to L2 takeover mutation.
+pub fn snapshot_current_value(
+    tag: &str,
+    root: RegRoot,
+    view: RegView,
+    subkey: &str,
+    value_name: &str,
+) -> RegEntrySnapshot {
+    let previous = read_reg_value(root, view, subkey, value_name);
+    RegEntrySnapshot {
+        tag: tag.to_string(),
+        root,
+        view,
+        subkey: subkey.to_string(),
+        value_name: value_name.to_string(),
+        previous,
+    }
+}
+
+pub fn read_reg_value(root: RegRoot, view: RegView, subkey: &str, value_name: &str) -> RegValue {
+    let wkey = wide_z(subkey);
+    let wval = wide_z(value_name);
+    unsafe {
+        let mut hk = HKEY::default();
+        if RegOpenKeyExW(
+            hkey_of(root),
+            PCWSTR(wkey.as_ptr()),
+            0,
+            KEY_READ | view_flags(view),
+            &mut hk,
+        )
+        .is_err()
+        {
+            return RegValue::Absent;
+        }
+        let mut typ = REG_VALUE_TYPE(0);
+        let mut len = 0u32;
+        let query_sz = RegQueryValueExW(
+            hk,
+            PCWSTR(wval.as_ptr()),
+            None,
+            Some(&mut typ),
+            None,
+            Some(&mut len),
+        );
+        if query_sz.is_err() || len == 0 {
+            let _ = RegCloseKey(hk);
+            return RegValue::Absent;
+        }
+        let mut buf = vec![0u8; len as usize];
+        let ok = RegQueryValueExW(
+            hk,
+            PCWSTR(wval.as_ptr()),
+            None,
+            Some(&mut typ),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hk);
+        if !ok {
+            return RegValue::Absent;
+        }
+        match typ {
+            REG_DWORD if buf.len() >= 4 => {
+                RegValue::Dword(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
+            }
+            REG_SZ | REG_EXPAND_SZ => {
+                let u16s: Vec<u16> = buf
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let n = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+                let s = String::from_utf16_lossy(&u16s[..n]);
+                if typ == REG_EXPAND_SZ {
+                    RegValue::ExpandSz(s)
+                } else {
+                    RegValue::Sz(s)
+                }
+            }
+            _ => RegValue::Absent,
+        }
+    }
+}
+
+pub fn write_reg_value(root: RegRoot, view: RegView, subkey: &str, value_name: &str, val: &RegValue) -> bool {
+    let wkey = wide_z(subkey);
+    let wval = wide_z(value_name);
+    unsafe {
+        let mut hk = HKEY::default();
+        match val {
+            RegValue::Absent => {
+                if RegOpenKeyExW(
+                    hkey_of(root),
+                    PCWSTR(wkey.as_ptr()),
+                    0,
+                    KEY_SET_VALUE | view_flags(view),
+                    &mut hk,
+                )
+                .is_err()
+                {
+                    return true; // Key doesn't exist, already absent
+                }
+                let _ = RegDeleteValueW(hk, PCWSTR(wval.as_ptr()));
+                let _ = RegCloseKey(hk);
+                true
+            }
+            RegValue::Dword(d) => {
+                if RegCreateKeyExW(
+                    hkey_of(root),
+                    PCWSTR(wkey.as_ptr()),
+                    0,
+                    None,
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE | view_flags(view),
+                    None,
+                    &mut hk,
+                    None,
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                let bytes = d.to_le_bytes();
+                let ok = RegSetValueExW(hk, PCWSTR(wval.as_ptr()), 0, REG_DWORD, Some(&bytes)).is_ok();
+                let _ = RegCloseKey(hk);
+                ok
+            }
+            RegValue::Sz(s) | RegValue::ExpandSz(s) => {
+                if RegCreateKeyExW(
+                    hkey_of(root),
+                    PCWSTR(wkey.as_ptr()),
+                    0,
+                    None,
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE | view_flags(view),
+                    None,
+                    &mut hk,
+                    None,
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                let wide = wide_z(s);
+                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+                let rtype = if matches!(val, RegValue::ExpandSz(_)) {
+                    REG_EXPAND_SZ
+                } else {
+                    REG_SZ
+                };
+                let ok = RegSetValueExW(hk, PCWSTR(wval.as_ptr()), 0, rtype, Some(bytes)).is_ok();
+                let _ = RegCloseKey(hk);
+                ok
+            }
+        }
+    }
+}
+
+impl RestoreManifest {
+    pub fn manifest_path(data_dir: &Path) -> PathBuf {
+        data_dir.join("restore_manifest.json")
+    }
+
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Self::default();
+        };
+        let mut entries = Vec::new();
+        if let Some(arr) = val.get("entries").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(tag) = item.get("tag").and_then(|v| v.as_str()) else { continue };
+                let Some(root_s) = item.get("root").and_then(|v| v.as_str()) else { continue };
+                let Some(view_s) = item.get("view").and_then(|v| v.as_str()) else { continue };
+                let Some(subkey) = item.get("subkey").and_then(|v| v.as_str()) else { continue };
+                let Some(value_name) = item.get("value_name").and_then(|v| v.as_str()) else { continue };
+                let root = match root_s {
+                    "HKCU" => RegRoot::Hkcu,
+                    "HKLM" => RegRoot::Hklm,
+                    _ => continue,
+                };
+                let view = match view_s {
+                    "64" => RegView::Native64,
+                    "32" => RegView::Wow6432,
+                    _ => continue,
+                };
+                let previous = match item.get("prev_type").and_then(|v| v.as_str()).unwrap_or("absent") {
+                    "sz" => RegValue::Sz(
+                        item.get("prev_val").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    ),
+                    "expand_sz" => RegValue::ExpandSz(
+                        item.get("prev_val").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+                    ),
+                    "dword" => RegValue::Dword(
+                        item.get("prev_val").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                    ),
+                    _ => RegValue::Absent,
+                };
+                entries.push(RegEntrySnapshot {
+                    tag: tag.to_string(),
+                    root,
+                    view,
+                    subkey: subkey.to_string(),
+                    value_name: value_name.to_string(),
+                    previous,
+                });
+            }
+        }
+        Self { entries }
+    }
+
+    /// Persist atomically via `.json.tmp` + rename BEFORE mutating Windows registry.
+    pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let arr: Vec<serde_json::Value> = self
+            .entries
+            .iter()
+            .map(|e| {
+                let (pt, pv) = match &e.previous {
+                    RegValue::Absent => ("absent", serde_json::Value::Null),
+                    RegValue::Sz(s) => ("sz", serde_json::Value::String(s.clone())),
+                    RegValue::ExpandSz(s) => ("expand_sz", serde_json::Value::String(s.clone())),
+                    RegValue::Dword(d) => ("dword", serde_json::Value::Number((*d).into())),
+                };
+                serde_json::json!({
+                    "tag": e.tag,
+                    "root": match e.root { RegRoot::Hkcu => "HKCU", RegRoot::Hklm => "HKLM" },
+                    "view": match e.view { RegView::Native64 => "64", RegView::Wow6432 => "32" },
+                    "subkey": e.subkey,
+                    "value_name": e.value_name,
+                    "prev_type": pt,
+                    "prev_val": pv,
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({ "version": 1, "entries": arr });
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_string_pretty(&doc).unwrap_or_default())?;
+        fs::rename(&tmp, path)
+    }
+
+    /// Record original value only once per `(root, view, subkey, value_name)` so repeated toggles
+    /// never overwrite the true pre-MacDock baseline.
+    pub fn record_once(&mut self, snap: RegEntrySnapshot) {
+        let exists = self.entries.iter().any(|e| {
+            e.root == snap.root
+                && e.view == snap.view
+                && e.subkey.eq_ignore_ascii_case(&snap.subkey)
+                && e.value_name.eq_ignore_ascii_case(&snap.value_name)
+        });
+        if !exists {
+            self.entries.push(snap);
+        }
+    }
+
+    /// Replay all entries matching `tag_filter` (or all entries if `None`) in reverse order.
+    /// Retains any entry that failed (e.g. HKLM without elevation) so recovery can retry elevated.
+    pub fn replay_rollback(&mut self, tag_filter: Option<&str>) -> (usize, usize) {
+        let mut restored = 0usize;
+        let mut failed = 0usize;
+        let mut remaining = Vec::new();
+        for entry in self.entries.drain(..).rev() {
+            let matches = tag_filter.map(|t| entry.tag == t).unwrap_or(true);
+            if !matches {
+                remaining.push(entry);
+                continue;
+            }
+            if write_reg_value(entry.root, entry.view, &entry.subkey, &entry.value_name, &entry.previous) {
+                restored += 1;
+            } else {
+                failed += 1;
+                remaining.push(entry);
+            }
+        }
+        remaining.reverse();
+        self.entries = remaining;
+        (restored, failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_manifest_persists_and_deduplicates_originals() {
+        let tmp = std::env::temp_dir().join(format!("macdock_restore_{}.json", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+
+        let mut m = RestoreManifest::default();
+        m.record_once(RegEntrySnapshot {
+            tag: "taskmgr_ifeo".into(),
+            root: RegRoot::Hklm,
+            view: RegView::Native64,
+            subkey: r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe".into(),
+            value_name: "Debugger".into(),
+            previous: RegValue::Absent,
+        });
+        // Second call for same key must NOT clobber original Absent baseline
+        m.record_once(RegEntrySnapshot {
+            tag: "taskmgr_ifeo".into(),
+            root: RegRoot::Hklm,
+            view: RegView::Native64,
+            subkey: r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe".into(),
+            value_name: "Debugger".into(),
+            previous: RegValue::Sz("MacTaskMgr.exe".into()),
+        });
+        m.record_once(RegEntrySnapshot {
+            tag: "explorer_dir".into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: r"Software\Classes\Directory\shell\open\command".into(),
+            value_name: String::new(),
+            previous: RegValue::ExpandSz(r"%SystemRoot%\Explorer.exe".into()),
+        });
+
+        m.save_atomic(&tmp).expect("atomic save");
+        let loaded = RestoreManifest::load(&tmp);
+        assert_eq!(loaded.entries.len(), 2);
+        assert_eq!(loaded.entries[0].previous, RegValue::Absent);
+        assert_eq!(
+            loaded.entries[1].previous,
+            RegValue::ExpandSz(r"%SystemRoot%\Explorer.exe".into())
+        );
+
+        let _ = fs::remove_file(&tmp);
+    }
+}
