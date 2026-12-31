@@ -1,20 +1,28 @@
 //! Process control & on-demand UAC elevation helpers (asInvoker-safe with clean AccessDenied feedback).
 
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::LazyLock;
+
 use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, ProcessPowerThrottling, QueryFullProcessImageNameW,
-    SetPriorityClass, SetProcessInformation, TerminateProcess, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
-    PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
-    PROCESS_TERMINATE,
+    SetPriorityClass, SetProcessAffinityMask, SetProcessInformation, TerminateProcess, ABOVE_NORMAL_PRIORITY_CLASS,
+    BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO, SW_SHOWNORMAL};
@@ -341,5 +349,304 @@ pub fn extract_exe_icon_bgra(exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
         }
         let _ = DestroyIcon(hicon);
         out
+    }
+}
+
+/// Process priority classes exposed for safe `SetPriorityClass` adjustments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessPriority {
+    Idle,
+    BelowNormal,
+    Normal,
+    AboveNormal,
+    High,
+}
+
+impl ProcessPriority {
+    fn to_win32_flag(self) -> PROCESS_CREATION_FLAGS {
+        match self {
+            ProcessPriority::Idle => IDLE_PRIORITY_CLASS,
+            ProcessPriority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
+            ProcessPriority::Normal => NORMAL_PRIORITY_CLASS,
+            ProcessPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
+            ProcessPriority::High => HIGH_PRIORITY_CLASS,
+        }
+    }
+}
+
+type NtProcessHandleFn = unsafe extern "system" fn(HANDLE) -> i32;
+
+static NT_SUSPEND_PROCESS: LazyLock<Option<NtProcessHandleFn>> = LazyLock::new(|| unsafe {
+    let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+    let fp = GetProcAddress(ntdll, PCSTR(c"NtSuspendProcess".as_ptr().cast::<u8>()))?;
+    Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtProcessHandleFn>(fp))
+});
+
+static NT_RESUME_PROCESS: LazyLock<Option<NtProcessHandleFn>> = LazyLock::new(|| unsafe {
+    let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+    let fp = GetProcAddress(ntdll, PCSTR(c"NtResumeProcess".as_ptr().cast::<u8>()))?;
+    Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtProcessHandleFn>(fp))
+});
+
+/// Returns `true` if `pid` is a protected system or self process (`0`, `4`, or `std::process::id()`).
+pub fn is_protected_pid(pid: u32) -> bool {
+    pid == 0 || pid == 4 || pid == std::process::id()
+}
+
+/// Build a post-order termination list (deepest descendants first, `root_pid` last) from `(pid, parent_pid)` pairs.
+/// Guards against PID reuse cycles via a visited set.
+pub(crate) fn collect_descendants_post_order(root_pid: u32, edges: &[(u32, u32)]) -> Vec<u32> {
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, parent_pid) in edges {
+        if pid != 0 && pid != parent_pid {
+            children_by_parent.entry(parent_pid).or_default().push(pid);
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut order = Vec::new();
+    fn dfs(
+        pid: u32,
+        children_by_parent: &HashMap<u32, Vec<u32>>,
+        visited: &mut HashSet<u32>,
+        order: &mut Vec<u32>,
+    ) {
+        if !visited.insert(pid) {
+            return;
+        }
+        if let Some(children) = children_by_parent.get(&pid) {
+            for &child in children {
+                dfs(child, children_by_parent, visited, order);
+            }
+        }
+        order.push(pid);
+    }
+
+    dfs(root_pid, &children_by_parent, &mut visited, &mut order);
+    order
+}
+
+fn snapshot_process_parent_edges() -> Result<Vec<(u32, u32)>, String> {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+            .map_err(|e| format!("CreateToolhelp32Snapshot failed: {e}"))?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut edges = Vec::new();
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                edges.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        Ok(edges)
+    }
+}
+
+/// Enumerate the descendant process tree of `root_pid` via `CreateToolhelp32Snapshot` and terminate
+/// children bottom-up before `root_pid`. Never touches protected PIDs (`0`, `4`, or self).
+///
+/// Returns the number of processes successfully terminated.
+pub fn kill_process_tree(root_pid: u32) -> Result<usize, String> {
+    if is_protected_pid(root_pid) {
+        return Err(format!("Refusing to terminate protected PID {root_pid}"));
+    }
+
+    let edges = snapshot_process_parent_edges()?;
+    let targets = collect_descendants_post_order(root_pid, &edges);
+
+    let mut terminated = 0usize;
+    let mut last_err: Option<String> = None;
+
+    for pid in targets {
+        if is_protected_pid(pid) {
+            continue;
+        }
+        unsafe {
+            match OpenProcess(PROCESS_TERMINATE, false, pid) {
+                Ok(h) => {
+                    let res = TerminateProcess(h, 1);
+                    let _ = CloseHandle(h);
+                    match res {
+                        Ok(()) => terminated += 1,
+                        Err(e) => last_err = Some(format!("TerminateProcess({pid}) failed: {e}")),
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(format!("OpenProcess({pid}) failed: {e}"));
+                }
+            }
+        }
+    }
+
+    if terminated > 0 {
+        Ok(terminated)
+    } else {
+        Err(last_err.unwrap_or_else(|| format!("Failed to terminate process tree rooted at PID {root_pid}")))
+    }
+}
+
+/// Suspend all threads in `pid` via dynamically resolved `ntdll.dll!NtSuspendProcess`.
+pub fn suspend_process(pid: u32) -> Result<(), String> {
+    if is_protected_pid(pid) {
+        return Err(format!("Refusing to suspend protected PID {pid}"));
+    }
+    let Some(nt_suspend) = *NT_SUSPEND_PROCESS else {
+        return Err("ntdll.dll!NtSuspendProcess is unavailable".to_string());
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid)
+            .map_err(|e| format!("OpenProcess({pid}, PROCESS_SUSPEND_RESUME) failed: {e}"))?;
+        let status = nt_suspend(h);
+        let _ = CloseHandle(h);
+        if status >= 0 {
+            Ok(())
+        } else {
+            Err(format!("NtSuspendProcess({pid}) failed with NTSTATUS 0x{:08X}", status as u32))
+        }
+    }
+}
+
+/// Resume all threads in `pid` via dynamically resolved `ntdll.dll!NtResumeProcess`.
+pub fn resume_process(pid: u32) -> Result<(), String> {
+    if is_protected_pid(pid) {
+        return Err(format!("Refusing to resume protected PID {pid}"));
+    }
+    let Some(nt_resume) = *NT_RESUME_PROCESS else {
+        return Err("ntdll.dll!NtResumeProcess is unavailable".to_string());
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid)
+            .map_err(|e| format!("OpenProcess({pid}, PROCESS_SUSPEND_RESUME) failed: {e}"))?;
+        let status = nt_resume(h);
+        let _ = CloseHandle(h);
+        if status >= 0 {
+            Ok(())
+        } else {
+            Err(format!("NtResumeProcess({pid}) failed with NTSTATUS 0x{:08X}", status as u32))
+        }
+    }
+}
+
+/// Set the scheduling priority class of `pid`. Rejects protected PIDs (`0`, `4`, or self).
+pub fn set_process_priority(pid: u32, priority: ProcessPriority) -> Result<(), String> {
+    if is_protected_pid(pid) {
+        return Err(format!("Refusing to change priority of protected PID {pid}"));
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, false, pid)
+            .map_err(|e| format!("OpenProcess({pid}, PROCESS_SET_INFORMATION) failed: {e}"))?;
+        let res = SetPriorityClass(h, priority.to_win32_flag());
+        let _ = CloseHandle(h);
+        res.map_err(|e| format!("SetPriorityClass({pid}, {priority:?}) failed: {e}"))
+    }
+}
+
+/// Set the processor affinity mask of `pid`. Rejects `mask == 0` and protected PIDs (`0`, `4`, or self).
+pub fn set_process_affinity(pid: u32, mask: usize) -> Result<(), String> {
+    if mask == 0 {
+        return Err("Process affinity mask must be non-zero".to_string());
+    }
+    if is_protected_pid(pid) {
+        return Err(format!("Refusing to change affinity of protected PID {pid}"));
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_SET_INFORMATION, false, pid)
+            .map_err(|e| format!("OpenProcess({pid}, PROCESS_SET_INFORMATION) failed: {e}"))?;
+        let res = SetProcessAffinityMask(h, mask);
+        let _ = CloseHandle(h);
+        res.map_err(|e| format!("SetProcessAffinityMask({pid}, 0x{mask:X}) failed: {e}"))
+    }
+}
+
+/// Launch an executable elevated via UAC (`ShellExecuteW` with `"runas"`) for on-demand elevation handoff.
+pub fn relaunch_elevated_action(exe_path: &Path, args: &str) -> Result<(), String> {
+    let exe_str = exe_path.to_string_lossy();
+    if exe_str.trim().is_empty() {
+        return Err("Executable path must not be empty".to_string());
+    }
+    let wexe = wide_z(&exe_str);
+    let wargs = wide_z(args);
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(wexe.as_ptr()),
+            if args.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(wargs.as_ptr())
+            },
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = rc.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW(\"runas\") failed with code {code}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_pid_guard_rejects_system_and_self() {
+        assert!(is_protected_pid(0));
+        assert!(is_protected_pid(4));
+        assert!(is_protected_pid(std::process::id()));
+        // Arbitrary non-system, non-self PID should not be protected
+        let sample = if std::process::id() == 12345 { 12346 } else { 12345 };
+        assert!(!is_protected_pid(sample));
+    }
+
+    #[test]
+    fn control_apis_reject_protected_pids() {
+        for pid in [0u32, 4u32, std::process::id()] {
+            assert!(kill_process_tree(pid).is_err());
+            assert!(suspend_process(pid).is_err());
+            assert!(resume_process(pid).is_err());
+            assert!(set_process_priority(pid, ProcessPriority::Normal).is_err());
+            assert!(set_process_affinity(pid, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn affinity_guard_rejects_zero_mask() {
+        let non_protected = if std::process::id() == 54321 { 54322 } else { 54321 };
+        assert!(set_process_affinity(non_protected, 0).is_err());
+        assert!(set_process_affinity(0, 0).is_err());
+    }
+
+    #[test]
+    fn relaunch_elevated_action_rejects_empty_path() {
+        assert!(relaunch_elevated_action(Path::new(""), "--test").is_err());
+    }
+
+    #[test]
+    fn process_tree_post_order_terminates_children_before_root_and_handles_cycles() {
+        // Tree: 100 -> 200 -> 300, 100 -> 201, plus unrelated 999 -> 1000
+        let edges = vec![(100, 10), (200, 100), (201, 100), (300, 200), (999, 1), (1000, 999)];
+        let order = collect_descendants_post_order(100, &edges);
+        assert_eq!(order.last().copied(), Some(100));
+        let pos = |p: u32| order.iter().position(|&x| x == p).unwrap();
+        assert!(pos(300) < pos(200));
+        assert!(pos(200) < pos(100));
+        assert!(pos(201) < pos(100));
+        assert!(!order.contains(&999));
+        assert!(!order.contains(&1000));
+
+        // Cycle safety: 10 -> 20 -> 10
+        let cyclic = vec![(10, 20), (20, 10)];
+        let cyclic_order = collect_descendants_post_order(10, &cyclic);
+        assert_eq!(cyclic_order, vec![20, 10]);
     }
 }
