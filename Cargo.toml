@@ -72,7 +72,6 @@ features = [
     "Devices_Radios",
     "Devices_Enumeration",
     "Devices_Bluetooth",
-    "Networking_Connectivity",
 ]
 
 [build-dependencies]

@@ -2,26 +2,28 @@
 //! Wi-Fi/Bluetooth status, toggles, live Wi-Fi network scanning/connect (`wlanapi.dll`),
 //! paired Classic + BLE Bluetooth enumeration (WinRT `DeviceInformation`), power saver, and dark mode.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use windows::core::{w, BSTR, GUID, HSTRING, PCSTR, PCWSTR, VARIANT};
 use windows::Devices::Enumeration::DeviceInformation;
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Foundation::Collections::IIterable;
-use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::NetworkManagement::WiFi::{
-    wlan_connection_mode_profile, wlan_interface_state_connected, wlan_notification_acm_scan_complete,
-    wlan_notification_acm_scan_fail, WlanCloseHandle, WlanConnect, WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory,
-    WlanGetAvailableNetworkList, WlanOpenHandle, WlanRegisterNotification, WlanScan, DOT11_BSS_TYPE,
-    L2_NOTIFICATION_DATA, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
-    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM,
-    WLAN_NOTIFICATION_SOURCE_NONE,
+    wlan_connection_mode_profile, wlan_interface_state_connected, wlan_intf_opcode_current_connection,
+    wlan_notification_acm_scan_complete, wlan_notification_acm_scan_fail, WlanCloseHandle, WlanConnect,
+    WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle,
+    WlanQueryInterface, WlanRegisterNotification, WlanScan, DOT11_BSS_TYPE, L2_NOTIFICATION_DATA,
+    WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE, WLAN_AVAILABLE_NETWORK_LIST,
+    WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
+    WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -107,43 +109,99 @@ pub struct BtDevice {
     pub category: BtCategory,
 }
 
-// ---- Core Audio volume
+// ---- Core Audio volume (thread-local cached enumerator + endpoint to avoid COM churn)
 
-fn audio_endpoint() -> Option<IAudioEndpointVolume> {
-    unsafe {
-        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let dev = en.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
-        dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok()
-    }
+struct CachedAudio {
+    enumerator: IMMDeviceEnumerator,
+    endpoint: Option<(IAudioEndpointVolume, Instant)>,
+}
+
+thread_local! {
+    static AUDIO_CACHE: RefCell<Option<CachedAudio>> = const { RefCell::new(None) };
+}
+
+fn with_audio_endpoint<R>(force_refresh: bool, f: impl FnOnce(&IAudioEndpointVolume) -> R) -> Option<R> {
+    AUDIO_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let en: IMMDeviceEnumerator =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+            *slot = Some(CachedAudio {
+                enumerator: en,
+                endpoint: None,
+            });
+        }
+        let cache = slot.as_mut()?;
+        let need_ep = force_refresh
+            || cache
+                .endpoint
+                .as_ref()
+                .map(|(_, at)| at.elapsed() >= Duration::from_secs(3))
+                .unwrap_or(true);
+        if need_ep {
+            let ep = unsafe {
+                cache
+                    .enumerator
+                    .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                    .ok()
+                    .and_then(|dev| dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok())
+            };
+            cache.endpoint = ep.map(|e| (e, Instant::now()));
+        }
+        cache.endpoint.as_ref().map(|(ep, _)| f(ep))
+    })
+}
+
+pub fn invalidate_audio_cache() {
+    AUDIO_CACHE.with(|cell| {
+        if let Some(cache) = cell.borrow_mut().as_mut() {
+            cache.endpoint = None;
+        }
+    });
 }
 
 pub fn read_volume() -> (f32, bool) {
-    let Some(ep) = audio_endpoint() else {
-        return (0.5, false);
+    let try_read = |force| {
+        with_audio_endpoint(force, |ep| unsafe {
+            let vol = ep.GetMasterVolumeLevelScalar().ok()?.clamp(0.0, 1.0);
+            let muted = ep.GetMute().ok()?.as_bool();
+            Some((vol, muted))
+        })
+        .flatten()
     };
-    unsafe {
-        let vol = ep.GetMasterVolumeLevelScalar().unwrap_or(0.5).clamp(0.0, 1.0);
-        let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-        (vol, muted)
-    }
+    try_read(false)
+        .or_else(|| try_read(true))
+        .unwrap_or((0.5, false))
 }
 
 pub fn set_volume(v: f32) {
-    if let Some(ep) = audio_endpoint() {
-        unsafe {
-            let v = v.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let ok = with_audio_endpoint(false, |ep| unsafe {
+        ep.SetMasterVolumeLevelScalar(v, std::ptr::null()).is_ok()
+            && ep.SetMute(v <= 0.001, std::ptr::null()).is_ok()
+    })
+    .unwrap_or(false);
+    if !ok {
+        let _ = with_audio_endpoint(true, |ep| unsafe {
             let _ = ep.SetMasterVolumeLevelScalar(v, std::ptr::null());
             let _ = ep.SetMute(v <= 0.001, std::ptr::null());
-        }
+        });
     }
 }
 
 pub fn toggle_mute() -> (f32, bool) {
-    if let Some(ep) = audio_endpoint() {
-        unsafe {
+    let ok = with_audio_endpoint(false, |ep| unsafe {
+        let muted = ep.GetMute().ok()?.as_bool();
+        ep.SetMute(!muted, std::ptr::null()).ok()?;
+        Some(())
+    })
+    .flatten()
+    .is_some();
+    if !ok {
+        let _ = with_audio_endpoint(true, |ep| unsafe {
             let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
             let _ = ep.SetMute(!muted, std::ptr::null());
-        }
+        });
     }
     read_volume()
 }
@@ -162,22 +220,48 @@ pub fn read_battery() -> (Option<u8>, bool) {
     (Some(ps.BatteryLifePercent), charging)
 }
 
-// ---- Network (WinRT + Native WLAN API)
+// ---- Network (Pure Win32 Native WLAN API — zero WinRT runtime load at idle)
 
 pub fn read_wifi_connection() -> (bool, String) {
-    let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() else {
-        return (false, "未连接".to_string());
-    };
-    let level = profile.GetNetworkConnectivityLevel().ok();
-    let connected = matches!(
-        level,
-        Some(NetworkConnectivityLevel::InternetAccess | NetworkConnectivityLevel::LocalAccess)
-    );
-    let name = profile
-        .ProfileName()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|_| "已连接".to_string());
-    (connected, name)
+    unsafe {
+        let mut negotiated = 0u32;
+        let mut client = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut negotiated, &mut client) != 0 {
+            return (false, "未连接".to_string());
+        }
+        let result = if let Some((guid, connected)) = first_wlan_interface(client) {
+            if !connected {
+                (false, "未连接".to_string())
+            } else {
+                let mut data_size = 0u32;
+                let mut data_ptr: *mut c_void = std::ptr::null_mut();
+                let rc = WlanQueryInterface(
+                    client,
+                    &guid,
+                    wlan_intf_opcode_current_connection,
+                    None,
+                    &mut data_size,
+                    &mut data_ptr,
+                    None,
+                );
+                let name = if rc == 0 && !data_ptr.is_null() {
+                    let attrs = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
+                    let raw = &attrs.strProfileName;
+                    let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+                    let s = String::from_utf16_lossy(&raw[..len]).trim().to_string();
+                    WlanFreeMemory(data_ptr);
+                    if s.is_empty() { "已连接".to_string() } else { s }
+                } else {
+                    "已连接".to_string()
+                };
+                (true, name)
+            }
+        } else {
+            (false, "未连接".to_string())
+        };
+        let _ = WlanCloseHandle(client, None);
+        result
+    }
 }
 
 fn first_wlan_interface(client: HANDLE) -> Option<(GUID, bool)> {
@@ -766,7 +850,57 @@ fn variant_to_u8_pct(v: &VARIANT) -> Option<u8> {
         .map(|x| x.clamp(0, 100) as u8)
 }
 
+fn read_brightness_ioctl() -> Option<u8> {
+    const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+    let mut buf = [0u8; 3];
+    let mut returned = 0u32;
+    unsafe {
+        let h = CreateFileW(
+            w!("\\\\.\\LCD"),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+            None,
+            0,
+            Some(buf.as_mut_ptr().cast()),
+            buf.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        if !ok || returned < 3 {
+            return None;
+        }
+    }
+    let policy = buf[0];
+    let pct = match policy {
+        1 => buf[1],
+        2 => buf[2],
+        _ => {
+            let mut ps = SYSTEM_POWER_STATUS::default();
+            if unsafe { GetSystemPowerStatus(&mut ps) }.is_ok() && ps.ACLineStatus == 0 {
+                buf[2]
+            } else {
+                buf[1]
+            }
+        }
+    };
+    Some(pct.min(100))
+}
+
 pub fn read_brightness() -> Option<u8> {
+    if let Some(pct) = read_brightness_ioctl() {
+        return Some(pct);
+    }
     let svc = connect_wmi()?;
     let obj = wmi_first(&svc, "SELECT CurrentBrightness FROM WmiMonitorBrightness")?;
     unsafe {
@@ -891,7 +1025,7 @@ static BRIGHTNESS_WORKER: LazyLock<Arc<BrightnessQueue>> = LazyLock::new(|| {
     let worker_q = q.clone();
     std::thread::spawn(move || {
         let _com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-        let mut cached_svc = connect_wmi();
+        let mut cached_svc: Option<IWbemServices> = None;
         loop {
             let pct = {
                 let (lock, cvar) = &worker_q.pair;
@@ -935,27 +1069,32 @@ const GUID_BALANCED: GUID = GUID::from_u128(0x00000000_0000_0000_0000_0000000000
 type GetOverlayFn = unsafe extern "system" fn(*mut GUID) -> u32;
 type SetOverlayFn = unsafe extern "system" fn(*const GUID) -> u32;
 
+static POWRPROF_FNS: LazyLock<(Option<GetOverlayFn>, Option<SetOverlayFn>)> = LazyLock::new(|| unsafe {
+    let Ok(lib) = LoadLibraryW(w!("powrprof.dll")) else {
+        return (None, None);
+    };
+    let get_fn = GetProcAddress(lib, PCSTR(b"PowerGetEffectiveOverlayScheme\0".as_ptr()))
+        .map(|fp| std::mem::transmute::<_, GetOverlayFn>(fp));
+    let set_fn = GetProcAddress(lib, PCSTR(b"PowerSetActiveOverlayScheme\0".as_ptr()))
+        .map(|fp| std::mem::transmute::<_, SetOverlayFn>(fp));
+    (get_fn, set_fn)
+});
+
 pub fn read_power_saver() -> bool {
+    let Some(get_fn) = POWRPROF_FNS.0 else {
+        return false;
+    };
     unsafe {
-        let Ok(lib) = LoadLibraryW(w!("powrprof.dll")) else {
-            return false;
-        };
-        let Some(fp) = GetProcAddress(lib, PCSTR(b"PowerGetEffectiveOverlayScheme\0".as_ptr())) else {
-            return false;
-        };
-        let get_fn: GetOverlayFn = std::mem::transmute(fp);
         let mut g = GUID::zeroed();
         get_fn(&mut g) == 0 && g == GUID_BETTER_BATTERY
     }
 }
 
 pub fn set_power_saver(on: bool) {
+    let Some(set_fn) = POWRPROF_FNS.1 else {
+        return;
+    };
     unsafe {
-        let Ok(lib) = LoadLibraryW(w!("powrprof.dll")) else { return };
-        let Some(fp) = GetProcAddress(lib, PCSTR(b"PowerSetActiveOverlayScheme\0".as_ptr())) else {
-            return;
-        };
-        let set_fn: SetOverlayFn = std::mem::transmute(fp);
         let g = if on { GUID_BETTER_BATTERY } else { GUID_BALANCED };
         let _ = set_fn(&g);
     }

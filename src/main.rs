@@ -71,6 +71,12 @@ const TOOLTIP_SHADOW_PAD_DIP: f32 = 18.0;
 const TOOLTIP_SHADOW_SCALE: f32 = 0.42;
 const TOOLTIP_SHADOW_ALPHA: f32 = 0.52;
 
+const BACKDROP_BAND_DIP: f32 = 160.0;
+const MAX_ICON_CACHE: usize = 96;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_POWERBROADCAST: u32 = 0x0218;
+const WM_DEVICECHANGE: u32 = 0x0219;
+
 const TIMER_ANIM: usize = 1;
 const TIMER_POLL: usize = 2;
 const TIMER_TRAY_STOP: usize = 3;
@@ -153,10 +159,49 @@ struct DockItem {
     pinned: bool,
     windows: Vec<WindowEntry>,
     icon_crisp_hash: u64,
-    icon_crisp: Option<Pixmap>,
+    icon_crisp: Option<Arc<Pixmap>>,
     icon_hi_hash: u64,
-    icon_hi: Option<Pixmap>,
+    icon_hi: Option<Arc<Pixmap>>,
     hover_t: f32,
+}
+
+fn dock_items_visually_equal(a: &[DockItem], b: &[DockItem]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| {
+        x.key == y.key
+            && x.target == y.target
+            && x.name == y.name
+            && x.pinned == y.pinned
+            && x.icon_crisp_hash == y.icon_crisp_hash
+            && x.icon_hi_hash == y.icon_hi_hash
+            && x.windows.len() == y.windows.len()
+            && x.windows
+                .iter()
+                .zip(y.windows.iter())
+                .all(|(wx, wy)| wx.hwnd == wy.hwnd && wx.active == wy.active && wx.title == wy.title)
+    })
+}
+
+fn trim_process_working_set() {
+    type SetWsExFn = unsafe extern "system" fn(windows::Win32::Foundation::HANDLE, usize, usize, u32) -> i32;
+    unsafe {
+        if let Ok(k32) = GetModuleHandleW(w!("kernel32.dll")) {
+            if let Some(fp) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                k32,
+                windows::core::PCSTR(b"SetProcessWorkingSetSizeEx\0".as_ptr()),
+            ) {
+                let f: SetWsExFn = std::mem::transmute(fp);
+                let _ = f(
+                    windows::Win32::System::Threading::GetCurrentProcess(),
+                    usize::MAX,
+                    usize::MAX,
+                    0,
+                );
+            }
+        }
+    }
 }
 
 impl DockItem {
@@ -439,7 +484,8 @@ struct App {
     display: display::Display,
     cfg: config::Config,
     tracker: shell::ShellTracker,
-    icon_cache: HashMap<(String, u32), Option<Pixmap>>,
+    icon_cache: HashMap<(String, u32), Option<Arc<Pixmap>>>,
+    pinned_meta: HashMap<String, (shell::AppIdentity, String)>,
     items: Vec<DockItem>,
     start_logo: Pixmap,
     start_logo_hi: Pixmap,
@@ -564,6 +610,11 @@ struct App {
     anim_running: bool,
     last_frame_at: Instant,
     last_sys_refresh: Instant,
+    last_fast_sys_poll: Instant,
+    last_wallpaper_poll: Instant,
+    last_activity_at: Instant,
+    last_ws_trim_at: Option<Instant>,
+    sys_force_poll: bool,
     last_bright_apply: Instant,
     prev_mouse_down: bool,
     dock_dirty: bool,
@@ -588,7 +639,7 @@ impl App {
             cfg.save();
         }
 
-        let band_h = ((760.0 * dpi).round() as u32).min(disp.height_px() as u32);
+        let band_h = ((BACKDROP_BAND_DIP * dpi).round() as u32).min(disp.height_px() as u32);
         let strip = wallpaper::capture_bottom_band(disp.rect, band_h);
         let backdrop = gpu::SharedBackdrop::upload(&strip).ok();
         let wallpaper_sig = wallpaper::wallpaper_fingerprint();
@@ -599,19 +650,19 @@ impl App {
             DragAcceptFiles(dock_hit.hwnd, true);
         }
         let dock_gpu = gpu::GlassSurface::new()?;
-        let tooltip_gpu = gpu::GlassSurface::new()?;
+        let tooltip_gpu = gpu::GlassSurface::new_ephemeral()?;
         let tray_hit = HitWindow::new(w!("WinBarATrayHit"), ROLE_TRAY)?;
         let tray_gpu = gpu::GlassSurface::new()?;
         let overflow_hit = HitWindow::new(w!("WinBarAOverflowHit"), ROLE_OVERFLOW)?;
-        let overflow_gpu = gpu::GlassSurface::new()?;
+        let overflow_gpu = gpu::GlassSurface::new_ephemeral()?;
         let quick_hit = HitWindow::new(w!("WinBarAQuickHit"), ROLE_QUICK)?;
-        let quick_gpu = gpu::GlassSurface::new()?;
+        let quick_gpu = gpu::GlassSurface::new_ephemeral()?;
         let startmenu_hit = HitWindow::new(w!("WinBarAStartMenuHit"), ROLE_START_MENU)?;
-        let startmenu_gpu = gpu::GlassSurface::new()?;
+        let startmenu_gpu = gpu::GlassSurface::new_ephemeral()?;
         let winlist_hit = HitWindow::new(w!("WinBarAWinListHit"), ROLE_WINLIST)?;
-        let winlist_gpu = gpu::GlassSurface::new()?;
+        let winlist_gpu = gpu::GlassSurface::new_ephemeral()?;
         let notify_hit = HitWindow::new(w!("WinBarANotifyHit"), ROLE_NOTIFY_CAL)?;
-        let notify_gpu = gpu::GlassSurface::new()?;
+        let notify_gpu = gpu::GlassSurface::new_ephemeral()?;
         let local_st: SYSTEMTIME = unsafe { GetLocalTime() };
 
         ROLES.with(|r| {
@@ -620,9 +671,6 @@ impl App {
 
         let sys_init = sysctl::read_fast_snapshot(&sysctl::SysState::default());
         let sys_slot = Arc::new(Mutex::new(sys_init.clone()));
-        if !smoke_only {
-            sysctl::spawn_full_refresh(sys_slot.clone());
-        }
 
         let (clock_time, clock_date) = format_local_clock();
         let ime_state = ime::read_state(own_pid, 0);
@@ -639,6 +687,7 @@ impl App {
             cfg,
             tracker: shell::ShellTracker::default(),
             icon_cache: HashMap::new(),
+            pinned_meta: HashMap::new(),
             items: Vec::new(),
             start_logo,
             start_logo_hi,
@@ -751,6 +800,11 @@ impl App {
             anim_running: false,
             last_frame_at: now,
             last_sys_refresh: now,
+            last_fast_sys_poll: now,
+            last_wallpaper_poll: now,
+            last_activity_at: now,
+            last_ws_trim_at: None,
+            sys_force_poll: false,
             last_bright_apply: now,
             prev_mouse_down: false,
             dock_dirty: true,
@@ -840,11 +894,12 @@ impl App {
                 HOT_KEY_MODIFIERS((MOD_CONTROL | MOD_ALT | MOD_SHIFT).0),
                 b'Q' as u32,
             );
-            SetTimer(self.ctrl_hwnd, TIMER_POLL, 420, None);
+            SetTimer(self.ctrl_hwnd, TIMER_POLL, 500, None);
         }
         self.dock_dirty = true;
         self.tray_dirty = true;
         self.render_dirty(true);
+        gpu::trim_gpu();
     }
 
     fn shutdown(&mut self) {
@@ -1308,7 +1363,11 @@ impl App {
         self.winlist_row_rects.clear();
         self.winlist_hit.hide();
         self.winlist_gpu.hide();
+        if self.open_flyout == OpenFlyout::None {
+            self.flyout_backdrop = None;
+        }
         self.dock_dirty = true;
+        self.last_activity_at = Instant::now();
     }
 
     fn hide_dock_tooltip(&mut self) {
@@ -1496,6 +1555,22 @@ impl App {
         self.notify_hit.hide();
         self.notify_gpu.hide();
         self.flyout_backdrop = None;
+        self.notices.clear();
+        self.notices.shrink_to_fit();
+        if let Ok(mut g) = self.quick_wifi_slot.lock() {
+            g.1.clear();
+            g.1.shrink_to_fit();
+        }
+        if let Ok(mut g) = self.quick_bt_slot.lock() {
+            g.1.clear();
+            g.1.shrink_to_fit();
+        }
+        self.text_cache.trim_to(48);
+        if self.glyph_cache.len() > 48 {
+            self.glyph_cache.clear();
+            self.glyph_cache.shrink_to_fit();
+        }
+        self.last_activity_at = Instant::now();
         self.tray_dirty = true;
         self.render_dirty(true);
     }
@@ -1504,6 +1579,7 @@ impl App {
         self.cfg.pinned = shell::discover_pinned_apps();
         self.cfg.save();
         self.icon_cache.clear();
+        self.pinned_meta.clear();
         self.refresh_dock_items();
         self.relayout(true);
         self.render_dirty(true);
@@ -1523,8 +1599,27 @@ impl App {
         let mut matched_win = vec![false; windows.len()];
 
         // 1. Pinned apps first (preserving exact user order + multi-window grouping)
-        for target in self.cfg.pinned.clone() {
-            let ident = shell::resolve_target_identity(&target);
+        let pinned_targets = self.cfg.pinned.clone();
+        for target in pinned_targets {
+            let (ident, name) = if let Some(cached) = self.pinned_meta.get(&target) {
+                (cached.0.clone(), cached.1.clone())
+            } else {
+                let ident = shell::resolve_target_identity(&target);
+                let name = shell::display_name(&target)
+                    .map(|s| s.trim_end_matches(".exe").trim_end_matches(".lnk").to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        std::path::Path::new(&target)
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "应用".to_string())
+                    });
+                if self.pinned_meta.len() > 64 {
+                    self.pinned_meta.clear();
+                }
+                self.pinned_meta.insert(target.clone(), (ident.clone(), name.clone()));
+                (ident, name)
+            };
             if !seen_keys.insert(ident.key.clone()) {
                 continue;
             }
@@ -1542,15 +1637,6 @@ impl App {
                     });
                 }
             }
-            let name = shell::display_name(&target)
-                .map(|s| s.trim_end_matches(".exe").trim_end_matches(".lnk").to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    std::path::Path::new(&target)
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "应用".to_string())
-                });
             let icon_crisp = self.cached_icon(&target, base_px);
             let icon_hi = self.cached_icon(&target, hi_px);
             let icon_crisp_hash = draw::hash_key("dock_ic_1x", &[str_hash(&target), base_px as u64]);
@@ -1617,34 +1703,53 @@ impl App {
             }
         }
 
+        let changed = !dock_items_visually_equal(&self.items, &next);
         let count_changed = next.len() != self.items.len();
         self.items = next;
-        self.dock_dirty = true;
-        if self.winlist_item_idx.is_some() {
-            self.layout_winlist(!self.fullscreen_hidden);
-            self.winlist_dirty = true;
-        }
-        if count_changed {
-            self.relayout(true);
+        if changed {
+            self.dock_dirty = true;
+            self.last_activity_at = Instant::now();
+            if self.winlist_item_idx.is_some() {
+                self.layout_winlist(!self.fullscreen_hidden);
+                self.winlist_dirty = true;
+            }
+            if count_changed {
+                self.relayout(true);
+            }
         }
     }
 
-    fn cached_icon(&mut self, target: &str, px: u32) -> Option<Pixmap> {
+    fn prune_icon_cache_if_needed(&mut self) {
+        if self.icon_cache.len() >= MAX_ICON_CACHE {
+            let active: std::collections::HashSet<&str> = self.items.iter().map(|i| i.target.as_str()).collect();
+            self.icon_cache.retain(|(k, _), _| active.contains(k.as_str()));
+            if self.icon_cache.len() >= MAX_ICON_CACHE {
+                self.icon_cache.clear();
+            }
+            self.icon_cache.shrink_to_fit();
+        }
+    }
+
+    fn cached_icon(&mut self, target: &str, px: u32) -> Option<Arc<Pixmap>> {
         let k = (target.to_string(), px);
         if let Some(pm) = self.icon_cache.get(&k) {
             return pm.clone();
         }
-        let pm = shell::extract_icon(target, px).or_else(|| Some(draw::fallback_app_icon(px)));
+        self.prune_icon_cache_if_needed();
+        let pm = shell::extract_icon(target, px)
+            .or_else(|| Some(draw::fallback_app_icon(px)))
+            .map(Arc::new);
         self.icon_cache.insert(k, pm.clone());
         pm
     }
 
-    fn cached_real_icon(&mut self, target: &str, px: u32) -> Option<Pixmap> {
+    fn cached_real_icon(&mut self, target: &str, px: u32) -> Option<Arc<Pixmap>> {
         let k = (format!("real:{target}"), px);
         if let Some(pm) = self.icon_cache.get(&k) {
             return pm.clone();
         }
-        let pm = shell::extract_icon(target, px);
+        self.prune_icon_cache_if_needed();
+        let pm = shell::extract_icon(target, px).map(Arc::new);
         self.icon_cache.insert(k, pm.clone());
         pm
     }
@@ -1750,56 +1855,87 @@ impl App {
         }
 
         let now = Instant::now();
-        let prev = self.sys_slot.lock().map(|g| g.clone()).unwrap_or_else(|_| self.sys_state.clone());
-        let mut fast = sysctl::read_fast_snapshot(&prev);
-        // Never snap sliders back while the user is actively dragging or just committed a hardware change
-        if self.quick_drag == QuickDrag::Brightness || now < self.bright_user_until {
-            fast.brightness = self.sys_state.brightness;
-        }
-        if self.quick_drag == QuickDrag::Volume || now < self.vol_user_until {
-            fast.volume = self.sys_state.volume;
-            fast.muted = self.sys_state.muted;
-        }
-        let sys_changed = (fast.volume - self.sys_state.volume).abs() > 0.01
-            || fast.muted != self.sys_state.muted
-            || fast.battery_pct != self.sys_state.battery_pct
-            || fast.charging != self.sys_state.charging
-            || fast.wifi_connected != self.sys_state.wifi_connected
-            || fast.wifi_on != self.sys_state.wifi_on
-            || fast.bt_on != self.sys_state.bt_on
-            || fast.power_saver != self.sys_state.power_saver
-            || fast.dark_mode != self.sys_state.dark_mode
-            || fast.brightness != self.sys_state.brightness;
-        if sys_changed {
-            self.sys_state = fast.clone();
-            if let Ok(mut g) = self.sys_slot.lock() {
-                *g = fast;
+        let quick_open = self.open_flyout == OpenFlyout::QuickControl;
+        if self.sys_force_poll || quick_open || self.last_fast_sys_poll.elapsed() >= Duration::from_millis(1500) {
+            self.sys_force_poll = false;
+            self.last_fast_sys_poll = now;
+            let prev = self.sys_slot.lock().map(|g| g.clone()).unwrap_or_else(|_| self.sys_state.clone());
+            let mut fast = sysctl::read_fast_snapshot(&prev);
+            // Never snap sliders back while the user is actively dragging or just committed a hardware change
+            if self.quick_drag == QuickDrag::Brightness || now < self.bright_user_until {
+                fast.brightness = self.sys_state.brightness;
             }
-            self.tray_dirty = true;
-            if self.open_flyout == OpenFlyout::QuickControl {
-                self.fly_dirty = true;
+            if self.quick_drag == QuickDrag::Volume || now < self.vol_user_until {
+                fast.volume = self.sys_state.volume;
+                fast.muted = self.sys_state.muted;
+            }
+            let sys_changed = (fast.volume - self.sys_state.volume).abs() > 0.01
+                || fast.muted != self.sys_state.muted
+                || fast.battery_pct != self.sys_state.battery_pct
+                || fast.charging != self.sys_state.charging
+                || fast.wifi_connected != self.sys_state.wifi_connected
+                || fast.wifi_on != self.sys_state.wifi_on
+                || fast.bt_on != self.sys_state.bt_on
+                || fast.power_saver != self.sys_state.power_saver
+                || fast.dark_mode != self.sys_state.dark_mode
+                || fast.brightness != self.sys_state.brightness;
+            if sys_changed {
+                self.sys_state = fast.clone();
+                if let Ok(mut g) = self.sys_slot.lock() {
+                    *g = fast;
+                }
+                self.tray_dirty = true;
+                if quick_open {
+                    self.fly_dirty = true;
+                }
             }
         }
-        if self.last_sys_refresh.elapsed() >= Duration::from_secs(12) {
-            self.last_sys_refresh = Instant::now();
+        // Only run WMI / WinRT Radio full refresh while Quick Control is actively open
+        if quick_open && self.last_sys_refresh.elapsed() >= Duration::from_secs(12) {
+            self.last_sys_refresh = now;
             sysctl::spawn_full_refresh(self.sys_slot.clone());
         }
 
-        let sig = wallpaper::wallpaper_fingerprint();
-        if sig != self.wallpaper_sig {
-            self.wallpaper_sig = sig;
-            let band_h = ((760.0 * self.display.scale).round() as u32).min(self.display.height_px() as u32);
-            let strip = wallpaper::capture_bottom_band(self.display.rect, band_h);
-            self.backdrop = gpu::SharedBackdrop::upload(&strip).ok();
-            self.glyph_cache.clear();
-            self.dock_dirty = true;
-            self.tray_dirty = true;
-            self.fly_dirty = true;
-            self.winlist_dirty = true;
+        if self.last_wallpaper_poll.elapsed() >= Duration::from_secs(4) {
+            self.last_wallpaper_poll = now;
+            let sig = wallpaper::wallpaper_fingerprint();
+            if sig != self.wallpaper_sig {
+                self.wallpaper_sig = sig;
+                let band_h = ((BACKDROP_BAND_DIP * self.display.scale).round() as u32)
+                    .min(self.display.height_px() as u32);
+                let strip = wallpaper::capture_bottom_band(self.display.rect, band_h);
+                self.backdrop = gpu::SharedBackdrop::upload(&strip).ok();
+                self.glyph_cache.clear();
+                self.dock_dirty = true;
+                self.tray_dirty = true;
+                self.fly_dirty = true;
+                self.winlist_dirty = true;
+            }
         }
 
         self.refresh_dock_items();
         self.render_dirty(false);
+
+        // Guarded idle memory/GPU trim (only when truly idle with no active flyout or animation)
+        let is_idle = self.open_flyout == OpenFlyout::None
+            && self.winlist_item_idx.is_none()
+            && self.tooltip_cache_key.is_none()
+            && self.dock_hover_idx.is_none()
+            && self.tray_hover_zone.is_none()
+            && !self.anim_running
+            && !self.dock_dragging;
+        if is_idle && self.last_activity_at.elapsed() >= Duration::from_secs(15) {
+            let cooldown_ok = self
+                .last_ws_trim_at
+                .map(|t| t.elapsed() >= Duration::from_secs(120))
+                .unwrap_or(true);
+            if cooldown_ok {
+                self.last_ws_trim_at = Some(now);
+                self.text_cache.trim_to(40);
+                gpu::trim_gpu();
+                trim_process_working_set();
+            }
+        }
     }
 
     fn anim_tick(&mut self) {
@@ -5986,14 +6122,25 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
         }
         (ROLE_CTRL, WM_DISPLAYCHANGE | WM_DPICHANGED) => {
             app.display = display::Display::primary();
-            let band_h = ((760.0 * app.display.scale).round() as u32).min(app.display.height_px() as u32);
+            let band_h = ((BACKDROP_BAND_DIP * app.display.scale).round() as u32)
+                .min(app.display.height_px() as u32);
             let strip = wallpaper::capture_bottom_band(app.display.rect, band_h);
             app.backdrop = gpu::SharedBackdrop::upload(&strip).ok();
+            app.dock_gpu.clear_texture_cache();
+            app.tray_gpu.clear_texture_cache();
             app.relayout(true);
             if !app.fullscreen_hidden {
                 let _ = taskbar::reserve_bottom(app.ctrl_hwnd, app.display.rect, app.geom.reserve_px, CB_APPBAR);
             }
             app.render_dirty(true);
+        }
+        (ROLE_CTRL, WM_POWERBROADCAST | WM_SETTINGCHANGE) => {
+            app.sys_force_poll = true;
+            app.last_wallpaper_poll = Instant::now() - Duration::from_secs(10);
+        }
+        (ROLE_CTRL, WM_DEVICECHANGE) => {
+            sysctl::invalidate_audio_cache();
+            app.sys_force_poll = true;
         }
         (ROLE_CTRL, WM_QUERYENDSESSION | WM_ENDSESSION | WM_DESTROY) => {
             app.shutdown();
@@ -6442,5 +6589,34 @@ mod tests {
             WindowEntry { hwnd: HWND(2 as *mut _), title: "W2".into(), active: false },
         ];
         assert_eq!(pick_cycle_window(&inactive), Some(HWND(1 as *mut _)));
+    }
+
+    #[test]
+    fn dock_items_diff_detects_active_and_title_changes() {
+        let make = |title: &str, active: bool| {
+            vec![DockItem {
+                key: "exe_name:code.exe".into(),
+                target: "code.exe".into(),
+                name: "VS Code".into(),
+                pinned: true,
+                windows: vec![WindowEntry {
+                    hwnd: HWND(42 as *mut _),
+                    title: title.into(),
+                    active,
+                }],
+                icon_crisp_hash: 1,
+                icon_crisp: None,
+                icon_hi_hash: 2,
+                icon_hi: None,
+                hover_t: 0.0,
+            }]
+        };
+        let a = make("main.rs", true);
+        let b = make("main.rs", true);
+        let c = make("gpu.rs", true);
+        let d = make("main.rs", false);
+        assert!(dock_items_visually_equal(&a, &b));
+        assert!(!dock_items_visually_equal(&a, &c));
+        assert!(!dock_items_visually_equal(&a, &d));
     }
 }

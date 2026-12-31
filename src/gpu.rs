@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::mem::size_of;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use tiny_skia::Pixmap;
 use windows::core::{s, w, Interface};
@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -34,15 +34,40 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const FMT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
-const MAX_TEX_CACHE: usize = 320;
+const MAX_TEX_CACHE: usize = 96;
 
-static SHARED_D3D: LazyLock<Mutex<Option<(ID3D11Device, ID3D11DeviceContext)>>> = LazyLock::new(|| Mutex::new(None));
+#[derive(Clone)]
+struct GpuCore {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    factory: IDXGIFactory2,
+    dcomp: IDCompositionDevice,
+    vs_plate: ID3D11VertexShader,
+    ps_plate: ID3D11PixelShader,
+    vs_sprite: ID3D11VertexShader,
+    ps_sprite: ID3D11PixelShader,
+    ps_text_ct: ID3D11PixelShader,
+    layout: ID3D11InputLayout,
+    plate_cb: ID3D11Buffer,
+    sprite_cb: ID3D11Buffer,
+    vbuf: Arc<Mutex<(ID3D11Buffer, usize)>>,
+    sampler_linear: ID3D11SamplerState,
+    sampler_point: ID3D11SamplerState,
+    raster: ID3D11RasterizerState,
+    blend: ID3D11BlendState,
+    blend_ct: ID3D11BlendState,
+}
 
-pub fn shared_d3d() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
-    let mut slot = SHARED_D3D.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((dev, ctx)) = slot.as_ref() {
-        if unsafe { dev.GetDeviceRemovedReason() }.is_ok() {
-            return Ok((dev.clone(), ctx.clone()));
+// D3D11 immediate context has SetMultithreadProtected(true) and IDCompositionDevice is free-threaded.
+unsafe impl Send for GpuCore {}
+
+static SHARED_GPU: LazyLock<Mutex<Option<GpuCore>>> = LazyLock::new(|| Mutex::new(None));
+
+fn shared_core() -> windows::core::Result<GpuCore> {
+    let mut slot = SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(core) = slot.as_ref() {
+        if unsafe { core.dev.GetDeviceRemovedReason() }.is_ok() {
+            return Ok(core.clone());
         }
         *slot = None;
     }
@@ -68,8 +93,221 @@ pub fn shared_d3d() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)
             let _ = mt.SetMultithreadProtected(true);
         }
     }
-    *slot = Some((dev.clone(), ctx.clone()));
-    Ok((dev, ctx))
+    let core = build_gpu_core(dev, ctx)?;
+    *slot = Some(core.clone());
+    Ok(core)
+}
+
+pub fn shared_d3d() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let core = shared_core()?;
+    Ok((core.dev, core.ctx))
+}
+
+/// Hint the DXGI / D3D11 driver to reclaim idle temporary allocations and staging memory.
+pub fn trim_gpu() {
+    let core = {
+        let slot = SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+        slot.clone()
+    };
+    if let Some(core) = core {
+        unsafe {
+            core.ctx.ClearState();
+            core.ctx.Flush();
+            if let Ok(dxgi3) = core.dev.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+        }
+    }
+}
+
+fn build_gpu_core(dev: ID3D11Device, ctx: ID3D11DeviceContext) -> windows::core::Result<GpuCore> {
+    unsafe {
+        let dxgi: IDXGIDevice = dev.cast()?;
+        let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+
+        let vp_b = include_bytes!(concat!(env!("OUT_DIR"), "/glass_plate.vs"));
+        let pp_b = include_bytes!(concat!(env!("OUT_DIR"), "/glass_plate.ps"));
+        let vs_b = include_bytes!(concat!(env!("OUT_DIR"), "/glass_sprite.vs"));
+        let ps_b = include_bytes!(concat!(env!("OUT_DIR"), "/glass_sprite.ps"));
+        let ct_b = include_bytes!(concat!(env!("OUT_DIR"), "/glass_text_ct.ps"));
+
+        let (mut vs_plate, mut ps_plate, mut vs_sprite, mut ps_sprite, mut ps_text_ct) =
+            (None, None, None, None, None);
+        dev.CreateVertexShader(vp_b, None, Some(&mut vs_plate))?;
+        dev.CreatePixelShader(pp_b, None, Some(&mut ps_plate))?;
+        dev.CreateVertexShader(vs_b, None, Some(&mut vs_sprite))?;
+        dev.CreatePixelShader(ps_b, None, Some(&mut ps_sprite))?;
+        dev.CreatePixelShader(ct_b, None, Some(&mut ps_text_ct))?;
+
+        let elems = [
+            D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: s!("POSITION"),
+                Format: DXGI_FORMAT_R32G32_FLOAT,
+                AlignedByteOffset: 0,
+                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                ..Default::default()
+            },
+            D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: s!("TEXCOORD"),
+                SemanticIndex: 0,
+                Format: DXGI_FORMAT_R32G32_FLOAT,
+                AlignedByteOffset: 8,
+                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                ..Default::default()
+            },
+            D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: s!("COLOR"),
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                AlignedByteOffset: 16,
+                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                ..Default::default()
+            },
+            D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: s!("TEXCOORD"),
+                SemanticIndex: 1,
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                AlignedByteOffset: 32,
+                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                ..Default::default()
+            },
+            D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: s!("TEXCOORD"),
+                SemanticIndex: 2,
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                AlignedByteOffset: 48,
+                InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                ..Default::default()
+            },
+        ];
+        let mut layout = None;
+        dev.CreateInputLayout(&elems, vs_b, Some(&mut layout))?;
+
+        let mut plate_cb = None;
+        dev.CreateBuffer(
+            &D3D11_BUFFER_DESC {
+                ByteWidth: ((size_of::<PlateParams>() + 15) & !15) as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut plate_cb),
+        )?;
+
+        let mut sprite_cb = None;
+        dev.CreateBuffer(
+            &D3D11_BUFFER_DESC {
+                ByteWidth: ((size_of::<SpriteCB>() + 15) & !15) as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut sprite_cb),
+        )?;
+
+        let vbuf_cap = 512 * 6;
+        let mut vbuf = None;
+        dev.CreateBuffer(
+            &D3D11_BUFFER_DESC {
+                ByteWidth: (vbuf_cap * size_of::<SpriteVertex>()) as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut vbuf),
+        )?;
+
+        let mut sampler_linear = None;
+        dev.CreateSamplerState(
+            &D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            },
+            Some(&mut sampler_linear),
+        )?;
+
+        let mut sampler_point = None;
+        dev.CreateSamplerState(
+            &D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MaxLOD: 0.0,
+                ..Default::default()
+            },
+            Some(&mut sampler_point),
+        )?;
+
+        let mut raster = None;
+        dev.CreateRasterizerState(
+            &D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                ..Default::default()
+            },
+            Some(&mut raster),
+        )?;
+
+        let mut blend_desc = D3D11_BLEND_DESC::default();
+        blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut blend = None;
+        dev.CreateBlendState(&blend_desc, Some(&mut blend))?;
+
+        let mut blend_ct_desc = D3D11_BLEND_DESC::default();
+        blend_ct_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D11_BLEND_ONE,
+            DestBlend: D3D11_BLEND_INV_SRC1_COLOR,
+            BlendOp: D3D11_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D11_BLEND_ONE,
+            DestBlendAlpha: D3D11_BLEND_INV_SRC1_ALPHA,
+            BlendOpAlpha: D3D11_BLEND_OP_ADD,
+            RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let mut blend_ct = None;
+        dev.CreateBlendState(&blend_ct_desc, Some(&mut blend_ct))?;
+
+        Ok(GpuCore {
+            dev,
+            ctx,
+            factory,
+            dcomp,
+            vs_plate: vs_plate.unwrap(),
+            ps_plate: ps_plate.unwrap(),
+            vs_sprite: vs_sprite.unwrap(),
+            ps_sprite: ps_sprite.unwrap(),
+            ps_text_ct: ps_text_ct.unwrap(),
+            layout: layout.unwrap(),
+            plate_cb: plate_cb.unwrap(),
+            sprite_cb: sprite_cb.unwrap(),
+            vbuf: Arc::new(Mutex::new((vbuf.unwrap(), vbuf_cap))),
+            sampler_linear: sampler_linear.unwrap(),
+            sampler_point: sampler_point.unwrap(),
+            raster: raster.unwrap(),
+            blend: blend.unwrap(),
+            blend_ct: blend_ct.unwrap(),
+        })
+    }
 }
 
 #[repr(C)]
@@ -225,32 +463,15 @@ fn create_visual_window() -> windows::core::Result<HWND> {
 
 pub struct GlassSurface {
     pub vis_hwnd: HWND,
-    dev: ID3D11Device,
-    ctx: ID3D11DeviceContext,
-    swap: IDXGISwapChain1,
-    dcomp: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    ephemeral: bool,
+    core: GpuCore,
+    swap: Option<IDXGISwapChain1>,
+    target: Option<IDCompositionTarget>,
+    visual: Option<IDCompositionVisual>,
     rtv: Option<ID3D11RenderTargetView>,
     size: (u32, u32),
     win_origin: (i32, i32),
     visible: bool,
-
-    vs_plate: ID3D11VertexShader,
-    ps_plate: ID3D11PixelShader,
-    vs_sprite: ID3D11VertexShader,
-    ps_sprite: ID3D11PixelShader,
-    ps_text_ct: ID3D11PixelShader,
-    layout: ID3D11InputLayout,
-    plate_cb: ID3D11Buffer,
-    sprite_cb: ID3D11Buffer,
-    vbuf: ID3D11Buffer,
-    vbuf_cap: usize,
-    sampler_linear: ID3D11SamplerState,
-    sampler_point: ID3D11SamplerState,
-    raster: ID3D11RasterizerState,
-    blend: ID3D11BlendState,
-    blend_ct: ID3D11BlendState,
 
     textures: HashMap<u64, CachedTex>,
     frame_id: u64,
@@ -260,6 +481,7 @@ pub struct GlassSurface {
 
 impl Drop for GlassSurface {
     fn drop(&mut self) {
+        self.release_swapchain(false);
         if !self.vis_hwnd.0.is_null() {
             unsafe {
                 let _ = DestroyWindow(self.vis_hwnd);
@@ -270,247 +492,132 @@ impl Drop for GlassSurface {
 }
 
 impl GlassSurface {
+    /// Persistent surface (Dock / Tray capsule): keeps its visual HWND ready, shares GpuCore.
     pub fn new() -> windows::core::Result<Self> {
-        let vis_hwnd = create_visual_window()?;
-        match Self::build(vis_hwnd) {
-            Ok(s) => Ok(s),
-            Err(e) => {
-                unsafe {
-                    let _ = DestroyWindow(vis_hwnd);
+        Self::new_with_mode(false)
+    }
+
+    /// Ephemeral surface (Flyouts / Tooltip / WinList): zero SwapChain/VRAM/handles while hidden.
+    pub fn new_ephemeral() -> windows::core::Result<Self> {
+        Self::new_with_mode(true)
+    }
+
+    fn new_with_mode(ephemeral: bool) -> windows::core::Result<Self> {
+        let core = shared_core()?;
+        let vis_hwnd = if ephemeral {
+            HWND::default()
+        } else {
+            create_visual_window()?
+        };
+        Ok(Self {
+            vis_hwnd,
+            ephemeral,
+            core,
+            swap: None,
+            target: None,
+            visual: None,
+            rtv: None,
+            size: (0, 0),
+            win_origin: (0, 0),
+            visible: false,
+            textures: HashMap::new(),
+            frame_id: 0,
+            verts: if ephemeral { Vec::new() } else { Vec::with_capacity(256) },
+            batches: if ephemeral { Vec::new() } else { Vec::with_capacity(32) },
+        })
+    }
+
+    fn ensure_swapchain(&mut self, w: u32, h: u32) -> windows::core::Result<()> {
+        if self.vis_hwnd.0.is_null() {
+            self.vis_hwnd = create_visual_window()?;
+        }
+        unsafe {
+            if self.swap.is_none() {
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: w,
+                    Height: h,
+                    Format: FMT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    ..Default::default()
+                };
+                let swap = self.core.factory.CreateSwapChainForComposition(&self.core.dev, &desc, None)?;
+                let target = self.core.dcomp.CreateTargetForHwnd(self.vis_hwnd, true)?;
+                let visual = self.core.dcomp.CreateVisual()?;
+                visual.SetContent(&swap)?;
+                target.SetRoot(&visual)?;
+                self.core.dcomp.Commit()?;
+                self.swap = Some(swap);
+                self.target = Some(target);
+                self.visual = Some(visual);
+                self.size = (w, h);
+                self.recreate_rtv()?;
+            } else if self.size != (w, h) {
+                self.rtv = None;
+                self.core.ctx.OMSetRenderTargets(None, None);
+                self.core.ctx.Flush();
+                if let Some(ref swap) = self.swap {
+                    swap.ResizeBuffers(2, w, h, FMT, DXGI_SWAP_CHAIN_FLAG(0))?;
                 }
-                Err(e)
+                self.size = (w, h);
+                self.recreate_rtv()?;
             }
+        }
+        Ok(())
+    }
+
+    fn release_swapchain(&mut self, trim: bool) {
+        let had_gpu = self.swap.is_some() || !self.textures.is_empty();
+        if !had_gpu {
+            return;
+        }
+        self.rtv = None;
+        unsafe {
+            self.core.ctx.OMSetRenderTargets(None, None);
+        }
+        if let Some(ref v) = self.visual {
+            unsafe {
+                let _ = v.SetContent(None);
+            }
+        }
+        self.visual = None;
+        self.target = None;
+        self.swap = None;
+        self.size = (0, 0);
+        self.textures.clear();
+        self.textures.shrink_to_fit();
+        self.verts.clear();
+        self.verts.shrink_to_fit();
+        self.batches.clear();
+        self.batches.shrink_to_fit();
+        unsafe {
+            let _ = self.core.dcomp.Commit();
+        }
+        if trim {
+            trim_gpu();
         }
     }
 
-    fn build(vis_hwnd: HWND) -> windows::core::Result<Self> {
-        let (dev, ctx) = shared_d3d()?;
-        unsafe {
-            let dxgi: IDXGIDevice = dev.cast()?;
-            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: 16,
-                Height: 16,
-                Format: FMT,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                Scaling: DXGI_SCALING_STRETCH,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                ..Default::default()
-            };
-            let swap = factory.CreateSwapChainForComposition(&dev, &desc, None)?;
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target = dcomp.CreateTargetForHwnd(vis_hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
-            dcomp.Commit()?;
-
-            let vp_b = include_bytes!(concat!(env!("OUT_DIR"), "/glass_plate.vs"));
-            let pp_b = include_bytes!(concat!(env!("OUT_DIR"), "/glass_plate.ps"));
-            let vs_b = include_bytes!(concat!(env!("OUT_DIR"), "/glass_sprite.vs"));
-            let ps_b = include_bytes!(concat!(env!("OUT_DIR"), "/glass_sprite.ps"));
-            let ct_b = include_bytes!(concat!(env!("OUT_DIR"), "/glass_text_ct.ps"));
-
-            let (mut vs_plate, mut ps_plate, mut vs_sprite, mut ps_sprite, mut ps_text_ct) =
-                (None, None, None, None, None);
-            dev.CreateVertexShader(vp_b, None, Some(&mut vs_plate))?;
-            dev.CreatePixelShader(pp_b, None, Some(&mut ps_plate))?;
-            dev.CreateVertexShader(vs_b, None, Some(&mut vs_sprite))?;
-            dev.CreatePixelShader(ps_b, None, Some(&mut ps_sprite))?;
-            dev.CreatePixelShader(ct_b, None, Some(&mut ps_text_ct))?;
-
-            let elems = [
-                D3D11_INPUT_ELEMENT_DESC {
-                    SemanticName: s!("POSITION"),
-                    Format: DXGI_FORMAT_R32G32_FLOAT,
-                    AlignedByteOffset: 0,
-                    InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
-                    ..Default::default()
-                },
-                D3D11_INPUT_ELEMENT_DESC {
-                    SemanticName: s!("TEXCOORD"),
-                    SemanticIndex: 0,
-                    Format: DXGI_FORMAT_R32G32_FLOAT,
-                    AlignedByteOffset: 8,
-                    InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
-                    ..Default::default()
-                },
-                D3D11_INPUT_ELEMENT_DESC {
-                    SemanticName: s!("COLOR"),
-                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-                    AlignedByteOffset: 16,
-                    InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
-                    ..Default::default()
-                },
-                D3D11_INPUT_ELEMENT_DESC {
-                    SemanticName: s!("TEXCOORD"),
-                    SemanticIndex: 1,
-                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-                    AlignedByteOffset: 32,
-                    InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
-                    ..Default::default()
-                },
-                D3D11_INPUT_ELEMENT_DESC {
-                    SemanticName: s!("TEXCOORD"),
-                    SemanticIndex: 2,
-                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-                    AlignedByteOffset: 48,
-                    InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
-                    ..Default::default()
-                },
-            ];
-            let mut layout = None;
-            dev.CreateInputLayout(&elems, vs_b, Some(&mut layout))?;
-
-            let mut plate_cb = None;
-            dev.CreateBuffer(
-                &D3D11_BUFFER_DESC {
-                    ByteWidth: ((size_of::<PlateParams>() + 15) & !15) as u32,
-                    Usage: D3D11_USAGE_DYNAMIC,
-                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                    ..Default::default()
-                },
-                None,
-                Some(&mut plate_cb),
-            )?;
-
-            let mut sprite_cb = None;
-            dev.CreateBuffer(
-                &D3D11_BUFFER_DESC {
-                    ByteWidth: ((size_of::<SpriteCB>() + 15) & !15) as u32,
-                    Usage: D3D11_USAGE_DYNAMIC,
-                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                    ..Default::default()
-                },
-                None,
-                Some(&mut sprite_cb),
-            )?;
-
-            let vbuf_cap = 1024 * 6;
-            let mut vbuf = None;
-            dev.CreateBuffer(
-                &D3D11_BUFFER_DESC {
-                    ByteWidth: (vbuf_cap * size_of::<SpriteVertex>()) as u32,
-                    Usage: D3D11_USAGE_DYNAMIC,
-                    BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                    ..Default::default()
-                },
-                None,
-                Some(&mut vbuf),
-            )?;
-
-            let mut sampler_linear = None;
-            dev.CreateSamplerState(
-                &D3D11_SAMPLER_DESC {
-                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                    MaxLOD: f32::MAX,
-                    ..Default::default()
-                },
-                Some(&mut sampler_linear),
-            )?;
-
-            let mut sampler_point = None;
-            dev.CreateSamplerState(
-                &D3D11_SAMPLER_DESC {
-                    Filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
-                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                    MaxLOD: 0.0,
-                    ..Default::default()
-                },
-                Some(&mut sampler_point),
-            )?;
-
-            let mut raster = None;
-            dev.CreateRasterizerState(
-                &D3D11_RASTERIZER_DESC {
-                    FillMode: D3D11_FILL_SOLID,
-                    CullMode: D3D11_CULL_NONE,
-                    ..Default::default()
-                },
-                Some(&mut raster),
-            )?;
-
-            let mut blend_desc = D3D11_BLEND_DESC::default();
-            blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
-                BlendEnable: true.into(),
-                SrcBlend: D3D11_BLEND_ONE,
-                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
-                BlendOp: D3D11_BLEND_OP_ADD,
-                SrcBlendAlpha: D3D11_BLEND_ONE,
-                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
-                BlendOpAlpha: D3D11_BLEND_OP_ADD,
-                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-            };
-            let mut blend = None;
-            dev.CreateBlendState(&blend_desc, Some(&mut blend))?;
-
-            let mut blend_ct_desc = D3D11_BLEND_DESC::default();
-            blend_ct_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
-                BlendEnable: true.into(),
-                SrcBlend: D3D11_BLEND_ONE,
-                DestBlend: D3D11_BLEND_INV_SRC1_COLOR,
-                BlendOp: D3D11_BLEND_OP_ADD,
-                SrcBlendAlpha: D3D11_BLEND_ONE,
-                DestBlendAlpha: D3D11_BLEND_INV_SRC1_ALPHA,
-                BlendOpAlpha: D3D11_BLEND_OP_ADD,
-                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-            };
-            let mut blend_ct = None;
-            dev.CreateBlendState(&blend_ct_desc, Some(&mut blend_ct))?;
-
-            let mut s = Self {
-                vis_hwnd,
-                dev,
-                ctx,
-                swap,
-                dcomp,
-                _target: target,
-                _visual: visual,
-                rtv: None,
-                size: (16, 16),
-                win_origin: (0, 0),
-                visible: false,
-                vs_plate: vs_plate.unwrap(),
-                ps_plate: ps_plate.unwrap(),
-                vs_sprite: vs_sprite.unwrap(),
-                ps_sprite: ps_sprite.unwrap(),
-                ps_text_ct: ps_text_ct.unwrap(),
-                layout: layout.unwrap(),
-                plate_cb: plate_cb.unwrap(),
-                sprite_cb: sprite_cb.unwrap(),
-                vbuf: vbuf.unwrap(),
-                vbuf_cap,
-                sampler_linear: sampler_linear.unwrap(),
-                sampler_point: sampler_point.unwrap(),
-                raster: raster.unwrap(),
-                blend: blend.unwrap(),
-                blend_ct: blend_ct.unwrap(),
-                textures: HashMap::new(),
-                frame_id: 0,
-                verts: Vec::with_capacity(512),
-                batches: Vec::with_capacity(64),
-            };
-            s.recreate_rtv()?;
-            Ok(s)
+    pub fn clear_texture_cache(&mut self) {
+        if !self.textures.is_empty() {
+            self.textures.clear();
+            self.textures.shrink_to_fit();
         }
     }
 
     fn recreate_rtv(&mut self) -> windows::core::Result<()> {
+        let Some(ref swap) = self.swap else {
+            self.rtv = None;
+            return Ok(());
+        };
         unsafe {
-            let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            let back: ID3D11Texture2D = swap.GetBuffer(0)?;
             let mut rtv = None;
-            self.dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+            self.core.dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
             self.rtv = rtv;
         }
         Ok(())
@@ -520,15 +627,12 @@ impl GlassSurface {
         let w = w.max(1);
         let h = h.max(1);
         self.win_origin = (x, y);
+        if !show && self.ephemeral {
+            self.hide();
+            return Ok(());
+        }
+        self.ensure_swapchain(w, h)?;
         unsafe {
-            if self.size != (w, h) {
-                self.rtv = None;
-                self.ctx.OMSetRenderTargets(None, None);
-                self.ctx.Flush();
-                self.swap.ResizeBuffers(2, w, h, FMT, DXGI_SWAP_CHAIN_FLAG(0))?;
-                self.size = (w, h);
-                self.recreate_rtv()?;
-            }
             let _ = SetWindowPos(self.vis_hwnd, HWND_TOPMOST, x, y, w as i32, h as i32, SWP_NOACTIVATE);
             if show != self.visible {
                 let _ = ShowWindow(self.vis_hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -539,11 +643,14 @@ impl GlassSurface {
     }
 
     pub fn hide(&mut self) {
-        if self.visible {
+        if self.visible && !self.vis_hwnd.0.is_null() {
             unsafe {
                 let _ = ShowWindow(self.vis_hwnd, SW_HIDE);
             }
             self.visible = false;
+        }
+        if self.ephemeral {
+            self.release_swapchain(true);
         }
     }
 
@@ -645,17 +752,17 @@ impl GlassSurface {
                     ..Default::default()
                 };
                 let mut tex = None;
-                if self.dev.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
+                if self.core.dev.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
                     return;
                 }
                 let tex = tex.unwrap();
-                self.ctx.UpdateSubresource(&tex, 0, None, data.as_ptr().cast(), w * 4, 0);
+                self.core.ctx.UpdateSubresource(&tex, 0, None, data.as_ptr().cast(), w * 4, 0);
                 let mut srv = None;
-                if self.dev.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_err() {
+                if self.core.dev.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_err() {
                     return;
                 }
                 let srv = srv.unwrap();
-                self.ctx.GenerateMips(&srv);
+                self.core.ctx.GenerateMips(&srv);
                 (tex, srv)
             } else {
                 let desc = D3D11_TEXTURE2D_DESC {
@@ -675,12 +782,12 @@ impl GlassSurface {
                     SysMemSlicePitch: 0,
                 };
                 let mut tex = None;
-                if self.dev.CreateTexture2D(&desc, Some(&init), Some(&mut tex)).is_err() {
+                if self.core.dev.CreateTexture2D(&desc, Some(&init), Some(&mut tex)).is_err() {
                     return;
                 }
                 let tex = tex.unwrap();
                 let mut srv = None;
-                if self.dev.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_err() {
+                if self.core.dev.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_err() {
                     return;
                 }
                 (tex, srv.unwrap())
@@ -748,10 +855,14 @@ impl GlassSurface {
     }
 
     pub fn present(&mut self, plates: &[PlateParams], backdrop: Option<&SharedBackdrop>) -> windows::core::Result<()> {
-        let Some(rtv) = self.rtv.clone() else {
+        let (Some(rtv), Some(swap)) = (self.rtv.clone(), self.swap.clone()) else {
             return Ok(());
         };
         let (w, h) = self.size;
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let ctx = &self.core.ctx;
         unsafe {
             let vp = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
@@ -761,47 +872,47 @@ impl GlassSurface {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
-            self.ctx.RSSetViewports(Some(&[vp]));
-            self.ctx.RSSetState(&self.raster);
-            self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
-            self.ctx.OMSetBlendState(&self.blend, None, 0xFFFF_FFFF);
-            self.ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.RSSetState(&self.core.raster);
+            ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 0.0]);
+            ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
+            ctx.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-            let smps = [Some(self.sampler_linear.clone()), Some(self.sampler_point.clone())];
-            self.ctx.PSSetSamplers(0, Some(&smps));
+            let smps = [Some(self.core.sampler_linear.clone()), Some(self.core.sampler_point.clone())];
+            ctx.PSSetSamplers(0, Some(&smps));
 
             // Pass 1: Analytical Liquid Glass plates
-            self.ctx.IASetInputLayout(None);
-            self.ctx.VSSetShader(&self.vs_plate, None);
-            self.ctx.PSSetShader(&self.ps_plate, None);
+            ctx.IASetInputLayout(None);
+            ctx.VSSetShader(&self.core.vs_plate, None);
+            ctx.PSSetShader(&self.core.ps_plate, None);
             let bd_srv = [backdrop.map(|b| b.srv.clone())];
-            self.ctx.PSSetShaderResources(0, Some(&bd_srv));
+            ctx.PSSetShaderResources(0, Some(&bd_srv));
 
             for plate in plates {
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                if self
-                    .ctx
-                    .Map(&self.plate_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                if ctx
+                    .Map(&self.core.plate_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
                     .is_ok()
                 {
                     *(mapped.pData as *mut PlateParams) = *plate;
-                    self.ctx.Unmap(&self.plate_cb, 0);
+                    ctx.Unmap(&self.core.plate_cb, 0);
                 }
-                let cb = [Some(self.plate_cb.clone())];
-                self.ctx.VSSetConstantBuffers(0, Some(&cb));
-                self.ctx.PSSetConstantBuffers(0, Some(&cb));
-                self.ctx.Draw(3, 0);
+                let cb = [Some(self.core.plate_cb.clone())];
+                ctx.VSSetConstantBuffers(0, Some(&cb));
+                ctx.PSSetConstantBuffers(0, Some(&cb));
+                ctx.Draw(3, 0);
             }
 
             // Pass 2: Batched SDF Primitives, Icons, and ClearType Subpixel Text
             if !self.verts.is_empty() {
-                if self.verts.len() > self.vbuf_cap {
-                    self.vbuf_cap = self.verts.len().next_power_of_two();
+                let mut vb_guard = self.core.vbuf.lock().unwrap_or_else(|e| e.into_inner());
+                if self.verts.len() > vb_guard.1 {
+                    let next_cap = self.verts.len().next_power_of_two();
                     let mut nb = None;
-                    self.dev.CreateBuffer(
+                    self.core.dev.CreateBuffer(
                         &D3D11_BUFFER_DESC {
-                            ByteWidth: (self.vbuf_cap * size_of::<SpriteVertex>()) as u32,
+                            ByteWidth: (next_cap * size_of::<SpriteVertex>()) as u32,
                             Usage: D3D11_USAGE_DYNAMIC,
                             BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
                             CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
@@ -810,12 +921,12 @@ impl GlassSurface {
                         None,
                         Some(&mut nb),
                     )?;
-                    self.vbuf = nb.unwrap();
+                    vb_guard.0 = nb.unwrap();
+                    vb_guard.1 = next_cap;
                 }
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                if self
-                    .ctx
-                    .Map(&self.vbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                if ctx
+                    .Map(&vb_guard.0, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
                     .is_ok()
                 {
                     std::ptr::copy_nonoverlapping(
@@ -823,67 +934,65 @@ impl GlassSurface {
                         mapped.pData as *mut SpriteVertex,
                         self.verts.len(),
                     );
-                    self.ctx.Unmap(&self.vbuf, 0);
+                    ctx.Unmap(&vb_guard.0, 0);
                 }
                 let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
-                if self
-                    .ctx
-                    .Map(&self.sprite_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped_cb))
+                if ctx
+                    .Map(&self.core.sprite_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped_cb))
                     .is_ok()
                 {
                     *(mapped_cb.pData as *mut SpriteCB) = SpriteCB {
                         win_size: [w as f32, h as f32],
                         pad: [0.0, 0.0],
                     };
-                    self.ctx.Unmap(&self.sprite_cb, 0);
+                    ctx.Unmap(&self.core.sprite_cb, 0);
                 }
 
                 let stride = size_of::<SpriteVertex>() as u32;
                 let offset = 0u32;
-                self.ctx.IASetInputLayout(&self.layout);
-                self.ctx
-                    .IASetVertexBuffers(0, 1, Some(&Some(self.vbuf.clone())), Some(&stride), Some(&offset));
-                self.ctx.VSSetShader(&self.vs_sprite, None);
-                let scb = [Some(self.sprite_cb.clone())];
-                self.ctx.VSSetConstantBuffers(1, Some(&scb));
-                self.ctx.PSSetConstantBuffers(1, Some(&scb));
+                ctx.IASetInputLayout(&self.core.layout);
+                ctx.IASetVertexBuffers(0, 1, Some(&Some(vb_guard.0.clone())), Some(&stride), Some(&offset));
+                ctx.VSSetShader(&self.core.vs_sprite, None);
+                let scb = [Some(self.core.sprite_cb.clone())];
+                ctx.VSSetConstantBuffers(1, Some(&scb));
+                ctx.PSSetConstantBuffers(1, Some(&scb));
 
                 let mut ct_active = false;
-                self.ctx.PSSetShader(&self.ps_sprite, None);
-                self.ctx.OMSetBlendState(&self.blend, None, 0xFFFF_FFFF);
+                ctx.PSSetShader(&self.core.ps_sprite, None);
+                ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
 
                 for b in &self.batches {
                     match *b {
                         Batch::Solid { start, count } => {
                             if ct_active {
-                                self.ctx.PSSetShader(&self.ps_sprite, None);
-                                self.ctx.OMSetBlendState(&self.blend, None, 0xFFFF_FFFF);
+                                ctx.PSSetShader(&self.core.ps_sprite, None);
+                                ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
                                 ct_active = false;
                             }
-                            self.ctx.Draw(count, start);
+                            ctx.Draw(count, start);
                         }
                         Batch::Textured { key, start, count } => {
                             if ct_active {
-                                self.ctx.PSSetShader(&self.ps_sprite, None);
-                                self.ctx.OMSetBlendState(&self.blend, None, 0xFFFF_FFFF);
+                                ctx.PSSetShader(&self.core.ps_sprite, None);
+                                ctx.OMSetBlendState(&self.core.blend, None, 0xFFFF_FFFF);
                                 ct_active = false;
                             }
                             if let Some(t) = self.textures.get(&key) {
                                 let srv = [Some(t.srv.clone())];
-                                self.ctx.PSSetShaderResources(0, Some(&srv));
-                                self.ctx.Draw(count, start);
+                                ctx.PSSetShaderResources(0, Some(&srv));
+                                ctx.Draw(count, start);
                             }
                         }
                         Batch::ClearType { key, start, count } => {
                             if !ct_active {
-                                self.ctx.PSSetShader(&self.ps_text_ct, None);
-                                self.ctx.OMSetBlendState(&self.blend_ct, None, 0xFFFF_FFFF);
+                                ctx.PSSetShader(&self.core.ps_text_ct, None);
+                                ctx.OMSetBlendState(&self.core.blend_ct, None, 0xFFFF_FFFF);
                                 ct_active = true;
                             }
                             if let Some(t) = self.textures.get(&key) {
                                 let srv = [Some(t.srv.clone())];
-                                self.ctx.PSSetShaderResources(0, Some(&srv));
-                                self.ctx.Draw(count, start);
+                                ctx.PSSetShaderResources(0, Some(&srv));
+                                ctx.Draw(count, start);
                             }
                         }
                     }
@@ -891,9 +1000,9 @@ impl GlassSurface {
             }
 
             let none_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
-            self.ctx.PSSetShaderResources(0, Some(&none_srv));
-            self.swap.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)).ok()?;
-            self.dcomp.Commit()?;
+            ctx.PSSetShaderResources(0, Some(&none_srv));
+            swap.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)).ok()?;
+            self.core.dcomp.Commit()?;
         }
         Ok(())
     }

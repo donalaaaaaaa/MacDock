@@ -242,9 +242,12 @@ impl IDWriteTextRenderer_Impl for ClearTypeRenderer_Impl {
     }
 }
 
+const MAX_TEXT_CACHE: usize = 96;
+
 #[derive(Default)]
 pub struct DirectWriteCache {
-    map: HashMap<(String, String, u32, i32, bool), GlyphMask>,
+    map: HashMap<(String, String, u32, i32, bool), (GlyphMask, u64)>,
+    tick: u64,
 }
 
 impl DirectWriteCache {
@@ -262,6 +265,18 @@ impl DirectWriteCache {
         self.get_with_face("Segoe Fluent Icons", glyph, px, 400, true)
     }
 
+    /// Evict cold entries (e.g. after closing a flyout) while keeping hot dock/tray glyphs warm.
+    pub fn trim_to(&mut self, max_keep: usize) {
+        if self.map.len() <= max_keep {
+            return;
+        }
+        let mut ages: Vec<u64> = self.map.values().map(|(_, t)| *t).collect();
+        ages.sort_unstable();
+        let cutoff = ages[ages.len().saturating_sub(max_keep)];
+        self.map.retain(|_, (_, t)| *t >= cutoff);
+        self.map.shrink_to_fit();
+    }
+
     fn get_with_face(
         &mut self,
         face: &str,
@@ -274,15 +289,18 @@ impl DirectWriteCache {
             return None;
         }
         let px = px.max(9);
+        self.tick = self.tick.wrapping_add(1);
+        let now_tick = self.tick;
         let key_t = (face.to_string(), text.to_string(), px, weight, grayscale_only);
-        if let Some(hit) = self.map.get(&key_t) {
+        if let Some((hit, last)) = self.map.get_mut(&key_t) {
+            *last = now_tick;
             return Some(hit.clone());
         }
-        if self.map.len() > 300 {
-            self.map.clear();
+        if self.map.len() >= MAX_TEXT_CACHE {
+            self.trim_to(MAX_TEXT_CACHE / 2);
         }
         let mask = rasterize_uncached(face, text, px, weight, grayscale_only)?;
-        self.map.insert(key_t, mask.clone());
+        self.map.insert(key_t, (mask.clone(), now_tick));
         Some(mask)
     }
 }
@@ -375,5 +393,9 @@ mod tests {
         let clk = cache.get_or_rasterize("16:18", 19, 600).expect("clock glyph");
         assert!(clk.w >= 30 && clk.h >= 14);
         assert!(clk.bgra.chunks_exact(4).any(|p| p[0] != p[2]), "expected RGB subpixel coverage");
+        let _ = cache.get_or_rasterize("2026/12/31", 11, 400).expect("date glyph");
+        let _ = cache.get_or_rasterize("Wi-Fi", 12, 500).expect("wifi glyph");
+        cache.trim_to(2);
+        assert!(cache.map.len() <= 2);
     }
 }
