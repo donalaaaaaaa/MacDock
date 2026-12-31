@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "crates/macdock-glass", "crates/macdock-ipc", "crates/macdock-telemetry", "apps/mactaskmgr", "installer"]
-default-members = [".", "crates/macdock-glass", "crates/macdock-ipc", "crates/macdock-telemetry", "apps/mactaskmgr"]
+members = [".", "crates/macdock-glass", "crates/macdock-ipc", "crates/macdock-telemetry", "apps/mactaskmgr", "apps/macdock-ifeo-shim", "installer"]
+default-members = [".", "crates/macdock-glass", "crates/macdock-ipc", "crates/macdock-telemetry", "apps/mactaskmgr", "apps/macdock-ifeo-shim"]
 
 [package]
 name = "winbar-a"
@@ -81,4 +81,9 @@ embed-manifest = "1.4"
 opt-level = 3
 lto = "thin"
 codegen-units = 2
+panic = "abort"
 strip = true
+
+[profile.release.package.macdock-ifeo-shim]
+opt-level = "z"
+codegen-units = 1

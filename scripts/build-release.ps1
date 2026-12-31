@@ -24,14 +24,16 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
     }
 
-    Write-Host "[2/5] Building release MacDock + MacTaskMgr binaries..." -ForegroundColor Yellow
-    cargo build --release -p winbar-a -p mactaskmgr
+    Write-Host "[2/5] Building release MacDock + MacTaskMgr + IFEO shim binaries..." -ForegroundColor Yellow
+    cargo build --release -p winbar-a -p mactaskmgr -p macdock-ifeo-shim
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 
     $RawExe = Join-Path $Root "target\release\winbar-a.exe"
     $TaskMgrExe = Join-Path $Root "target\release\mactaskmgr.exe"
+    $IfeoShimExe = Join-Path $Root "target\release\macdock-ifeo-shim.exe"
     if (-not (Test-Path $RawExe)) { throw "Missing release binary: $RawExe" }
     if (-not (Test-Path $TaskMgrExe)) { throw "Missing release binary: $TaskMgrExe" }
+    if (-not (Test-Path $IfeoShimExe)) { throw "Missing release binary: $IfeoShimExe" }
 
     $DistDir = Join-Path $Root "dist"
     $PortableName = "MacDock-v$Version-portable"
@@ -45,6 +47,7 @@ try {
 
     Copy-Item $RawExe (Join-Path $PortableDir "MacDock.exe") -Force
     Copy-Item $TaskMgrExe (Join-Path $PortableDir "MacTaskMgr.exe") -Force
+    Copy-Item $IfeoShimExe (Join-Path $PortableDir "macdock-ifeo-shim.exe") -Force
     Set-Content -Path (Join-Path $PortableDir "portable.flag") -Value "portable=1" -Encoding Ascii
     Copy-Item (Join-Path $Root "nilesoft\*.nss") (Join-Path $PortableDir "nilesoft\") -Force
     Copy-Item (Join-Path $Root "docs\使用说明.md") (Join-Path $PortableDir "使用说明.md") -Force
@@ -52,6 +55,9 @@ try {
 
     $RestoreCmd = "@echo off`r`nchcp 65001 >nul`r`n`"%~dp0MacDock.exe`" --restore`r`necho Windows 11 原生任务栏已恢复。`r`ntimeout /t 2 >nul`r`n"
     [System.IO.File]::WriteAllText((Join-Path $PortableDir "恢复原生任务栏.cmd"), $RestoreCmd, [System.Text.UTF8Encoding]::new($false))
+    $IfeoRegOut = Join-Path $PortableDir "恢复原生任务管理器_IFEO.reg"
+    $regProc = Start-Process -FilePath (Join-Path $PortableDir "MacDock.exe") -ArgumentList @("--generate-ifeo-recovery", "`"$IfeoRegOut`"") -Wait -PassThru
+    if ($regProc.ExitCode -ne 0 -or -not (Test-Path $IfeoRegOut)) { throw "Failed to generate offline IFEO recovery .reg" }
 
     if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
     Compress-Archive -Path $PortableDir -DestinationPath $PortableZip -CompressionLevel Optimal -Force
@@ -76,7 +82,9 @@ try {
             if (-not (Test-Path (Join-Path $SmokeDir "data\config.json"))) {
                 throw "Portable mode did not write config.json under local data\ directory"
             }
-            Write-Host "      Portable smoke test & local data\config.json verified OK." -ForegroundColor DarkGreen
+            $shimProc = Start-Process -FilePath (Join-Path $PortableDir "macdock-ifeo-shim.exe") -ArgumentList "--smoke-test" -Wait -PassThru
+            if ($shimProc.ExitCode -ne 0) { throw "macdock-ifeo-shim smoke-test failed (exit=$($shimProc.ExitCode))" }
+            Write-Host "      Portable smoke test, IFEO shim smoke test & local data\config.json verified OK." -ForegroundColor DarkGreen
         } finally {
             if (Test-Path $SmokeDir) { Remove-Item $SmokeDir -Recurse -Force -ErrorAction SilentlyContinue }
         }

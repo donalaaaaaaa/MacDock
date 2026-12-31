@@ -1,0 +1,666 @@
+//! Safe L2 IFEO (Image File Execution Options) Task Manager takeover & atomic recovery.
+//!
+//! Security invariants:
+//! 1. **Privilege-Escalation Guard**: Refuses to register HKLM IFEO pointing to any user-writable
+//!    profile directory (`%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%`, `%USERPROFILE%`, `C:\Users\...`).
+//!    Requires an ACL-protected system install directory (e.g. `C:\Program Files\MacDock\macdock-ifeo-shim.exe`).
+//! 2. **Write-Ahead Dual-View Snapshot**: Records both 64-bit (`RegView::Native64`) and 32-bit
+//!    (`RegView::Wow6432`) `Debugger` baselines into `RestoreManifest` (`tag = "taskmgr_ifeo"`)
+//!    atomically on disk BEFORE mutating HKLM.
+//! 3. **Atomic Dual-View Cleanup & Offline Recovery**: `disable_taskmgr_ifeo` cleans both 64-bit and
+//!    `WOW6432Node` views, and `generate_offline_recovery_reg()` produces a standalone `.reg` file
+//!    capable of removing `Debugger` from both views in Safe Mode or WinRE.
+
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use crate::restore::{
+    read_reg_value, write_reg_value, RegEntrySnapshot, RegRoot, RegValue, RegView, RestoreManifest,
+};
+
+pub const TASKMGR_IFEO_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
+pub const IFEO_DEBUGGER_VALUE: &str = "Debugger";
+pub const IFEO_MANIFEST_TAG: &str = "taskmgr_ifeo";
+pub const OFFLINE_RECOVERY_REG_FILENAME: &str = "恢复原生任务管理器_IFEO.reg";
+
+const BOTH_VIEWS: [RegView; 2] = [RegView::Native64, RegView::Wow6432];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IfeoError {
+    UnsafeShimPath(String),
+    ShimNotFound(PathBuf),
+    ManifestIo(String),
+    RegistryAccessDenied(String),
+    RegistryWriteFailed(String),
+}
+
+impl fmt::Display for IfeoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IfeoError::UnsafeShimPath(msg) => write!(f, "IFEO shim path rejected: {msg}"),
+            IfeoError::ShimNotFound(p) => write!(f, "IFEO shim binary does not exist: {}", p.display()),
+            IfeoError::ManifestIo(msg) => write!(f, "Failed to persist restore manifest: {msg}"),
+            IfeoError::RegistryAccessDenied(msg) => {
+                write!(f, "Administrator elevation required to modify HKLM IFEO: {msg}")
+            }
+            IfeoError::RegistryWriteFailed(msg) => write!(f, "HKLM IFEO registry write failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for IfeoError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IfeoStatus {
+    pub native64: RegValue,
+    pub wow6432: RegValue,
+}
+
+impl IfeoStatus {
+    fn value_is_macdock(val: &RegValue) -> bool {
+        match val {
+            RegValue::Sz(s) | RegValue::ExpandSz(s) => {
+                let lower = s.to_ascii_lowercase();
+                lower.contains("macdock-ifeo-shim") || lower.contains("mactaskmgr")
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_macdock_active(&self) -> bool {
+        Self::value_is_macdock(&self.native64) || Self::value_is_macdock(&self.wow6432)
+    }
+
+    pub fn has_any_debugger(&self) -> bool {
+        !matches!(self.native64, RegValue::Absent) || !matches!(self.wow6432, RegValue::Absent)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IfeoDisableReport {
+    pub manifest_restored: usize,
+    pub manifest_remaining: usize,
+    pub cleared_native64: bool,
+    pub cleared_wow6432: bool,
+    pub needs_elevation: bool,
+}
+
+/// Abstract registry backend so unit tests can thoroughly verify dual-view enable/rollback/disable
+/// transactions without ever touching live HKLM on the host machine.
+trait RegBackend {
+    fn read(&self, root: RegRoot, view: RegView, subkey: &str, value_name: &str) -> RegValue;
+    fn write(&mut self, root: RegRoot, view: RegView, subkey: &str, value_name: &str, val: &RegValue) -> bool;
+}
+
+struct LiveWindowsReg;
+
+impl RegBackend for LiveWindowsReg {
+    fn read(&self, root: RegRoot, view: RegView, subkey: &str, value_name: &str) -> RegValue {
+        read_reg_value(root, view, subkey, value_name)
+    }
+
+    fn write(&mut self, root: RegRoot, view: RegView, subkey: &str, value_name: &str, val: &RegValue) -> bool {
+        write_reg_value(root, view, subkey, value_name, val)
+    }
+}
+
+fn normalize_windows_path_lower(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn is_under_root(norm_path: &str, norm_root: &str) -> bool {
+    if norm_root.is_empty() {
+        return false;
+    }
+    if norm_path == norm_root {
+        return true;
+    }
+    norm_path
+        .strip_prefix(norm_root)
+        .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+fn default_allowed_program_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(v) = std::env::var_os(key) {
+            let p = PathBuf::from(v);
+            if !p.as_os_str().is_empty() {
+                roots.push(p);
+            }
+        }
+    }
+    if roots.is_empty() {
+        roots.push(PathBuf::from(r"C:\Program Files"));
+        roots.push(PathBuf::from(r"C:\Program Files (x86)"));
+    }
+    roots
+}
+
+fn default_denied_user_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for key in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP", "PUBLIC"] {
+        if let Some(v) = std::env::var_os(key) {
+            let p = PathBuf::from(v);
+            if !p.as_os_str().is_empty() {
+                roots.push(p);
+            }
+        }
+    }
+    roots
+}
+
+/// Validates that `shim_path` points to an `.exe` located inside an ACL-protected directory
+/// (e.g. `C:\Program Files\MacDock\macdock-ifeo-shim.exe`) and NEVER inside user-writable
+/// directories (`%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%`, `%USERPROFILE%`, `\Users\...`).
+pub fn validate_ifeo_shim_path(shim_path: &Path) -> Result<PathBuf, IfeoError> {
+    let allowed = default_allowed_program_roots();
+    let denied = default_denied_user_roots();
+    validate_shim_path_with_roots(shim_path, &allowed, &denied)
+}
+
+fn validate_shim_path_with_roots(
+    shim_path: &Path,
+    allowed_roots: &[PathBuf],
+    denied_roots: &[PathBuf],
+) -> Result<PathBuf, IfeoError> {
+    let raw = shim_path.to_string_lossy();
+    if raw.is_empty() {
+        return Err(IfeoError::UnsafeShimPath("path is empty".into()));
+    }
+    if raw.contains('"') || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+        return Err(IfeoError::UnsafeShimPath(
+            "path contains forbidden quotes or control characters".into(),
+        ));
+    }
+    if raw.starts_with(r"\\") && !raw.starts_with(r"\\?\") {
+        return Err(IfeoError::UnsafeShimPath("UNC network paths are forbidden for HKLM IFEO".into()));
+    }
+    if !shim_path.is_absolute() {
+        return Err(IfeoError::UnsafeShimPath(
+            "shim path must be an absolute Windows path".into(),
+        ));
+    }
+    for comp in shim_path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(IfeoError::UnsafeShimPath(
+                "path traversal ('..') is forbidden for HKLM IFEO".into(),
+            ));
+        }
+    }
+
+    let is_exe = shim_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !is_exe {
+        return Err(IfeoError::UnsafeShimPath("IFEO shim target must be a .exe binary".into()));
+    }
+
+    let norm = normalize_windows_path_lower(shim_path);
+
+    // Block generic \users\ or \temp\ segments regardless of environment variable overrides.
+    if norm.contains(r"\users\") || norm.contains(r"\appdata\") || norm.contains(r"\temp\") {
+        return Err(IfeoError::UnsafeShimPath(format!(
+            "user-writable profile or temp directory is forbidden to prevent local privilege escalation: {}",
+            shim_path.display()
+        )));
+    }
+
+    for denied in denied_roots {
+        let d_norm = normalize_windows_path_lower(denied);
+        if is_under_root(&norm, &d_norm) {
+            return Err(IfeoError::UnsafeShimPath(format!(
+                "path is inside user-writable directory ({}) and forbidden for HKLM IFEO: {}",
+                denied.display(),
+                shim_path.display()
+            )));
+        }
+    }
+
+    let in_allowed = allowed_roots.iter().any(|root| {
+        let r_norm = normalize_windows_path_lower(root);
+        !r_norm.is_empty() && norm != r_norm && is_under_root(&norm, &r_norm)
+    });
+    if !in_allowed {
+        return Err(IfeoError::UnsafeShimPath(format!(
+            "HKLM IFEO shim must reside inside an ACL-protected Program Files directory (e.g. C:\\Program Files\\MacDock\\macdock-ifeo-shim.exe), got: {}",
+            shim_path.display()
+        )));
+    }
+
+    let clean_str = raw.replace('/', "\\");
+    let clean_str = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
+    Ok(PathBuf::from(clean_str))
+}
+
+fn enable_with_backend<R: RegBackend>(
+    backend: &mut R,
+    shim_path: &Path,
+    manifest_path: &Path,
+    allowed_roots: &[PathBuf],
+    denied_roots: &[PathBuf],
+    require_file_exists: bool,
+) -> Result<(), IfeoError> {
+    let validated = validate_shim_path_with_roots(shim_path, allowed_roots, denied_roots)?;
+    if require_file_exists && !validated.is_file() {
+        return Err(IfeoError::ShimNotFound(validated));
+    }
+
+    // 1. Write-ahead transactional snapshot of BOTH 64-bit and WOW6432Node views BEFORE mutating HKLM.
+    let mut manifest = RestoreManifest::load(manifest_path);
+    for view in BOTH_VIEWS {
+        let prev = backend.read(RegRoot::Hklm, view, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE);
+        manifest.record_once(RegEntrySnapshot {
+            tag: IFEO_MANIFEST_TAG.to_string(),
+            root: RegRoot::Hklm,
+            view,
+            subkey: TASKMGR_IFEO_SUBKEY.to_string(),
+            value_name: IFEO_DEBUGGER_VALUE.to_string(),
+            previous: prev,
+        });
+    }
+    manifest
+        .save_atomic(manifest_path)
+        .map_err(|e| IfeoError::ManifestIo(e.to_string()))?;
+
+    // 2. Write quoted shim path to 64-bit view, then 32-bit WOW6432Node view.
+    let debugger_val = RegValue::Sz(format!("\"{}\"", validated.display()));
+    if !backend.write(
+        RegRoot::Hklm,
+        RegView::Native64,
+        TASKMGR_IFEO_SUBKEY,
+        IFEO_DEBUGGER_VALUE,
+        &debugger_val,
+    ) {
+        return Err(IfeoError::RegistryAccessDenied(
+            "failed to write 64-bit HKLM IFEO Debugger value".into(),
+        ));
+    }
+
+    if !backend.write(
+        RegRoot::Hklm,
+        RegView::Wow6432,
+        TASKMGR_IFEO_SUBKEY,
+        IFEO_DEBUGGER_VALUE,
+        &debugger_val,
+    ) {
+        // Atomic rollback of 64-bit view if 32-bit view write failed
+        if let Some(snap64) = manifest.entries.iter().find(|e| {
+            e.tag == IFEO_MANIFEST_TAG && e.root == RegRoot::Hklm && e.view == RegView::Native64
+        }) {
+            let _ = backend.write(
+                snap64.root,
+                snap64.view,
+                &snap64.subkey,
+                &snap64.value_name,
+                &snap64.previous,
+            );
+        }
+        return Err(IfeoError::RegistryWriteFailed(
+            "failed to write WOW6432Node HKLM IFEO Debugger value; rolled back 64-bit view".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn disable_with_backend<R: RegBackend>(
+    backend: &mut R,
+    manifest_path: &Path,
+) -> Result<IfeoDisableReport, IfeoError> {
+    let mut manifest_restored = 0usize;
+    let mut manifest_remaining = 0usize;
+    let mut needs_elevation = false;
+
+    if manifest_path.is_file() {
+        let mut manifest = RestoreManifest::load(manifest_path);
+        let mut remaining = Vec::new();
+        for entry in manifest.entries.drain(..).rev() {
+            if entry.tag != IFEO_MANIFEST_TAG {
+                remaining.push(entry);
+                continue;
+            }
+            if backend.write(
+                entry.root,
+                entry.view,
+                &entry.subkey,
+                &entry.value_name,
+                &entry.previous,
+            ) {
+                manifest_restored += 1;
+            } else {
+                manifest_remaining += 1;
+                needs_elevation = true;
+                remaining.push(entry);
+            }
+        }
+        remaining.reverse();
+        manifest.entries = remaining;
+        manifest
+            .save_atomic(manifest_path)
+            .map_err(|e| IfeoError::ManifestIo(e.to_string()))?;
+    }
+
+    // Defensive cleanup of BOTH 64-bit and WOW6432Node views in case manifest was deleted or out of sync.
+    let mut cleared_native64 = false;
+    let mut cleared_wow6432 = false;
+    for view in BOTH_VIEWS {
+        let cur = backend.read(RegRoot::Hklm, view, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE);
+        if IfeoStatus::value_is_macdock(&cur) {
+            if backend.write(
+                RegRoot::Hklm,
+                view,
+                TASKMGR_IFEO_SUBKEY,
+                IFEO_DEBUGGER_VALUE,
+                &RegValue::Absent,
+            ) {
+                match view {
+                    RegView::Native64 => cleared_native64 = true,
+                    RegView::Wow6432 => cleared_wow6432 = true,
+                }
+            } else {
+                needs_elevation = true;
+            }
+        }
+    }
+
+    Ok(IfeoDisableReport {
+        manifest_restored,
+        manifest_remaining,
+        cleared_native64,
+        cleared_wow6432,
+        needs_elevation,
+    })
+}
+
+/// Safely enables Task Manager IFEO takeover in HKLM (both 64-bit and WOW6432Node views)
+/// after validating the shim path is ACL-protected and persisting a write-ahead `RestoreManifest` snapshot.
+pub fn enable_taskmgr_ifeo(shim_path: &Path, manifest_path: &Path) -> Result<(), IfeoError> {
+    let allowed = default_allowed_program_roots();
+    let denied = default_denied_user_roots();
+    let mut reg = LiveWindowsReg;
+    enable_with_backend(&mut reg, shim_path, manifest_path, &allowed, &denied, true)
+}
+
+/// Disables Task Manager IFEO takeover by replaying `RestoreManifest` (`tag = "taskmgr_ifeo"`)
+/// and cleaning BOTH 64-bit and `WOW6432Node` HKLM IFEO `Debugger` values.
+pub fn disable_taskmgr_ifeo(manifest_path: &Path) -> Result<IfeoDisableReport, IfeoError> {
+    let mut reg = LiveWindowsReg;
+    disable_with_backend(&mut reg, manifest_path)
+}
+
+/// Reads the current live 64-bit and WOW6432Node IFEO `Debugger` values for `taskmgr.exe`.
+pub fn read_taskmgr_ifeo_status() -> IfeoStatus {
+    IfeoStatus {
+        native64: read_reg_value(RegRoot::Hklm, RegView::Native64, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE),
+        wow6432: read_reg_value(RegRoot::Hklm, RegView::Wow6432, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE),
+    }
+}
+
+/// Returns `true` if either the 64-bit or `WOW6432Node` HKLM IFEO `Debugger` for `taskmgr.exe`
+/// currently points to MacDock (`macdock-ifeo-shim` or `mactaskmgr`).
+pub fn is_taskmgr_ifeo_enabled() -> bool {
+    read_taskmgr_ifeo_status().is_macdock_active()
+}
+
+/// Generates a standard Windows Registry Editor Version 5.00 (`.reg`) offline recovery file
+/// that removes `"Debugger"` from BOTH 64-bit and `WOW6432Node` `taskmgr.exe` IFEO keys.
+pub fn generate_offline_recovery_reg() -> String {
+    let lines = [
+        "Windows Registry Editor Version 5.00",
+        "",
+        "; MacDock Offline Recovery Script - Restore Native Windows Task Manager (IFEO)",
+        "; Double-click (Administrator) or run `reg import` in Safe Mode / WinRE to remove IFEO takeover.",
+        "",
+        r"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe]",
+        r#""Debugger"=-"#,
+        "",
+        r"[HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe]",
+        r#""Debugger"=-"#,
+        "",
+    ];
+    lines.join("\r\n")
+}
+
+/// Writes the offline IFEO recovery `.reg` script to `path`.
+pub fn write_offline_recovery_reg(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(path, generate_offline_recovery_reg().as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct MockReg {
+        values: HashMap<(u8, u8, String, String), RegValue>,
+        fail_wow6432_writes: bool,
+        deny_all_writes: bool,
+    }
+
+    impl MockReg {
+        fn key(root: RegRoot, view: RegView, subkey: &str, value_name: &str) -> (u8, u8, String, String) {
+            let r = match root {
+                RegRoot::Hkcu => 0,
+                RegRoot::Hklm => 1,
+            };
+            let v = match view {
+                RegView::Native64 => 64,
+                RegView::Wow6432 => 32,
+            };
+            (r, v, subkey.to_ascii_lowercase(), value_name.to_ascii_lowercase())
+        }
+    }
+
+    impl RegBackend for MockReg {
+        fn read(&self, root: RegRoot, view: RegView, subkey: &str, value_name: &str) -> RegValue {
+            self.values
+                .get(&Self::key(root, view, subkey, value_name))
+                .cloned()
+                .unwrap_or(RegValue::Absent)
+        }
+
+        fn write(&mut self, root: RegRoot, view: RegView, subkey: &str, value_name: &str, val: &RegValue) -> bool {
+            if self.deny_all_writes {
+                return false;
+            }
+            if self.fail_wow6432_writes && view == RegView::Wow6432 {
+                return false;
+            }
+            let k = Self::key(root, view, subkey, value_name);
+            if matches!(val, RegValue::Absent) {
+                self.values.remove(&k);
+            } else {
+                self.values.insert(k, val.clone());
+            }
+            true
+        }
+    }
+
+    #[test]
+    fn rejects_user_writable_and_unsafe_paths() {
+        let allowed = vec![
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files (x86)"),
+        ];
+        let denied = vec![
+            PathBuf::from(r"C:\Users\Alice\AppData\Local"),
+            PathBuf::from(r"C:\Users\Alice\AppData\Roaming"),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\Temp"),
+        ];
+
+        let bad_paths = [
+            r"C:\Users\Alice\AppData\Local\Programs\MacDock\macdock-ifeo-shim.exe",
+            r"C:\Users\Alice\AppData\Roaming\MacDock\macdock-ifeo-shim.exe",
+            r"C:\Users\Alice\AppData\Local\Temp\macdock-ifeo-shim.exe",
+            r"C:\Users\Public\MacDock\macdock-ifeo-shim.exe",
+            r"D:\Temp\macdock-ifeo-shim.exe",
+            r"macdock-ifeo-shim.exe",
+            r"C:\Program Files\MacDock\..\..\Users\Alice\macdock-ifeo-shim.exe",
+            r"\\attacker\share\macdock-ifeo-shim.exe",
+            r"C:\Program Files\MacDock\macdock-ifeo-shim.bat",
+            r"C:\Program Files",
+            r"C:\CustomWritableDir\macdock-ifeo-shim.exe",
+        ];
+
+        for p in bad_paths {
+            let res = validate_shim_path_with_roots(Path::new(p), &allowed, &denied);
+            assert!(
+                matches!(res, Err(IfeoError::UnsafeShimPath(_))),
+                "expected UnsafeShimPath for {p}, got {res:?}"
+            );
+        }
+
+        // Also test live environment variables (%LOCALAPPDATA%, %APPDATA%, %TEMP%) via public validator
+        for env_var in ["LOCALAPPDATA", "APPDATA", "TEMP"] {
+            if let Some(dir) = std::env::var_os(env_var) {
+                let candidate = PathBuf::from(dir).join("MacDock").join("macdock-ifeo-shim.exe");
+                assert!(
+                    matches!(validate_ifeo_shim_path(&candidate), Err(IfeoError::UnsafeShimPath(_))),
+                    "expected live validator to reject %{env_var}% path: {}",
+                    candidate.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_acl_protected_program_files_paths() {
+        let allowed = vec![
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files (x86)"),
+        ];
+        let denied = vec![PathBuf::from(r"C:\Users\Alice\AppData\Local")];
+
+        let p64 = Path::new(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe");
+        assert_eq!(
+            validate_shim_path_with_roots(p64, &allowed, &denied).unwrap(),
+            PathBuf::from(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe")
+        );
+
+        let p86 = Path::new(r"C:\Program Files (x86)\MacDock\macdock-ifeo-shim.exe");
+        assert_eq!(
+            validate_shim_path_with_roots(p86, &allowed, &denied).unwrap(),
+            PathBuf::from(r"C:\Program Files (x86)\MacDock\macdock-ifeo-shim.exe")
+        );
+    }
+
+    #[test]
+    fn offline_recovery_reg_clears_both_64bit_and_wow6432_views() {
+        let reg = generate_offline_recovery_reg();
+        assert!(reg.starts_with("Windows Registry Editor Version 5.00\r\n"));
+        assert!(reg.contains(
+            "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\taskmgr.exe]\r\n\"Debugger\"=-\r\n"
+        ));
+        assert!(reg.contains(
+            "[HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\taskmgr.exe]\r\n\"Debugger\"=-\r\n"
+        ));
+        assert!(reg.is_ascii(), "offline .reg must stay pure ASCII for universal regedit compatibility");
+    }
+
+    #[test]
+    fn mock_enable_manifest_roundtrip_and_dual_view_disable() {
+        let tmp = std::env::temp_dir().join(format!(
+            "macdock_ifeo_manifest_test_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let allowed = vec![PathBuf::from(r"C:\Program Files")];
+        let denied = vec![PathBuf::from(r"C:\Users\Alice\AppData\Local")];
+        let shim = Path::new(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe");
+
+        let mut reg = MockReg::default();
+        // Pre-seed 64-bit as Absent, 32-bit as a prior third-party debugger to verify baseline preservation
+        reg.write(
+            RegRoot::Hklm,
+            RegView::Wow6432,
+            TASKMGR_IFEO_SUBKEY,
+            IFEO_DEBUGGER_VALUE,
+            &RegValue::Sz(r"C:\Program Files\Sysinternals\procexp.exe".into()),
+        );
+
+        enable_with_backend(&mut reg, shim, &tmp, &allowed, &denied, false).expect("mock enable");
+
+        // Both views now point to quoted shim
+        let expected_val = RegValue::Sz(r#""C:\Program Files\MacDock\macdock-ifeo-shim.exe""#.into());
+        assert_eq!(
+            reg.read(RegRoot::Hklm, RegView::Native64, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE),
+            expected_val
+        );
+        assert_eq!(
+            reg.read(RegRoot::Hklm, RegView::Wow6432, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE),
+            expected_val
+        );
+
+        // Verify manifest persisted BOTH views atomically with original baselines
+        let loaded = RestoreManifest::load(&tmp);
+        assert_eq!(loaded.entries.len(), 2);
+        assert!(loaded.entries.iter().all(|e| e.tag == IFEO_MANIFEST_TAG && e.root == RegRoot::Hklm));
+        let e64 = loaded.entries.iter().find(|e| e.view == RegView::Native64).unwrap();
+        let e32 = loaded.entries.iter().find(|e| e.view == RegView::Wow6432).unwrap();
+        assert_eq!(e64.previous, RegValue::Absent);
+        assert_eq!(
+            e32.previous,
+            RegValue::Sz(r"C:\Program Files\Sysinternals\procexp.exe".into())
+        );
+
+        // Disable restores both views to their exact pre-MacDock baselines
+        let report = disable_with_backend(&mut reg, &tmp).expect("mock disable");
+        assert_eq!(report.manifest_restored, 2);
+        assert_eq!(report.manifest_remaining, 0);
+        assert!(!report.needs_elevation);
+        assert_eq!(
+            reg.read(RegRoot::Hklm, RegView::Native64, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE),
+            RegValue::Absent
+        );
+        assert_eq!(
+            reg.read(RegRoot::Hklm, RegView::Wow6432, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE),
+            RegValue::Sz(r"C:\Program Files\Sysinternals\procexp.exe".into())
+        );
+
+        // Manifest is now empty after clean rollback
+        let after = RestoreManifest::load(&tmp);
+        assert!(after.entries.is_empty());
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mock_enable_rolls_back_64bit_when_wow6432_write_fails() {
+        let tmp = std::env::temp_dir().join(format!(
+            "macdock_ifeo_partial_fail_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let allowed = vec![PathBuf::from(r"C:\Program Files")];
+        let shim = Path::new(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe");
+
+        let mut reg = MockReg {
+            fail_wow6432_writes: true,
+            ..Default::default()
+        };
+
+        let res = enable_with_backend(&mut reg, shim, &tmp, &allowed, &[], false);
+        assert!(matches!(res, Err(IfeoError::RegistryWriteFailed(_))));
+        // 64-bit view must have been rolled back to Absent
+        assert_eq!(
+            reg.read(RegRoot::Hklm, RegView::Native64, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE),
+            RegValue::Absent
+        );
+
+        let _ = fs::remove_file(&tmp);
+    }
+}

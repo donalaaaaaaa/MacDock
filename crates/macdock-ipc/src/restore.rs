@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
@@ -156,20 +157,25 @@ pub fn write_reg_value(root: RegRoot, view: RegView, subkey: &str, value_name: &
         let mut hk = HKEY::default();
         match val {
             RegValue::Absent => {
-                if RegOpenKeyExW(
+                if matches!(read_reg_value(root, view, subkey, value_name), RegValue::Absent) {
+                    return true;
+                }
+                let open_err = RegOpenKeyExW(
                     hkey_of(root),
                     PCWSTR(wkey.as_ptr()),
                     0,
                     KEY_SET_VALUE | view_flags(view),
                     &mut hk,
-                )
-                .is_err()
-                {
-                    return true; // Key doesn't exist, already absent
+                );
+                if open_err == ERROR_FILE_NOT_FOUND {
+                    return true;
                 }
-                let _ = RegDeleteValueW(hk, PCWSTR(wval.as_ptr()));
+                if open_err != ERROR_SUCCESS {
+                    return false;
+                }
+                let del_err = RegDeleteValueW(hk, PCWSTR(wval.as_ptr()));
                 let _ = RegCloseKey(hk);
-                true
+                del_err == ERROR_SUCCESS || del_err == ERROR_FILE_NOT_FOUND
             }
             RegValue::Dword(d) => {
                 if RegCreateKeyExW(

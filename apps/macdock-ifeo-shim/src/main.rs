@@ -1,0 +1,653 @@
+//! Tiny (<100 KB) fail-safe IFEO `Debugger` shim for `taskmgr.exe`.
+//!
+//! When Windows IFEO invokes:
+//!   `macdock-ifeo-shim.exe <original_taskmgr_path> [args...]`
+//!
+//! 1. If Shift is held (`GetAsyncKeyState(VK_SHIFT) < 0`) OR Windows is in Safe Mode
+//!    (`GetSystemMetrics(SM_CLEANBOOT) != 0`), immediately bypass to stock `taskmgr.exe`.
+//! 2. Otherwise try to launch sibling `MacTaskMgr.exe` in the same directory.
+//!    If `MacTaskMgr.exe` is missing, fails to launch, or exits within 300 ms with a non-zero
+//!    crash/error exit code, automatically fall back to stock `taskmgr.exe`.
+//! 3. Stock `taskmgr.exe` is launched using Microsoft's documented anti-recursion mechanism:
+//!    `CreateProcessW(..., CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS, ...)` ->
+//!    `DebugSetProcessKillOnExit(FALSE)` -> `DebugActiveProcessStop(pid)` -> `ResumeThread(hThread)`.
+
+#![cfg_attr(all(not(test), not(debug_assertions)), no_std)]
+#![cfg_attr(all(not(test), not(debug_assertions)), no_main)]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+use core::ffi::c_void;
+use core::mem::size_of;
+use core::ptr::{null, null_mut};
+
+const VK_SHIFT: i32 = 0x10;
+const SM_CLEANBOOT: i32 = 67;
+
+const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+
+const DEBUG_ONLY_THIS_PROCESS: u32 = 0x0000_0002;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const ANTI_RECURSION_FLAGS: u32 = CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS;
+
+const WAIT_OBJECT_0: u32 = 0x0000_0000;
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
+const CRASH_FALLBACK_WINDOW_MS: u32 = 300;
+
+const PATH_CAP: usize = 520;
+const CMD_CAP: usize = 1024;
+
+#[repr(C)]
+struct StartupInfoW {
+    cb: u32,
+    lp_reserved: *mut u16,
+    lp_desktop: *mut u16,
+    lp_title: *mut u16,
+    dw_x: u32,
+    dw_y: u32,
+    dw_x_size: u32,
+    dw_y_size: u32,
+    dw_x_count_chars: u32,
+    dw_y_count_chars: u32,
+    dw_fill_attribute: u32,
+    dw_flags: u32,
+    w_show_window: u16,
+    cb_reserved2: u16,
+    lp_reserved2: *mut u8,
+    h_std_input: *mut c_void,
+    h_std_output: *mut c_void,
+    h_std_error: *mut c_void,
+}
+
+impl StartupInfoW {
+    fn new() -> Self {
+        Self {
+            cb: size_of::<Self>() as u32,
+            lp_reserved: null_mut(),
+            lp_desktop: null_mut(),
+            lp_title: null_mut(),
+            dw_x: 0,
+            dw_y: 0,
+            dw_x_size: 0,
+            dw_y_size: 0,
+            dw_x_count_chars: 0,
+            dw_y_count_chars: 0,
+            dw_fill_attribute: 0,
+            dw_flags: 0,
+            w_show_window: 0,
+            cb_reserved2: 0,
+            lp_reserved2: null_mut(),
+            h_std_input: null_mut(),
+            h_std_output: null_mut(),
+            h_std_error: null_mut(),
+        }
+    }
+}
+
+#[repr(C)]
+struct ProcessInformation {
+    h_process: *mut c_void,
+    h_thread: *mut c_void,
+    dw_process_id: u32,
+    dw_thread_id: u32,
+}
+
+impl ProcessInformation {
+    fn zeroed() -> Self {
+        Self {
+            h_process: null_mut(),
+            h_thread: null_mut(),
+            dw_process_id: 0,
+            dw_thread_id: 0,
+        }
+    }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCommandLineW() -> *const u16;
+    fn GetModuleFileNameW(h_module: *mut c_void, lp_filename: *mut u16, n_size: u32) -> u32;
+    fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
+    fn CreateProcessW(
+        lp_application_name: *const u16,
+        lp_command_line: *mut u16,
+        lp_process_attributes: *const c_void,
+        lp_thread_attributes: *const c_void,
+        b_inherit_handles: i32,
+        dw_creation_flags: u32,
+        lp_environment: *const c_void,
+        lp_current_directory: *const u16,
+        lp_startup_info: *const StartupInfoW,
+        lp_process_information: *mut ProcessInformation,
+    ) -> i32;
+    fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+    fn DebugSetProcessKillOnExit(kill_on_exit: i32) -> i32;
+    fn DebugActiveProcessStop(dw_process_id: u32) -> i32;
+    fn ResumeThread(h_thread: *mut c_void) -> u32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+    #[allow(dead_code)]
+    fn ExitProcess(u_exit_code: u32) -> !;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn GetSystemMetrics(n_index: i32) -> i32;
+}
+
+/// Pure bypass predicate: bypass directly to stock `taskmgr.exe` whenever Shift is held
+/// or Windows booted in Safe Mode (`SM_CLEANBOOT != 0`).
+#[inline]
+fn should_bypass_to_stock(shift_held: bool, clean_boot: i32) -> bool {
+    shift_held || clean_boot != 0
+}
+
+#[inline]
+fn anti_recursion_creation_flags() -> u32 {
+    ANTI_RECURSION_FLAGS
+}
+
+#[inline]
+fn is_space(c: u16) -> bool {
+    c == b' ' as u16 || c == b'\t' as u16
+}
+
+#[inline]
+fn ascii_lower(c: u16) -> u16 {
+    if c >= b'A' as u16 && c <= b'Z' as u16 {
+        c + 32
+    } else {
+        c
+    }
+}
+
+fn trim_leading_ws(mut s: &[u16]) -> &[u16] {
+    while let Some(&first) = s.first() {
+        if is_space(first) {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Splits the first command-line token (respecting double quotes) from the remaining slice.
+/// Returns `(token_without_outer_quotes, remaining_trimmed)`.
+fn split_first_token(cmd: &[u16]) -> (&[u16], &[u16]) {
+    let s = trim_leading_ws(cmd);
+    if s.is_empty() {
+        return (&[], &[]);
+    }
+    if s[0] == b'"' as u16 {
+        let mut i = 1;
+        while i < s.len() && s[i] != b'"' as u16 {
+            i += 1;
+        }
+        let token = &s[1..i];
+        let rest_start = if i < s.len() { i + 1 } else { i };
+        (token, trim_leading_ws(&s[rest_start..]))
+    } else {
+        let mut i = 0;
+        while i < s.len() && !is_space(s[i]) {
+            i += 1;
+        }
+        (&s[..i], trim_leading_ws(&s[i..]))
+    }
+}
+
+fn eq_ascii_ci(slice: &[u16], ascii: &[u8]) -> bool {
+    if slice.len() != ascii.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < slice.len() {
+        if ascii_lower(slice[i]) != ascii_lower(ascii[i] as u16) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn ends_with_ascii_ci(slice: &[u16], suffix: &[u8]) -> bool {
+    if slice.len() < suffix.len() {
+        return false;
+    }
+    eq_ascii_ci(&slice[slice.len() - suffix.len()..], suffix)
+}
+
+/// Checks if any token in `args` equals `--smoke-test` (case-insensitive).
+fn has_smoke_test_flag(mut args: &[u16]) -> bool {
+    loop {
+        let (tok, rest) = split_first_token(args);
+        if tok.is_empty() {
+            return false;
+        }
+        if eq_ascii_ci(tok, b"--smoke-test") {
+            return true;
+        }
+        args = rest;
+    }
+}
+
+/// Given the command line after argv[0], strips the original `taskmgr.exe` image path (argv[1])
+/// that Windows IFEO prepends, leaving only real passthrough arguments (e.g. `/7`).
+fn extract_passthrough_args(after_argv0: &[u16]) -> &[u16] {
+    let (first, rest) = split_first_token(after_argv0);
+    if first.is_empty() {
+        return &[];
+    }
+    if ends_with_ascii_ci(first, b"taskmgr.exe") {
+        rest
+    } else {
+        trim_leading_ws(after_argv0)
+    }
+}
+
+/// Appends `src` UTF-16 code units into `dst` at `pos`, returning new length or `None` if overflow.
+fn push_u16s(dst: &mut [u16], pos: usize, src: &[u16]) -> Option<usize> {
+    let end = pos.checked_add(src.len())?;
+    if end >= dst.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i < src.len() {
+        dst[pos + i] = src[i];
+        i += 1;
+    }
+    Some(end)
+}
+
+fn push_ascii(dst: &mut [u16], pos: usize, src: &[u8]) -> Option<usize> {
+    let end = pos.checked_add(src.len())?;
+    if end >= dst.len() {
+        return None;
+    }
+    let mut i = 0;
+    while i < src.len() {
+        dst[pos + i] = src[i] as u16;
+        i += 1;
+    }
+    Some(end)
+}
+
+/// Builds `<dir_of_self>\MacTaskMgr.exe\0` in `out`, returning the slice without the NUL.
+fn build_sibling_mactaskmgr_path<'a>(self_exe: &[u16], out: &'a mut [u16]) -> Option<&'a [u16]> {
+    let mut last_sep = None;
+    let mut i = 0;
+    while i < self_exe.len() {
+        if self_exe[i] == b'\\' as u16 || self_exe[i] == b'/' as u16 {
+            last_sep = Some(i);
+        }
+        i += 1;
+    }
+    let dir_len = last_sep? + 1;
+    let mut pos = push_u16s(out, 0, &self_exe[..dir_len])?;
+    pos = push_ascii(out, pos, b"MacTaskMgr.exe")?;
+    out[pos] = 0;
+    Some(&out[..pos])
+}
+
+/// Builds `<system_dir>\taskmgr.exe\0` in `out`, returning the slice without the NUL.
+fn build_stock_taskmgr_path<'a>(sys_dir: &[u16], out: &'a mut [u16]) -> Option<&'a [u16]> {
+    let mut pos = push_u16s(out, 0, sys_dir)?;
+    if pos > 0 && out[pos - 1] != b'\\' as u16 && out[pos - 1] != b'/' as u16 {
+        pos = push_ascii(out, pos, b"\\")?;
+    }
+    pos = push_ascii(out, pos, b"taskmgr.exe")?;
+    out[pos] = 0;
+    Some(&out[..pos])
+}
+
+/// Builds `"<exe_path>" [extra_args]\0` in `out`, returning total length including NUL.
+fn build_quoted_cmdline(exe_path: &[u16], extra_args: &[u16], out: &mut [u16]) -> Option<usize> {
+    let mut pos = push_ascii(out, 0, b"\"")?;
+    pos = push_u16s(out, pos, exe_path)?;
+    pos = push_ascii(out, pos, b"\"")?;
+    let extra = trim_leading_ws(extra_args);
+    if !extra.is_empty() {
+        pos = push_ascii(out, pos, b" ")?;
+        pos = push_u16s(out, pos, extra)?;
+    }
+    out[pos] = 0;
+    Some(pos + 1)
+}
+
+unsafe fn wide_ptr_as_slice<'a>(ptr: *const u16, max_len: usize) -> &'a [u16] {
+    if ptr.is_null() {
+        return &[];
+    }
+    let mut len = 0;
+    while len < max_len && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    core::slice::from_raw_parts(ptr, len)
+}
+
+fn file_exists(path_z: &[u16]) -> bool {
+    let attrs = unsafe { GetFileAttributesW(path_z.as_ptr()) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+}
+
+fn resolve_self_exe(buf: &mut [u16; PATH_CAP]) -> Option<&[u16]> {
+    let len = unsafe { GetModuleFileNameW(null_mut(), buf.as_mut_ptr(), (buf.len() - 1) as u32) } as usize;
+    if len == 0 || len >= buf.len() - 1 {
+        return None;
+    }
+    buf[len] = 0;
+    Some(&buf[..len])
+}
+
+fn resolve_stock_taskmgr(buf: &mut [u16; PATH_CAP]) -> Option<&[u16]> {
+    let mut sys_dir = [0u16; PATH_CAP];
+    let len = unsafe { GetSystemDirectoryW(sys_dir.as_mut_ptr(), (sys_dir.len() - 1) as u32) } as usize;
+    if len > 0 && len < sys_dir.len() - 1 {
+        build_stock_taskmgr_path(&sys_dir[..len], buf)
+    } else {
+        let fallback = b"C:\\Windows\\System32\\taskmgr.exe";
+        let pos = push_ascii(buf, 0, fallback)?;
+        buf[pos] = 0;
+        Some(&buf[..pos])
+    }
+}
+
+/// Attempts to launch sibling `MacTaskMgr.exe`.
+/// Returns `true` if `MacTaskMgr.exe` launched and either stayed alive for 300 ms
+/// or exited cleanly with code 0 (e.g. single-instance IPC handoff).
+/// Returns `false` if missing, failed to launch, or crashed within 300 ms.
+fn try_launch_mactaskmgr(extra_args: &[u16]) -> bool {
+    let mut self_buf = [0u16; PATH_CAP];
+    let Some(self_exe) = resolve_self_exe(&mut self_buf) else {
+        return false;
+    };
+    let mut target_buf = [0u16; PATH_CAP];
+    let Some(target_len) = build_sibling_mactaskmgr_path(self_exe, &mut target_buf).map(|s| s.len()) else {
+        return false;
+    };
+    if !file_exists(&target_buf[..=target_len]) {
+        return false;
+    }
+
+    let mut cmd_buf = [0u16; CMD_CAP];
+    if build_quoted_cmdline(&target_buf[..target_len], extra_args, &mut cmd_buf).is_none() {
+        return false;
+    }
+
+    let si = StartupInfoW::new();
+    let mut pi = ProcessInformation::zeroed();
+    let ok = unsafe {
+        CreateProcessW(
+            target_buf.as_ptr(),
+            cmd_buf.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            0,
+            null(),
+            null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+
+    unsafe {
+        if !pi.h_thread.is_null() {
+            let _ = CloseHandle(pi.h_thread);
+        }
+        let wait = WaitForSingleObject(pi.h_process, CRASH_FALLBACK_WINDOW_MS);
+        let healthy = match wait {
+            WAIT_TIMEOUT => true, // Still running stably after 300 ms
+            WAIT_OBJECT_0 => {
+                let mut exit_code: u32 = 1;
+                if GetExitCodeProcess(pi.h_process, &mut exit_code) != 0 {
+                    exit_code == 0 // Clean single-instance handoff exits 0; crash exits non-zero
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !pi.h_process.is_null() {
+            let _ = CloseHandle(pi.h_process);
+        }
+        healthy
+    }
+}
+
+/// Spawns stock `%SystemRoot%\System32\taskmgr.exe` without triggering IFEO recursion:
+/// `CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS` -> `DebugSetProcessKillOnExit(FALSE)` ->
+/// `DebugActiveProcessStop(pid)` -> `ResumeThread(hThread)`.
+fn launch_stock_taskmgr_bypass(extra_args: &[u16]) -> bool {
+    let mut stock_buf = [0u16; PATH_CAP];
+    let Some(stock_len) = resolve_stock_taskmgr(&mut stock_buf).map(|s| s.len()) else {
+        return false;
+    };
+    let mut cmd_buf = [0u16; CMD_CAP];
+    if build_quoted_cmdline(&stock_buf[..stock_len], extra_args, &mut cmd_buf).is_none() {
+        return false;
+    }
+
+    let si = StartupInfoW::new();
+    let mut pi = ProcessInformation::zeroed();
+    let ok = unsafe {
+        CreateProcessW(
+            stock_buf.as_ptr(),
+            cmd_buf.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            anti_recursion_creation_flags(),
+            null(),
+            null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+
+    unsafe {
+        // Prevent Windows from terminating stock taskmgr.exe when our shim exits.
+        let _ = DebugSetProcessKillOnExit(0);
+        // Detach debugger while child is suspended so IFEO was bypassed without leaving a debugger attached.
+        let _ = DebugActiveProcessStop(pi.dw_process_id);
+        let _ = ResumeThread(pi.h_thread);
+        if !pi.h_thread.is_null() {
+            let _ = CloseHandle(pi.h_thread);
+        }
+        if !pi.h_process.is_null() {
+            let _ = CloseHandle(pi.h_process);
+        }
+    }
+    true
+}
+
+/// Non-mutating `--smoke-test` self-check: verifies bypass predicate, anti-recursion flags,
+/// sibling `MacTaskMgr.exe` path formatting, and stock `taskmgr.exe` resolution.
+fn run_smoke_test() -> u32 {
+    // 1. Verify Shift / Safe Mode bypass predicate
+    if !should_bypass_to_stock(true, 0)
+        || !should_bypass_to_stock(false, 1)
+        || !should_bypass_to_stock(false, 2)
+        || !should_bypass_to_stock(true, 1)
+        || should_bypass_to_stock(false, 0)
+    {
+        return 10;
+    }
+
+    // 2. Verify anti-recursion creation flags (CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS)
+    if anti_recursion_creation_flags() != (CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS) {
+        return 11;
+    }
+
+    // 3. Verify binary self-path resolution and sibling MacTaskMgr.exe path construction
+    let mut self_buf = [0u16; PATH_CAP];
+    let Some(self_exe) = resolve_self_exe(&mut self_buf) else {
+        return 12;
+    };
+    let mut sibling_buf = [0u16; PATH_CAP];
+    let Some(sibling) = build_sibling_mactaskmgr_path(self_exe, &mut sibling_buf) else {
+        return 13;
+    };
+    if !ends_with_ascii_ci(sibling, b"\\MacTaskMgr.exe") {
+        return 14;
+    }
+
+    // 4. Verify stock System32\taskmgr.exe path resolution and presence on Windows
+    let mut stock_buf = [0u16; PATH_CAP];
+    let Some(stock_len) = resolve_stock_taskmgr(&mut stock_buf).map(|s| s.len()) else {
+        return 15;
+    };
+    if !ends_with_ascii_ci(&stock_buf[..stock_len], b"\\taskmgr.exe") {
+        return 16;
+    }
+    if !file_exists(&stock_buf[..=stock_len]) {
+        return 17;
+    }
+
+    // 5. Verify quoted command line assembly
+    let mut cmd_buf = [0u16; CMD_CAP];
+    let sample_arg: [u16; 2] = [b'/' as u16, b'7' as u16];
+    if build_quoted_cmdline(&stock_buf[..stock_len], &sample_arg, &mut cmd_buf).is_none() {
+        return 18;
+    }
+
+    0
+}
+
+fn shim_main() -> u32 {
+    let raw_cmd = unsafe { wide_ptr_as_slice(GetCommandLineW(), CMD_CAP - 1) };
+    let (_, after_argv0) = split_first_token(raw_cmd);
+
+    if has_smoke_test_flag(after_argv0) {
+        return run_smoke_test();
+    }
+
+    let passthrough = extract_passthrough_args(after_argv0);
+
+    let shift_held = unsafe { GetAsyncKeyState(VK_SHIFT) } < 0;
+    let clean_boot = unsafe { GetSystemMetrics(SM_CLEANBOOT) };
+    if should_bypass_to_stock(shift_held, clean_boot) {
+        return if launch_stock_taskmgr_bypass(passthrough) { 0 } else { 2 };
+    }
+
+    if try_launch_mactaskmgr(passthrough) {
+        return 0;
+    }
+
+    if launch_stock_taskmgr_bypass(passthrough) {
+        0
+    } else {
+        3
+    }
+}
+
+#[cfg(all(not(test), not(debug_assertions)))]
+#[no_mangle]
+pub extern "system" fn mainCRTStartup() -> ! {
+    let code = shim_main();
+    unsafe { ExitProcess(code) }
+}
+
+#[cfg(all(not(test), not(debug_assertions)))]
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    unsafe { ExitProcess(1) }
+}
+
+#[cfg(any(test, debug_assertions))]
+fn main() {
+    let code = shim_main();
+    std::process::exit(code as i32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_u16(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn from_u16(s: &[u16]) -> String {
+        let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+        String::from_utf16_lossy(&s[..end])
+    }
+
+    #[test]
+    fn ffi_struct_sizes_match_win32_abi() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<StartupInfoW>(), 104);
+            assert_eq!(size_of::<ProcessInformation>(), 24);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(size_of::<StartupInfoW>(), 68);
+            assert_eq!(size_of::<ProcessInformation>(), 16);
+        }
+    }
+
+    #[test]
+    fn bypass_predicate_triggers_on_shift_or_safe_mode() {
+        assert!(!should_bypass_to_stock(false, 0));
+        assert!(should_bypass_to_stock(true, 0));
+        assert!(should_bypass_to_stock(false, 1));
+        assert!(should_bypass_to_stock(false, 2));
+        assert!(should_bypass_to_stock(true, 1));
+    }
+
+    #[test]
+    fn anti_recursion_flags_include_suspended_and_debug_only() {
+        let flags = anti_recursion_creation_flags();
+        assert_eq!(flags & CREATE_SUSPENDED, CREATE_SUSPENDED);
+        assert_eq!(flags & DEBUG_ONLY_THIS_PROCESS, DEBUG_ONLY_THIS_PROCESS);
+    }
+
+    #[test]
+    fn extracts_passthrough_args_from_ifeo_cmdline() {
+        let cmd = to_u16(r#""C:\Program Files\MacDock\macdock-ifeo-shim.exe" C:\Windows\system32\taskmgr.exe /7"#);
+        let (_, after0) = split_first_token(&cmd);
+        let extra = extract_passthrough_args(after0);
+        assert_eq!(from_u16(extra), "/7");
+
+        let cmd2 = to_u16(r#"macdock-ifeo-shim.exe "C:\Windows\System32\Taskmgr.exe" /4 /d"#);
+        let (_, after0_2) = split_first_token(&cmd2);
+        let extra2 = extract_passthrough_args(after0_2);
+        assert_eq!(from_u16(extra2), "/4 /d");
+
+        let cmd3 = to_u16(r#"macdock-ifeo-shim.exe --smoke-test"#);
+        let (_, after0_3) = split_first_token(&cmd3);
+        assert!(has_smoke_test_flag(after0_3));
+    }
+
+    #[test]
+    fn builds_sibling_and_stock_paths_and_quoted_cmdline() {
+        let self_exe = to_u16(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe");
+        let mut sibling = [0u16; PATH_CAP];
+        let sib = build_sibling_mactaskmgr_path(&self_exe, &mut sibling).expect("sibling path");
+        assert_eq!(from_u16(sib), r"C:\Program Files\MacDock\MacTaskMgr.exe");
+
+        let sys_dir = to_u16(r"C:\Windows\System32");
+        let mut stock = [0u16; PATH_CAP];
+        let st = build_stock_taskmgr_path(&sys_dir, &mut stock).expect("stock path");
+        assert_eq!(from_u16(st), r"C:\Windows\System32\taskmgr.exe");
+
+        let mut cmd = [0u16; CMD_CAP];
+        let extra = to_u16("/7");
+        let n = build_quoted_cmdline(st, &extra, &mut cmd).expect("quoted cmd");
+        assert_eq!(from_u16(&cmd[..n]), r#""C:\Windows\System32\taskmgr.exe" /7"#);
+    }
+
+    #[test]
+    fn smoke_test_passes_without_mutating_system() {
+        assert_eq!(run_smoke_test(), 0);
+    }
+}
