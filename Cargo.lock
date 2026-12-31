@@ -91,6 +91,7 @@ dependencies = [
  "embed-manifest",
  "macdock-glass",
  "macdock-ipc",
+ "tiny-skia",
  "windows",
  "windows-core",
 ]
