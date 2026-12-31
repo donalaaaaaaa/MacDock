@@ -12,9 +12,9 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetCursorPos,
-    GetSystemMetrics, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+    GetSystemMetrics, KillTimer, PostMessageW, RegisterClassW, RegisterWindowMessageW,
     SendMessageTimeoutW, SendNotifyMessageW, SetTimer, SetWindowPos, HICON, HMENU, HWND_TOPMOST, SMTO_ABORTIFHUNG,
-    SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE, WM_COPYDATA, WM_TIMER, WNDCLASSW,
+    SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_TIMER, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -23,6 +23,80 @@ pub const NIN_SELECT: u32 = 0x0400;
 const TIMER_TOP: usize = 1;
 const WITHDRAW_GRACE: Duration = Duration::from_secs(1);
 const DONT_TELL: &[&str] = &["lively.exe", "livelywpf.exe"];
+
+const MAX_COPYDATA_BYTES: usize = 64 * 1024;
+const SHELLTRAYDATA_MIN_BYTES: usize = 32; // 8-byte header + 24-byte core NOTIFYICONDATA fields
+const NOTIFY_STATE_MIN_BYTES: usize = 8 + 288; // dwState + dwStateMask
+const NOTIFY_VERSION_MIN_BYTES: usize = 8 + 804; // uVersion
+const NOTIFY_GUID_MIN_BYTES: usize = 8 + 952; // guidItem
+const TRAY_IDENTIFY_MIN_BYTES: usize = 24; // msg + hwnd + uid
+
+/// Pack signed 16-bit screen coordinates into a Windows `LPARAM`/`WPARAM` without
+/// sign-extending negative `y` values into the upper 32 bits on 64-bit Windows.
+#[inline]
+pub(crate) fn pack_coords_lparam(x: i32, y: i32) -> isize {
+    let x16 = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u32;
+    let y16 = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16 as u16 as u32;
+    (x16 | (y16 << 16)) as usize as isize
+}
+
+/// Extract signed 16-bit screen coordinates from a Windows `LPARAM`/`WPARAM`
+/// (supports negative multi-monitor coordinates cleanly).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn unpack_coords_lparam(lp: isize) -> (i32, i32) {
+    let x = (lp & 0xFFFF) as i16 as i32;
+    let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
+/// Validate `COPYDATASTRUCT` pointer non-nullness and byte length before forming a slice.
+unsafe fn extract_copydata_slice<'a>(lp: LPARAM) -> Option<(usize, &'a [u8])> {
+    let ptr = lp.0 as *const COPYDATASTRUCT;
+    if ptr.is_null() {
+        return None;
+    }
+    let cds = &*ptr;
+    let len = cds.cbData as usize;
+    if len > MAX_COPYDATA_BYTES {
+        return None;
+    }
+    if len == 0 {
+        return Some((cds.dwData, &[]));
+    }
+    if cds.lpData.is_null() {
+        return None;
+    }
+    Some((
+        cds.dwData,
+        std::slice::from_raw_parts(cds.lpData as *const u8, len),
+    ))
+}
+
+fn validate_notify_payload(b: &[u8]) -> bool {
+    if b.len() < SHELLTRAYDATA_MIN_BYTES {
+        return false;
+    }
+    let msg = u32_at(b, 4);
+    let flags = u32_at(&b[8..], 12);
+    if (flags & 0x20) != 0 && b.len() < NOTIFY_GUID_MIN_BYTES {
+        return false;
+    }
+    match msg {
+        0 | 1 => {
+            if (flags & 0x08) != 0 && b.len() < NOTIFY_STATE_MIN_BYTES {
+                return false;
+            }
+            true
+        }
+        4 => b.len() >= NOTIFY_VERSION_MIN_BYTES,
+        _ => true,
+    }
+}
+
+fn validate_identify_payload(b: &[u8]) -> bool {
+    b.len() >= TRAY_IDENTIFY_MIN_BYTES
+}
 
 // Built-in Windows system tray GUIDs that are already rendered in our right-corner capsule
 // (Volume, Network, Power/Battery, Action Center, etc.)
@@ -204,6 +278,7 @@ pub fn stop() {
     let host = HOST.with(|h| h.borrow_mut().take());
     if let Some(h) = host {
         unsafe {
+            let _ = KillTimer(h.hwnd, TIMER_TOP);
             let _ = DestroyWindow(h.hwnd);
         }
         broadcast_taskbar_created();
@@ -215,16 +290,19 @@ pub fn restore_on_panic() {
         return;
     }
     let raw = HOST_HWND.swap(0, Ordering::AcqRel);
+    let mut destroyed = false;
     let _ = HOST.try_with(|h| {
         if let Ok(mut g) = h.try_borrow_mut() {
             if let Some(host) = g.take() {
                 unsafe {
+                    let _ = KillTimer(host.hwnd, TIMER_TOP);
                     let _ = DestroyWindow(host.hwnd);
                 }
+                destroyed = true;
             }
         }
     });
-    if raw != 0 {
+    if !destroyed && raw != 0 {
         unsafe {
             let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
@@ -253,8 +331,8 @@ pub fn send_mouse(ic: &TrayIcon, mouse_msg: u32) {
         }
         let (wp, lp) = if ic.version >= 4 {
             (
-                ((pt.x & 0xFFFF) | ((pt.y & 0xFFFF) << 16)) as usize,
-                ((mouse_msg & 0xFFFF) | ((ic.uid & 0xFFFF) << 16)) as isize,
+                pack_coords_lparam(pt.x, pt.y) as usize,
+                ((mouse_msg & 0xFFFF) | ((ic.uid & 0xFFFF) << 16)) as usize as isize,
             )
         } else {
             (ic.uid as usize, mouse_msg as isize)
@@ -289,7 +367,7 @@ fn guid_at(b: &[u8], o: usize) -> Option<GUID> {
 }
 
 fn on_notify(host: &mut Host, b: &[u8]) -> bool {
-    if b.len() < 32 {
+    if !validate_notify_payload(b) {
         return false;
     }
     let msg = u32_at(b, 4);
@@ -390,6 +468,9 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
 }
 
 fn on_identify(host: &Host, b: &[u8]) -> isize {
+    if !validate_identify_payload(b) {
+        return 0;
+    }
     let (msg, hwnd, uid, guid) = (u32_at(b, 4), u32_at(b, 16), u32_at(b, 20), guid_at(b, 24));
     let Some(ic) = host.icons.iter().find(|i| match (guid, i.guid) {
         (Some(g), Some(ig)) => g == ig,
@@ -398,10 +479,9 @@ fn on_identify(host: &Host, b: &[u8]) -> isize {
         return 0;
     };
     let r = ic.place;
-    let mk = |x: i32, y: i32| ((x & 0xFFFF) | ((y & 0xFFFF) << 16)) as isize;
     match msg {
-        1 => mk(r.left, r.top),
-        2 => mk(r.right, r.bottom),
+        1 => pack_coords_lparam(r.left, r.top),
+        2 => pack_coords_lparam(r.right, r.bottom),
         _ => 0,
     }
 }
@@ -409,16 +489,13 @@ fn on_identify(host: &Host, b: &[u8]) -> isize {
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COPYDATA => {
-            let cds = &*(lp.0 as *const COPYDATASTRUCT);
-            let bytes = if cds.lpData.is_null() {
-                &[][..]
-            } else {
-                std::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize)
+            let Some((dw_data, bytes)) = extract_copydata_slice(lp) else {
+                return LRESULT(0);
             };
             let res = HOST.with(|host| {
                 let Ok(mut g) = host.try_borrow_mut() else { return None };
                 let host = g.as_mut()?;
-                match cds.dwData {
+                match dw_data {
                     1 => {
                         let ok = on_notify(host, bytes);
                         if ok && host.notify_hwnd != 0 {
@@ -454,6 +531,26 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             });
             let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+        WM_CLOSE => {
+            let _ = KillTimer(h, TIMER_TOP);
+            let _ = DestroyWindow(h);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(h, TIMER_TOP);
+            if HOST_HWND.load(Ordering::Acquire) == h.0 as isize {
+                HOST_HWND.store(0, Ordering::Release);
+                HOST_ACTIVE.store(false, Ordering::Release);
+                HOST.with(|slot| {
+                    if let Ok(mut g) = slot.try_borrow_mut() {
+                        if g.as_ref().is_some_and(|host| host.hwnd == h) {
+                            *g = None;
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
         _ => {}
     }
     DefWindowProcW(h, msg, wp, lp)
@@ -469,5 +566,97 @@ mod tests {
         assert!(is_builtin_system_tray_icon(0, Some(SYSTEM_TRAY_GUIDS[1]), ""));
         assert!(is_builtin_system_tray_icon(0, Some(SYSTEM_TRAY_GUIDS[2]), ""));
         assert!(!is_builtin_system_tray_icon(0, None, "FlClash"));
+    }
+
+    #[test]
+    fn copydata_rejects_null_and_oversized_or_truncated_packets() {
+        unsafe {
+            assert!(extract_copydata_slice(LPARAM(0)).is_none());
+
+            let null_data_nonzero = COPYDATASTRUCT {
+                dwData: 1,
+                cbData: 32,
+                lpData: std::ptr::null_mut(),
+            };
+            assert!(
+                extract_copydata_slice(LPARAM(&null_data_nonzero as *const _ as isize)).is_none()
+            );
+
+            let mut dummy = [0u8; 64];
+            let oversized = COPYDATASTRUCT {
+                dwData: 1,
+                cbData: (MAX_COPYDATA_BYTES + 1) as u32,
+                lpData: dummy.as_mut_ptr() as *mut _,
+            };
+            assert!(extract_copydata_slice(LPARAM(&oversized as *const _ as isize)).is_none());
+
+            let valid = COPYDATASTRUCT {
+                dwData: 1,
+                cbData: 32,
+                lpData: dummy.as_mut_ptr() as *mut _,
+            };
+            let (dw, slice) =
+                extract_copydata_slice(LPARAM(&valid as *const _ as isize)).expect("valid cds");
+            assert_eq!(dw, 1);
+            assert_eq!(slice.len(), 32);
+        }
+
+        // Notify payload bounds
+        assert!(!validate_notify_payload(&[]));
+        assert!(!validate_notify_payload(&[0u8; SHELLTRAYDATA_MIN_BYTES - 1]));
+        assert!(validate_notify_payload(&[0u8; SHELLTRAYDATA_MIN_BYTES]));
+
+        // NIF_STATE (0x08) requires >= 296 bytes
+        let mut with_state = vec![0u8; NOTIFY_STATE_MIN_BYTES - 1];
+        with_state[20..24].copy_from_slice(&0x08u32.to_le_bytes()); // n[12..16] = flags
+        assert!(!validate_notify_payload(&with_state));
+        with_state.push(0);
+        assert!(validate_notify_payload(&with_state));
+
+        // NIF_GUID (0x20) requires >= 960 bytes
+        let mut with_guid = vec![0u8; NOTIFY_GUID_MIN_BYTES - 1];
+        with_guid[20..24].copy_from_slice(&0x20u32.to_le_bytes());
+        assert!(!validate_notify_payload(&with_guid));
+        with_guid.push(0);
+        assert!(validate_notify_payload(&with_guid));
+
+        // NIM_SETVERSION (msg == 4) requires >= 812 bytes
+        let mut set_ver = vec![0u8; NOTIFY_VERSION_MIN_BYTES - 1];
+        set_ver[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert!(!validate_notify_payload(&set_ver));
+        set_ver.push(0);
+        assert!(validate_notify_payload(&set_ver));
+
+        // Identify payload bounds
+        assert!(!validate_identify_payload(&[0u8; TRAY_IDENTIFY_MIN_BYTES - 1]));
+        assert!(validate_identify_payload(&[0u8; TRAY_IDENTIFY_MIN_BYTES]));
+    }
+
+    #[test]
+    fn signed_16bit_coordinate_packing_and_decoding_handles_negative_multimonitor() {
+        for &(x, y) in &[
+            (0, 0),
+            (1920, 1080),
+            (-1920, -1080),
+            (-1, -1),
+            (-32000, 1500),
+            (3840, -540),
+            (i16::MIN as i32, i16::MAX as i32),
+            (i16::MAX as i32, i16::MIN as i32),
+        ] {
+            let packed = pack_coords_lparam(x, y);
+            assert_eq!(
+                unpack_coords_lparam(packed),
+                (x, y),
+                "round-trip failed for ({x}, {y})"
+            );
+        }
+
+        // Clamping extreme out-of-range coordinates never panics or wraps
+        let clamped = pack_coords_lparam(-100_000, 100_000);
+        assert_eq!(
+            unpack_coords_lparam(clamped),
+            (i16::MIN as i32, i16::MAX as i32)
+        );
     }
 }

@@ -440,7 +440,9 @@ impl ShellTracker {
         let fg = unsafe { GetForegroundWindow() };
         let mut all = Vec::<HWND>::new();
         unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> BOOL {
-            (*(l.0 as *mut Vec<HWND>)).push(h);
+            if l.0 != 0 {
+                (*(l.0 as *mut Vec<HWND>)).push(h);
+            }
             true.into()
         }
         unsafe {
@@ -496,6 +498,9 @@ impl ShellTracker {
                 if class == "ApplicationFrameWindow" {
                     let mut inner = (pid, 0u32);
                     unsafe extern "system" fn each_child(c: HWND, l: LPARAM) -> BOOL {
+                        if l.0 == 0 {
+                            return false.into();
+                        }
                         let st = &mut *(l.0 as *mut (u32, u32));
                         let cp = window_pid(c);
                         if cp != 0 && cp != st.0 {
@@ -636,11 +641,27 @@ impl AppIdentity {
 
 // ---- Actions & Native Win11 Panel Triggers
 
+fn system_root_dir() -> String {
+    std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| r"C:\Windows".to_string())
+}
+
+fn system_root_exe(name: &str) -> String {
+    let root = system_root_dir();
+    format!("{}\\{name}", root.trim_end_matches(['\\', '/']))
+}
+
+fn system32_exe(name: &str) -> String {
+    let root = system_root_dir();
+    format!("{}\\System32\\{name}", root.trim_end_matches(['\\', '/']))
+}
+
 pub fn launch(target: &str) {
     unsafe {
         let open = wide("open");
         if target.to_ascii_lowercase().starts_with("shell:") {
-            let exe = wide("explorer.exe");
+            let exe = wide(&system_root_exe("explorer.exe"));
             let arg = wide(target);
             ShellExecuteW(
                 HWND::default(),
@@ -803,11 +824,13 @@ pub fn sleep_pc() {
 }
 
 pub fn restart_pc() {
-    launch_with_args("shutdown.exe", "/r /t 0");
+    let shutdown = system32_exe("shutdown.exe");
+    launch_with_args(&shutdown, "/r /t 0");
 }
 
 pub fn shutdown_pc() {
-    launch_with_args("shutdown.exe", "/s /t 0");
+    let shutdown = system32_exe("shutdown.exe");
+    launch_with_args(&shutdown, "/s /t 0");
 }
 
 fn kbd(vk: VIRTUAL_KEY, up: bool) -> INPUT {

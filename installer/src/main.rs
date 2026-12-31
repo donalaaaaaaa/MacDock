@@ -59,6 +59,235 @@ const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: PCWSTR = w!("MacDock");
 const UNINSTALL_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MacDock");
 
+const UNINSTALL_ALLOWLIST_FILES: &[&str] = &[
+    "MacDock.exe",
+    "MacTaskMgr.exe",
+    "MacExplorer.exe",
+    "macdock-ifeo-shim.exe",
+    "Uninstall.exe",
+    "portable.flag",
+    "使用说明.md",
+    "LICENSE",
+    "恢复原生任务栏.cmd",
+    "恢复原生任务管理器_IFEO.reg",
+];
+
+const UNINSTALL_ALLOWLIST_DIRS: &[&str] = &["nilesoft", "data"];
+
+const STARTMENU_ALLOWLIST_FILES: &[&str] = &[
+    "MacDock.lnk",
+    "恢复原生任务栏.lnk",
+    "卸载 MacDock.lnk",
+];
+
+fn normalize_win_path_for_check(raw: &str) -> Option<(char, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    // Reject UNC paths (`\\server\share`, `//server/share`) and Win32 device/extended paths (`\\?\`, `\\.\`).
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || (bytes[2] != b'\\' && bytes[2] != b'/')
+    {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    let rest = &trimmed[3..];
+    let mut segments = Vec::new();
+    for seg in rest.split(['\\', '/']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return None;
+        }
+        segments.push(seg.to_ascii_lowercase());
+    }
+    Some((drive, segments))
+}
+
+fn format_normalized_win_path(drive: char, segments: &[String]) -> String {
+    if segments.is_empty() {
+        format!("{drive}:\\")
+    } else {
+        format!("{drive}:\\{}", segments.join("\\"))
+    }
+}
+
+fn validate_install_dir_with_env(
+    path: &Path,
+    system_roots: &[String],
+    exact_forbidden: &[String],
+) -> Result<(), String> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err("安装目录不能为空。".to_string());
+    }
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return Err("不允许将 MacDock 安装到 UNC 网络路径或设备路径。".to_string());
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("安装目录不能包含上级目录跳转（..）。".to_string());
+    }
+
+    let Some((drive, segments)) = normalize_win_path_for_check(&raw) else {
+        return Err("安装目录必须是有效的本地绝对路径（且不能包含相对路径或 .. 跳转）。".to_string());
+    };
+
+    if segments.is_empty() {
+        return Err("不允许将 MacDock 安装到磁盘根目录。".to_string());
+    }
+
+    let normalized = format_normalized_win_path(drive, &segments);
+
+    // Reject Windows / System32 / SysWOW64 directories and any subdirectory beneath them.
+    if segments[0] == "windows" {
+        return Err("不允许将 MacDock 安装到 Windows 系统目录内。".to_string());
+    }
+    for sys_root in system_roots {
+        if let Some((sd, ssegs)) = normalize_win_path_for_check(sys_root) {
+            if !ssegs.is_empty() {
+                let sys_norm = format_normalized_win_path(sd, &ssegs);
+                if normalized == sys_norm
+                    || normalized.starts_with(&format!("{sys_norm}\\"))
+                {
+                    return Err("不允许将 MacDock 安装到 Windows 系统目录内。".to_string());
+                }
+            }
+        }
+    }
+
+    // Reject well-known top-level roots directly (subdirectories like `C:\Program Files\MacDock` are allowed).
+    if segments.len() == 1
+        && matches!(
+            segments[0].as_str(),
+            "program files" | "program files (x86)" | "programdata" | "users"
+        )
+    {
+        return Err("不允许直接安装到受保护的系统根目录，请指定专用子目录（例如 MacDock）。".to_string());
+    }
+
+    for forbidden in exact_forbidden {
+        if let Some((fd, fsegs)) = normalize_win_path_for_check(forbidden) {
+            if !fsegs.is_empty() {
+                let f_norm = format_normalized_win_path(fd, &fsegs);
+                if normalized == f_norm {
+                    return Err(
+                        "不允许直接安装到用户配置根目录或 Program Files 根目录，请指定专用子目录。".to_string(),
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_install_dir(path: &Path) -> Result<(), String> {
+    let mut system_roots = Vec::new();
+    for key in ["SystemRoot", "WINDIR"] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.trim().is_empty() {
+                system_roots.push(v);
+            }
+        }
+    }
+    let mut exact_forbidden = Vec::new();
+    for key in [
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.trim().is_empty() {
+                if key.eq_ignore_ascii_case("LOCALAPPDATA") {
+                    exact_forbidden.push(format!(r"{}\Programs", v.trim_end_matches(['\\', '/'])));
+                }
+                exact_forbidden.push(v);
+            }
+        }
+    }
+    validate_install_dir_with_env(path, &system_roots, &exact_forbidden)
+}
+
+fn has_cmd_metacharacters(s: &str) -> bool {
+    s.chars()
+        .any(|c| matches!(c, '&' | '|' | '^' | '%' | '!' | '"' | '\r' | '\n' | '\0'))
+}
+
+fn system_cmd_exe() -> PathBuf {
+    let sys_root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    sys_root.join("System32").join("cmd.exe")
+}
+
+fn build_self_delete_cmd_arg(uninst: &Path, install_dir: &Path) -> Result<String, String> {
+    let uninst_str = uninst
+        .to_str()
+        .ok_or_else(|| "卸载程序路径包含无效字符。".to_string())?;
+    let dir_str = install_dir
+        .to_str()
+        .ok_or_else(|| "安装目录路径包含无效字符。".to_string())?;
+    if has_cmd_metacharacters(uninst_str) || has_cmd_metacharacters(dir_str) {
+        return Err("路径包含不安全的命令元字符，已跳过自动自删除。".to_string());
+    }
+    // Use `rmdir` WITHOUT `/S` so non-empty directories containing unrelated user files are preserved.
+    Ok(format!(
+        "/C ping 127.0.0.1 -n 3 >NUL & del /F /Q \"{uninst_str}\" >NUL 2>&1 & rmdir \"{dir_str}\" >NUL 2>&1"
+    ))
+}
+
+fn remove_allowlisted_contents(install_dir: &Path, skip_uninstall_exe: bool) -> Result<bool, String> {
+    for &name in UNINSTALL_ALLOWLIST_FILES {
+        if skip_uninstall_exe && name.eq_ignore_ascii_case("Uninstall.exe") {
+            continue;
+        }
+        let target = install_dir.join(name);
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if !meta.is_dir() {
+                let _ = fs::remove_file(&target);
+            }
+        }
+    }
+
+    for &dir_name in UNINSTALL_ALLOWLIST_DIRS {
+        let sub = install_dir.join(dir_name);
+        if let Ok(meta) = fs::symlink_metadata(&sub) {
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_dir(&sub).or_else(|_| fs::remove_file(&sub));
+            } else if meta.is_dir() {
+                let _ = fs::remove_dir_all(&sub);
+            }
+        }
+    }
+
+    if !skip_uninstall_exe {
+        let is_empty = fs::read_dir(install_dir)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            let _ = fs::remove_dir(install_dir);
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 const ID_EDIT_DIR: usize = 101;
 const ID_BTN_BROWSE: usize = 102;
 const ID_CHK_DESKTOP: usize = 103;
@@ -147,7 +376,7 @@ fn write_reg_dword(hkey: HKEY, name: PCWSTR, val: u32) -> Result<(), String> {
 fn read_existing_install_dir() -> Option<PathBuf> {
     let p = read_reg_sz(UNINSTALL_SUBKEY, w!("InstallLocation"))?;
     let pb = PathBuf::from(p);
-    pb.join("MacDock.exe").is_file().then_some(pb)
+    (validate_install_dir(&pb).is_ok() && pb.join("MacDock.exe").is_file()).then_some(pb)
 }
 
 fn stop_running_macdock() {
@@ -231,6 +460,7 @@ struct InstallOpts {
 }
 
 fn perform_install(opts: &InstallOpts) -> Result<(), String> {
+    validate_install_dir(&opts.dir)?;
     stop_running_macdock();
 
     fs::create_dir_all(&opts.dir).map_err(|e| format!("创建安装目录失败: {e}"))?;
@@ -400,6 +630,7 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
         .or_else(read_existing_install_dir)
         .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
         .ok_or_else(|| "未找到已安装的 MacDock 目录".to_string())?;
+    validate_install_dir(&install_dir)?;
 
     // Guarantee native Win11 taskbar is restored
     let exe_path = install_dir.join("MacDock.exe");
@@ -415,7 +646,13 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
             let _ = fs::remove_file(desktop.join("MacDock.lnk"));
         }
         if let Some(programs) = known_folder(&FOLDERID_Programs) {
-            let _ = fs::remove_dir_all(programs.join(APP_NAME));
+            let sm_dir = programs.join(APP_NAME);
+            for &lnk in STARTMENU_ALLOWLIST_FILES {
+                let _ = fs::remove_file(sm_dir.join(lnk));
+            }
+            if fs::read_dir(&sm_dir).map(|mut rd| rd.next().is_none()).unwrap_or(false) {
+                let _ = fs::remove_dir(&sm_dir);
+            }
         }
 
         unsafe {
@@ -434,14 +671,7 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
         let _ = macdock_ipc::ifeo::disable_taskmgr_ifeo(&manifest_path);
     }
 
-    // Delete installed payload files immediately
-    let _ = fs::remove_file(install_dir.join("MacDock.exe"));
-    let _ = fs::remove_file(install_dir.join("恢复原生任务栏.cmd"));
-    let _ = fs::remove_file(install_dir.join(macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME));
-    let _ = fs::remove_file(install_dir.join("使用说明.md"));
-    let _ = fs::remove_dir_all(install_dir.join("nilesoft"));
-
-    // Delete Uninstall.exe and install directory (self-delete via detached cmd if running from inside install_dir)
+    // Delete only explicitly allowlisted MacDock files and directories; preserve unrelated user files.
     let uninst = install_dir.join("Uninstall.exe");
     let running_from_inside = std::env::current_exe()
         .ok()
@@ -449,20 +679,16 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
         .zip(fs::canonicalize(&install_dir).ok())
         .is_some_and(|(cur, dir)| cur.starts_with(&dir));
 
+    remove_allowlisted_contents(&install_dir, running_from_inside)?;
+
     if running_from_inside {
-        let dir_str = install_dir.to_string_lossy().replace('"', "");
-        let uninst_str = uninst.to_string_lossy().replace('"', "");
-        let raw = format!(
-            "/C ping 127.0.0.1 -n 3 >NUL & del /F /Q \"{uninst_str}\" >NUL 2>&1 & rmdir /S /Q \"{dir_str}\" >NUL 2>&1"
-        );
-        let _ = Command::new("cmd.exe")
-            .current_dir(std::env::temp_dir())
-            .raw_arg(raw)
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .spawn();
-    } else {
-        let _ = fs::remove_file(&uninst);
-        let _ = fs::remove_dir_all(&install_dir);
+        if let Ok(raw) = build_self_delete_cmd_arg(&uninst, &install_dir) {
+            let _ = Command::new(system_cmd_exe())
+                .current_dir(std::env::temp_dir())
+                .raw_arg(raw)
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .spawn();
+        }
     }
 
     Ok(())
@@ -595,26 +821,41 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            if let Some(st) = ptr.as_ref() {
+            // Copy all needed handle/DPI fields before calling Win32 GDI APIs so no reference
+            // to `UiState` stays live across re-entrant window messages.
+            let paint_snap = if ptr.is_null() {
+                None
+            } else {
+                let st = &*ptr;
+                Some((
+                    st.dpi,
+                    st.header_brush,
+                    st.divider_brush,
+                    st.icon_big,
+                    st.font_title,
+                    st.font_sub,
+                ))
+            };
+            if let Some((dpi, header_brush, divider_brush, icon_big, font_title, font_sub)) = paint_snap {
                 let mut rc = RECT::default();
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
-                let header_h = s_px(82, st.dpi);
+                let header_h = s_px(82, dpi);
                 let header_rc = RECT { left: 0, top: 0, right: rc.right, bottom: header_h };
                 let body_rc = RECT { left: 0, top: header_h, right: rc.right, bottom: rc.bottom };
                 let div_rc = RECT { left: 0, top: header_h, right: rc.right, bottom: header_h + 1 };
 
-                let _ = FillRect(hdc, &header_rc, st.header_brush);
+                let _ = FillRect(hdc, &header_rc, header_brush);
                 let _ = FillRect(hdc, &body_rc, HBRUSH(GetStockObject(WHITE_BRUSH).0));
-                let _ = FillRect(hdc, &div_rc, st.divider_brush);
+                let _ = FillRect(hdc, &div_rc, divider_brush);
 
                 // Draw app icon in header
-                let ic_sz = s_px(48, st.dpi);
-                if !st.icon_big.0.is_null() {
+                let ic_sz = s_px(48, dpi);
+                if !icon_big.0.is_null() {
                     let _ = DrawIconEx(
                         hdc,
-                        s_px(22, st.dpi),
-                        s_px(17, st.dpi),
-                        st.icon_big,
+                        s_px(22, dpi),
+                        s_px(17, dpi),
+                        icon_big,
                         ic_sz,
                         ic_sz,
                         0,
@@ -625,13 +866,13 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
 
                 // Header title & subtitle
                 SetBkMode(hdc, TRANSPARENT);
-                let old_f = SelectObject(hdc, st.font_title);
+                let old_f = SelectObject(hdc, font_title);
                 SetTextColor(hdc, COLORREF(0x00241A12));
                 let mut title_rc = RECT {
-                    left: s_px(82, st.dpi),
-                    top: s_px(18, st.dpi),
-                    right: rc.right - s_px(20, st.dpi),
-                    bottom: s_px(48, st.dpi),
+                    left: s_px(82, dpi),
+                    top: s_px(18, dpi),
+                    right: rc.right - s_px(20, dpi),
+                    bottom: s_px(48, dpi),
                 };
                 let mut title_w: Vec<u16> = format!("{APP_NAME}  v{APP_VERSION}").encode_utf16().collect();
                 let _ = windows::Win32::Graphics::Gdi::DrawTextW(
@@ -641,13 +882,13 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE,
                 );
 
-                SelectObject(hdc, st.font_sub);
+                SelectObject(hdc, font_sub);
                 SetTextColor(hdc, COLORREF(0x00746455));
                 let mut sub_rc = RECT {
-                    left: s_px(82, st.dpi),
-                    top: s_px(48, st.dpi),
-                    right: rc.right - s_px(20, st.dpi),
-                    bottom: s_px(72, st.dpi),
+                    left: s_px(82, dpi),
+                    top: s_px(48, dpi),
+                    right: rc.right - s_px(20, dpi),
+                    bottom: s_px(72, dpi),
                 };
                 let mut sub_w: Vec<u16> = "Windows 11 液态透明玻璃任务栏 · 双胶囊原位体验"
                     .encode_utf16()
@@ -672,7 +913,32 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_COMMAND => {
             let id = wp.0 & 0xFFFF;
-            if let Some(st) = ptr.as_mut() {
+            // Snapshot Copy HWND fields before invoking any re-entrant Win32 calls (MessageBoxW,
+            // FileOpenDialog, DestroyWindow) so no `&` or `&mut UiState` can alias or dangle.
+            let handles = if ptr.is_null() {
+                None
+            } else {
+                let st = &*ptr;
+                Some((
+                    st.h_edit_dir,
+                    st.h_chk_desktop,
+                    st.h_chk_startmenu,
+                    st.h_chk_autostart,
+                    st.h_chk_launch,
+                    st.h_btn_install,
+                    st.h_btn_uninstall,
+                ))
+            };
+            if let Some((
+                h_edit_dir,
+                h_chk_desktop,
+                h_chk_startmenu,
+                h_chk_autostart,
+                h_chk_launch,
+                h_btn_install,
+                h_btn_uninstall,
+            )) = handles
+            {
                 match id {
                     ID_BTN_BROWSE => {
                         if let Some(mut picked) = pick_folder_dialog(hwnd) {
@@ -683,23 +949,24 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                                 picked = picked.join(APP_NAME);
                             }
                             let wtxt = to_wide(&picked.to_string_lossy());
-                            let _ = SetWindowTextW(st.h_edit_dir, PCWSTR(wtxt.as_ptr()));
+                            let _ = SetWindowTextW(h_edit_dir, PCWSTR(wtxt.as_ptr()));
                         }
                     }
                     ID_BTN_INSTALL => {
-                        let dir_txt = get_edit_text(st.h_edit_dir);
-                        if dir_txt.is_empty() {
-                            msg_box(hwnd, "请选择有效的安装目录。", "提示", MB_OK | MB_ICONINFORMATION);
+                        let dir_txt = get_edit_text(h_edit_dir);
+                        let dir_path = PathBuf::from(&dir_txt);
+                        if let Err(err) = validate_install_dir(&dir_path) {
+                            msg_box(hwnd, &err, "提示", MB_OK | MB_ICONINFORMATION);
                             return LRESULT(0);
                         }
-                        let _ = EnableWindow(st.h_btn_install, false);
-                        let _ = EnableWindow(st.h_btn_uninstall, false);
+                        let _ = EnableWindow(h_btn_install, false);
+                        let _ = EnableWindow(h_btn_uninstall, false);
                         let opts = InstallOpts {
-                            dir: PathBuf::from(&dir_txt),
-                            desktop_shortcut: is_checked(st.h_chk_desktop),
-                            startmenu_shortcuts: is_checked(st.h_chk_startmenu),
-                            autostart: is_checked(st.h_chk_autostart),
-                            launch_after: is_checked(st.h_chk_launch),
+                            dir: dir_path,
+                            desktop_shortcut: is_checked(h_chk_desktop),
+                            startmenu_shortcuts: is_checked(h_chk_startmenu),
+                            autostart: is_checked(h_chk_autostart),
+                            launch_after: is_checked(h_chk_launch),
                             register_windows: true,
                         };
                         match perform_install(&opts) {
@@ -712,8 +979,8 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                                 let _ = DestroyWindow(hwnd);
                             }
                             Err(e) => {
-                                let _ = EnableWindow(st.h_btn_install, true);
-                                let _ = EnableWindow(st.h_btn_uninstall, read_existing_install_dir().is_some());
+                                let _ = EnableWindow(h_btn_install, true);
+                                let _ = EnableWindow(h_btn_uninstall, read_existing_install_dir().is_some());
                                 msg_box(hwnd, &format!("安装失败：\n{e}"), "安装错误", MB_OK | MB_ICONERROR);
                             }
                         }
@@ -1143,4 +1410,143 @@ fn main() {
         CoUninitialize();
     }
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_env_validate(p: &str) -> Result<(), String> {
+        let sys_roots = vec![r"C:\Windows".to_string()];
+        let forbidden = vec![
+            r"C:\Users\Alice".to_string(),
+            r"C:\Users\Alice\AppData\Local".to_string(),
+            r"C:\Users\Alice\AppData\Local\Programs".to_string(),
+            r"C:\Users\Alice\AppData\Roaming".to_string(),
+            r"C:\Program Files".to_string(),
+            r"C:\Program Files (x86)".to_string(),
+            r"C:\ProgramData".to_string(),
+        ];
+        validate_install_dir_with_env(Path::new(p), &sys_roots, &forbidden)
+    }
+
+    #[test]
+    fn validate_install_dir_rejects_dangerous_paths() {
+        for bad in [
+            "",
+            "   ",
+            r"C:\",
+            "D:/",
+            r"C:\\\",
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"c:\windows\SysWOW64\MacDock",
+            r"C:\Program Files",
+            r"C:\Program Files\",
+            r"C:\Program Files (x86)",
+            r"C:\ProgramData",
+            r"C:\Users",
+            r"C:\Users\Alice",
+            r"C:\Users\Alice\AppData\Local",
+            r"C:\Users\Alice\AppData\Local\Programs",
+            r"C:\Users\Alice\AppData\Roaming",
+            "MacDock",
+            r".\MacDock",
+            r"C:MacDock",
+            r"\MacDock",
+            r"C:\Apps\..\Windows",
+            r"C:\Users\Alice\..\Bob\MacDock",
+            r"\\server\share\MacDock",
+            "//server/share/MacDock",
+            r"\\?\C:\MacDock",
+        ] {
+            assert!(
+                test_env_validate(bad).is_err(),
+                "expected validate_install_dir to reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_install_dir_accepts_safe_subdirectories() {
+        for good in [
+            r"C:\Program Files\MacDock",
+            r"C:\Users\Alice\AppData\Local\Programs\MacDock",
+            r"C:\Users\Alice\MacDock",
+            r"D:\Apps\MacDock",
+            r"D:\My Apps\MacDock",
+        ] {
+            assert!(
+                test_env_validate(good).is_ok(),
+                "expected validate_install_dir to accept {good:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowlist_uninstall_preserves_unrelated_user_files() {
+        let unique = format!(
+            "macdock_allowlist_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(dir.join("nilesoft")).unwrap();
+        fs::create_dir_all(dir.join("data")).unwrap();
+        fs::create_dir_all(dir.join("user_notes")).unwrap();
+
+        for &name in UNINSTALL_ALLOWLIST_FILES {
+            fs::write(dir.join(name), b"payload").unwrap();
+        }
+        fs::write(dir.join("nilesoft").join("shell.nss"), b"settings{}").unwrap();
+        fs::write(dir.join("data").join("config.json"), b"{}").unwrap();
+        fs::write(dir.join("keep_me.txt"), b"user data").unwrap();
+        fs::write(dir.join("user_notes").join("todo.txt"), b"important").unwrap();
+
+        // First pass: unrelated files exist -> allowlisted removed, unrelated preserved, dir kept.
+        let removed_dir = remove_allowlisted_contents(&dir, false).unwrap();
+        assert!(!removed_dir, "non-empty install dir must not be removed");
+        assert!(dir.is_dir());
+        for &name in UNINSTALL_ALLOWLIST_FILES {
+            assert!(!dir.join(name).exists(), "{name} should have been removed");
+        }
+        assert!(!dir.join("nilesoft").exists());
+        assert!(!dir.join("data").exists());
+        assert!(dir.join("keep_me.txt").is_file());
+        assert!(dir.join("user_notes").join("todo.txt").is_file());
+
+        // Remove unrelated user files, then verify install dir is removed cleanly when empty.
+        fs::remove_file(dir.join("keep_me.txt")).unwrap();
+        fs::remove_dir_all(dir.join("user_notes")).unwrap();
+        let removed_dir = remove_allowlisted_contents(&dir, false).unwrap();
+        assert!(removed_dir, "empty install dir should be removed");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn self_delete_cmd_rejects_metacharacters_and_avoids_recursive_rmdir() {
+        for bad in [
+            r"C:\Apps\Mac&calc",
+            r"C:\Apps\Mac|calc",
+            r"C:\Apps\Mac^Dock",
+            r"C:\Apps\%TEMP%\MacDock",
+            r"C:\Apps\Mac!Dock",
+            "C:\\Apps\\Mac\"Dock",
+        ] {
+            let dir = Path::new(bad);
+            assert!(
+                build_self_delete_cmd_arg(&dir.join("Uninstall.exe"), dir).is_err(),
+                "expected metacharacter rejection for {bad:?}"
+            );
+        }
+
+        let dir = Path::new(r"C:\Program Files\MacDock");
+        let cmd = build_self_delete_cmd_arg(&dir.join("Uninstall.exe"), dir).unwrap();
+        assert!(cmd.contains("\"C:\\Program Files\\MacDock\\Uninstall.exe\""));
+        assert!(cmd.contains("rmdir \"C:\\Program Files\\MacDock\""));
+        assert!(!cmd.contains("rmdir /S"), "self-delete must not use rmdir /S");
+    }
 }
