@@ -532,7 +532,10 @@ impl App {
         let own_pid = unsafe { GetCurrentProcessId() };
         let disp = display::Display::primary();
         let dpi = disp.scale;
-        let cfg = config::Config::load(shell::discover_pinned_apps);
+        let mut cfg = config::Config::load(shell::discover_pinned_apps);
+        if shell::heal_broken_pinned_targets(&mut cfg.pinned) {
+            cfg.save();
+        }
 
         let band_h = ((760.0 * dpi).round() as u32).min(disp.height_px() as u32);
         let strip = wallpaper::capture_bottom_band(disp.rect, band_h);
@@ -1369,12 +1372,15 @@ impl App {
                     });
                 }
             }
-            let name = shell::display_name(&target).unwrap_or_else(|| {
-                std::path::Path::new(&target)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "应用".to_string())
-            });
+            let name = shell::display_name(&target)
+                .map(|s| s.trim_end_matches(".exe").trim_end_matches(".lnk").to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    std::path::Path::new(&target)
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "应用".to_string())
+                });
             let icon_crisp = self.cached_icon(&target, base_px);
             let icon_hi = self.cached_icon(&target, hi_px);
             let icon_crisp_hash = draw::hash_key("dock_ic_1x", &[str_hash(&target), base_px as u64]);
@@ -3752,9 +3758,7 @@ impl App {
                 continue;
             }
             let target = if lower.ends_with(".lnk") {
-                shell::item_aumid(&path)
-                    .map(|a| format!(r"shell:AppsFolder\{a}"))
-                    .unwrap_or(path)
+                shell::normalize_shortcut_target(&path)
             } else {
                 path
             };

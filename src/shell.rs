@@ -52,6 +52,10 @@ const PKEY_LINK_TARGET: PROPERTYKEY = PROPERTYKEY {
     fmtid: windows::core::GUID::from_u128(0xB9B4B3FC_2B51_4A42_B5D8_324146AFCF25),
     pid: 2,
 };
+const PKEY_LINK_ARGUMENTS: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows::core::GUID::from_u128(0x436F2667_14E2_4FEB_B30A_146C53B5B674),
+    pid: 100,
+};
 const PKEY_AUMID: PROPERTYKEY = PROPERTYKEY {
     fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
     pid: 5,
@@ -89,6 +93,104 @@ pub fn link_target(parsing: &str) -> Option<String> {
         let store: IPropertyStore = item.BindToHandler(None, &BHID_PropertyStore).ok()?;
         store_string(&store, &PKEY_LINK_TARGET)
     }
+}
+
+pub fn link_arguments(parsing: &str) -> Option<String> {
+    unsafe {
+        let w = wide(parsing);
+        let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
+        let store: IPropertyStore = item.BindToHandler(None, &BHID_PropertyStore).ok()?;
+        store_string(&store, &PKEY_LINK_ARGUMENTS)
+    }
+}
+
+/// Safely normalize a dropped or pinned `.lnk` shortcut:
+/// 1) Only convert to `shell:AppsFolder\<AUMID>` if Windows actually resolves that entry (both name & icon),
+///    so Win32/Electron shortcuts carrying custom AUMIDs (e.g. `com.deepseek.dsh`) never turn into broken grey boxes.
+/// 2) If the `.lnk` launches a plain existing `.exe` with no arguments, resolve directly to the `.exe`
+///    so the pin survives even if the desktop shortcut is moved or deleted.
+/// 3) Otherwise keep the original `.lnk` path so custom CLI arguments or custom `.ico` stay intact.
+pub fn normalize_shortcut_target(path: &str) -> String {
+    if !path.to_ascii_lowercase().ends_with(".lnk") {
+        return path.to_string();
+    }
+    if let Some(aumid) = item_aumid(path) {
+        let apps = format!(r"shell:AppsFolder\{aumid}");
+        if display_name(&apps).is_some() && extract_icon(&apps, 32).is_some() {
+            return apps;
+        }
+    }
+    let has_args = link_arguments(path).is_some_and(|a| !a.trim().is_empty());
+    if !has_args {
+        if let Some(exe) = link_target(path).filter(|e| std::path::Path::new(e).is_file()) {
+            return exe;
+        }
+    }
+    path.to_string()
+}
+
+fn find_lnk_by_aumid_in(dir: &std::path::Path, wanted_aumid: &str, depth: usize) -> Option<String> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() && depth > 0 {
+            if let Some(found) = find_lnk_by_aumid_in(&p, wanted_aumid, depth - 1) {
+                return Some(found);
+            }
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
+            let s = p.to_string_lossy().into_owned();
+            if item_aumid(&s).is_some_and(|a| a.eq_ignore_ascii_case(wanted_aumid)) {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+/// Auto-heal any broken `shell:AppsFolder\<aumid>` entries saved by older builds by locating their
+/// real Start Menu or Desktop `.lnk` shortcut and re-normalizing cleanly.
+pub fn heal_broken_pinned_targets(pinned: &mut [String]) -> bool {
+    let mut changed = false;
+    let mut search_dirs: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        search_dirs.push(std::path::PathBuf::from(&appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Ok(progdata) = std::env::var("ProgramData") {
+        search_dirs.push(std::path::PathBuf::from(&progdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        search_dirs.push(std::path::PathBuf::from(&profile).join("Desktop"));
+    }
+    if let Ok(public) = std::env::var("PUBLIC") {
+        search_dirs.push(std::path::PathBuf::from(&public).join("Desktop"));
+    }
+
+    for entry in pinned.iter_mut() {
+        let Some(aumid) = entry
+            .strip_prefix(r"shell:AppsFolder\")
+            .or_else(|| entry.strip_prefix("shell:AppsFolder/"))
+        else {
+            continue;
+        };
+        if display_name(entry).is_some() {
+            continue;
+        }
+        for dir in &search_dirs {
+            if let Some(lnk) = find_lnk_by_aumid_in(dir, aumid, 2) {
+                let fixed = normalize_shortcut_target(&lnk);
+                if fixed != *entry {
+                    *entry = fixed;
+                    changed = true;
+                }
+                break;
+            }
+        }
+    }
+    changed
 }
 
 pub fn item_aumid(parsing: &str) -> Option<String> {
@@ -273,11 +375,7 @@ pub fn discover_pinned_apps() -> Vec<String> {
             entries.sort_by_key(|e| e.file_name());
             for e in entries {
                 let p = e.path().to_string_lossy().into_owned();
-                let target = if let Some(aumid) = item_aumid(&p) {
-                    format!(r"shell:AppsFolder\{aumid}")
-                } else {
-                    p
-                };
+                let target = normalize_shortcut_target(&p);
                 push_unique_pinned(&mut out, &mut seen, target);
             }
         }
@@ -742,6 +840,13 @@ fn extract_icon_hi_res(parsing: &str, ask_px: u32) -> Option<Pixmap> {
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
         if let Some(pm) = resource_icon(&item, parsing, ask_px) {
             return Some(pm);
+        }
+        if parsing.to_ascii_lowercase().ends_with(".lnk") {
+            if let Some(exe) = link_target(parsing).filter(|e| std::path::Path::new(e).is_file()) {
+                if let Some(pm) = extract_icon_hi_res(&exe, ask_px) {
+                    return Some(pm);
+                }
+            }
         }
         let factory: IShellItemImageFactory = item.cast().ok()?;
         let ask = if ask_px > 128 { 256 } else { 128 };
