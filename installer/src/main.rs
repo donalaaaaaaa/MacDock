@@ -51,6 +51,7 @@ const PAYLOAD_EXE: &[u8] = include_bytes!(env!("MACDOCK_EMBED_EXE"));
 const PAYLOAD_NILESOFT_SHELL: &[u8] = include_bytes!("../../nilesoft/shell.nss");
 const PAYLOAD_NILESOFT_THEME: &[u8] = include_bytes!("../../nilesoft/theme.nss");
 const PAYLOAD_NILESOFT_MODIFY: &[u8] = include_bytes!("../../nilesoft/modify.nss");
+const PAYLOAD_NILESOFT_ARCHIVE: &[u8] = include_bytes!("../../nilesoft/archive.nss");
 const PAYLOAD_GUIDE_MD: &str = include_str!("../../docs/使用说明.md");
 const RESTORE_CMD: &str = "@echo off\r\nchcp 65001 >nul\r\n\"%~dp0MacDock.exe\" --restore\r\necho Windows 11 原生任务栏已恢复。\r\ntimeout /t 2 >nul\r\n";
 
@@ -241,6 +242,7 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
     write_file_retry(&nilesoft_dir.join("shell.nss"), PAYLOAD_NILESOFT_SHELL)?;
     write_file_retry(&nilesoft_dir.join("theme.nss"), PAYLOAD_NILESOFT_THEME)?;
     write_file_retry(&nilesoft_dir.join("modify.nss"), PAYLOAD_NILESOFT_MODIFY)?;
+    write_file_retry(&nilesoft_dir.join("archive.nss"), PAYLOAD_NILESOFT_ARCHIVE)?;
     write_file_retry(&opts.dir.join("使用说明.md"), PAYLOAD_GUIDE_MD.as_bytes())?;
     write_file_retry(&opts.dir.join("恢复原生任务栏.cmd"), RESTORE_CMD.as_bytes())?;
 

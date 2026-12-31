@@ -101,6 +101,7 @@ pub enum BtCategory {
 pub struct BtDevice {
     pub name: String,
     pub connected: bool,
+    pub battery_pct: Option<u8>,
     pub category: BtCategory,
 }
 
@@ -364,19 +365,147 @@ fn classify_bt_device(name: &str, id: &str) -> BtCategory {
     }
 }
 
+fn extract_bt_mac_hex(s: &str) -> Option<String> {
+    let lower = s.to_ascii_lowercase();
+    // Match `dev_f17cb14bab40` or 12 consecutive hex digits (e.g. `f1:7c:b1:4b:ab:40` stripped)
+    if let Some(pos) = lower.find("dev_") {
+        let rest = &lower[pos + 4..];
+        let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+        if hex.len() >= 12 {
+            return Some(hex[..12].to_string());
+        }
+    }
+    // Match colon-separated MAC like `f1:7c:b1:4b:ab:40` in WinRT DeviceInformation.Id
+    // Use the LAST match because WinRT IDs embed `<adapter_mac>-<device_mac>`.
+    let bytes = lower.as_bytes();
+    for i in (0..bytes.len().saturating_sub(16)).rev() {
+        if bytes[i + 2] == b':'
+            && bytes[i + 5] == b':'
+            && bytes[i + 8] == b':'
+            && bytes[i + 11] == b':'
+            && bytes[i + 14] == b':'
+        {
+            let slice = &lower[i..i + 17];
+            let hex: String = slice.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+            if hex.len() == 12 {
+                return Some(hex);
+            }
+        }
+    }
+    None
+}
+
+/// Fast (<3ms) native `cfgmgr32` lookup of Windows PnP Bluetooth battery property
+/// `{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2` across both `BTHLE` (mice/keyboards)
+/// and `BTHENUM` (Classic HFP earbuds/headsets), keyed by `ContainerId` and 12-hex MAC.
+fn read_bluetooth_battery_maps() -> (HashMap<GUID, u8>, HashMap<String, u8>) {
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_DevNode_PropertyW, CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_SizeW, CM_Locate_DevNodeW,
+        CM_GETIDLIST_FILTER_ENUMERATOR, CM_LOCATE_DEVNODE_PHANTOM, CR_SUCCESS,
+    };
+    use windows::Win32::Devices::Properties::{DEVPROPKEY, DEVPROPTYPE};
+
+    const DEVPKEY_BT_BATTERY: DEVPROPKEY = DEVPROPKEY {
+        fmtid: GUID::from_u128(0x104EA319_6EE2_4701_BD47_8DDBF425BBE5),
+        pid: 2,
+    };
+    const DEVPKEY_CONTAINER_ID: DEVPROPKEY = DEVPROPKEY {
+        fmtid: GUID::from_u128(0x8C7ED206_3F8A_4827_B3AB_AE9E1FAEFC6C),
+        pid: 2,
+    };
+
+    let mut by_container = HashMap::<GUID, u8>::new();
+    let mut by_mac = HashMap::<String, u8>::new();
+
+    for enumerator in [w!("BTHLE"), w!("BTHENUM")] {
+        unsafe {
+            let mut len = 0u32;
+            if CM_Get_Device_ID_List_SizeW(&mut len, enumerator, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS
+                || len < 2
+            {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize];
+            if CM_Get_Device_ID_ListW(enumerator, &mut buf, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS {
+                continue;
+            }
+            let mut pos = 0usize;
+            while pos < buf.len() && buf[pos] != 0 {
+                let end = buf[pos..].iter().position(|&c| c == 0).map(|o| pos + o).unwrap_or(buf.len());
+                let id_slice = &buf[pos..=end.min(buf.len() - 1)];
+                pos = end + 1;
+
+                let mut devinst = 0u32;
+                if CM_Locate_DevNodeW(&mut devinst, PCWSTR(id_slice.as_ptr()), CM_LOCATE_DEVNODE_PHANTOM) != CR_SUCCESS
+                {
+                    continue;
+                }
+                let mut prop_ty = DEVPROPTYPE(0);
+                let mut bat_buf = [0u8; 4];
+                let mut bat_sz = bat_buf.len() as u32;
+                if CM_Get_DevNode_PropertyW(
+                    devinst,
+                    &DEVPKEY_BT_BATTERY,
+                    &mut prop_ty,
+                    Some(bat_buf.as_mut_ptr()),
+                    &mut bat_sz,
+                    0,
+                ) != CR_SUCCESS
+                    || bat_sz == 0
+                {
+                    continue;
+                }
+                let pct = bat_buf[0];
+                if pct > 100 {
+                    continue;
+                }
+
+                let mut cid_ty = DEVPROPTYPE(0);
+                let mut cid = GUID::zeroed();
+                let mut cid_sz = std::mem::size_of::<GUID>() as u32;
+                if CM_Get_DevNode_PropertyW(
+                    devinst,
+                    &DEVPKEY_CONTAINER_ID,
+                    &mut cid_ty,
+                    Some((&mut cid as *mut GUID).cast::<u8>()),
+                    &mut cid_sz,
+                    0,
+                ) == CR_SUCCESS
+                    && cid_sz as usize == std::mem::size_of::<GUID>()
+                    && cid != GUID::zeroed()
+                {
+                    by_container.insert(cid, pct);
+                }
+
+                let id_str = String::from_utf16_lossy(&id_slice[..id_slice.len().saturating_sub(1)]);
+                if let Some(mac) = extract_bt_mac_hex(&id_str) {
+                    by_mac.insert(mac, pct);
+                }
+            }
+        }
+    }
+    (by_container, by_mac)
+}
+
 /// Enumerate all paired Classic Bluetooth & BLE devices in milliseconds via WinRT
-/// `BluetoothDevice` + `BluetoothLEDevice` paired selectors (avoids 30s active AEP discovery stalls).
+/// `BluetoothDevice` + `BluetoothLEDevice` paired selectors (avoids 30s active AEP discovery stalls),
+/// enriched with live Windows PnP Bluetooth battery percentages.
 pub fn list_bluetooth_devices() -> Vec<BtDevice> {
     use std::collections::HashSet;
     use windows::core::Interface;
     use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
 
+    let (bat_by_container, bat_by_mac) = read_bluetooth_battery_maps();
     let mut out = Vec::new();
     let mut seen = HashSet::<String>::new();
-    let Ok(props) = IIterable::<HSTRING>::try_from(vec![HSTRING::from("System.Devices.Aep.IsConnected")]) else {
+    let Ok(props) = IIterable::<HSTRING>::try_from(vec![
+        HSTRING::from("System.Devices.Aep.IsConnected"),
+        HSTRING::from("System.Devices.ContainerId"),
+    ]) else {
         return out;
     };
     let conn_key = HSTRING::from("System.Devices.Aep.IsConnected");
+    let cid_key = HSTRING::from("System.Devices.ContainerId");
 
     let selectors = [
         BluetoothDevice::GetDeviceSelectorFromPairingState(true).ok(),
@@ -407,10 +536,23 @@ pub fn list_bluetooth_devices() -> Vec<BtDevice> {
                         .and_then(|r| r.Value().ok())
                 })
                 .unwrap_or(false);
+            let container_id = dev
+                .Properties()
+                .ok()
+                .and_then(|p| p.Lookup(&cid_key).ok())
+                .and_then(|v| {
+                    v.cast::<windows::Foundation::IReference<GUID>>()
+                        .ok()
+                        .and_then(|r| r.Value().ok())
+                });
+            let battery_pct = container_id
+                .and_then(|cid| bat_by_container.get(&cid).copied())
+                .or_else(|| extract_bt_mac_hex(&id).and_then(|mac| bat_by_mac.get(&mac).copied()));
             let category = classify_bt_device(&name, &id);
             out.push(BtDevice {
                 name,
                 connected,
+                battery_pct,
                 category,
             });
         }
@@ -805,6 +947,14 @@ mod tests {
         assert_eq!(classify_bt_device("Moondrop Space Travel", ""), BtCategory::Audio);
         assert_eq!(classify_bt_device("ROG HARPE ACE AIM LAB", ""), BtCategory::Mouse);
         assert_eq!(classify_bt_device("AULA-F87Pro 5.0", ""), BtCategory::Keyboard);
+        assert_eq!(
+            extract_bt_mac_hex(r"BTHLE\DEV_F17CB14BAB40\7&1489AB6A&0&F17CB14BAB40"),
+            Some("f17cb14bab40".to_string())
+        );
+        assert_eq!(
+            extract_bt_mac_hex("BluetoothLE#BluetoothLEa0:b1:c2:d3:e4:f5-f1:7c:b1:4b:ab:40"),
+            Some("f17cb14bab40".to_string())
+        );
     }
 
     #[test]

@@ -3125,6 +3125,41 @@ impl App {
                             let sub_lbl = if dev.connected { "已连接" } else { "已配对" };
                             if let Some(m) = self.text_cache.get_or_rasterize(sub_lbl, (10.5 * dpi).round() as u32, 400) {
                                 self.quick_gpu.push_text_ct(&m, sub_x, pad + rr.y + 26.0 * dpi, muted, 0.95);
+                                sub_x += m.w as f32;
+                            }
+                            if dev.connected {
+                                if let Some(bp) = dev.battery_pct {
+                                    sub_x += (7.0 * dpi).round();
+                                    let bw = (16.0 * dpi).round() as u32;
+                                    let bh = (9.5 * dpi).round().max(8.0) as u32;
+                                    let bkey = draw::hash_key("bt_bat", &[bw as u64, bh as u64, bp as u64, dark as u64]);
+                                    let bpm = self
+                                        .glyph_cache
+                                        .entry(bkey)
+                                        .or_insert_with(|| draw::battery_icon(bw, bh, bp, false, muted))
+                                        .clone();
+                                    self.quick_gpu.push_crisp_pixmap(
+                                        bkey,
+                                        &bpm,
+                                        sub_x,
+                                        pad + rr.y + 28.5 * dpi,
+                                        0.95,
+                                    );
+                                    sub_x += bw as f32 + (4.0 * dpi).round();
+                                    let pct_lbl = format!("{bp}%");
+                                    let pct_col = if bp <= 15 {
+                                        [220, 48, 48]
+                                    } else if bp <= 30 {
+                                        [210, 130, 18]
+                                    } else {
+                                        muted
+                                    };
+                                    if let Some(bm) =
+                                        self.text_cache.get_or_rasterize(&pct_lbl, (10.5 * dpi).round() as u32, 500)
+                                    {
+                                        self.quick_gpu.push_text_ct(&bm, sub_x, pad + rr.y + 26.0 * dpi, pct_col, 0.98);
+                                    }
+                                }
                             }
 
                             let act_w = (44.0 * dpi).round();
