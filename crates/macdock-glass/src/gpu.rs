@@ -34,7 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const FMT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
-const MAX_TEX_CACHE: usize = 96;
+const DEFAULT_TEX_CACHE: usize = 96;
+const INTERACTIVE_TEX_CACHE: usize = 512;
 
 #[derive(Clone)]
 struct GpuCore {
@@ -508,6 +509,7 @@ pub struct GlassSurface {
     visible: bool,
 
     textures: HashMap<u64, CachedTex>,
+    max_tex_cache: usize,
     frame_id: u64,
     verts: Vec<SpriteVertex>,
     batches: Vec<Batch>,
@@ -554,6 +556,7 @@ impl GlassSurface {
             win_origin: (0, 0),
             visible: true,
             textures: HashMap::new(),
+            max_tex_cache: INTERACTIVE_TEX_CACHE,
             frame_id: 0,
             verts: Vec::with_capacity(512),
             batches: Vec::with_capacity(64),
@@ -593,6 +596,7 @@ impl GlassSurface {
             win_origin: (0, 0),
             visible: false,
             textures: HashMap::new(),
+            max_tex_cache: DEFAULT_TEX_CACHE,
             frame_id: 0,
             verts: if ephemeral { Vec::new() } else { Vec::with_capacity(256) },
             batches: if ephemeral { Vec::new() } else { Vec::with_capacity(32) },
@@ -940,10 +944,12 @@ impl GlassSurface {
             entry.last_frame = self.frame_id;
             return;
         }
-        if self.textures.len() >= MAX_TEX_CACHE {
+        if self.textures.len() >= self.max_tex_cache {
+            // Never evict a texture referenced in the current frame (would drop draw calls before present!).
             if let Some(oldest) = self
                 .textures
                 .iter()
+                .filter(|(_, v)| v.last_frame < self.frame_id)
                 .min_by_key(|(_, v)| v.last_frame)
                 .map(|(k, _)| *k)
             {

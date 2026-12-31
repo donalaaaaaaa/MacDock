@@ -242,15 +242,28 @@ impl IDWriteTextRenderer_Impl for ClearTypeRenderer_Impl {
     }
 }
 
-const MAX_TEXT_CACHE: usize = 96;
+const DEFAULT_MAX_TEXT_CACHE: usize = 96;
 
-#[derive(Default)]
 pub struct DirectWriteCache {
     map: HashMap<(String, String, u32, i32, bool), (GlyphMask, u64)>,
     tick: u64,
+    max_entries: usize,
+}
+
+impl Default for DirectWriteCache {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_MAX_TEXT_CACHE)
+    }
 }
 
 impl DirectWriteCache {
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            tick: 0,
+            max_entries: max_entries.max(32),
+        }
+    }
     pub fn get_or_rasterize(&mut self, text: &str, px: u32, weight: i32) -> Option<GlyphMask> {
         let face = if text.is_ascii() {
             "Segoe UI Variable Text"
@@ -296,8 +309,8 @@ impl DirectWriteCache {
             *last = now_tick;
             return Some(hit.clone());
         }
-        if self.map.len() >= MAX_TEXT_CACHE {
-            self.trim_to(MAX_TEXT_CACHE / 2);
+        if self.map.len() >= self.max_entries {
+            self.trim_to(self.max_entries / 2);
         }
         let mask = rasterize_uncached(face, text, px, weight, grayscale_only)?;
         self.map.insert(key_t, (mask.clone(), now_tick));
