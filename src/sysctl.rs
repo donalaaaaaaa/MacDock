@@ -1,14 +1,26 @@
-//! Real Windows 11 system telemetry & controls: Core Audio volume, LCD/WMI brightness,
-//! Wi-Fi/Bluetooth status & toggle, power/battery status, power saver, and dark mode.
+//! Real Windows 11 system telemetry & controls: Core Audio volume, WMI/IOCTL/DDC brightness,
+//! Wi-Fi/Bluetooth status, toggles, live Wi-Fi network scanning/connect (`wlanapi.dll`),
+//! paired Classic + BLE Bluetooth enumeration (WinRT `DeviceInformation`), power saver, and dark mode.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
-use windows::core::{w, BSTR, GUID, PCSTR, PCWSTR, VARIANT};
+use windows::core::{w, BSTR, GUID, HSTRING, PCSTR, PCWSTR, VARIANT};
+use windows::Devices::Enumeration::DeviceInformation;
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+use windows::Foundation::Collections::IIterable;
 use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::NetworkManagement::WiFi::{
+    wlan_connection_mode_profile, wlan_interface_state_connected, WlanCloseHandle, WlanConnect, WlanDisconnect,
+    WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanScan,
+    DOT11_BSS_TYPE, WLAN_AVAILABLE_NETWORK_CONNECTED, WLAN_AVAILABLE_NETWORK_HAS_PROFILE,
+    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -50,10 +62,10 @@ pub struct SysState {
 impl Default for SysState {
     fn default() -> Self {
         Self {
-            volume: 0.65,
+            volume: 0.5,
             muted: false,
-            brightness: Some(80),
-            wifi_connected: true,
+            brightness: None,
+            wifi_connected: false,
             wifi_on: true,
             wifi_name: "Wi-Fi".to_string(),
             bt_available: true,
@@ -64,6 +76,32 @@ impl Default for SysState {
             dark_mode: false,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub profile_name: String,
+    pub signal: u8,
+    pub connected: bool,
+    pub has_profile: bool,
+    pub secured: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BtCategory {
+    Audio,
+    Mouse,
+    Keyboard,
+    Phone,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct BtDevice {
+    pub name: String,
+    pub connected: bool,
+    pub category: BtCategory,
 }
 
 // ---- Core Audio volume
@@ -121,7 +159,7 @@ pub fn read_battery() -> (Option<u8>, bool) {
     (Some(ps.BatteryLifePercent), charging)
 }
 
-// ---- Network (WinRT)
+// ---- Network (WinRT + Native WLAN API)
 
 pub fn read_wifi_connection() -> (bool, String) {
     let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() else {
@@ -139,7 +177,142 @@ pub fn read_wifi_connection() -> (bool, String) {
     (connected, name)
 }
 
-// ---- Radios (Wi-Fi / Bluetooth)
+fn first_wlan_interface(client: HANDLE) -> Option<(GUID, bool)> {
+    unsafe {
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if WlanEnumInterfaces(client, None, &mut list_ptr) != 0 || list_ptr.is_null() {
+            return None;
+        }
+        let count = (*list_ptr).dwNumberOfItems as usize;
+        let out = if count > 0 {
+            let first = &*(*list_ptr).InterfaceInfo.as_ptr();
+            Some((first.InterfaceGuid, first.isState == wlan_interface_state_connected))
+        } else {
+            None
+        };
+        WlanFreeMemory(list_ptr as *const c_void);
+        out
+    }
+}
+
+/// Enumerate real available Wi-Fi networks via native `wlanapi.dll` (zero subprocess flash).
+pub fn scan_wifi_networks(trigger_scan: bool) -> Vec<WifiNetwork> {
+    unsafe {
+        let mut neg_ver = 0u32;
+        let mut client = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut neg_ver, &mut client) != 0 {
+            return Vec::new();
+        }
+        let Some((iface_guid, _)) = first_wlan_interface(client) else {
+            let _ = WlanCloseHandle(client, None);
+            return Vec::new();
+        };
+        if trigger_scan {
+            let _ = WlanScan(client, &iface_guid, None, None, None);
+        }
+        let mut net_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+        let rc = WlanGetAvailableNetworkList(client, &iface_guid, 0, None, &mut net_ptr);
+        let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
+        if rc == 0 && !net_ptr.is_null() {
+            let count = (*net_ptr).dwNumberOfItems as usize;
+            let slice = std::slice::from_raw_parts((*net_ptr).Network.as_ptr(), count);
+            for n in slice {
+                let len = (n.dot11Ssid.uSSIDLength as usize).min(n.dot11Ssid.ucSSID.len());
+                if len == 0 {
+                    continue;
+                }
+                let ssid = String::from_utf8_lossy(&n.dot11Ssid.ucSSID[..len]).trim().to_string();
+                if ssid.is_empty() {
+                    continue;
+                }
+                let plen = n.strProfileName.iter().position(|&c| c == 0).unwrap_or(n.strProfileName.len());
+                let profile_name = String::from_utf16_lossy(&n.strProfileName[..plen]).trim().to_string();
+                let connected = (n.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0;
+                let has_profile = (n.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0 || !profile_name.is_empty();
+                let secured = n.bSecurityEnabled.as_bool();
+                let signal = n.wlanSignalQuality.min(100) as u8;
+
+                let entry = by_ssid.entry(ssid.clone()).or_insert(WifiNetwork {
+                    ssid,
+                    profile_name: profile_name.clone(),
+                    signal,
+                    connected,
+                    has_profile,
+                    secured,
+                });
+                entry.connected |= connected;
+                if has_profile && !profile_name.is_empty() {
+                    entry.has_profile = true;
+                    entry.profile_name = profile_name;
+                }
+                if signal > entry.signal {
+                    entry.signal = signal;
+                }
+            }
+            WlanFreeMemory(net_ptr as *const c_void);
+        }
+        let _ = WlanCloseHandle(client, None);
+
+        let mut list: Vec<WifiNetwork> = by_ssid.into_values().collect();
+        list.sort_by(|a, b| {
+            b.connected
+                .cmp(&a.connected)
+                .then_with(|| b.has_profile.cmp(&a.has_profile))
+                .then_with(|| b.signal.cmp(&a.signal))
+                .then_with(|| a.ssid.cmp(&b.ssid))
+        });
+        list
+    }
+}
+
+/// Connect to a saved Wi-Fi profile natively via `WlanConnect`.
+pub fn connect_wifi_profile(profile_name: &str) -> bool {
+    if profile_name.is_empty() {
+        return false;
+    }
+    unsafe {
+        let mut neg_ver = 0u32;
+        let mut client = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut neg_ver, &mut client) != 0 {
+            return false;
+        }
+        let ok = if let Some((iface_guid, _)) = first_wlan_interface(client) {
+            let wide: Vec<u16> = profile_name.encode_utf16().chain(Some(0)).collect();
+            let params = WLAN_CONNECTION_PARAMETERS {
+                wlanConnectionMode: wlan_connection_mode_profile,
+                strProfile: PCWSTR(wide.as_ptr()),
+                pDot11Ssid: std::ptr::null_mut(),
+                pDesiredBssidList: std::ptr::null_mut(),
+                dot11BssType: DOT11_BSS_TYPE(3), // dot11_BSS_type_any
+                dwFlags: 0,
+            };
+            WlanConnect(client, &iface_guid, &params, None) == 0
+        } else {
+            false
+        };
+        let _ = WlanCloseHandle(client, None);
+        ok
+    }
+}
+
+pub fn disconnect_wifi() -> bool {
+    unsafe {
+        let mut neg_ver = 0u32;
+        let mut client = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut neg_ver, &mut client) != 0 {
+            return false;
+        }
+        let ok = if let Some((iface_guid, _)) = first_wlan_interface(client) {
+            WlanDisconnect(client, &iface_guid, None) == 0
+        } else {
+            false
+        };
+        let _ = WlanCloseHandle(client, None);
+        ok
+    }
+}
+
+// ---- Radios (Wi-Fi / Bluetooth) & Paired Bluetooth Device Enumeration (Classic + BLE)
 
 fn find_radio(kind: RadioKind) -> Option<Radio> {
     let _ = Radio::RequestAccessAsync().and_then(|o| o.get());
@@ -163,7 +336,90 @@ pub fn set_radio_on(kind: RadioKind, on: bool) {
     }
 }
 
-// ---- Brightness (LCD IOCTL + WMI)
+fn classify_bt_device(name: &str, id: &str) -> BtCategory {
+    let n = name.to_ascii_lowercase();
+    let i = id.to_ascii_lowercase();
+    if n.contains("mouse") || n.contains("aim") || n.contains("harpe") || n.contains("viper") || n.contains("logi") || n.contains("鼠标") {
+        BtCategory::Mouse
+    } else if n.contains("keyboard") || n.contains("kbd") || n.contains("aula") || n.contains("keychron") || n.contains("键盘") {
+        BtCategory::Keyboard
+    } else if n.contains("phone") || n.contains("iphone") || n.contains("galaxy") || n.contains("pixel") || n.contains("xiaomi") || n.contains("手机") {
+        BtCategory::Phone
+    } else if n.contains("tws")
+        || n.contains("buds")
+        || n.contains("pods")
+        || n.contains("airpod")
+        || n.contains("head")
+        || n.contains("ear")
+        || n.contains("space travel")
+        || n.contains("audio")
+        || n.contains("speaker")
+        || n.contains("耳机")
+        || n.contains("音箱")
+        || i.contains("bth#")
+    {
+        BtCategory::Audio
+    } else {
+        BtCategory::Other
+    }
+}
+
+/// Enumerate all paired Classic Bluetooth & BLE devices in milliseconds via WinRT
+/// `BluetoothDevice` + `BluetoothLEDevice` paired selectors (avoids 30s active AEP discovery stalls).
+pub fn list_bluetooth_devices() -> Vec<BtDevice> {
+    use std::collections::HashSet;
+    use windows::core::Interface;
+    use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::<String>::new();
+    let Ok(props) = IIterable::<HSTRING>::try_from(vec![HSTRING::from("System.Devices.Aep.IsConnected")]) else {
+        return out;
+    };
+    let conn_key = HSTRING::from("System.Devices.Aep.IsConnected");
+
+    let selectors = [
+        BluetoothDevice::GetDeviceSelectorFromPairingState(true).ok(),
+        BluetoothLEDevice::GetDeviceSelectorFromPairingState(true).ok(),
+    ];
+
+    for sel in selectors.into_iter().flatten() {
+        let Ok(op) = DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(&sel, &props) else {
+            continue;
+        };
+        let Ok(coll) = op.get() else {
+            continue;
+        };
+        for dev in coll {
+            let Ok(name) = dev.Name().map(|s| s.to_string()) else { continue };
+            let name = name.trim().to_string();
+            if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
+                continue;
+            }
+            let id = dev.Id().map(|s| s.to_string()).unwrap_or_default();
+            let connected = dev
+                .Properties()
+                .ok()
+                .and_then(|p| p.Lookup(&conn_key).ok())
+                .and_then(|v| {
+                    v.cast::<windows::Foundation::IReference<bool>>()
+                        .ok()
+                        .and_then(|r| r.Value().ok())
+                })
+                .unwrap_or(false);
+            let category = classify_bt_device(&name, &id);
+            out.push(BtDevice {
+                name,
+                connected,
+                category,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+// ---- Brightness (COM-initialized WMI + LCD IOCTL + ordered coalescing writer)
 
 fn connect_wmi() -> Option<IWbemServices> {
     unsafe {
@@ -213,16 +469,29 @@ fn wmi_first(svc: &IWbemServices, query: &str) -> Option<IWbemClassObject> {
     }
 }
 
+fn variant_to_u8_pct(v: &VARIANT) -> Option<u8> {
+    const VT_UI1: u16 = 17;
+    unsafe {
+        let raw = &v.as_raw().Anonymous.Anonymous;
+        if raw.vt == VT_UI1 {
+            return Some(raw.Anonymous.bVal.min(100));
+        }
+    }
+    i32::try_from(v)
+        .or_else(|_| u32::try_from(v).map(|x| x as i32))
+        .or_else(|_| i16::try_from(v).map(i32::from))
+        .or_else(|_| u16::try_from(v).map(i32::from))
+        .ok()
+        .map(|x| x.clamp(0, 100) as u8)
+}
+
 pub fn read_brightness() -> Option<u8> {
     let svc = connect_wmi()?;
     let obj = wmi_first(&svc, "SELECT CurrentBrightness FROM WmiMonitorBrightness")?;
     unsafe {
         let mut v = VARIANT::default();
         obj.Get(w!("CurrentBrightness"), 0, &mut v, None, None).ok()?;
-        i32::try_from(&v)
-            .ok()
-            .or_else(|| u32::try_from(&v).ok().map(|x| x as i32))
-            .map(|x| x.clamp(0, 100) as u8)
+        variant_to_u8_pct(&v)
     }
 }
 
@@ -258,20 +527,18 @@ fn set_brightness_ioctl(pct: u8) -> bool {
     }
 }
 
-pub fn set_brightness(pct: u8) {
-    if set_brightness_ioctl(pct) {
-        return;
-    }
-    let Some(svc) = connect_wmi() else { return };
-    let Some(inst) = wmi_first(&svc, "SELECT * FROM WmiMonitorBrightnessMethods") else {
-        return;
+fn set_brightness_wmi_on_svc(svc: &IWbemServices, pct: u8) -> bool {
+    let Some(inst) = wmi_first(svc, "SELECT * FROM WmiMonitorBrightnessMethods") else {
+        return false;
     };
     unsafe {
         let mut path = VARIANT::default();
         if inst.Get(w!("__PATH"), 0, &mut path, None, None).is_err() {
-            return;
+            return false;
         }
-        let Ok(path) = BSTR::try_from(&path) else { return };
+        let Ok(path) = BSTR::try_from(&path) else {
+            return false;
+        };
         let mut class = None;
         if svc
             .GetObject(
@@ -283,21 +550,27 @@ pub fn set_brightness(pct: u8) {
             )
             .is_err()
         {
-            return;
+            return false;
         }
-        let Some(class) = class else { return };
+        let Some(class) = class else {
+            return false;
+        };
         let mut sig = None;
         if class
             .GetMethod(w!("WmiSetBrightness"), 0, &mut sig, std::ptr::null_mut())
             .is_err()
         {
-            return;
+            return false;
         }
-        let Some(sig) = sig else { return };
-        let Ok(params) = sig.SpawnInstance(0) else { return };
-        let _ = params.Put(w!("Timeout"), 0, &VARIANT::from(1i32), 0);
+        let Some(sig) = sig else {
+            return false;
+        };
+        let Ok(params) = sig.SpawnInstance(0) else {
+            return false;
+        };
+        let _ = params.Put(w!("Timeout"), 0, &VARIANT::from(0u32), 0);
         let _ = params.Put(w!("Brightness"), 0, &VARIANT::from(pct.min(100)), 0);
-        let _ = svc.ExecMethod(
+        svc.ExecMethod(
             &path,
             &BSTR::from("WmiSetBrightness"),
             WBEM_GENERIC_FLAG_TYPE(0),
@@ -305,7 +578,71 @@ pub fn set_brightness(pct: u8) {
             &params,
             None,
             None,
-        );
+        )
+        .is_ok()
+    }
+}
+
+/// Synchronously apply display brightness (ensures COM is initialized for WMI on any thread).
+#[allow(dead_code)]
+pub fn set_brightness(pct: u8) -> bool {
+    if set_brightness_ioctl(pct) {
+        return true;
+    }
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+    let ok = connect_wmi().is_some_and(|svc| set_brightness_wmi_on_svc(&svc, pct));
+    if com {
+        unsafe { CoUninitialize() };
+    }
+    ok
+}
+
+struct BrightnessQueue {
+    pair: (Mutex<Option<u8>>, Condvar),
+}
+
+static BRIGHTNESS_GEN: AtomicU64 = AtomicU64::new(0);
+
+static BRIGHTNESS_WORKER: LazyLock<Arc<BrightnessQueue>> = LazyLock::new(|| {
+    let q = Arc::new(BrightnessQueue {
+        pair: (Mutex::new(None), Condvar::new()),
+    });
+    let worker_q = q.clone();
+    std::thread::spawn(move || {
+        let _com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        let mut cached_svc = connect_wmi();
+        loop {
+            let pct = {
+                let (lock, cvar) = &worker_q.pair;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while g.is_none() {
+                    g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                g.take().unwrap()
+            };
+            if !set_brightness_ioctl(pct) {
+                let ok = cached_svc
+                    .as_ref()
+                    .is_some_and(|svc| set_brightness_wmi_on_svc(svc, pct));
+                if !ok {
+                    cached_svc = connect_wmi();
+                    if let Some(ref svc) = cached_svc {
+                        let _ = set_brightness_wmi_on_svc(svc, pct);
+                    }
+                }
+            }
+        }
+    });
+    q
+});
+
+/// Coalescing, ordered, non-blocking brightness setter (always applies the latest value on a COM-initialized worker).
+pub fn enqueue_brightness(pct: u8) {
+    BRIGHTNESS_GEN.fetch_add(1, Ordering::AcqRel);
+    let (lock, cvar) = &BRIGHTNESS_WORKER.pair;
+    if let Ok(mut g) = lock.lock() {
+        *g = Some(pct.min(100));
+        cvar.notify_one();
     }
 }
 
@@ -416,7 +753,9 @@ pub fn read_fast_snapshot(prev: &SysState) -> SysState {
 }
 
 /// Spawn an async worker refresh for slow WMI/Radio queries so the UI thread never stalls.
+/// Preserves any user-modified brightness changed while this refresh was in flight.
 pub fn spawn_full_refresh(slot: Arc<Mutex<SysState>>) {
+    let start_b_gen = BRIGHTNESS_GEN.load(Ordering::Acquire);
     std::thread::spawn(move || {
         let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
         let (volume, muted) = read_volume();
@@ -437,7 +776,9 @@ pub fn spawn_full_refresh(slot: Arc<Mutex<SysState>>) {
             s.wifi_name = wifi_name;
             s.bt_available = bt_opt.is_some();
             s.bt_on = bt_opt.unwrap_or(false);
-            s.brightness = brightness;
+            if BRIGHTNESS_GEN.load(Ordering::Acquire) == start_b_gen && brightness.is_some() {
+                s.brightness = brightness;
+            }
             s.power_saver = power_saver;
             s.dark_mode = dark_mode;
         }
@@ -445,4 +786,50 @@ pub fn spawn_full_refresh(slot: Arc<Mutex<SysState>>) {
             unsafe { CoUninitialize() };
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variant_to_u8_handles_wmi_vt_ui1_and_i32() {
+        assert_eq!(variant_to_u8_pct(&VARIANT::from(54u8)), Some(54));
+        assert_eq!(variant_to_u8_pct(&VARIANT::from(73i32)), Some(73));
+        assert_eq!(variant_to_u8_pct(&VARIANT::from(100u32)), Some(100));
+        assert_eq!(variant_to_u8_pct(&VARIANT::from(120i32)), Some(100));
+    }
+
+    #[test]
+    fn bt_category_classifies_common_peripherals() {
+        assert_eq!(classify_bt_device("Moondrop Space Travel", ""), BtCategory::Audio);
+        assert_eq!(classify_bt_device("ROG HARPE ACE AIM LAB", ""), BtCategory::Mouse);
+        assert_eq!(classify_bt_device("AULA-F87Pro 5.0", ""), BtCategory::Keyboard);
+    }
+
+    #[test]
+    #[ignore = "touches live monitor brightness (+1% then restores)"]
+    fn live_hardware_brightness_wifi_bt_roundtrip() {
+        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        let orig = read_brightness().expect("read_brightness returned None");
+        let probe = if orig >= 95 { orig - 1 } else { orig + 1 };
+        let ok1 = set_brightness(probe);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let after = read_brightness();
+        let ok2 = set_brightness(orig);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let restored = read_brightness();
+        let wifi = scan_wifi_networks(false);
+        let bt = list_bluetooth_devices();
+        if com {
+            unsafe { CoUninitialize() };
+        }
+        println!("orig={orig} probe={probe} ok1={ok1} after={after:?} ok2={ok2} restored={restored:?}");
+        println!("wifi={wifi:?}");
+        println!("bt={bt:?}");
+        assert!(ok1, "set_brightness(probe) failed");
+        assert_eq!(after, Some(probe), "brightness did not apply to hardware");
+        assert!(ok2, "set_brightness(orig) restore failed");
+        assert_eq!(restored, Some(orig), "brightness did not restore");
+    }
 }

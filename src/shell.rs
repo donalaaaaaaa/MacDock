@@ -10,8 +10,8 @@ use windows::core::{w, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, GENERIC_READ, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetObjectW, SelectObject, BITMAP,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDIBits, GetObjectW, SelectObject,
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
@@ -825,9 +825,10 @@ fn kbd(vk: VIRTUAL_KEY, up: bool) -> INPUT {
 
 // ---- Icon Extraction (Premultiplied BGRA Pixmap)
 
-/// Extract crisp premultiplied BGRA app icon at exact physical size `target_px` via Lanczos-3 resampling.
+/// Extract crisp premultiplied BGRA app icon at exact physical size `target_px` via single-pass Lanczos-3 resampling.
 pub fn extract_icon(parsing: &str, target_px: u32) -> Option<Pixmap> {
-    let raw = extract_icon_hi_res(parsing, target_px.max(128))?;
+    // Request native 256px frame so .exe/.ico files yield their original PNG layer instead of GDI-upscaled 48px
+    let raw = extract_icon_hi_res(parsing, target_px.max(256))?;
     if raw.width() == target_px && raw.height() == target_px {
         return Some(raw);
     }
@@ -849,7 +850,7 @@ fn extract_icon_hi_res(parsing: &str, ask_px: u32) -> Option<Pixmap> {
             }
         }
         let factory: IShellItemImageFactory = item.cast().ok()?;
-        let ask = if ask_px > 128 { 256 } else { 128 };
+        let ask = ask_px.clamp(64, 256) as i32;
         let hbm = factory
             .GetImage(SIZE { cx: ask, cy: ask }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
             .ok()?;
@@ -891,7 +892,7 @@ unsafe fn resource_icon(item: &IShellItem, parsing: &str, max_px: u32) -> Option
     if hicon.0.is_null() {
         return None;
     }
-    let pm = res.ok().ok().and_then(|_| hicon_to_pixmap(hicon, px, px));
+    let pm = res.ok().ok().and_then(|_| hicon_native_pixmap(hicon, px));
     let _ = DestroyIcon(hicon);
     pm
 }
@@ -969,7 +970,87 @@ fn decode_image_file(path: &str, max_px: u32) -> Option<Pixmap> {
     }
 }
 
+/// Try lossless 1:1 32-bit BGRA extraction directly from `HICON`'s `hbmColor` via `GetDIBits`.
+/// Preserves exact alpha & sub-pixel icon edges without GDI `DrawIconEx` compositing quantization.
+fn hicon_direct_32bpp_pixmap(h: HICON) -> Option<Pixmap> {
+    unsafe {
+        let mut ii = ICONINFO::default();
+        GetIconInfo(h, &mut ii).ok()?;
+        let color = ii.hbmColor;
+        let mask = ii.hbmMask;
+        let out = if !color.is_invalid() {
+            let mut bm = BITMAP::default();
+            if GetObjectW(color, size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) != 0
+                && bm.bmWidth > 0
+                && bm.bmHeight != 0
+                && bm.bmBitsPixel == 32
+            {
+                let w = bm.bmWidth as u32;
+                let ht = bm.bmHeight.unsigned_abs();
+                if w <= 256 && ht <= 256 {
+                    let dc = CreateCompatibleDC(HDC::default());
+                    if !dc.0.is_null() {
+                        let mut bmi = BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: w as i32,
+                                biHeight: -(ht as i32),
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        let mut raw = vec![0u8; (w * ht * 4) as usize];
+                        let lines = GetDIBits(
+                            dc,
+                            color,
+                            0,
+                            ht,
+                            Some(raw.as_mut_ptr() as *mut c_void),
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        );
+                        let _ = DeleteDC(dc);
+                        if lines > 0 && raw.chunks_exact(4).any(|p| p[3] != 0) {
+                            // Convert straight BGRA to premultiplied BGRA cleanly
+                            for p in raw.chunks_exact_mut(4) {
+                                let a = p[3] as u32;
+                                p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
+                                p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
+                                p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
+                            }
+                            Pixmap::from_vec(raw, IntSize::from_wh(w, ht)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if !color.is_invalid() {
+            let _ = DeleteObject(color);
+        }
+        if !mask.is_invalid() {
+            let _ = DeleteObject(mask);
+        }
+        out
+    }
+}
+
 pub fn hicon_native_pixmap(h: HICON, fallback: u32) -> Option<Pixmap> {
+    if let Some(direct) = hicon_direct_32bpp_pixmap(h) {
+        return Some(direct);
+    }
     let (w, ht) = unsafe {
         let mut ii = ICONINFO::default();
         if GetIconInfo(h, &mut ii).is_ok() {
@@ -995,7 +1076,7 @@ pub fn hicon_native_pixmap(h: HICON, fallback: u32) -> Option<Pixmap> {
         }
     }
     .unwrap_or((fallback, fallback));
-    hicon_to_pixmap(h, w.clamp(16, 128), ht.clamp(16, 128))
+    hicon_to_pixmap(h, w.clamp(16, 256), ht.clamp(16, 256))
 }
 
 pub fn hicon_to_pixmap(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {

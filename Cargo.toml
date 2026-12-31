@@ -62,9 +62,14 @@ features = [
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_System_Wmi",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Devices_Bluetooth",
     "Foundation",
     "Foundation_Collections",
     "Devices_Radios",
+    "Devices_Enumeration",
+    "Devices_Bluetooth",
     "Networking_Connectivity",
 ]
 

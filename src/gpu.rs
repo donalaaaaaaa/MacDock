@@ -569,9 +569,10 @@ impl GlassSurface {
         self.push_quad(x, y, w, h, color, [w, h, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], None, false);
     }
 
-    /// Mipmapped app icon (supports smooth fractional hover scaling).
+    /// Smooth app icon texture (single-mip linear for pre-sized icons <= 128px to prevent box-mipmap softness).
     pub fn push_pixmap(&mut self, key: u64, pm: &Pixmap, x: f32, y: f32, w: f32, h: f32, alpha: f32, dim: f32) {
-        self.ensure_raw_texture(key, pm.width(), pm.height(), pm.data(), true);
+        let use_mips = pm.width() > 128 || pm.height() > 128;
+        self.ensure_raw_texture(key, pm.width(), pm.height(), pm.data(), use_mips);
         self.push_quad(x, y, w, h, [1.0, 1.0, 1.0, alpha], [w, h, 0.0, 0.0], [2.0, 0.0, dim, 0.0], Some(key), false);
     }
 

@@ -76,6 +76,7 @@ const TIMER_POLL: usize = 2;
 const TIMER_TRAY_STOP: usize = 3;
 const HOTKEY_EXIT_ID: i32 = 1;
 const CB_APPBAR: u32 = WM_APP + 10;
+const WM_QUICK_DATA: u32 = WM_APP + 45;
 const WM_DRAIN_INPUT: u32 = WM_APP + 99;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -122,6 +123,13 @@ enum QuickDrag {
     None,
     Brightness,
     Volume,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum QuickPage {
+    Main,
+    Wifi,
+    Bluetooth,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -501,14 +509,23 @@ struct App {
     overflow_tracking: bool,
     overflow_cells: Vec<(usize, RectF)>,
 
+    quick_page: QuickPage,
     quick_cursor: Option<(f32, f32)>,
-    quick_hover_id: Option<u8>,
+    quick_hover_id: Option<u16>,
     quick_tracking: bool,
     quick_drag: QuickDrag,
     quick_tile_rects: [RectF; 4],
+    quick_split_rects: [RectF; 2],
     quick_bright_rect: RectF,
     quick_vol_rect: RectF,
     quick_mute_rect: RectF,
+    quick_sub_spots: Vec<(u16, RectF)>,
+    quick_list_scroll: usize,
+    quick_wifi_slot: Arc<Mutex<(bool, Vec<sysctl::WifiNetwork>)>>,
+    quick_bt_slot: Arc<Mutex<(bool, Vec<sysctl::BtDevice>)>>,
+    quick_status_msg: Option<(String, Instant)>,
+    bright_user_until: Instant,
+    vol_user_until: Instant,
 
     // Glass Start Right-Click Menu state
     startmenu_cursor: Option<(f32, f32)>,
@@ -683,14 +700,23 @@ impl App {
             overflow_cursor: None,
             overflow_tracking: false,
             overflow_cells: Vec::new(),
+            quick_page: QuickPage::Main,
             quick_cursor: None,
             quick_hover_id: None,
             quick_tracking: false,
             quick_drag: QuickDrag::None,
             quick_tile_rects: [RectF::default(); 4],
+            quick_split_rects: [RectF::default(); 2],
             quick_bright_rect: RectF::default(),
             quick_vol_rect: RectF::default(),
             quick_mute_rect: RectF::default(),
+            quick_sub_spots: Vec::new(),
+            quick_list_scroll: 0,
+            quick_wifi_slot: Arc::new(Mutex::new((false, Vec::new()))),
+            quick_bt_slot: Arc::new(Mutex::new((false, Vec::new()))),
+            quick_status_msg: None,
+            bright_user_until: now,
+            vol_user_until: now,
             startmenu_cursor: None,
             startmenu_hover: None,
             startmenu_tracking: false,
@@ -980,18 +1006,26 @@ impl App {
             self.overflow_gpu.hide();
         }
 
-        // 2. Clean Headerless Quick Control Flyout
+        // 2. Clean Headerless Quick Control Flyout (Main + Wi-Fi & Bluetooth sub-pages)
         if base_show && self.open_flyout == OpenFlyout::QuickControl {
-            let w = (304.0 * dpi).round() as i32;
-            let h = (232.0 * dpi).round() as i32;
+            let w_dip = 308.0;
+            let h_dip = match self.quick_page {
+                QuickPage::Main => 238.0,
+                QuickPage::Wifi | QuickPage::Bluetooth => 314.0,
+            };
+            let w = (w_dip * dpi).round() as i32;
+            let h = (h_dip * dpi).round() as i32;
             let x = tr.right - w;
             let y = tr.top - gap - h;
             if !self.quick_hit.visible {
+                // Capture max possible sub-page height once before showing so switching Main <-> Wi-Fi/BT never flashes
+                let max_h = (324.0 * dpi).round() as i32;
+                let max_y = (tr.top - gap - max_h).max(self.display.rect.top + (12.0 * dpi).round() as i32);
                 self.capture_flyout_live_backdrop(RECT {
                     left: x - pad,
-                    top: y - pad,
+                    top: max_y - pad,
                     right: x + w + pad,
-                    bottom: y + h + pad,
+                    bottom: tr.top - gap + pad,
                 });
             }
             self.quick_hit.place(x, y, w, h, rad, true);
@@ -1006,39 +1040,50 @@ impl App {
             let px = 14.0 * dpi;
             let tile_gap = 8.0 * dpi;
             let tile_w = (w as f32 - px * 2.0 - tile_gap) * 0.5;
-            let tile_h = 50.0 * dpi;
+            let tile_h = 52.0 * dpi;
             let tile_y0 = 14.0 * dpi;
+            let split_w = (28.0 * dpi).round();
             for i in 0..4 {
                 let col = (i % 2) as f32;
                 let row = (i / 2) as f32;
+                let tx = px + col * (tile_w + tile_gap);
+                let ty = tile_y0 + row * (tile_h + tile_gap);
                 self.quick_tile_rects[i] = RectF {
-                    x: px + col * (tile_w + tile_gap),
-                    y: tile_y0 + row * (tile_h + tile_gap),
+                    x: tx,
+                    y: ty,
                     w: tile_w,
                     h: tile_h,
                 };
+                if i < 2 {
+                    self.quick_split_rects[i] = RectF {
+                        x: tx + tile_w - split_w,
+                        y: ty,
+                        w: split_w,
+                        h: tile_h,
+                    };
+                }
             }
-            let sl_x = px + 30.0 * dpi;
-            let sl_w = w as f32 - px * 2.0 - 30.0 * dpi - 38.0 * dpi;
+            let sl_x = px + 32.0 * dpi;
+            let sl_w = w as f32 - px * 2.0 - 32.0 * dpi - 40.0 * dpi;
             let bright_y = tile_y0 + tile_h * 2.0 + tile_gap + 14.0 * dpi;
             self.quick_bright_rect = RectF {
                 x: sl_x,
                 y: bright_y,
                 w: sl_w,
-                h: 26.0 * dpi,
+                h: 28.0 * dpi,
             };
-            let vol_y = bright_y + 32.0 * dpi;
+            let vol_y = bright_y + 34.0 * dpi;
             self.quick_mute_rect = RectF {
                 x: px - 2.0 * dpi,
                 y: vol_y,
                 w: 28.0 * dpi,
-                h: 26.0 * dpi,
+                h: 28.0 * dpi,
             };
             self.quick_vol_rect = RectF {
                 x: sl_x,
                 y: vol_y,
                 w: sl_w,
-                h: 26.0 * dpi,
+                h: 28.0 * dpi,
             };
         } else {
             self.quick_hit.hide();
@@ -1129,17 +1174,17 @@ impl App {
             self.startmenu_gpu.hide();
         }
 
-        // 4. Liquid Glass Notification Center + Lunar Calendar + Focus Session Dual-Card Flyout
+        // 4. Compact Liquid Glass Notification Center + Lunar Calendar + Focus Session Dual-Card Flyout
         if base_show && self.open_flyout == OpenFlyout::NotifyCalendar {
-            let w_dip = 340.0;
+            let w_dip = 296.0;
             let visible_n = self.notices.len().min(3);
             let top_h_dip = if visible_n == 0 {
-                86.0
+                74.0
             } else {
-                44.0 + visible_n as f32 * 74.0 + (visible_n.saturating_sub(1)) as f32 * 6.0 + 12.0
+                40.0 + visible_n as f32 * 66.0 + (visible_n.saturating_sub(1)) as f32 * 5.0 + 10.0
             };
-            let card_gap_dip = 8.0;
-            let bot_h_dip = if self.cal_expanded { 310.0 } else { 106.0 };
+            let card_gap_dip = 7.0;
+            let bot_h_dip = if self.cal_expanded { 250.0 } else { 84.0 };
             let total_h_dip = top_h_dip + card_gap_dip + bot_h_dip;
 
             let w = (w_dip * dpi).round() as i32;
@@ -1149,7 +1194,7 @@ impl App {
 
             if !self.notify_hit.visible {
                 // Capture max possible height once before showing so toggling calendar never flashes or self-captures
-                let max_h = (610.0 * dpi).round() as i32;
+                let max_h = (520.0 * dpi).round() as i32;
                 let max_y = (tr.top - gap - max_h).max(self.display.rect.top + (12.0 * dpi).round() as i32);
                 self.capture_flyout_live_backdrop(RECT {
                     left: x - pad,
@@ -1379,8 +1424,11 @@ impl App {
             }
             OpenFlyout::QuickControl => {
                 sysctl::spawn_full_refresh(self.sys_slot.clone());
+                self.quick_page = QuickPage::Main;
+                self.quick_list_scroll = 0;
                 self.quick_hover_id = None;
                 self.quick_drag = QuickDrag::None;
+                self.quick_status_msg = None;
             }
             OpenFlyout::StartMenu => {
                 self.startmenu_hover = None;
@@ -1426,7 +1474,10 @@ impl App {
         }
         self.open_flyout = OpenFlyout::None;
         self.overflow_pressed = None;
+        self.quick_page = QuickPage::Main;
+        self.quick_list_scroll = 0;
         self.quick_drag = QuickDrag::None;
+        self.quick_status_msg = None;
         self.startmenu_hover = None;
         self.power_confirm = PowerConfirm::None;
         self.overflow_hit.hide();
@@ -1691,8 +1742,17 @@ impl App {
             self.tray_dirty = true;
         }
 
+        let now = Instant::now();
         let prev = self.sys_slot.lock().map(|g| g.clone()).unwrap_or_else(|_| self.sys_state.clone());
-        let fast = sysctl::read_fast_snapshot(&prev);
+        let mut fast = sysctl::read_fast_snapshot(&prev);
+        // Never snap sliders back while the user is actively dragging or just committed a hardware change
+        if self.quick_drag == QuickDrag::Brightness || now < self.bright_user_until {
+            fast.brightness = self.sys_state.brightness;
+        }
+        if self.quick_drag == QuickDrag::Volume || now < self.vol_user_until {
+            fast.volume = self.sys_state.volume;
+            fast.muted = self.sys_state.muted;
+        }
         let sys_changed = (fast.volume - self.sys_state.volume).abs() > 0.01
             || fast.muted != self.sys_state.muted
             || fast.battery_pct != self.sys_state.battery_pct
@@ -2382,7 +2442,8 @@ impl App {
                 );
             }
         } else {
-            let ic_sz = (18.0 * dpi).round();
+            let target_px = (16.0 * dpi).round().clamp(16.0, 48.0) as u32;
+            let ic_sz = target_px as f32;
             for (slot, (raw_idx, key, pm)) in visible_items.iter().enumerate() {
                 let col = (slot % cols) as f32;
                 let row = (slot / cols) as f32;
@@ -2394,15 +2455,21 @@ impl App {
                     self.overflow_gpu
                         .push_rrect(pad + lx, pad + ly, cell, cell, 9.0 * dpi, hcol, 1.0, if dark { 0.28 } else { 0.18 });
                 }
-                self.overflow_gpu.push_pixmap(
-                    *key,
-                    pm,
-                    (pad + lx + (cell - ic_sz) * 0.5).round(),
-                    (pad + ly + (cell - ic_sz) * 0.5).round(),
-                    ic_sz,
-                    ic_sz,
+                let crisp_key = draw::hash_key("tray_1x", &[*key, target_px as u64]);
+                let crisp_pm = if pm.width() == target_px && pm.height() == target_px {
+                    pm.clone()
+                } else {
+                    self.glyph_cache
+                        .entry(crisp_key)
+                        .or_insert_with(|| draw::resize_lanczos3(pm, target_px, target_px).unwrap_or_else(|| pm.clone()))
+                        .clone()
+                };
+                self.overflow_gpu.push_crisp_pixmap(
+                    crisp_key,
+                    &crisp_pm,
+                    pad + lx + (cell - ic_sz) * 0.5,
+                    pad + ly + (cell - ic_sz) * 0.5,
                     1.0,
-                    0.0,
                 );
             }
         }
@@ -2456,136 +2523,710 @@ impl App {
         };
 
         self.quick_gpu.begin_frame();
+        self.quick_sub_spots.clear();
         let px = 14.0 * dpi;
-
-        let wifi_sub = if self.sys_state.wifi_connected {
-            truncate_chars(&self.sys_state.wifi_name, 11)
-        } else if self.sys_state.wifi_on {
-            "未连接".to_string()
-        } else {
-            "已关闭".to_string()
-        };
-        let bt_sub = if !self.sys_state.bt_available {
-            "不可用"
-        } else if self.sys_state.bt_on {
-            "已开启"
-        } else {
-            "已关闭"
-        };
-        let tiles = [
-            ("\u{E701}", "Wi-Fi", wifi_sub.as_str(), self.sys_state.wifi_on),
-            ("\u{E702}", "蓝牙", bt_sub, self.sys_state.bt_on),
-            ("\u{EC0A}", "节能模式", if self.sys_state.power_saver { "省电优先" } else { "平衡性能" }, self.sys_state.power_saver),
-            ("\u{E793}", "系统外观", if self.sys_state.dark_mode { "深色主题" } else { "浅色主题" }, self.sys_state.dark_mode),
-        ];
-
-        let tile_ic_px = (15.5 * dpi).round() as u32;
-        for (i, (glyph, title, sub, active)) in tiles.iter().enumerate() {
-            let tr = self.quick_tile_rects[i];
-            let hovered = self.quick_hover_id == Some(i as u8);
-            let bg = if *active {
-                if dark {
-                    [0.18, 0.62, 0.96, if hovered { 0.42 } else { 0.32 }]
-                } else {
-                    [0.055, 0.647, 0.914, if hovered { 0.28 } else { 0.20 }]
-                }
-            } else if dark {
-                [1.0, 1.0, 1.0, if hovered { 0.16 } else { 0.09 }]
-            } else {
-                [0.06, 0.08, 0.14, if hovered { 0.12 } else { 0.06 }]
-            };
-            let border_a = if *active { 0.45 } else if dark { 0.18 } else { 0.16 };
-            self.quick_gpu.push_rrect(pad + tr.x, pad + tr.y, tr.w, tr.h, 12.0 * dpi, bg, 1.0, border_a);
-
-            if let Some(gm) = self.text_cache.get_fluent_icon(glyph, tile_ic_px) {
-                let gcol = if *active { ink } else { muted };
-                self.quick_gpu
-                    .push_text_ct(&gm, pad + tr.x + 12.0 * dpi, pad + tr.y + (tr.h - gm.h as f32) * 0.5, gcol, 1.0);
-            }
-
-            let tx = pad + tr.x + 34.0 * dpi;
-            if let Some(mask) = self.text_cache.get_or_rasterize(title, (12.5 * dpi).round() as u32, 600) {
-                self.quick_gpu.push_text_ct(&mask, tx, pad + tr.y + 8.0 * dpi, ink, 1.0);
-            }
-            if let Some(mask) = self.text_cache.get_or_rasterize(sub, (11.0 * dpi).round() as u32, 400) {
-                self.quick_gpu.push_text_ct(&mask, tx, pad + tr.y + 26.0 * dpi, muted, 1.0);
-            }
-        }
-
-        // Brightness Slider
-        let br = self.quick_bright_rect;
-        let q_ic_px = (15.5 * dpi).round() as u32;
-        if let Some(m) = self.text_cache.get_fluent_icon("\u{E706}", q_ic_px) {
-            self.quick_gpu.push_text_ct(
-                &m,
-                pad + px + (20.0 * dpi - m.w as f32) * 0.5,
-                pad + br.y + (br.h - m.h as f32) * 0.5,
-                ink,
-                if self.sys_state.brightness.is_some() { 1.0 } else { 0.45 },
-            );
-        }
-        let b_pct = self.sys_state.brightness.unwrap_or(80) as f32 / 100.0;
-        draw_glass_slider(&mut self.quick_gpu, pad + br.x, pad + br.y, br.w, br.h, b_pct, dpi, dark);
-        let b_txt = self.sys_state.brightness.map(|b| format!("{b}%")).unwrap_or_else(|| "N/A".to_string());
-        if let Some(mask) = self.text_cache.get_or_rasterize(&b_txt, (11.5 * dpi).round() as u32, 500) {
-            self.quick_gpu
-                .push_text_ct(&mask, pad + pw - px - mask.w as f32, pad + br.y + (br.h - mask.h as f32) * 0.5, muted, 1.0);
-        }
-
-        // Volume Slider + Mute Button
-        let vr = self.quick_vol_rect;
-        let mr = self.quick_mute_rect;
-        if self.quick_hover_id == Some(10) {
-            let hcol = if dark { [1.0, 1.0, 1.0, 0.14] } else { [1.0, 1.0, 1.0, 0.45] };
-            self.quick_gpu.push_rrect(pad + mr.x, pad + mr.y, mr.w, mr.h, 8.0 * dpi, hcol, 0.0, 0.0);
-        }
-        let vol_glyph = if self.sys_state.muted || self.sys_state.volume <= 0.01 {
-            "\u{E74F}"
-        } else if self.sys_state.volume < 0.34 {
-            "\u{E993}"
-        } else if self.sys_state.volume < 0.68 {
-            "\u{E994}"
-        } else {
-            "\u{E995}"
-        };
-        if let Some(m) = self.text_cache.get_fluent_icon(vol_glyph, q_ic_px) {
-            self.quick_gpu.push_text_ct(
-                &m,
-                pad + mr.x + (mr.w - m.w as f32) * 0.5,
-                pad + mr.y + (mr.h - m.h as f32) * 0.5,
-                ink,
-                1.0,
-            );
-        }
-        let v_fill = if self.sys_state.muted { 0.0 } else { self.sys_state.volume };
-        draw_glass_slider(&mut self.quick_gpu, pad + vr.x, pad + vr.y, vr.w, vr.h, v_fill, dpi, dark);
-        let v_pct = if self.sys_state.muted { 0 } else { (self.sys_state.volume * 100.0).round() as u32 };
-        let v_txt = format!("{v_pct}%");
-        if let Some(mask) = self.text_cache.get_or_rasterize(&v_txt, (11.5 * dpi).round() as u32, 500) {
-            self.quick_gpu
-                .push_text_ct(&mask, pad + pw - px - mask.w as f32, pad + vr.y + (vr.h - mask.h as f32) * 0.5, muted, 1.0);
-        }
-
-        // Bottom Battery Telemetry Footer
-        let foot_y = ph - 36.0 * dpi;
         let sep_col = if dark { [1.0, 1.0, 1.0, 0.14] } else { [0.09, 0.10, 0.14, 0.12] };
-        self.quick_gpu
-            .push_rrect(pad + px, pad + foot_y, pw - px * 2.0, 1.0, 0.5, sep_col, 0.0, 0.0);
 
-        let dot_c = if self.sys_state.charging {
-            [0.086, 0.639, 0.290, 1.0]
-        } else {
-            [0.055, 0.647, 0.914, 0.95]
-        };
-        self.quick_gpu.push_rrect(pad + px, pad + foot_y + 14.0 * dpi, 7.0 * dpi, 7.0 * dpi, 3.5 * dpi, dot_c, 0.0, 0.0);
-        let bat_label = match self.sys_state.battery_pct {
-            Some(p) if self.sys_state.charging => format!("{p}% · 正在充电"),
-            Some(p) => format!("{p}% · 电池供电"),
-            None => "外接电源".to_string(),
-        };
-        if let Some(mask) = self.text_cache.get_or_rasterize(&bat_label, (11.5 * dpi).round() as u32, 500) {
-            self.quick_gpu
-                .push_text_ct(&mask, pad + px + 13.0 * dpi, pad + foot_y + 9.0 * dpi, muted, 1.0);
+        match self.quick_page {
+            QuickPage::Main => {
+                let wifi_sub = if self.sys_state.wifi_connected {
+                    truncate_chars(&self.sys_state.wifi_name, 8)
+                } else if self.sys_state.wifi_on {
+                    "未连接".to_string()
+                } else {
+                    "已关闭".to_string()
+                };
+                let bt_sub = if !self.sys_state.bt_available {
+                    "不可用"
+                } else if self.sys_state.bt_on {
+                    "已开启"
+                } else {
+                    "已关闭"
+                };
+                let tiles = [
+                    ("\u{E701}", "Wi-Fi", wifi_sub.as_str(), self.sys_state.wifi_on),
+                    ("\u{E702}", "蓝牙", bt_sub, self.sys_state.bt_on),
+                    ("\u{EC0A}", "节能模式", if self.sys_state.power_saver { "省电优先" } else { "平衡性能" }, self.sys_state.power_saver),
+                    ("\u{E793}", "系统外观", if self.sys_state.dark_mode { "深色主题" } else { "浅色主题" }, self.sys_state.dark_mode),
+                ];
+
+                let tile_ic_px = (15.0 * dpi).round() as u32;
+                for (i, (glyph, title, sub, active)) in tiles.iter().enumerate() {
+                    let tr = self.quick_tile_rects[i];
+                    let is_split = i < 2;
+                    let left_hov = self.quick_hover_id == Some(i as u16);
+                    let right_hov = is_split && self.quick_hover_id == Some(20 + i as u16);
+                    let any_hov = left_hov || right_hov;
+                    let bg = if *active {
+                        if dark {
+                            [0.18, 0.62, 0.96, if any_hov { 0.42 } else { 0.32 }]
+                        } else {
+                            [0.055, 0.647, 0.914, if any_hov { 0.28 } else { 0.20 }]
+                        }
+                    } else if dark {
+                        [1.0, 1.0, 1.0, if any_hov { 0.16 } else { 0.09 }]
+                    } else {
+                        [0.06, 0.08, 0.14, if any_hov { 0.12 } else { 0.06 }]
+                    };
+                    let border_a = if *active { 0.45 } else if dark { 0.18 } else { 0.16 };
+                    self.quick_gpu.push_rrect(pad + tr.x, pad + tr.y, tr.w, tr.h, 12.0 * dpi, bg, 1.0, border_a);
+
+                    if is_split {
+                        let sr = self.quick_split_rects[i];
+                        if right_hov {
+                            let rh_col = if dark { [1.0, 1.0, 1.0, 0.14] } else { [0.06, 0.08, 0.14, 0.10] };
+                            self.quick_gpu.push_rrect(
+                                pad + sr.x + 2.0 * dpi,
+                                pad + sr.y + 3.0 * dpi,
+                                sr.w - 4.0 * dpi,
+                                sr.h - 6.0 * dpi,
+                                8.0 * dpi,
+                                rh_col,
+                                0.0,
+                                0.0,
+                            );
+                        }
+                        // Hairline vertical divider between toggle and `>` sub-page trigger
+                        let div_h = (22.0 * dpi).round();
+                        self.quick_gpu.push_rrect(
+                            pad + sr.x,
+                            pad + sr.y + (sr.h - div_h) * 0.5,
+                            1.0,
+                            div_h,
+                            0.5,
+                            if *active {
+                                if dark { [1.0, 1.0, 1.0, 0.28] } else { [0.05, 0.20, 0.35, 0.18] }
+                            } else {
+                                sep_col
+                            },
+                            0.0,
+                            0.0,
+                        );
+                        if let Some(cm) = self.text_cache.get_fluent_icon("\u{E76C}", (10.5 * dpi).round() as u32) {
+                            let ccol = if *active || right_hov { ink } else { muted };
+                            self.quick_gpu.push_text_ct(
+                                &cm,
+                                pad + sr.x + (sr.w - cm.w as f32) * 0.5,
+                                pad + sr.y + (sr.h - cm.h as f32) * 0.5,
+                                ccol,
+                                0.92,
+                            );
+                        }
+                    }
+
+                    if let Some(gm) = self.text_cache.get_fluent_icon(glyph, tile_ic_px) {
+                        let gcol = if *active { ink } else { muted };
+                        self.quick_gpu.push_text_ct(
+                            &gm,
+                            pad + tr.x + 10.0 * dpi,
+                            pad + tr.y + (tr.h - gm.h as f32) * 0.5,
+                            gcol,
+                            1.0,
+                        );
+                    }
+
+                    let tx = pad + tr.x + 31.0 * dpi;
+                    if let Some(mask) = self.text_cache.get_or_rasterize(title, (12.0 * dpi).round() as u32, 600) {
+                        self.quick_gpu.push_text_ct(&mask, tx, pad + tr.y + 9.0 * dpi, ink, 1.0);
+                    }
+                    if let Some(mask) = self.text_cache.get_or_rasterize(sub, (10.5 * dpi).round() as u32, 400) {
+                        self.quick_gpu.push_text_ct(&mask, tx, pad + tr.y + 27.0 * dpi, muted, 1.0);
+                    }
+                }
+
+                // Brightness Slider
+                let br = self.quick_bright_rect;
+                let q_ic_px = (15.5 * dpi).round() as u32;
+                if let Some(m) = self.text_cache.get_fluent_icon("\u{E706}", q_ic_px) {
+                    self.quick_gpu.push_text_ct(
+                        &m,
+                        pad + px + (22.0 * dpi - m.w as f32) * 0.5,
+                        pad + br.y + (br.h - m.h as f32) * 0.5,
+                        ink,
+                        if self.sys_state.brightness.is_some() { 1.0 } else { 0.45 },
+                    );
+                }
+                let b_pct = self.sys_state.brightness.unwrap_or(50) as f32 / 100.0;
+                draw_glass_slider(
+                    &mut self.quick_gpu,
+                    pad + br.x,
+                    pad + br.y,
+                    br.w,
+                    br.h,
+                    b_pct,
+                    dpi,
+                    dark,
+                    self.quick_hover_id == Some(11),
+                    self.quick_drag == QuickDrag::Brightness,
+                );
+                let b_txt = self.sys_state.brightness.map(|b| format!("{b}%")).unwrap_or_else(|| "N/A".to_string());
+                if let Some(mask) = self.text_cache.get_or_rasterize(&b_txt, (11.5 * dpi).round() as u32, 500) {
+                    self.quick_gpu.push_text_ct(
+                        &mask,
+                        pad + pw - px - mask.w as f32,
+                        pad + br.y + (br.h - mask.h as f32) * 0.5,
+                        if self.quick_drag == QuickDrag::Brightness { ink } else { muted },
+                        1.0,
+                    );
+                }
+
+                // Volume Slider + Mute Button
+                let vr = self.quick_vol_rect;
+                let mr = self.quick_mute_rect;
+                if self.quick_hover_id == Some(10) {
+                    let hcol = if dark { [1.0, 1.0, 1.0, 0.14] } else { [0.06, 0.08, 0.14, 0.10] };
+                    self.quick_gpu.push_rrect(pad + mr.x, pad + mr.y, mr.w, mr.h, 8.0 * dpi, hcol, 0.0, 0.0);
+                }
+                let vol_glyph = if self.sys_state.muted || self.sys_state.volume <= 0.01 {
+                    "\u{E74F}"
+                } else if self.sys_state.volume < 0.34 {
+                    "\u{E993}"
+                } else if self.sys_state.volume < 0.68 {
+                    "\u{E994}"
+                } else {
+                    "\u{E995}"
+                };
+                if let Some(m) = self.text_cache.get_fluent_icon(vol_glyph, q_ic_px) {
+                    self.quick_gpu.push_text_ct(
+                        &m,
+                        pad + mr.x + (mr.w - m.w as f32) * 0.5,
+                        pad + mr.y + (mr.h - m.h as f32) * 0.5,
+                        ink,
+                        1.0,
+                    );
+                }
+                let v_fill = if self.sys_state.muted { 0.0 } else { self.sys_state.volume };
+                draw_glass_slider(
+                    &mut self.quick_gpu,
+                    pad + vr.x,
+                    pad + vr.y,
+                    vr.w,
+                    vr.h,
+                    v_fill,
+                    dpi,
+                    dark,
+                    self.quick_hover_id == Some(12),
+                    self.quick_drag == QuickDrag::Volume,
+                );
+                let v_pct = if self.sys_state.muted { 0 } else { (self.sys_state.volume * 100.0).round() as u32 };
+                let v_txt = format!("{v_pct}%");
+                if let Some(mask) = self.text_cache.get_or_rasterize(&v_txt, (11.5 * dpi).round() as u32, 500) {
+                    self.quick_gpu.push_text_ct(
+                        &mask,
+                        pad + pw - px - mask.w as f32,
+                        pad + vr.y + (vr.h - mask.h as f32) * 0.5,
+                        if self.quick_drag == QuickDrag::Volume { ink } else { muted },
+                        1.0,
+                    );
+                }
+
+                // Bottom Battery Telemetry Footer
+                let foot_y = ph - 36.0 * dpi;
+                self.quick_gpu
+                    .push_rrect(pad + px, pad + foot_y, pw - px * 2.0, 1.0, 0.5, sep_col, 0.0, 0.0);
+
+                let dot_c = if self.sys_state.charging {
+                    [0.086, 0.639, 0.290, 1.0]
+                } else {
+                    [0.055, 0.647, 0.914, 0.95]
+                };
+                self.quick_gpu.push_rrect(
+                    pad + px,
+                    pad + foot_y + 14.0 * dpi,
+                    7.0 * dpi,
+                    7.0 * dpi,
+                    3.5 * dpi,
+                    dot_c,
+                    0.0,
+                    0.0,
+                );
+                let bat_label = match self.sys_state.battery_pct {
+                    Some(p) if self.sys_state.charging => format!("{p}% · 正在充电"),
+                    Some(p) => format!("{p}% · 电池供电"),
+                    None => "外接电源".to_string(),
+                };
+                if let Some(mask) = self.text_cache.get_or_rasterize(&bat_label, (11.5 * dpi).round() as u32, 500) {
+                    self.quick_gpu
+                        .push_text_ct(&mask, pad + px + 13.0 * dpi, pad + foot_y + 9.0 * dpi, muted, 1.0);
+                }
+            }
+            QuickPage::Wifi | QuickPage::Bluetooth => {
+                let is_wifi = self.quick_page == QuickPage::Wifi;
+                let radio_on = if is_wifi { self.sys_state.wifi_on } else { self.sys_state.bt_on };
+                let btn_bg = |hovered: bool, active: bool| -> [f32; 4] {
+                    if active {
+                        if dark {
+                            [0.18, 0.62, 0.96, if hovered { 0.55 } else { 0.44 }]
+                        } else {
+                            [0.055, 0.647, 0.914, if hovered { 0.34 } else { 0.24 }]
+                        }
+                    } else if dark {
+                        [1.0, 1.0, 1.0, if hovered { 0.16 } else { 0.08 }]
+                    } else {
+                        [0.06, 0.08, 0.14, if hovered { 0.12 } else { 0.055 }]
+                    }
+                };
+                let btn_border = |active: bool| -> f32 {
+                    if active { 0.42 } else if dark { 0.18 } else { 0.14 }
+                };
+
+                // Header bar: [←] Title          [↻] [Toggle]
+                let hdr_h = (44.0 * dpi).round();
+                let back_sz = (28.0 * dpi).round();
+                let back_r = RectF {
+                    x: px - 2.0 * dpi,
+                    y: (hdr_h - back_sz) * 0.5 + 2.0 * dpi,
+                    w: back_sz,
+                    h: back_sz,
+                };
+                self.quick_sub_spots.push((1, back_r));
+                if self.quick_hover_id == Some(1) {
+                    self.quick_gpu.push_rrect(
+                        pad + back_r.x,
+                        pad + back_r.y,
+                        back_r.w,
+                        back_r.h,
+                        8.0 * dpi,
+                        btn_bg(true, false),
+                        1.0,
+                        btn_border(false),
+                    );
+                }
+                if let Some(bm) = self.text_cache.get_fluent_icon("\u{E72B}", (12.5 * dpi).round() as u32) {
+                    self.quick_gpu.push_text_ct(
+                        &bm,
+                        pad + back_r.x + (back_r.w - bm.w as f32) * 0.5,
+                        pad + back_r.y + (back_r.h - bm.h as f32) * 0.5,
+                        ink,
+                        1.0,
+                    );
+                }
+
+                let hdr_title = if is_wifi { "Wi-Fi" } else { "蓝牙" };
+                if let Some(tm) = self.text_cache.get_or_rasterize(hdr_title, (13.5 * dpi).round() as u32, 600) {
+                    self.quick_gpu.push_text_ct(
+                        &tm,
+                        pad + back_r.x + back_r.w + 6.0 * dpi,
+                        pad + back_r.y + (back_r.h - tm.h as f32) * 0.5,
+                        ink,
+                        1.0,
+                    );
+                }
+
+                // On/Off Fluent Pill Switch (ID 3)
+                let sw_w = (40.0 * dpi).round();
+                let sw_h = (20.0 * dpi).round();
+                let sw_r = RectF {
+                    x: pw - px - sw_w,
+                    y: back_r.y + (back_r.h - sw_h) * 0.5,
+                    w: sw_w,
+                    h: sw_h,
+                };
+                self.quick_sub_spots.push((3, sw_r));
+                let sw_bg = if radio_on {
+                    if dark { [0.22, 0.72, 0.98, 0.92] } else { [0.00, 0.48, 0.86, 0.92] }
+                } else if dark {
+                    [1.0, 1.0, 1.0, if self.quick_hover_id == Some(3) { 0.24 } else { 0.16 }]
+                } else {
+                    [0.06, 0.08, 0.14, if self.quick_hover_id == Some(3) { 0.24 } else { 0.16 }]
+                };
+                self.quick_gpu.push_rrect(
+                    pad + sw_r.x,
+                    pad + sw_r.y,
+                    sw_r.w,
+                    sw_r.h,
+                    sw_h * 0.5,
+                    sw_bg,
+                    1.0,
+                    if radio_on { 0.25 } else { 0.18 },
+                );
+                let knob_d = (14.0 * dpi).round();
+                let knob_x = if radio_on {
+                    sw_r.x + sw_r.w - knob_d - 3.0 * dpi
+                } else {
+                    sw_r.x + 3.0 * dpi
+                };
+                self.quick_gpu.push_rrect(
+                    pad + knob_x,
+                    pad + sw_r.y + (sw_r.h - knob_d) * 0.5,
+                    knob_d,
+                    knob_d,
+                    knob_d * 0.5,
+                    [1.0, 1.0, 1.0, 0.98],
+                    0.0,
+                    0.0,
+                );
+
+                // Refresh button (ID 2)
+                let ref_sz = (26.0 * dpi).round();
+                let ref_r = RectF {
+                    x: sw_r.x - (8.0 * dpi).round() - ref_sz,
+                    y: back_r.y + (back_r.h - ref_sz) * 0.5,
+                    w: ref_sz,
+                    h: ref_sz,
+                };
+                self.quick_sub_spots.push((2, ref_r));
+                if self.quick_hover_id == Some(2) {
+                    self.quick_gpu.push_rrect(
+                        pad + ref_r.x,
+                        pad + ref_r.y,
+                        ref_r.w,
+                        ref_r.h,
+                        7.0 * dpi,
+                        btn_bg(true, false),
+                        1.0,
+                        btn_border(false),
+                    );
+                }
+                if let Some(rm) = self.text_cache.get_fluent_icon("\u{E72C}", (12.0 * dpi).round() as u32) {
+                    self.quick_gpu.push_text_ct(
+                        &rm,
+                        pad + ref_r.x + (ref_r.w - rm.w as f32) * 0.5,
+                        pad + ref_r.y + (ref_r.h - rm.h as f32) * 0.5,
+                        if self.quick_hover_id == Some(2) { ink } else { muted },
+                        1.0,
+                    );
+                }
+
+                // Header divider
+                let list_top = hdr_h + 4.0 * dpi;
+                self.quick_gpu
+                    .push_rrect(pad + px, pad + hdr_h, pw - px * 2.0, 1.0, 0.5, sep_col, 0.0, 0.0);
+
+                let foot_h = (38.0 * dpi).round();
+                let foot_y = ph - foot_h;
+                let list_h = (foot_y - list_top - 4.0 * dpi).max(40.0);
+
+                // Optional brief status message
+                let active_msg = self
+                    .quick_status_msg
+                    .as_ref()
+                    .filter(|(_, at)| at.elapsed() < Duration::from_secs(3))
+                    .map(|(s, _)| s.clone());
+
+                if !radio_on {
+                    let off_msg = if is_wifi { "Wi-Fi 已关闭" } else { "蓝牙已关闭" };
+                    if let Some(m) = self.text_cache.get_or_rasterize(off_msg, (12.0 * dpi).round() as u32, 400) {
+                        self.quick_gpu.push_text_ct(
+                            &m,
+                            pad + (pw - m.w as f32) * 0.5,
+                            pad + list_top + (list_h - m.h as f32) * 0.5,
+                            muted,
+                            0.85,
+                        );
+                    }
+                } else if is_wifi {
+                    let (loading, nets) = self
+                        .quick_wifi_slot
+                        .lock()
+                        .map(|g| (g.0, g.1.clone()))
+                        .unwrap_or((false, Vec::new()));
+                    if nets.is_empty() {
+                        let txt = if loading { "正在扫描附近 Wi-Fi 网络..." } else { "未扫描到可用网络" };
+                        if let Some(m) = self.text_cache.get_or_rasterize(txt, (12.0 * dpi).round() as u32, 400) {
+                            self.quick_gpu.push_text_ct(
+                                &m,
+                                pad + (pw - m.w as f32) * 0.5,
+                                pad + list_top + (list_h - m.h as f32) * 0.5,
+                                muted,
+                                0.85,
+                            );
+                        }
+                    } else {
+                        let vis_max = 4usize;
+                        let max_scroll = nets.len().saturating_sub(vis_max);
+                        if self.quick_list_scroll > max_scroll {
+                            self.quick_list_scroll = max_scroll;
+                        }
+                        let has_scroll = nets.len() > vis_max;
+                        let row_w = pw - px * 2.0 - if has_scroll { 7.0 * dpi } else { 0.0 };
+                        let row_h = (48.0 * dpi).round();
+                        let row_gap = (4.0 * dpi).round();
+                        let vis_n = (nets.len() - self.quick_list_scroll).min(vis_max);
+                        for slot in 0..vis_n {
+                            let net = &nets[self.quick_list_scroll + slot];
+                            let ry = list_top + 4.0 * dpi + slot as f32 * (row_h + row_gap);
+                            let rr = RectF { x: px, y: ry, w: row_w, h: row_h };
+                            let row_id = 100 + slot as u16;
+                            self.quick_sub_spots.push((row_id, rr));
+                            let hov = self.quick_hover_id == Some(row_id);
+                            self.quick_gpu.push_rrect(
+                                pad + rr.x,
+                                pad + rr.y,
+                                rr.w,
+                                rr.h,
+                                10.0 * dpi,
+                                btn_bg(hov, net.connected),
+                                1.0,
+                                btn_border(net.connected),
+                            );
+
+                            let wifi_glyph = if net.signal >= 75 {
+                                "\u{E701}"
+                            } else if net.signal >= 50 {
+                                "\u{E874}"
+                            } else if net.signal >= 25 {
+                                "\u{E873}"
+                            } else {
+                                "\u{E872}"
+                            };
+                            if let Some(gm) = self.text_cache.get_fluent_icon(wifi_glyph, (15.0 * dpi).round() as u32) {
+                                self.quick_gpu.push_text_ct(
+                                    &gm,
+                                    pad + rr.x + 11.0 * dpi,
+                                    pad + rr.y + (rr.h - gm.h as f32) * 0.5,
+                                    if net.connected { ink } else { muted },
+                                    1.0,
+                                );
+                            }
+
+                            let tx = pad + rr.x + 34.0 * dpi;
+                            let ssid_lbl = truncate_visual(&net.ssid, 20);
+                            if let Some(m) = self.text_cache.get_or_rasterize(
+                                &ssid_lbl,
+                                (12.0 * dpi).round() as u32,
+                                if net.connected { 600 } else { 500 },
+                            ) {
+                                self.quick_gpu.push_text_ct(&m, tx, pad + rr.y + 8.0 * dpi, ink, 1.0);
+                            }
+
+                            let sub_lbl = if net.connected {
+                                format!("已连接 · 信号 {}%", net.signal)
+                            } else if net.has_profile {
+                                format!("已保存 · 信号 {}%", net.signal)
+                            } else if net.secured {
+                                format!("加密 · 信号 {}%", net.signal)
+                            } else {
+                                format!("开放 · 信号 {}%", net.signal)
+                            };
+                            if let Some(m) = self.text_cache.get_or_rasterize(&sub_lbl, (10.5 * dpi).round() as u32, 400) {
+                                self.quick_gpu.push_text_ct(&m, tx, pad + rr.y + 26.0 * dpi, muted, 0.95);
+                            }
+
+                            // Action badge on right
+                            let act_txt = if net.connected {
+                                "断开"
+                            } else if net.has_profile {
+                                "连接"
+                            } else {
+                                "设置"
+                            };
+                            let act_w = (44.0 * dpi).round();
+                            let act_h = (22.0 * dpi).round();
+                            let act_x = rr.x + rr.w - act_w - 8.0 * dpi;
+                            let act_y = rr.y + (rr.h - act_h) * 0.5;
+                            let act_bg = if net.connected {
+                                if dark { [1.0, 1.0, 1.0, 0.16] } else { [1.0, 1.0, 1.0, 0.65] }
+                            } else if hov {
+                                if dark { [0.22, 0.68, 0.98, 0.50] } else { [0.00, 0.48, 0.86, 0.22] }
+                            } else if dark {
+                                [1.0, 1.0, 1.0, 0.10]
+                            } else {
+                                [0.06, 0.08, 0.14, 0.07]
+                            };
+                            self.quick_gpu
+                                .push_rrect(pad + act_x, pad + act_y, act_w, act_h, 7.0 * dpi, act_bg, 0.0, 0.0);
+                            if let Some(am) = self.text_cache.get_or_rasterize(act_txt, (10.5 * dpi).round() as u32, 500) {
+                                self.quick_gpu.push_text_ct(
+                                    &am,
+                                    pad + act_x + (act_w - am.w as f32) * 0.5,
+                                    pad + act_y + (act_h - am.h as f32) * 0.5,
+                                    ink,
+                                    1.0,
+                                );
+                            }
+                        }
+
+                        if has_scroll {
+                            let track_x = pw - px - 3.0 * dpi;
+                            let track_h = 4.0 * row_h + 3.0 * row_gap;
+                            let thumb_h = (track_h * (vis_max as f32 / nets.len() as f32)).max(24.0 * dpi);
+                            let frac = self.quick_list_scroll as f32 / max_scroll.max(1) as f32;
+                            let thumb_y = list_top + 4.0 * dpi + (track_h - thumb_h) * frac;
+                            let scol = if dark { [1.0, 1.0, 1.0, 0.30] } else { [0.10, 0.12, 0.18, 0.28] };
+                            self.quick_gpu
+                                .push_rrect(pad + track_x, pad + thumb_y, 3.0 * dpi, thumb_h, 1.5 * dpi, scol, 0.0, 0.0);
+                        }
+                    }
+                } else {
+                    // Bluetooth paired Classic + BLE devices
+                    let (loading, devs) = self
+                        .quick_bt_slot
+                        .lock()
+                        .map(|g| (g.0, g.1.clone()))
+                        .unwrap_or((false, Vec::new()));
+                    if devs.is_empty() {
+                        let txt = if loading { "正在加载已配对蓝牙设备..." } else { "未发现已配对蓝牙设备" };
+                        if let Some(m) = self.text_cache.get_or_rasterize(txt, (12.0 * dpi).round() as u32, 400) {
+                            self.quick_gpu.push_text_ct(
+                                &m,
+                                pad + (pw - m.w as f32) * 0.5,
+                                pad + list_top + (list_h - m.h as f32) * 0.5,
+                                muted,
+                                0.85,
+                            );
+                        }
+                    } else {
+                        let vis_max = 4usize;
+                        let max_scroll = devs.len().saturating_sub(vis_max);
+                        if self.quick_list_scroll > max_scroll {
+                            self.quick_list_scroll = max_scroll;
+                        }
+                        let has_scroll = devs.len() > vis_max;
+                        let row_w = pw - px * 2.0 - if has_scroll { 7.0 * dpi } else { 0.0 };
+                        let row_h = (48.0 * dpi).round();
+                        let row_gap = (4.0 * dpi).round();
+                        let vis_n = (devs.len() - self.quick_list_scroll).min(vis_max);
+                        for slot in 0..vis_n {
+                            let dev = &devs[self.quick_list_scroll + slot];
+                            let ry = list_top + 4.0 * dpi + slot as f32 * (row_h + row_gap);
+                            let rr = RectF { x: px, y: ry, w: row_w, h: row_h };
+                            let row_id = 100 + slot as u16;
+                            self.quick_sub_spots.push((row_id, rr));
+                            let hov = self.quick_hover_id == Some(row_id);
+                            self.quick_gpu.push_rrect(
+                                pad + rr.x,
+                                pad + rr.y,
+                                rr.w,
+                                rr.h,
+                                10.0 * dpi,
+                                btn_bg(hov, dev.connected),
+                                1.0,
+                                btn_border(dev.connected),
+                            );
+
+                            let cat_glyph = match dev.category {
+                                sysctl::BtCategory::Audio => "\u{E7F6}",
+                                sysctl::BtCategory::Mouse => "\u{E962}",
+                                sysctl::BtCategory::Keyboard => "\u{E765}",
+                                sysctl::BtCategory::Phone => "\u{E8EA}",
+                                sysctl::BtCategory::Other => "\u{E702}",
+                            };
+                            if let Some(gm) = self.text_cache.get_fluent_icon(cat_glyph, (15.0 * dpi).round() as u32) {
+                                self.quick_gpu.push_text_ct(
+                                    &gm,
+                                    pad + rr.x + 11.0 * dpi,
+                                    pad + rr.y + (rr.h - gm.h as f32) * 0.5,
+                                    if dev.connected { ink } else { muted },
+                                    1.0,
+                                );
+                            }
+
+                            let tx = pad + rr.x + 34.0 * dpi;
+                            let name_lbl = truncate_visual(&dev.name, 22);
+                            if let Some(m) = self.text_cache.get_or_rasterize(
+                                &name_lbl,
+                                (12.0 * dpi).round() as u32,
+                                if dev.connected { 600 } else { 500 },
+                            ) {
+                                self.quick_gpu.push_text_ct(&m, tx, pad + rr.y + 8.0 * dpi, ink, 1.0);
+                            }
+
+                            let mut sub_x = tx;
+                            if dev.connected {
+                                let dsz = (6.0 * dpi).round();
+                                self.quick_gpu.push_rrect(
+                                    sub_x,
+                                    pad + rr.y + 30.0 * dpi,
+                                    dsz,
+                                    dsz,
+                                    dsz * 0.5,
+                                    [0.086, 0.639, 0.290, 1.0],
+                                    0.0,
+                                    0.0,
+                                );
+                                sub_x += dsz + 5.0 * dpi;
+                            }
+                            let sub_lbl = if dev.connected { "已连接" } else { "已配对" };
+                            if let Some(m) = self.text_cache.get_or_rasterize(sub_lbl, (10.5 * dpi).round() as u32, 400) {
+                                self.quick_gpu.push_text_ct(&m, sub_x, pad + rr.y + 26.0 * dpi, muted, 0.95);
+                            }
+
+                            let act_w = (44.0 * dpi).round();
+                            let act_h = (22.0 * dpi).round();
+                            let act_x = rr.x + rr.w - act_w - 8.0 * dpi;
+                            let act_y = rr.y + (rr.h - act_h) * 0.5;
+                            let act_bg = if hov {
+                                if dark { [0.22, 0.68, 0.98, 0.48] } else { [0.00, 0.48, 0.86, 0.20] }
+                            } else if dark {
+                                [1.0, 1.0, 1.0, 0.10]
+                            } else {
+                                [0.06, 0.08, 0.14, 0.07]
+                            };
+                            self.quick_gpu
+                                .push_rrect(pad + act_x, pad + act_y, act_w, act_h, 7.0 * dpi, act_bg, 0.0, 0.0);
+                            if let Some(am) = self.text_cache.get_or_rasterize("管理", (10.5 * dpi).round() as u32, 500) {
+                                self.quick_gpu.push_text_ct(
+                                    &am,
+                                    pad + act_x + (act_w - am.w as f32) * 0.5,
+                                    pad + act_y + (act_h - am.h as f32) * 0.5,
+                                    ink,
+                                    1.0,
+                                );
+                            }
+                        }
+
+                        if has_scroll {
+                            let track_x = pw - px - 3.0 * dpi;
+                            let track_h = 4.0 * row_h + 3.0 * row_gap;
+                            let thumb_h = (track_h * (vis_max as f32 / devs.len() as f32)).max(24.0 * dpi);
+                            let frac = self.quick_list_scroll as f32 / max_scroll.max(1) as f32;
+                            let thumb_y = list_top + 4.0 * dpi + (track_h - thumb_h) * frac;
+                            let scol = if dark { [1.0, 1.0, 1.0, 0.30] } else { [0.10, 0.12, 0.18, 0.28] };
+                            self.quick_gpu
+                                .push_rrect(pad + track_x, pad + thumb_y, 3.0 * dpi, thumb_h, 1.5 * dpi, scol, 0.0, 0.0);
+                        }
+                    }
+                }
+
+                // Footer: divider + "更多 Wi-Fi 设置" / "管理与添加蓝牙设备" (ID 4)
+                self.quick_gpu
+                    .push_rrect(pad + px, pad + foot_y, pw - px * 2.0, 1.0, 0.5, sep_col, 0.0, 0.0);
+                let foot_r = RectF {
+                    x: px - 4.0 * dpi,
+                    y: foot_y + 4.0 * dpi,
+                    w: pw - (px - 4.0 * dpi) * 2.0,
+                    h: foot_h - 8.0 * dpi,
+                };
+                self.quick_sub_spots.push((4, foot_r));
+                if self.quick_hover_id == Some(4) {
+                    self.quick_gpu.push_rrect(
+                        pad + foot_r.x,
+                        pad + foot_r.y,
+                        foot_r.w,
+                        foot_r.h,
+                        8.0 * dpi,
+                        btn_bg(true, false),
+                        0.0,
+                        0.0,
+                    );
+                }
+                let foot_txt = active_msg.unwrap_or_else(|| {
+                    if is_wifi {
+                        "更多 Wi-Fi 设置".to_string()
+                    } else {
+                        "添加设备与更多蓝牙设置".to_string()
+                    }
+                });
+                if let Some(fm) = self.text_cache.get_or_rasterize(&foot_txt, (11.5 * dpi).round() as u32, 500) {
+                    self.quick_gpu.push_text_ct(
+                        &fm,
+                        pad + px,
+                        pad + foot_r.y + (foot_r.h - fm.h as f32) * 0.5,
+                        if self.quick_hover_id == Some(4) { ink } else { muted },
+                        1.0,
+                    );
+                }
+                if let Some(cm) = self.text_cache.get_fluent_icon("\u{E76C}", (10.0 * dpi).round() as u32) {
+                    self.quick_gpu.push_text_ct(
+                        &cm,
+                        pad + pw - px - cm.w as f32,
+                        pad + foot_r.y + (foot_r.h - cm.h as f32) * 0.5,
+                        muted,
+                        0.9,
+                    );
+                }
+            }
         }
 
         let bd = self.flyout_backdrop.as_ref().or(self.backdrop.as_ref());
@@ -3020,7 +3661,7 @@ impl App {
         self.notify_gpu.begin_frame();
         self.notify_hit_spots.clear();
 
-        let px = (14.0 * dpi).round();
+        let px = (12.0 * dpi).round();
         let sep_col = if dark { [1.0, 1.0, 1.0, 0.14] } else { [0.09, 0.10, 0.14, 0.12] };
         let accent = [0.055, 0.647, 0.914, 0.95];
         let btn_bg = |hovered: bool, active: bool| -> [f32; 4] {
@@ -3052,22 +3693,22 @@ impl App {
         } else {
             format!("通知 ({})", self.notices.len())
         };
-        if let Some(m) = self.text_cache.get_or_rasterize(&hdr_title, (13.5 * dpi).round() as u32, 600) {
+        if let Some(m) = self.text_cache.get_or_rasterize(&hdr_title, (12.5 * dpi).round() as u32, 600) {
             self.notify_gpu.push_text_ct(
                 &m,
                 pad + tx0 + px,
-                pad + ty0 + (12.0 * dpi).round() + ((24.0 * dpi - m.h as f32) * 0.5).round(),
+                pad + ty0 + (9.0 * dpi).round() + ((22.0 * dpi - m.h as f32) * 0.5).round(),
                 ink,
                 1.0,
             );
         }
 
         // "全部清除" button (ID 2)
-        let clr_w = (68.0 * dpi).round();
-        let clr_h = (26.0 * dpi).round();
+        let clr_w = (62.0 * dpi).round();
+        let clr_h = (23.0 * dpi).round();
         let clr_r = RectF {
             x: tx0 + tw - px - clr_w,
-            y: ty0 + (10.0 * dpi).round(),
+            y: ty0 + (9.0 * dpi).round(),
             w: clr_w,
             h: clr_h,
         };
@@ -3078,12 +3719,12 @@ impl App {
             pad + clr_r.y,
             clr_r.w,
             clr_r.h,
-            8.0 * dpi,
+            7.0 * dpi,
             btn_bg(clr_hov, false),
             1.0,
             btn_border(false),
         );
-        if let Some(m) = self.text_cache.get_or_rasterize("全部清除", (11.5 * dpi).round() as u32, 500) {
+        if let Some(m) = self.text_cache.get_or_rasterize("全部清除", (10.5 * dpi).round() as u32, 500) {
             let alpha = if self.notices.is_empty() { 0.45 } else { 1.0 };
             self.notify_gpu.push_text_ct(
                 &m,
@@ -3095,9 +3736,9 @@ impl App {
         }
 
         // DND toggle button (ID 1)
-        let dnd_sz = (26.0 * dpi).round();
+        let dnd_sz = (23.0 * dpi).round();
         let dnd_r = RectF {
-            x: clr_r.x - (6.0 * dpi).round() - dnd_sz,
+            x: clr_r.x - (5.0 * dpi).round() - dnd_sz,
             y: clr_r.y,
             w: dnd_sz,
             h: dnd_sz,
@@ -3109,13 +3750,13 @@ impl App {
             pad + dnd_r.y,
             dnd_r.w,
             dnd_r.h,
-            8.0 * dpi,
+            7.0 * dpi,
             btn_bg(dnd_hov, self.dnd_enabled),
             1.0,
             btn_border(self.dnd_enabled),
         );
         let dnd_glyph = if self.dnd_enabled { "\u{E708}" } else { "\u{EA8F}" };
-        if let Some(gm) = self.text_cache.get_fluent_icon(dnd_glyph, (13.0 * dpi).round() as u32) {
+        if let Some(gm) = self.text_cache.get_fluent_icon(dnd_glyph, (12.0 * dpi).round() as u32) {
             self.notify_gpu.push_text_ct(
                 &gm,
                 pad + dnd_r.x + (dnd_r.w - gm.w as f32) * 0.5,
@@ -3126,11 +3767,11 @@ impl App {
         }
 
         if self.notices.is_empty() {
-            if let Some(m) = self.text_cache.get_or_rasterize("没有新通知", (12.0 * dpi).round() as u32, 400) {
+            if let Some(m) = self.text_cache.get_or_rasterize("没有新通知", (11.5 * dpi).round() as u32, 400) {
                 self.notify_gpu.push_text_ct(
                     &m,
                     pad + tx0 + (tw - m.w as f32) * 0.5,
-                    pad + ty0 + (44.0 * dpi).round() + ((top_r.h - 48.0 * dpi - m.h as f32) * 0.5).max(0.0),
+                    pad + ty0 + (38.0 * dpi).round() + ((top_r.h - 42.0 * dpi - m.h as f32) * 0.5).max(0.0),
                     muted,
                     0.85,
                 );
@@ -3141,11 +3782,11 @@ impl App {
                 self.notice_scroll = max_scroll;
             }
             let has_scroll = self.notices.len() > 3;
-            let card_w = tw - px * 2.0 - if has_scroll { 7.0 * dpi } else { 0.0 };
-            let card_h = (74.0 * dpi).round();
-            let card_gap = (6.0 * dpi).round();
-            let list_y0 = ty0 + (44.0 * dpi).round();
-            let close_sz = (20.0 * dpi).round();
+            let card_w = tw - px * 2.0 - if has_scroll { 6.0 * dpi } else { 0.0 };
+            let card_h = (66.0 * dpi).round();
+            let card_gap = (5.0 * dpi).round();
+            let list_y0 = ty0 + (40.0 * dpi).round();
+            let close_sz = (18.0 * dpi).round();
 
             let visible_count = (self.notices.len() - self.notice_scroll).min(3);
             for slot in 0..visible_count {
@@ -3154,8 +3795,8 @@ impl App {
                 let cy = list_y0 + slot as f32 * (card_h + card_gap);
                 let cr = RectF { x: tx0 + px, y: cy, w: card_w, h: card_h };
                 let close_r = RectF {
-                    x: cr.x + cr.w - close_sz - (6.0 * dpi).round(),
-                    y: cr.y + (6.0 * dpi).round(),
+                    x: cr.x + cr.w - close_sz - (5.0 * dpi).round(),
+                    y: cr.y + (5.0 * dpi).round(),
                     w: close_sz,
                     h: close_sz,
                 };
@@ -3176,7 +3817,7 @@ impl App {
                     pad + cr.y,
                     cr.w,
                     cr.h,
-                    12.0 * dpi,
+                    10.0 * dpi,
                     cbg,
                     1.0,
                     if dark { 0.16 } else { 0.14 },
@@ -3185,26 +3826,26 @@ impl App {
                 // Meta line: App icon + App name · HH:MM
                 let icon_px = (14.0 * dpi).round() as u32;
                 let app_target = notice_launch_target(&item.aumid);
-                let mut meta_x = pad + cr.x + (10.0 * dpi).round();
+                let mut meta_x = pad + cr.x + (9.0 * dpi).round();
                 if let Some(ic_pm) = self.cached_real_icon(&app_target, icon_px) {
                     let ic_key = draw::hash_key("notic", &[str_hash(&app_target), icon_px as u64]);
                     self.notify_gpu.push_crisp_pixmap(
                         ic_key,
                         &ic_pm,
                         meta_x,
-                        pad + cr.y + (7.0 * dpi).round(),
+                        pad + cr.y + (6.0 * dpi).round(),
                         1.0,
                     );
-                    meta_x += icon_px as f32 + (6.0 * dpi).round();
+                    meta_x += icon_px as f32 + (5.0 * dpi).round();
                 }
                 let meta = if item.time_label.is_empty() {
-                    truncate_visual(&item.app_name, 24)
+                    truncate_visual(&item.app_name, 20)
                 } else {
-                    format!("{} · {}", truncate_visual(&item.app_name, 18), item.time_label)
+                    format!("{} · {}", truncate_visual(&item.app_name, 14), item.time_label)
                 };
-                if let Some(m) = self.text_cache.get_or_rasterize(&meta, (11.0 * dpi).round() as u32, 500) {
+                if let Some(m) = self.text_cache.get_or_rasterize(&meta, (10.5 * dpi).round() as u32, 500) {
                     self.notify_gpu
-                        .push_text_ct(&m, meta_x, pad + cr.y + (7.0 * dpi).round(), muted, 0.95);
+                        .push_text_ct(&m, meta_x, pad + cr.y + (6.0 * dpi).round(), muted, 0.95);
                 }
 
                 // Dismiss `×` button
@@ -3214,13 +3855,13 @@ impl App {
                         pad + close_r.y,
                         close_r.w,
                         close_r.h,
-                        6.0 * dpi,
+                        5.0 * dpi,
                         [0.86, 0.20, 0.24, 0.78],
                         0.0,
                         0.0,
                     );
                 }
-                if let Some(xm) = self.text_cache.get_fluent_icon("\u{E711}", (9.5 * dpi).round() as u32) {
+                if let Some(xm) = self.text_cache.get_fluent_icon("\u{E711}", (9.0 * dpi).round() as u32) {
                     let xcol = if close_hov { [255, 255, 255] } else { muted };
                     self.notify_gpu.push_text_ct(
                         &xm,
@@ -3232,20 +3873,20 @@ impl App {
                 }
 
                 // Title
-                let title_str = truncate_visual(&item.title, 36);
-                if let Some(m) = self.text_cache.get_or_rasterize(&title_str, (12.5 * dpi).round() as u32, 600) {
+                let title_str = truncate_visual(&item.title, 30);
+                if let Some(m) = self.text_cache.get_or_rasterize(&title_str, (11.5 * dpi).round() as u32, 600) {
                     self.notify_gpu
-                        .push_text_ct(&m, pad + cr.x + (10.0 * dpi).round(), pad + cr.y + (26.0 * dpi).round(), ink, 1.0);
+                        .push_text_ct(&m, pad + cr.x + (9.0 * dpi).round(), pad + cr.y + (23.0 * dpi).round(), ink, 1.0);
                 }
 
                 // Body
                 if !item.body.is_empty() {
-                    let body_str = truncate_visual(&item.body, 42);
-                    if let Some(m) = self.text_cache.get_or_rasterize(&body_str, (11.5 * dpi).round() as u32, 400) {
+                    let body_str = truncate_visual(&item.body, 36);
+                    if let Some(m) = self.text_cache.get_or_rasterize(&body_str, (10.5 * dpi).round() as u32, 400) {
                         self.notify_gpu.push_text_ct(
                             &m,
-                            pad + cr.x + (10.0 * dpi).round(),
-                            pad + cr.y + (47.0 * dpi).round(),
+                            pad + cr.x + (9.0 * dpi).round(),
+                            pad + cr.y + (42.0 * dpi).round(),
                             muted,
                             0.95,
                         );
@@ -3267,7 +3908,7 @@ impl App {
         }
 
         // ====================================================================
-        // BOTTOM CARD: Gregorian + Lunar Header, Expandable Month Grid, Focus Bar
+        // BOTTOM CARD: Compact Gregorian + Lunar Header, Month Grid, Focus Bar
         // ====================================================================
         let bx0 = bot_r.x;
         let by0 = bot_r.y;
@@ -3278,21 +3919,21 @@ impl App {
         let today_d = st.wDay as u32;
 
         let date_hdr = format!("{}月{}日，{}", today_m, today_d, notify_cal::weekday_zh(st.wDayOfWeek));
-        if let Some(m) = self.text_cache.get_or_rasterize(&date_hdr, (14.0 * dpi).round() as u32, 600) {
+        if let Some(m) = self.text_cache.get_or_rasterize(&date_hdr, (12.5 * dpi).round() as u32, 600) {
             self.notify_gpu
-                .push_text_ct(&m, pad + bx0 + px, pad + by0 + (11.0 * dpi).round(), ink, 1.0);
+                .push_text_ct(&m, pad + bx0 + px, pad + by0 + (7.0 * dpi).round(), ink, 1.0);
         }
         let lunar = notify_cal::lunar_label(today_y, today_m, today_d);
-        if let Some(m) = self.text_cache.get_or_rasterize(&lunar, (12.0 * dpi).round() as u32, 400) {
+        if let Some(m) = self.text_cache.get_or_rasterize(&lunar, (10.5 * dpi).round() as u32, 400) {
             self.notify_gpu
-                .push_text_ct(&m, pad + bx0 + px, pad + by0 + (32.0 * dpi).round(), muted, 0.95);
+                .push_text_ct(&m, pad + bx0 + px, pad + by0 + (24.0 * dpi).round(), muted, 0.95);
         }
 
         // Expand/collapse calendar chevron button (ID 3)
-        let ch_sz = (28.0 * dpi).round();
+        let ch_sz = (24.0 * dpi).round();
         let ch_r = RectF {
             x: bx0 + bw - px - ch_sz,
-            y: by0 + (14.0 * dpi).round(),
+            y: by0 + (10.0 * dpi).round(),
             w: ch_sz,
             h: ch_sz,
         };
@@ -3302,13 +3943,13 @@ impl App {
             pad + ch_r.y,
             ch_r.w,
             ch_r.h,
-            8.0 * dpi,
+            7.0 * dpi,
             btn_bg(self.notify_hover_id == Some(3), false),
             1.0,
             btn_border(false),
         );
         let cal_chev = if self.cal_expanded { "\u{E70D}" } else { "\u{E70E}" };
-        if let Some(gm) = self.text_cache.get_fluent_icon(cal_chev, (11.5 * dpi).round() as u32) {
+        if let Some(gm) = self.text_cache.get_fluent_icon(cal_chev, (10.5 * dpi).round() as u32) {
             self.notify_gpu.push_text_ct(
                 &gm,
                 pad + ch_r.x + (ch_r.w - gm.w as f32) * 0.5,
@@ -3318,16 +3959,16 @@ impl App {
             );
         }
 
-        let mut footer_y = by0 + (56.0 * dpi).round();
+        let mut footer_y = by0 + (44.0 * dpi).round();
         self.notify_gpu
             .push_rrect(pad + bx0 + px, pad + footer_y, bw - px * 2.0, 1.0, 0.5, sep_col, 0.0, 0.0);
 
-        // Optional Expanded Month Calendar Grid
+        // Optional Compact Expanded Month Calendar Grid
         if self.cal_expanded {
-            let nav_y = footer_y + (6.0 * dpi).round();
-            let nav_h = (26.0 * dpi).round();
+            let nav_y = footer_y + (4.0 * dpi).round();
+            let nav_h = (22.0 * dpi).round();
             let ym_lbl = format!("{}年{}月", self.cal_view_year, self.cal_view_month);
-            if let Some(m) = self.text_cache.get_or_rasterize(&ym_lbl, (12.5 * dpi).round() as u32, 600) {
+            if let Some(m) = self.text_cache.get_or_rasterize(&ym_lbl, (11.5 * dpi).round() as u32, 600) {
                 self.notify_gpu.push_text_ct(
                     &m,
                     pad + bx0 + px,
@@ -3338,22 +3979,22 @@ impl App {
             }
 
             // Month nav buttons: Prev (4), Today (5), Next (6)
-            let nb_sz = (24.0 * dpi).round();
+            let nb_sz = (20.0 * dpi).round();
             let next_r = RectF {
                 x: bx0 + bw - px - nb_sz,
                 y: nav_y + (nav_h - nb_sz) * 0.5,
                 w: nb_sz,
                 h: nb_sz,
             };
-            let today_w = (42.0 * dpi).round();
+            let today_w = (36.0 * dpi).round();
             let today_r = RectF {
-                x: next_r.x - (5.0 * dpi).round() - today_w,
+                x: next_r.x - (4.0 * dpi).round() - today_w,
                 y: next_r.y,
                 w: today_w,
                 h: nb_sz,
             };
             let prev_r = RectF {
-                x: today_r.x - (5.0 * dpi).round() - nb_sz,
+                x: today_r.x - (4.0 * dpi).round() - nb_sz,
                 y: next_r.y,
                 w: nb_sz,
                 h: nb_sz,
@@ -3368,12 +4009,12 @@ impl App {
                     pad + rr.y,
                     rr.w,
                     rr.h,
-                    7.0 * dpi,
+                    6.0 * dpi,
                     btn_bg(self.notify_hover_id == Some(id), false),
                     1.0,
                     btn_border(false),
                 );
-                if let Some(gm) = self.text_cache.get_fluent_icon(glyph, (10.5 * dpi).round() as u32) {
+                if let Some(gm) = self.text_cache.get_fluent_icon(glyph, (9.5 * dpi).round() as u32) {
                     self.notify_gpu.push_text_ct(
                         &gm,
                         pad + rr.x + (rr.w - gm.w as f32) * 0.5,
@@ -3388,12 +4029,12 @@ impl App {
                 pad + today_r.y,
                 today_r.w,
                 today_r.h,
-                7.0 * dpi,
+                6.0 * dpi,
                 btn_bg(self.notify_hover_id == Some(5), false),
                 1.0,
                 btn_border(false),
             );
-            if let Some(tm) = self.text_cache.get_or_rasterize("今天", (11.0 * dpi).round() as u32, 500) {
+            if let Some(tm) = self.text_cache.get_or_rasterize("今天", (10.0 * dpi).round() as u32, 500) {
                 self.notify_gpu.push_text_ct(
                     &tm,
                     pad + today_r.x + (today_r.w - tm.w as f32) * 0.5,
@@ -3407,9 +4048,9 @@ impl App {
             let grid_x0 = bx0 + px;
             let grid_w = bw - px * 2.0;
             let col_w = grid_w / 7.0;
-            let wk_y = nav_y + nav_h + (4.0 * dpi).round();
-            let wk_h = (20.0 * dpi).round();
-            let wk_px = (11.0 * dpi).round() as u32;
+            let wk_y = nav_y + nav_h + (3.0 * dpi).round();
+            let wk_h = (16.0 * dpi).round();
+            let wk_px = (10.0 * dpi).round() as u32;
             for (c, lbl) in ["一", "二", "三", "四", "五", "六", "日"].iter().enumerate() {
                 if let Some(m) = self.text_cache.get_or_rasterize(lbl, wk_px, 500) {
                     let cx = grid_x0 + c as f32 * col_w + (col_w - m.w as f32) * 0.5;
@@ -3421,9 +4062,9 @@ impl App {
             // 6x7 day cells
             let cells = notify_cal::build_month_grid(self.cal_view_year, self.cal_view_month, today_y, today_m, today_d);
             let cells_y0 = wk_y + wk_h;
-            let row_h = (24.0 * dpi).round();
-            let day_px = (11.5 * dpi).round() as u32;
-            let pill_d = (22.0 * dpi).round();
+            let row_h = (20.0 * dpi).round();
+            let day_px = (10.5 * dpi).round() as u32;
+            let pill_d = (19.0 * dpi).round();
             for (idx, cell) in cells.iter().enumerate() {
                 let col = (idx % 7) as f32;
                 let row = (idx / 7) as f32;
@@ -3461,34 +4102,34 @@ impl App {
                 }
             }
 
-            footer_y = by0 + bot_r.h - (50.0 * dpi).round();
+            footer_y = by0 + bot_r.h - (38.0 * dpi).round();
             self.notify_gpu
                 .push_rrect(pad + bx0 + px, pad + footer_y, bw - px * 2.0, 1.0, 0.5, sep_col, 0.0, 0.0);
         }
 
         // ====================================================================
-        // FOCUS SESSION FOOTER BAR
+        // COMPACT FOCUS SESSION FOOTER BAR
         // ====================================================================
-        let foot_h = (50.0 * dpi).round();
-        let ctrl_h = (28.0 * dpi).round();
+        let foot_h = (38.0 * dpi).round();
+        let ctrl_h = (24.0 * dpi).round();
         let ctrl_y = footer_y + (foot_h - ctrl_h) * 0.5;
 
         if !self.focus_timer.running {
-            let step_sz = (26.0 * dpi).round();
+            let step_sz = (22.0 * dpi).round();
             let minus_r = RectF {
                 x: bx0 + px,
                 y: footer_y + (foot_h - step_sz) * 0.5,
                 w: step_sz,
                 h: step_sz,
             };
-            let lbl_w = (68.0 * dpi).round();
+            let lbl_w = (58.0 * dpi).round();
             let plus_r = RectF {
                 x: minus_r.x + step_sz + lbl_w,
                 y: minus_r.y,
                 w: step_sz,
                 h: step_sz,
             };
-            let start_w = (96.0 * dpi).round();
+            let start_w = (84.0 * dpi).round();
             let start_r = RectF {
                 x: bx0 + bw - px - start_w,
                 y: ctrl_y,
@@ -3505,12 +4146,12 @@ impl App {
                     pad + rr.y,
                     rr.w,
                     rr.h,
-                    7.0 * dpi,
+                    6.0 * dpi,
                     btn_bg(self.notify_hover_id == Some(id), false),
                     1.0,
                     btn_border(false),
                 );
-                if let Some(gm) = self.text_cache.get_fluent_icon(glyph, (11.0 * dpi).round() as u32) {
+                if let Some(gm) = self.text_cache.get_fluent_icon(glyph, (10.0 * dpi).round() as u32) {
                     self.notify_gpu.push_text_ct(
                         &gm,
                         pad + rr.x + (rr.w - gm.w as f32) * 0.5,
@@ -3522,7 +4163,7 @@ impl App {
             }
 
             let min_lbl = format!("{} 分钟", self.focus_timer.minutes);
-            if let Some(m) = self.text_cache.get_or_rasterize(&min_lbl, (12.5 * dpi).round() as u32, 600) {
+            if let Some(m) = self.text_cache.get_or_rasterize(&min_lbl, (11.0 * dpi).round() as u32, 600) {
                 self.notify_gpu.push_text_ct(
                     &m,
                     pad + minus_r.x + step_sz + (lbl_w - m.w as f32) * 0.5,
@@ -3538,15 +4179,15 @@ impl App {
                 pad + start_r.y,
                 start_r.w,
                 start_r.h,
-                8.0 * dpi,
+                7.0 * dpi,
                 btn_bg(self.notify_hover_id == Some(9), true),
                 1.0,
                 btn_border(true),
             );
-            let play_m = self.text_cache.get_fluent_icon("\u{E768}", (10.5 * dpi).round() as u32);
-            let txt_m = self.text_cache.get_or_rasterize("开始专注", (12.0 * dpi).round() as u32, 500);
+            let play_m = self.text_cache.get_fluent_icon("\u{E768}", (9.5 * dpi).round() as u32);
+            let txt_m = self.text_cache.get_or_rasterize("开始专注", (11.0 * dpi).round() as u32, 500);
             if let (Some(pm), Some(tm)) = (play_m, txt_m) {
-                let g = (5.0 * dpi).round();
+                let g = (4.0 * dpi).round();
                 let tot = pm.w as f32 + g + tm.w as f32;
                 let sx = pad + start_r.x + (start_r.w - tot) * 0.5;
                 self.notify_gpu
@@ -4491,6 +5132,77 @@ impl App {
         }
     }
 
+    fn spawn_quick_wifi_scan(&self, trigger_scan: bool) {
+        if let Ok(mut g) = self.quick_wifi_slot.lock() {
+            g.0 = true;
+        }
+        let slot = self.quick_wifi_slot.clone();
+        let notify = self.ctrl_hwnd.0 as isize;
+        std::thread::spawn(move || {
+            // Stage 1: return cached / connected networks immediately (<10ms) and kick off radio scan
+            let nets = sysctl::scan_wifi_networks(trigger_scan);
+            if let Ok(mut g) = slot.lock() {
+                g.0 = trigger_scan;
+                g.1 = nets;
+            }
+            unsafe {
+                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+            }
+            // Stage 2: after async WlanScan finishes (~1.8s), push full discovered neighbor SSIDs
+            if trigger_scan {
+                std::thread::sleep(Duration::from_millis(1800));
+                let nets2 = sysctl::scan_wifi_networks(false);
+                if let Ok(mut g) = slot.lock() {
+                    g.0 = false;
+                    if !nets2.is_empty() {
+                        g.1 = nets2;
+                    }
+                }
+                unsafe {
+                    let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+
+    fn spawn_quick_bt_scan(&self) {
+        if let Ok(mut g) = self.quick_bt_slot.lock() {
+            g.0 = true;
+        }
+        let slot = self.quick_bt_slot.clone();
+        let notify = self.ctrl_hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let com = unsafe { CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok() };
+            let devs = sysctl::list_bluetooth_devices();
+            if com {
+                unsafe { CoUninitialize() };
+            }
+            if let Ok(mut g) = slot.lock() {
+                g.0 = false;
+                g.1 = devs;
+            }
+            unsafe {
+                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn open_quick_subpage(&mut self, page: QuickPage) {
+        self.quick_page = page;
+        self.quick_list_scroll = 0;
+        self.quick_hover_id = None;
+        self.quick_drag = QuickDrag::None;
+        self.quick_status_msg = None;
+        match page {
+            QuickPage::Wifi => self.spawn_quick_wifi_scan(true),
+            QuickPage::Bluetooth => self.spawn_quick_bt_scan(),
+            QuickPage::Main => {}
+        }
+        self.layout_flyouts(!self.fullscreen_hidden);
+        self.fly_dirty = true;
+        self.render_dirty(true);
+    }
+
     fn on_quick_mouse_move(&mut self, x: f32, y: f32) {
         if !self.quick_tracking {
             track_mouse_leave(self.quick_hit.hwnd);
@@ -4508,15 +5220,41 @@ impl App {
             }
             QuickDrag::None => {}
         }
-        let mut hov = None;
-        for (i, r) in self.quick_tile_rects.iter().enumerate() {
-            if r.contains(x, y) {
-                hov = Some(i as u8);
-                break;
+        let mut hov: Option<u16> = None;
+        match self.quick_page {
+            QuickPage::Main => {
+                for i in 0..2 {
+                    if self.quick_split_rects[i].contains(x, y) {
+                        hov = Some(20 + i as u16);
+                        break;
+                    }
+                }
+                if hov.is_none() {
+                    for (i, r) in self.quick_tile_rects.iter().enumerate() {
+                        if r.contains(x, y) {
+                            hov = Some(i as u16);
+                            break;
+                        }
+                    }
+                }
+                if hov.is_none() {
+                    if self.quick_mute_rect.contains(x, y) {
+                        hov = Some(10);
+                    } else if self.quick_bright_rect.contains(x, y) {
+                        hov = Some(11);
+                    } else if self.quick_vol_rect.contains(x, y) {
+                        hov = Some(12);
+                    }
+                }
             }
-        }
-        if hov.is_none() && self.quick_mute_rect.contains(x, y) {
-            hov = Some(10);
+            QuickPage::Wifi | QuickPage::Bluetooth => {
+                for &(id, r) in &self.quick_sub_spots {
+                    if r.contains(x, y) {
+                        hov = Some(id);
+                        break;
+                    }
+                }
+            }
         }
         self.quick_hover_id = hov;
         self.fly_dirty = true;
@@ -4531,7 +5269,201 @@ impl App {
         self.render_dirty(false);
     }
 
+    fn on_quick_wheel(&mut self, delta: i16) {
+        if delta == 0 {
+            return;
+        }
+        match self.quick_page {
+            QuickPage::Main => {
+                let step = if delta > 0 { 1 } else { -1 };
+                if let Some((cx, cy)) = self.quick_cursor {
+                    if self.quick_bright_rect.contains(cx, cy) {
+                        let cur = self.sys_state.brightness.unwrap_or(50) as i32;
+                        let next = (cur + step * 5).clamp(5, 100) as u8;
+                        self.commit_brightness(next);
+                        return;
+                    }
+                    if self.quick_vol_rect.contains(cx, cy) || self.quick_mute_rect.contains(cx, cy) {
+                        let next = (self.sys_state.volume + step as f32 * 0.05).clamp(0.0, 1.0);
+                        self.commit_volume(next);
+                        return;
+                    }
+                }
+            }
+            QuickPage::Wifi => {
+                let len = self.quick_wifi_slot.lock().map(|g| g.1.len()).unwrap_or(0);
+                let max_s = len.saturating_sub(4);
+                if delta > 0 {
+                    self.quick_list_scroll = self.quick_list_scroll.saturating_sub(1);
+                } else if self.quick_list_scroll < max_s {
+                    self.quick_list_scroll += 1;
+                }
+                self.fly_dirty = true;
+                self.render_dirty(true);
+            }
+            QuickPage::Bluetooth => {
+                let len = self.quick_bt_slot.lock().map(|g| g.1.len()).unwrap_or(0);
+                let max_s = len.saturating_sub(4);
+                if delta > 0 {
+                    self.quick_list_scroll = self.quick_list_scroll.saturating_sub(1);
+                } else if self.quick_list_scroll < max_s {
+                    self.quick_list_scroll += 1;
+                }
+                self.fly_dirty = true;
+                self.render_dirty(true);
+            }
+        }
+    }
+
     fn on_quick_left_down(&mut self, x: f32, y: f32) {
+        if self.quick_page != QuickPage::Main {
+            let hit = self
+                .quick_sub_spots
+                .iter()
+                .rev()
+                .find(|(_, r)| r.contains(x, y))
+                .map(|(id, _)| *id);
+            let Some(id) = hit else { return };
+            match id {
+                1 => self.open_quick_subpage(QuickPage::Main),
+                2 => match self.quick_page {
+                    QuickPage::Wifi => self.spawn_quick_wifi_scan(true),
+                    QuickPage::Bluetooth => self.spawn_quick_bt_scan(),
+                    QuickPage::Main => {}
+                },
+                3 => {
+                    if self.quick_page == QuickPage::Wifi {
+                        let next = !self.sys_state.wifi_on;
+                        self.sys_state.wifi_on = next;
+                        if let Ok(mut g) = self.sys_slot.lock() {
+                            g.wifi_on = next;
+                        }
+                        let slot = self.sys_slot.clone();
+                        let wslot = self.quick_wifi_slot.clone();
+                        let notify = self.ctrl_hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            sysctl::set_radio_on(RadioKind::WiFi, next);
+                            std::thread::sleep(Duration::from_millis(450));
+                            sysctl::spawn_full_refresh(slot);
+                            if next {
+                                let nets = sysctl::scan_wifi_networks(true);
+                                if let Ok(mut g) = wslot.lock() {
+                                    g.0 = false;
+                                    g.1 = nets;
+                                }
+                            }
+                            unsafe {
+                                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                            }
+                        });
+                    } else if self.sys_state.bt_available {
+                        let next = !self.sys_state.bt_on;
+                        self.sys_state.bt_on = next;
+                        if let Ok(mut g) = self.sys_slot.lock() {
+                            g.bt_on = next;
+                        }
+                        let slot = self.sys_slot.clone();
+                        let bslot = self.quick_bt_slot.clone();
+                        let notify = self.ctrl_hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            sysctl::set_radio_on(RadioKind::Bluetooth, next);
+                            std::thread::sleep(Duration::from_millis(450));
+                            sysctl::spawn_full_refresh(slot);
+                            if next {
+                                let com = unsafe {
+                                    CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok()
+                                };
+                                let devs = sysctl::list_bluetooth_devices();
+                                if com {
+                                    unsafe { CoUninitialize() };
+                                }
+                                if let Ok(mut g) = bslot.lock() {
+                                    g.0 = false;
+                                    g.1 = devs;
+                                }
+                            }
+                            unsafe {
+                                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                            }
+                        });
+                    }
+                    self.tray_dirty = true;
+                    self.fly_dirty = true;
+                    self.render_dirty(true);
+                }
+                4 => {
+                    let uri = if self.quick_page == QuickPage::Wifi {
+                        "ms-settings:network-wifi"
+                    } else {
+                        "ms-settings:bluetooth"
+                    };
+                    self.close_flyout();
+                    shell::launch(uri);
+                }
+                100..=199 => {
+                    let idx = self.quick_list_scroll + (id - 100) as usize;
+                    if self.quick_page == QuickPage::Wifi {
+                        let net_opt = self.quick_wifi_slot.lock().ok().and_then(|g| g.1.get(idx).cloned());
+                        if let Some(net) = net_opt {
+                            if net.connected {
+                                self.quick_status_msg = Some((format!("正在断开 {}...", net.ssid), Instant::now()));
+                                let slot = self.sys_slot.clone();
+                                let wslot = self.quick_wifi_slot.clone();
+                                let notify = self.ctrl_hwnd.0 as isize;
+                                std::thread::spawn(move || {
+                                    let _ = sysctl::disconnect_wifi();
+                                    std::thread::sleep(Duration::from_millis(500));
+                                    sysctl::spawn_full_refresh(slot);
+                                    let nets = sysctl::scan_wifi_networks(false);
+                                    if let Ok(mut g) = wslot.lock() {
+                                        g.0 = false;
+                                        g.1 = nets;
+                                    }
+                                    unsafe {
+                                        let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                                    }
+                                });
+                            } else if net.has_profile {
+                                let prof = if net.profile_name.is_empty() {
+                                    net.ssid.clone()
+                                } else {
+                                    net.profile_name.clone()
+                                };
+                                self.quick_status_msg = Some((format!("正在连接 {}...", net.ssid), Instant::now()));
+                                let slot = self.sys_slot.clone();
+                                let wslot = self.quick_wifi_slot.clone();
+                                let notify = self.ctrl_hwnd.0 as isize;
+                                std::thread::spawn(move || {
+                                    let _ = sysctl::connect_wifi_profile(&prof);
+                                    std::thread::sleep(Duration::from_millis(1200));
+                                    sysctl::spawn_full_refresh(slot);
+                                    let nets = sysctl::scan_wifi_networks(false);
+                                    if let Ok(mut g) = wslot.lock() {
+                                        g.0 = false;
+                                        g.1 = nets;
+                                    }
+                                    unsafe {
+                                        let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                                    }
+                                });
+                            } else {
+                                self.close_flyout();
+                                shell::launch("ms-settings:network-wifi");
+                                return;
+                            }
+                            self.fly_dirty = true;
+                            self.render_dirty(true);
+                        }
+                    } else {
+                        self.close_flyout();
+                        shell::launch("ms-settings:bluetooth");
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if self.quick_bright_rect.contains(x, y) {
             self.quick_drag = QuickDrag::Brightness;
             unsafe {
@@ -4552,9 +5484,23 @@ impl App {
             let (vol, muted) = sysctl::toggle_mute();
             self.sys_state.volume = vol;
             self.sys_state.muted = muted;
+            self.vol_user_until = Instant::now() + Duration::from_millis(700);
+            if let Ok(mut g) = self.sys_slot.lock() {
+                g.volume = vol;
+                g.muted = muted;
+            }
             self.tray_dirty = true;
             self.fly_dirty = true;
             self.render_dirty(true);
+            return;
+        }
+        // Check split chevron buttons for Wi-Fi (0) & Bluetooth (1) first
+        if self.quick_split_rects[0].contains(x, y) {
+            self.open_quick_subpage(QuickPage::Wifi);
+            return;
+        }
+        if self.quick_split_rects[1].contains(x, y) {
+            self.open_quick_subpage(QuickPage::Bluetooth);
             return;
         }
         for (i, r) in self.quick_tile_rects.iter().enumerate() {
@@ -4563,6 +5509,9 @@ impl App {
                     0 => {
                         let next = !self.sys_state.wifi_on;
                         self.sys_state.wifi_on = next;
+                        if let Ok(mut g) = self.sys_slot.lock() {
+                            g.wifi_on = next;
+                        }
                         let slot = self.sys_slot.clone();
                         std::thread::spawn(move || {
                             sysctl::set_radio_on(RadioKind::WiFi, next);
@@ -4573,6 +5522,9 @@ impl App {
                         if self.sys_state.bt_available {
                             let next = !self.sys_state.bt_on;
                             self.sys_state.bt_on = next;
+                            if let Ok(mut g) = self.sys_slot.lock() {
+                                g.bt_on = next;
+                            }
                             let slot = self.sys_slot.clone();
                             std::thread::spawn(move || {
                                 sysctl::set_radio_on(RadioKind::Bluetooth, next);
@@ -4583,11 +5535,17 @@ impl App {
                     2 => {
                         let next = !self.sys_state.power_saver;
                         self.sys_state.power_saver = next;
+                        if let Ok(mut g) = self.sys_slot.lock() {
+                            g.power_saver = next;
+                        }
                         sysctl::set_power_saver(next);
                     }
                     3 => {
                         let next = !self.sys_state.dark_mode;
                         self.sys_state.dark_mode = next;
+                        if let Ok(mut g) = self.sys_slot.lock() {
+                            g.dark_mode = next;
+                        }
                         sysctl::set_dark_mode(next);
                     }
                     _ => {}
@@ -4602,22 +5560,64 @@ impl App {
 
     fn on_quick_left_up(&mut self) {
         if self.quick_drag != QuickDrag::None {
+            let was = self.quick_drag;
             self.quick_drag = QuickDrag::None;
             unsafe {
                 let _ = ReleaseCapture();
             }
+            if was == QuickDrag::Brightness {
+                if let Some(pct) = self.sys_state.brightness {
+                    self.commit_brightness(pct);
+                }
+            } else if was == QuickDrag::Volume {
+                self.commit_volume(self.sys_state.volume);
+            }
             self.quick_tracking = false;
+            self.fly_dirty = true;
+            self.render_dirty(true);
         }
+    }
+
+    fn commit_brightness(&mut self, pct: u8) {
+        let pct = pct.clamp(5, 100);
+        self.sys_state.brightness = Some(pct);
+        self.bright_user_until = Instant::now() + Duration::from_millis(2500);
+        if let Ok(mut g) = self.sys_slot.lock() {
+            g.brightness = Some(pct);
+        }
+        self.last_bright_apply = Instant::now();
+        sysctl::enqueue_brightness(pct);
+        self.fly_dirty = true;
+        self.render_dirty(true);
+    }
+
+    fn commit_volume(&mut self, frac: f32) {
+        let frac = frac.clamp(0.0, 1.0);
+        sysctl::set_volume(frac);
+        self.sys_state.volume = frac;
+        self.sys_state.muted = frac <= 0.001;
+        self.vol_user_until = Instant::now() + Duration::from_millis(800);
+        if let Ok(mut g) = self.sys_slot.lock() {
+            g.volume = frac;
+            g.muted = frac <= 0.001;
+        }
+        self.tray_dirty = true;
+        self.fly_dirty = true;
+        self.render_dirty(true);
     }
 
     fn apply_brightness_from_x(&mut self, x: f32, force: bool) {
         let r = self.quick_bright_rect;
-        let frac = ((x - r.x) / r.w.max(1.0)).clamp(0.05, 1.0);
+        let frac = slider_frac_from_x(x, r, self.display.scale).clamp(0.05, 1.0);
         let pct = (frac * 100.0).round() as u8;
         self.sys_state.brightness = Some(pct);
-        if force || self.last_bright_apply.elapsed() >= Duration::from_millis(45) {
+        self.bright_user_until = Instant::now() + Duration::from_millis(2500);
+        if let Ok(mut g) = self.sys_slot.lock() {
+            g.brightness = Some(pct);
+        }
+        if force || self.last_bright_apply.elapsed() >= Duration::from_millis(32) {
             self.last_bright_apply = Instant::now();
-            std::thread::spawn(move || sysctl::set_brightness(pct));
+            sysctl::enqueue_brightness(pct);
         }
         self.fly_dirty = true;
         self.render_dirty(true);
@@ -4625,13 +5625,8 @@ impl App {
 
     fn apply_volume_from_x(&mut self, x: f32) {
         let r = self.quick_vol_rect;
-        let frac = ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0);
-        sysctl::set_volume(frac);
-        self.sys_state.volume = frac;
-        self.sys_state.muted = frac <= 0.001;
-        self.tray_dirty = true;
-        self.fly_dirty = true;
-        self.render_dirty(true);
+        let frac = slider_frac_from_x(x, r, self.display.scale);
+        self.commit_volume(frac);
     }
 }
 
@@ -4649,19 +5644,72 @@ fn overflow_grid_metrics(count: usize) -> (f32, f32, usize, usize) {
     (w, h, cols, rows)
 }
 
-fn draw_glass_slider(gpu: &mut gpu::GlassSurface, x: f32, y: f32, w: f32, h: f32, val: f32, dpi: f32, dark: bool) {
-    let track_h = 6.0 * dpi;
-    let ty = y + (h - track_h) * 0.5;
-    let track_bg = if dark { [1.0, 1.0, 1.0, 0.20] } else { [0.09, 0.11, 0.16, 0.16] };
+fn slider_frac_from_x(x: f32, r: RectF, dpi: f32) -> f32 {
+    let thumb_r = 9.0 * dpi;
+    let usable = (r.w - thumb_r * 2.0).max(1.0);
+    ((x - (r.x + thumb_r)) / usable).clamp(0.0, 1.0)
+}
+
+/// Tactile Windows 11 Fluent slider with high-contrast 3-layer thumb visible on both light & dark glass.
+fn draw_glass_slider(
+    gpu: &mut gpu::GlassSurface,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    val: f32,
+    dpi: f32,
+    dark: bool,
+    hovered: bool,
+    dragging: bool,
+) {
+    let v = val.clamp(0.0, 1.0);
+    let track_h = (4.5 * dpi).round().max(4.0);
+    let ty = (y + (h - track_h) * 0.5).round();
+    let track_bg = if dark {
+        [1.0, 1.0, 1.0, 0.22]
+    } else {
+        [0.06, 0.08, 0.14, 0.18]
+    };
     gpu.push_rrect(x, ty, w, track_h, track_h * 0.5, track_bg, 0.0, 0.0);
 
-    let fill_w = (w * val.clamp(0.0, 1.0)).max(track_h);
-    gpu.push_rrect(x, ty, fill_w, track_h, track_h * 0.5, [0.055, 0.647, 0.914, 0.95], 0.0, 0.0);
+    let thumb_d = (18.0 * dpi).round();
+    let thumb_r = thumb_d * 0.5;
+    let usable = (w - thumb_d).max(1.0);
+    let cx = (x + thumb_r + usable * v).round();
+    let cy = (y + h * 0.5).round();
 
-    let thumb_d = 16.0 * dpi;
-    let thumb_x = (x + w * val.clamp(0.0, 1.0) - thumb_d * 0.5).clamp(x, x + w - thumb_d);
-    let thumb_y = y + (h - thumb_d) * 0.5;
-    gpu.push_rrect(thumb_x, thumb_y, thumb_d, thumb_d, thumb_d * 0.5, [1.0, 1.0, 1.0, 0.98], 1.5 * dpi, 0.75);
+    let accent = if dark {
+        [0.24, 0.74, 0.98, 0.98]
+    } else {
+        [0.00, 0.48, 0.86, 0.96]
+    };
+    let fill_w = (cx - x).max(track_h);
+    gpu.push_rrect(x, ty, fill_w, track_h, track_h * 0.5, accent, 0.0, 0.0);
+
+    // Layer 1: Subtle dark contact ring so the thumb always pops crisply on light/white glass
+    let halo_d = thumb_d + (2.0 * dpi).round().max(2.0);
+    let halo_col = if dark {
+        [0.0, 0.0, 0.0, if dragging || hovered { 0.58 } else { 0.46 }]
+    } else {
+        [0.04, 0.07, 0.14, if dragging || hovered { 0.34 } else { 0.24 }]
+    };
+    gpu.push_rrect(cx - halo_d * 0.5, cy - halo_d * 0.5, halo_d, halo_d, halo_d * 0.5, halo_col, 0.0, 0.0);
+
+    // Layer 2: Crisp outer disc
+    let shell_col = if dark { [0.22, 0.25, 0.32, 1.0] } else { [1.0, 1.0, 1.0, 1.0] };
+    gpu.push_rrect(cx - thumb_r, cy - thumb_r, thumb_d, thumb_d, thumb_r, shell_col, 0.0, 0.0);
+
+    // Layer 3: Interactive Fluent accent core dot (expands on hover, tightens while dragging)
+    let core_dip = if dragging {
+        7.5
+    } else if hovered {
+        11.0
+    } else {
+        9.0
+    };
+    let core_d = (core_dip * dpi).round().max(6.0);
+    gpu.push_rrect(cx - core_d * 0.5, cy - core_d * 0.5, core_d, core_d, core_d * 0.5, accent, 0.0, 0.0);
 }
 
 fn str_hash(s: &str) -> u64 {
@@ -4797,6 +5845,13 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
         }
         return;
     }
+    if msg == WM_QUICK_DATA && role == ROLE_CTRL {
+        if app.open_flyout == OpenFlyout::QuickControl {
+            app.fly_dirty = true;
+            app.render_dirty(true);
+        }
+        return;
+    }
 
     match (role, msg) {
         (ROLE_CTRL, WM_TIMER) => match wp.0 {
@@ -4907,6 +5962,10 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
             app.on_quick_left_down(x, y);
         }
         (ROLE_QUICK, WM_LBUTTONUP) => app.on_quick_left_up(),
+        (ROLE_QUICK, WM_MOUSEWHEEL) => {
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
+            app.on_quick_wheel(delta);
+        }
 
         // Liquid Glass Start Menu events
         (ROLE_START_MENU, WM_MOUSEMOVE) => {
@@ -5000,7 +6059,18 @@ fn run_smoke_test() -> i32 {
         app.update_dock_tooltip(Some((app.geom.dock_rect.right as f32, "DeepSeek Harness".to_string())));
         app.hide_dock_tooltip();
         app.render_tray_capsule();
-        // Also smoke-test live wpndatabase.db + dual-card notification/calendar + 2-col Win+X
+        // Smoke-test Quick Control Main + Wi-Fi + Bluetooth sub-pages
+        app.open_flyout = OpenFlyout::QuickControl;
+        app.quick_page = QuickPage::Main;
+        app.layout_flyouts(true);
+        app.render_quick_flyout();
+        app.quick_page = QuickPage::Wifi;
+        app.layout_flyouts(true);
+        app.render_quick_flyout();
+        app.quick_page = QuickPage::Bluetooth;
+        app.layout_flyouts(true);
+        app.render_quick_flyout();
+        // Also smoke-test live wpndatabase.db + compact dual-card notification/calendar + 2-col Win+X
         app.open_flyout = OpenFlyout::NotifyCalendar;
         app.notices = notify_cal::load_notifications();
         app.cal_expanded = true;
@@ -5012,13 +6082,16 @@ fn run_smoke_test() -> i32 {
         app.close_flyout();
         let st_now: SYSTEMTIME = unsafe { GetLocalTime() };
         let lunar_now = notify_cal::lunar_label(st_now.wYear as i32, st_now.wMonth as u32, st_now.wDay as u32);
+        let live_bright = sysctl::read_brightness();
+        let wifi_nets = sysctl::scan_wifi_networks(false);
+        let bt_devs = sysctl::list_bluetooth_devices();
         let names: Vec<String> = app
             .items
             .iter()
             .map(|i| format!("{}({}{})", i.name, if i.pinned { "P" } else { "R" }, i.windows.len()))
             .collect();
         println!(
-            "SMOKE_OK variant=A dpi={:.2} mon={}x{} dock_items={} icon_dip={:.1} items=[{}] tray_rect=({},{},{},{}) ime={} vol={:.0}% notices={} lunar={}",
+            "SMOKE_OK variant=A dpi={:.2} mon={}x{} dock_items={} icon_dip={:.1} items=[{}] tray_rect=({},{},{},{}) ime={} vol={:.0}% bright={:?} wifi_nets={} bt_devs={} notices={} lunar={}",
             dpi,
             app.display.width_px(),
             app.display.height_px(),
@@ -5031,6 +6104,9 @@ fn run_smoke_test() -> i32 {
             app.geom.tray_rect.bottom,
             app.ime_state.label(),
             app.sys_state.volume * 100.0,
+            live_bright,
+            wifi_nets.len(),
+            bt_devs.len(),
             app.notices.len(),
             lunar_now,
         );
@@ -5224,6 +6300,16 @@ mod tests {
             assert_eq!(rww as f32, pill_w + rpad * 2.0);
             assert!(rx as f32 + rpad + pill_w <= mon.right as f32);
         }
+    }
+
+    #[test]
+    fn slider_frac_aligns_thumb_travel_edges() {
+        let r = RectF { x: 40.0, y: 100.0, w: 200.0, h: 28.0 };
+        let dpi = 1.5;
+        let thumb_r = 9.0 * dpi;
+        assert!((slider_frac_from_x(r.x + thumb_r, r, dpi) - 0.0).abs() < 1e-4);
+        assert!((slider_frac_from_x(r.x + r.w - thumb_r, r, dpi) - 1.0).abs() < 1e-4);
+        assert!((slider_frac_from_x(r.x + r.w * 0.5, r, dpi) - 0.5).abs() < 1e-4);
     }
 
     #[test]
