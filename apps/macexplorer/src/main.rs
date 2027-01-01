@@ -3,7 +3,9 @@
 //! MacExplorer — Standalone on-demand Crystal Liquid Glass Windows 11 File Explorer.
 //! Zero resident overhead when closed; shares `macdock-glass` and `macdock-ipc`.
 
+mod context_menu;
 mod fs_engine;
+mod shell_icons;
 
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
@@ -11,12 +13,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use context_menu::{build_explorer_menu_items, compute_layout, ContextMenuState, CtxCmd};
 use fs_engine::{
-    breadcrumbs, create_new_folder, delete_items, enumerate_dir, enumerate_drives, enumerate_zip_entries,
-    filter_and_sort, format_drive_gb, format_size, is_zip_path, open_in_native_explorer, open_recycle_bin,
-    open_terminal_here, open_with_shell, paste_items, quick_places, rename_item, resolve_user_location,
-    show_properties, ClipboardMode, DirWatcher, DriveInfo, FileClipboard, FsEntry, Location, QuickPlace,
-    QuickTarget, SortKey,
+    breadcrumbs, clear_system_clipboard_if_cut, create_new_folder, delete_items, enumerate_dir, enumerate_drives,
+    enumerate_zip_entries, filter_and_sort, format_drive_gb, format_size, has_system_clipboard_files, is_zip_path,
+    open_in_native_explorer, open_recycle_bin, open_terminal_here, open_with_shell, paste_items, quick_places,
+    read_system_clipboard_files, rename_item, resolve_user_location, show_properties, write_system_clipboard_files,
+    ClipboardMode, DirWatcher, DriveInfo, FileClipboard, FsEntry, Location, QuickPlace, QuickTarget, SortKey,
 };
 use macdock_glass::display::Display;
 use macdock_glass::gpu::{GlassSurface, PlateParams, SharedBackdrop};
@@ -24,13 +27,14 @@ use macdock_glass::text::DirectWriteCache;
 use macdock_glass::virtual_list::VirtualViewport;
 use macdock_glass::wallpaper;
 use macdock_ipc::pipe::{pipe_path, try_send, IpcCommand, PipeServer};
+use shell_icons::ShellIconCache;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
-use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -39,12 +43,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetMessageW, GetWindowRect, IsIconic, IsZoomed, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS,
-    HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect,
+    IsIconic, IsZoomed, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow, ShowWindow, TranslateMessage, CS_DBLCLKS, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, MINMAXINFO,
+    MSG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SIZE,
     WM_SYSKEYDOWN, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
@@ -54,19 +57,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_IPC_CMD: u32 = WM_APP + 1;
 const WM_FS_CHANGED: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-
-// Context menu command IDs
-const IDM_OPEN: u32 = 1001;
-const IDM_OPEN_NEWTAB: u32 = 1002;
-const IDM_COPY: u32 = 1003;
-const IDM_CUT: u32 = 1004;
-const IDM_PASTE: u32 = 1005;
-const IDM_RENAME: u32 = 1006;
-const IDM_DELETE: u32 = 1007;
-const IDM_NEW_FOLDER: u32 = 1008;
-const IDM_TERMINAL: u32 = 1009;
-const IDM_NATIVE_EXPLORER: u32 = 1010;
-const IDM_PROPERTIES: u32 = 1011;
 
 #[derive(Clone, Copy, Default)]
 struct RectF {
@@ -128,6 +118,7 @@ enum HitId {
     DriveCard(usize),
     QuickCard(usize),
     Sort(SortKey),
+    CtxAction(CtxCmd),
 }
 
 struct ExplorerTab {
@@ -285,6 +276,7 @@ struct ExplorerApp {
     smoke_only: bool,
 
     text: DirectWriteCache,
+    shell_icons: ShellIconCache,
     show_hidden: bool,
     density: ViewDensity,
     places: Vec<QuickPlace>,
@@ -306,6 +298,8 @@ struct ExplorerApp {
     tracking_mouse: bool,
     hit_spots: Vec<(HitId, RectF)>,
     current_crumbs: Vec<(String, Location)>,
+    ctx_menu: Option<ContextMenuState>,
+    ctx_target_entry: Option<FsEntry>,
     status_msg: Option<(String, Instant)>,
 
     ipc_queue: Arc<Mutex<VecDeque<IpcCommand>>>,
@@ -328,10 +322,6 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 
 fn key_down(vk: u16) -> bool {
     unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
-}
-
-fn wide_z(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
 }
 
 impl ExplorerApp {
@@ -380,6 +370,7 @@ impl ExplorerApp {
             height: h,
             smoke_only,
             text: DirectWriteCache::with_capacity(512),
+            shell_icons: ShellIconCache::new(),
             show_hidden: false,
             density: ViewDensity::Comfortable,
             places,
@@ -399,6 +390,8 @@ impl ExplorerApp {
             tracking_mouse: false,
             hit_spots: Vec::new(),
             current_crumbs: Vec::new(),
+            ctx_menu: None,
+            ctx_target_entry: None,
             status_msg: None,
             ipc_queue,
             _ipc_server: ipc_server,
@@ -466,11 +459,17 @@ impl ExplorerApp {
         self.status_msg = Some((msg.into(), Instant::now()));
     }
 
+    fn dismiss_ctx_menu(&mut self) {
+        self.ctx_menu = None;
+        self.ctx_target_entry = None;
+    }
+
     fn open_new_tab(&mut self, loc: Location) {
         let show_hidden = self.show_hidden;
         self.tabs.push(ExplorerTab::new(loc, show_hidden));
         self.active_tab = self.tabs.len() - 1;
         self.focus = InputFocus::None;
+        self.dismiss_ctx_menu();
         self.sync_watcher();
     }
 
@@ -489,6 +488,7 @@ impl ExplorerApp {
                 self.active_tab -= 1;
             }
             self.focus = InputFocus::None;
+            self.dismiss_ctx_menu();
             self.sync_watcher();
         }
     }
@@ -500,6 +500,7 @@ impl ExplorerApp {
         }
         self.tab_mut().navigate(loc, show_hidden, true);
         self.focus = InputFocus::None;
+        self.dismiss_ctx_menu();
         self.sync_watcher();
     }
 
@@ -679,54 +680,52 @@ impl ExplorerApp {
 
         let font_xs = (10.5 * dpi).round() as u32;
         let font_sm = (11.5 * dpi).round() as u32;
-        let font_md = (12.5 * dpi).round() as u32;
-        let font_lg = (14.0 * dpi).round() as u32;
         let ico_sm = (13.0 * dpi).round() as u32;
         let ico_md = (15.0 * dpi).round() as u32;
 
         // =========================================================================
-        // 1. Titlebar + Multi-Tab Bar
+        // 1. Open Borderless Titlebar + Multi-Tab Strip (ZERO boxes / pill borders)
         // =========================================================================
-        let btn_w = (32.0 * dpi).round();
-        let btn_h = (26.0 * dpi).round();
+        let btn_w = (36.0 * dpi).round();
+        let btn_h = (28.0 * dpi).round();
         let btn_y = ((tabbar_h - btn_h) * 0.5).round();
+        let is_max = unsafe { IsZoomed(self.hwnd).as_bool() };
         let mut bx = w - pad - btn_w;
         for (id, glyph, danger) in [
-            (HitId::WinClose, "×", true),
-            (HitId::WinMax, "□", false),
-            (HitId::WinMin, "—", false),
+            (HitId::WinClose, "\u{E8BB}", true),
+            (HitId::WinMax, if is_max { "\u{E923}" } else { "\u{E922}" }, false),
+            (HitId::WinMin, "\u{E921}", false),
         ] {
             let r = RectF { x: bx, y: btn_y, w: btn_w, h: btn_h };
             let hov = self.hover_hit == Some(id);
-            let bg = if hov && danger {
-                [0.86, 0.22, 0.26, 0.88]
-            } else if hov {
-                self.surface_fill(0.16)
-            } else {
-                [0.0, 0.0, 0.0, 0.0]
-            };
-            self.surface.push_rrect(r.x, r.y, r.w, r.h, 7.0 * dpi, bg, 0.0, 0.0);
-            let col = if hov && danger { [255, 255, 255] } else { ink };
-            if let Some(m) = self.text.get_or_rasterize(glyph, font_lg, 500) {
-                self.surface.push_text_ct(
-                    &m,
-                    r.x + (r.w - m.w as f32) * 0.5,
-                    r.y + (r.h - m.h as f32) * 0.5,
-                    col,
-                    1.0,
-                );
+            if hov {
+                let bg = if danger {
+                    [0.86, 0.22, 0.28, 0.88]
+                } else {
+                    self.surface_fill(0.12)
+                };
+                self.surface.push_rrect(r.x, r.y, r.w, r.h, 6.0 * dpi, bg, 0.0, 0.0);
             }
+            let col = if hov && danger { [255, 255, 255] } else { ink };
+            self.draw_icon_centered(glyph, (11.0 * dpi).round() as u32, r, col, 0.92);
             self.hit_spots.push((id, r));
-            bx -= btn_w + (4.0 * dpi).round();
+            bx -= btn_w + (2.0 * dpi).round();
         }
 
         // App icon on top-left
-        self.draw_icon("\u{E8B7}", ico_md, pad + (2.0 * dpi).round(), (13.0 * dpi).round(), [246, 196, 83], 1.0);
+        self.draw_icon(
+            "\u{E8B7}",
+            ico_md,
+            pad + (2.0 * dpi).round(),
+            ((tabbar_h - ico_md as f32) * 0.5).round(),
+            [246, 196, 83],
+            1.0,
+        );
         let tabs_start_x = pad + (26.0 * dpi).round();
         let tabs_max_x = bx - (42.0 * dpi).round();
-        let tab_h = (28.0 * dpi).round();
-        let tab_y = ((tabbar_h - tab_h) * 0.5).round();
-        let tab_gap = (6.0 * dpi).round();
+        let tab_h = tabbar_h;
+        let tab_y = 0.0;
+        let tab_gap = (4.0 * dpi).round();
         let tab_count = self.tabs.len().max(1);
         let avail_tabs_w = (tabs_max_x - tabs_start_x).max(80.0 * dpi);
         let tab_w = ((avail_tabs_w - tab_gap * tab_count as f32) / tab_count as f32)
@@ -754,93 +753,111 @@ impl ExplorerApp {
             let r = RectF { x: tx, y: tab_y, w: tab_w, h: tab_h };
             let active = i == self.active_tab;
             let hov = self.hover_hit == Some(HitId::Tab(i));
-            let bg = if active {
-                if self.dark_mode {
-                    [1.0, 1.0, 1.0, 0.16]
-                } else {
-                    [1.0, 1.0, 1.0, 0.52]
-                }
-            } else if hov {
-                self.surface_fill(0.11)
-            } else {
-                self.surface_fill(0.05)
-            };
-            self.surface.push_rrect(
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                9.0 * dpi,
-                bg,
-                if active { 1.0 } else { 0.5 },
-                if active { 0.24 } else { 0.10 },
-            );
-            self.draw_icon(ico, ico_sm, r.x + (8.0 * dpi).round(), r.y + (7.0 * dpi).round(), accent, 1.0);
-            let max_c = ((r.w - 48.0 * dpi) / (7.5 * dpi)).max(4.0) as usize;
-            let lbl = truncate_str(&title, max_c);
-            self.draw_text(
-                &lbl,
-                font_sm,
-                if active { 600 } else { 400 },
-                r.x + (26.0 * dpi).round(),
-                r.y + (6.0 * dpi).round(),
-                if active { ink } else { muted },
+            if i > 0 {
+                self.surface.push_rrect(
+                    r.x - (tab_gap * 0.5).round(),
+                    (11.0 * dpi).round(),
+                    1.0,
+                    tab_h - (22.0 * dpi).round(),
+                    0.0,
+                    self.surface_fill(0.09),
+                    0.0,
+                    0.0,
+                );
+            }
+            if hov && !active {
+                self.surface.push_rrect(
+                    r.x + 2.0,
+                    (7.0 * dpi).round(),
+                    r.w - 4.0,
+                    r.h - (14.0 * dpi).round(),
+                    6.0 * dpi,
+                    self.surface_fill(0.08),
+                    0.0,
+                    0.0,
+                );
+            }
+            self.draw_icon(
+                ico,
+                ico_sm,
+                r.x + (8.0 * dpi).round(),
+                ((tab_h - ico_sm as f32) * 0.5).round(),
+                if active { accent } else { muted },
                 1.0,
             );
+            let max_c = ((r.w - 48.0 * dpi) / (7.5 * dpi)).max(4.0) as usize;
+            let lbl = truncate_str(&title, max_c);
+            if let Some(m) = self.text.get_or_rasterize(&lbl, font_sm, if active { 600 } else { 400 }) {
+                self.surface.push_text_ct(
+                    &m,
+                    r.x + (26.0 * dpi).round(),
+                    ((tab_h - m.h as f32) * 0.5).round(),
+                    if active { ink } else { muted },
+                    1.0,
+                );
+            }
+            if active {
+                let ul_w = (r.w - (24.0 * dpi).round()).max(28.0 * dpi);
+                let ul_h = (2.5 * dpi).round().max(2.0);
+                self.surface.push_rrect(
+                    r.x + (r.w - ul_w) * 0.5,
+                    tab_h - ul_h,
+                    ul_w,
+                    ul_h,
+                    ul_h * 0.5,
+                    [0.24, 0.72, 1.0, 1.0],
+                    0.0,
+                    0.0,
+                );
+            }
             self.hit_spots.push((HitId::Tab(i), r));
 
-            // Close button inside tab
+            // Close button inside tab (borderless, soft hover only)
             let cr = RectF {
                 x: r.x + r.w - (22.0 * dpi).round(),
-                y: r.y + (4.0 * dpi).round(),
+                y: ((tab_h - (18.0 * dpi).round()) * 0.5).round(),
                 w: (18.0 * dpi).round(),
-                h: r.h - (8.0 * dpi).round(),
+                h: (18.0 * dpi).round(),
             };
             let chov = self.hover_hit == Some(HitId::TabClose(i));
             if chov {
                 self.surface
-                    .push_rrect(cr.x, cr.y, cr.w, cr.h, 5.0 * dpi, self.surface_fill(0.18), 0.0, 0.0);
+                    .push_rrect(cr.x, cr.y, cr.w, cr.h, 5.0 * dpi, self.surface_fill(0.16), 0.0, 0.0);
             }
-            if let Some(m) = self.text.get_or_rasterize("×", font_sm, 500) {
-                self.surface.push_text_ct(
-                    &m,
-                    cr.x + (cr.w - m.w as f32) * 0.5,
-                    cr.y + (cr.h - m.h as f32) * 0.5,
-                    if chov { ink } else { muted },
-                    0.9,
-                );
-            }
+            self.draw_icon_centered(
+                "\u{E711}",
+                (9.0 * dpi).round() as u32,
+                cr,
+                if chov { ink } else { muted },
+                if active || hov || chov { 0.88 } else { 0.45 },
+            );
             self.hit_spots.push((HitId::TabClose(i), cr));
 
             tx += tab_w + tab_gap;
         }
 
-        // `+` New Tab button
-        let new_r = RectF { x: tx, y: tab_y, w: tab_h, h: tab_h };
+        // `+` New Tab button (borderless, soft hover fill only)
+        let new_sz = (28.0 * dpi).round();
+        let new_r = RectF {
+            x: tx + (2.0 * dpi).round(),
+            y: ((tabbar_h - new_sz) * 0.5).round(),
+            w: new_sz,
+            h: new_sz,
+        };
         let new_hov = self.hover_hit == Some(HitId::NewTab);
-        self.surface.push_rrect(
-            new_r.x,
-            new_r.y,
-            new_r.w,
-            new_r.h,
-            8.0 * dpi,
-            self.surface_fill(if new_hov { 0.16 } else { 0.07 }),
-            1.0,
-            0.12,
-        );
-        if let Some(m) = self.text.get_or_rasterize("+", font_lg, 500) {
-            self.surface.push_text_ct(
-                &m,
-                new_r.x + (new_r.w - m.w as f32) * 0.5,
-                new_r.y + (new_r.h - m.h as f32) * 0.5,
-                ink,
-                1.0,
-            );
+        if new_hov {
+            self.surface
+                .push_rrect(new_r.x, new_r.y, new_r.w, new_r.h, 6.0 * dpi, self.surface_fill(0.12), 0.0, 0.0);
         }
+        self.draw_icon_centered("\u{E710}", (11.5 * dpi).round() as u32, new_r, if new_hov { ink } else { muted }, 0.92);
         self.hit_spots.push((HitId::NewTab, new_r));
 
+        // 1px hairline divider below titlebar
+        self.surface
+            .push_rrect(pad, tabbar_h, w - pad * 2.0, 1.0, 0.0, self.surface_fill(0.11), 0.0, 0.0);
+
         // =========================================================================
-        // 2. Navigation + Breadcrumb Address Bar + Live Search Box
+        // 2. Open Navigation + Underline Breadcrumb Address Bar + Underline Search
         // =========================================================================
         let nav_y = tabbar_h + (2.0 * dpi).round();
         let nav_btn = (30.0 * dpi).round();
@@ -859,24 +876,24 @@ impl ExplorerApp {
         ] {
             let r = RectF { x: nx, y: nav_by, w: nav_btn, h: nav_btn };
             let hov = enabled && self.hover_hit == Some(id);
-            self.surface.push_rrect(
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                8.0 * dpi,
-                self.surface_fill(if hov { 0.16 } else { 0.06 }),
-                1.0,
-                0.10,
+            if hov {
+                self.surface
+                    .push_rrect(r.x, r.y, r.w, r.h, 6.0 * dpi, self.surface_fill(0.12), 0.0, 0.0);
+            }
+            self.draw_icon_centered(
+                glyph,
+                ico_sm,
+                r,
+                if enabled { ink } else { muted },
+                if enabled { 0.95 } else { 0.36 },
             );
-            self.draw_icon_centered(glyph, ico_sm, r, if enabled { ink } else { muted }, if enabled { 1.0 } else { 0.42 });
             if enabled {
                 self.hit_spots.push((id, r));
             }
-            nx += nav_btn + (4.0 * dpi).round();
+            nx += nav_btn + (2.0 * dpi).round();
         }
 
-        // Right-aligned live search box
+        // Right-aligned open underline live search field (NO pill/box)
         let search_w = (220.0 * dpi).min((w * 0.25).max(140.0 * dpi)).round();
         let search_r = RectF {
             x: w - pad - search_w,
@@ -884,124 +901,138 @@ impl ExplorerApp {
             w: search_w,
             h: nav_btn,
         };
-        let search_active = self.focus == InputFocus::SearchBox;
+        let search_q = self.tab().search.clone();
+        let search_active = self.focus == InputFocus::SearchBox || !search_q.is_empty();
+        let s_line_col = if search_active {
+            [0.24, 0.72, 1.0, 0.85]
+        } else {
+            self.surface_fill(0.18)
+        };
         self.surface.push_rrect(
             search_r.x,
-            search_r.y,
+            search_r.y + search_r.h - 1.5,
             search_r.w,
-            search_r.h,
-            9.0 * dpi,
-            self.surface_fill(if search_active { 0.14 } else { 0.08 }),
-            1.0,
-            if search_active { 0.42 } else { 0.14 },
+            if search_active { 1.5 } else { 1.0 },
+            0.0,
+            s_line_col,
+            0.0,
+            0.0,
         );
         self.draw_icon(
             "\u{E721}",
             ico_sm,
-            search_r.x + (9.0 * dpi).round(),
-            search_r.y + (8.0 * dpi).round(),
-            muted,
+            search_r.x + (4.0 * dpi).round(),
+            search_r.y + ((search_r.h - ico_sm as f32) * 0.5).round(),
+            if search_active { [88, 198, 255] } else { muted },
             0.9,
         );
-        let search_q = self.tab().search.clone();
         let (s_txt, s_col) = if search_q.is_empty() {
             (
-                if search_active { "输入关键字筛选|".to_string() } else { "筛选当前文件夹… (Ctrl+F)".to_string() },
+                if self.focus == InputFocus::SearchBox {
+                    "输入关键字筛选|".to_string()
+                } else {
+                    "筛选当前文件夹… (Ctrl+F)".to_string()
+                },
                 muted,
             )
-        } else if search_active {
+        } else if self.focus == InputFocus::SearchBox {
             (format!("{}|", truncate_str(&search_q, 20)), ink)
         } else {
             (truncate_str(&search_q, 20), ink)
         };
-        self.draw_text(
-            &s_txt,
-            font_sm,
-            400,
-            search_r.x + (28.0 * dpi).round(),
-            search_r.y + (7.0 * dpi).round(),
-            s_col,
-            1.0,
-        );
+        if let Some(m) = self.text.get_or_rasterize(&s_txt, font_sm, 400) {
+            self.surface.push_text_ct(
+                &m,
+                search_r.x + (24.0 * dpi).round(),
+                search_r.y + (search_r.h - m.h as f32) * 0.5,
+                s_col,
+                1.0,
+            );
+        }
         self.hit_spots.push((HitId::SearchBox, search_r));
         if !search_q.is_empty() {
             let clr = RectF {
-                x: search_r.x + search_r.w - (24.0 * dpi).round(),
+                x: search_r.x + search_r.w - (22.0 * dpi).round(),
                 y: search_r.y,
-                w: (24.0 * dpi).round(),
+                w: (22.0 * dpi).round(),
                 h: search_r.h,
             };
-            self.draw_text("×", font_md, 500, clr.x + (7.0 * dpi).round(), clr.y + (6.0 * dpi).round(), muted, 1.0);
+            self.draw_icon_centered("\u{E711}", (10.0 * dpi).round() as u32, clr, muted, 0.9);
             self.hit_spots.push((HitId::ClearSearch, clr));
         }
 
-        // Address Breadcrumb Bar (fills between nav buttons and search box)
-        let addr_x = nx + (4.0 * dpi).round();
-        let addr_w = (search_r.x - addr_x - (8.0 * dpi).round()).max(120.0 * dpi);
+        // Open Underline Address / Breadcrumb Bar (NO surrounding box!)
+        let addr_x = nx + (8.0 * dpi).round();
+        let addr_w = (search_r.x - addr_x - (14.0 * dpi).round()).max(120.0 * dpi);
         let addr_r = RectF { x: addr_x, y: nav_by, w: addr_w, h: nav_btn };
         let addr_editing = matches!(self.focus, InputFocus::AddressBar { .. });
         self.surface.push_rrect(
             addr_r.x,
-            addr_r.y,
+            addr_r.y + addr_r.h - 1.5,
             addr_r.w,
-            addr_r.h,
-            9.0 * dpi,
-            self.surface_fill(if addr_editing { 0.15 } else { 0.08 }),
-            1.0,
-            if addr_editing { 0.48 } else { 0.14 },
+            if addr_editing { 1.5 } else { 1.0 },
+            0.0,
+            if addr_editing {
+                [0.24, 0.72, 1.0, 0.88]
+            } else {
+                self.surface_fill(0.16)
+            },
+            0.0,
+            0.0,
         );
         self.hit_spots.push((HitId::AddressBarBlank, addr_r));
 
         if let InputFocus::AddressBar { ref buf } = self.focus {
             let display = format!("{}|", truncate_str(buf, 86));
-            self.draw_text(
-                &display,
-                font_sm,
-                500,
-                addr_r.x + (10.0 * dpi).round(),
-                addr_r.y + (7.0 * dpi).round(),
-                ink,
-                1.0,
-            );
+            if let Some(m) = self.text.get_or_rasterize(&display, font_sm, 500) {
+                self.surface.push_text_ct(
+                    &m,
+                    addr_r.x + (6.0 * dpi).round(),
+                    addr_r.y + (addr_r.h - m.h as f32) * 0.5,
+                    ink,
+                    1.0,
+                );
+            }
         } else {
             self.current_crumbs = breadcrumbs(&self.tab().location);
             let crumbs = self.current_crumbs.clone();
             self.surface
-                .push_scissor(addr_r.x + (4.0 * dpi), addr_r.y, addr_r.w - (8.0 * dpi), addr_r.h);
-            let mut cx = addr_r.x + (6.0 * dpi).round();
+                .push_scissor(addr_r.x, addr_r.y, addr_r.w, addr_r.h);
+            let mut cx = addr_r.x + (2.0 * dpi).round();
             let crumb_h = addr_r.h - (6.0 * dpi).round();
             let crumb_y = addr_r.y + (3.0 * dpi).round();
             for (ci, (lbl, _)) in crumbs.iter().enumerate() {
                 if ci > 0 {
-                    let sep_w = self.draw_text("›", font_sm, 400, cx, crumb_y + (3.0 * dpi).round(), muted, 0.7);
+                    let sep_w = self.draw_text("›", font_sm, 400, cx, crumb_y + (3.0 * dpi).round(), muted, 0.65);
                     cx += sep_w + (4.0 * dpi).round();
                 }
+                let trunc_lbl = truncate_str(lbl, 22);
                 let text_w = self
                     .text
-                    .get_or_rasterize(&truncate_str(lbl, 22), font_sm, 500)
+                    .get_or_rasterize(&trunc_lbl, font_sm, 500)
                     .map(|m| m.w as f32)
                     .unwrap_or(32.0 * dpi);
-                let cw = text_w + (12.0 * dpi).round();
+                let cw = text_w + (10.0 * dpi).round();
                 let cr = RectF { x: cx, y: crumb_y, w: cw, h: crumb_h };
                 let is_last = ci + 1 == crumbs.len();
                 let hov = self.hover_hit == Some(HitId::Breadcrumb(ci));
                 if hov {
                     self.surface
-                        .push_rrect(cr.x, cr.y, cr.w, cr.h, 6.0 * dpi, self.surface_fill(0.16), 0.0, 0.0);
+                        .push_rrect(cr.x, cr.y, cr.w, cr.h, 6.0 * dpi, self.surface_fill(0.12), 0.0, 0.0);
                 }
-                self.draw_text(
-                    &truncate_str(lbl, 22),
-                    font_sm,
-                    if is_last { 600 } else { 400 },
-                    cr.x + (6.0 * dpi).round(),
-                    cr.y + (4.0 * dpi).round(),
-                    if is_last { ink } else { muted },
-                    1.0,
-                );
+                if let Some(m) = self.text.get_or_rasterize(&trunc_lbl, font_sm, if is_last { 600 } else { 400 }) {
+                    self.surface.push_text_ct(
+                        &m,
+                        cr.x + (5.0 * dpi).round(),
+                        cr.y + (cr.h - m.h as f32) * 0.5,
+                        if is_last { ink } else { muted },
+                        1.0,
+                    );
+                }
                 if cr.x + cr.w <= addr_r.x + addr_r.w {
                     self.hit_spots.push((HitId::Breadcrumb(ci), cr));
                 }
-                cx += cw + (3.0 * dpi).round();
+                cx += cw + (2.0 * dpi).round();
                 if cx > addr_r.x + addr_r.w - (12.0 * dpi) {
                     break;
                 }
@@ -1010,15 +1041,16 @@ impl ExplorerApp {
         }
 
         // =========================================================================
-        // 3. Action Toolbar Strip
+        // 3. Open Borderless Action Toolbar Strip (ZERO boxes wrapping text!)
         // =========================================================================
         let act_y = nav_y + nav_h + (2.0 * dpi).round();
-        let act_bh = (26.0 * dpi).round();
+        let act_bh = (28.0 * dpi).round();
         let act_by = act_y + ((act_h - act_bh) * 0.5).round();
         let in_dir = matches!(self.tab().location, Location::Dir(_));
         let in_zip = matches!(self.tab().location, Location::ZipArchive(_));
         let has_sel = !self.tab().selected_names.is_empty();
-        let has_clip = self.clipboard.as_ref().is_some_and(|c| !c.paths.is_empty());
+        let has_clip =
+            self.clipboard.as_ref().is_some_and(|c| !c.paths.is_empty()) || has_system_clipboard_files();
 
         let mut ax = pad;
         let mut push_act = |this: &mut Self, id: HitId, icon: &str, label: &str, enabled: bool, active: bool, danger: bool| {
@@ -1027,35 +1059,65 @@ impl ExplorerApp {
                 .get_or_rasterize(label, font_xs, 500)
                 .map(|m| m.w as f32)
                 .unwrap_or(40.0 * dpi);
-            let bw = tw + (28.0 * dpi).round();
+            let bw = tw + (26.0 * dpi).round();
             let r = RectF { x: ax, y: act_by, w: bw, h: act_bh };
             let hov = enabled && this.hover_hit == Some(id);
-            let bg = if !enabled {
-                this.surface_fill(0.03)
-            } else if active {
-                [0.18, 0.56, 0.98, 0.55]
-            } else if danger && hov {
-                [0.86, 0.24, 0.28, 0.85]
-            } else if hov {
-                this.surface_fill(0.15)
-            } else {
-                this.surface_fill(0.07)
-            };
-            this.surface.push_rrect(r.x, r.y, r.w, r.h, 7.0 * dpi, bg, 1.0, if active { 0.26 } else { 0.11 });
+            if hov {
+                let bg = if danger {
+                    [0.86, 0.24, 0.28, 0.82]
+                } else {
+                    this.surface_fill(0.11)
+                };
+                this.surface.push_rrect(r.x, r.y, r.w, r.h, 6.0 * dpi, bg, 0.0, 0.0);
+            }
             let col = if !enabled {
                 muted
-            } else if active || (danger && hov) {
+            } else if danger && hov {
                 [255, 255, 255]
+            } else if active {
+                [88, 198, 255]
+            } else if danger {
+                [255, 132, 132]
             } else {
                 ink
             };
-            let alpha = if enabled { 1.0 } else { 0.42 };
-            this.draw_icon(icon, (12.0 * dpi).round() as u32, r.x + (7.0 * dpi).round(), r.y + (6.0 * dpi).round(), col, alpha);
-            this.draw_text(label, font_xs, 500, r.x + (23.0 * dpi).round(), r.y + (6.0 * dpi).round(), col, alpha);
+            let alpha = if enabled { 1.0 } else { 0.36 };
+            let ix = r.x + (6.0 * dpi).round();
+            let iw = this.draw_icon(
+                icon,
+                (12.0 * dpi).round() as u32,
+                ix,
+                r.y + ((r.h - 12.0 * dpi) * 0.5).round(),
+                col,
+                alpha,
+            );
+            if let Some(m) = this.text.get_or_rasterize(label, font_xs, if active { 600 } else { 500 }) {
+                this.surface.push_text_ct(
+                    &m,
+                    ix + iw + (5.0 * dpi).round(),
+                    r.y + (r.h - m.h as f32) * 0.5,
+                    col,
+                    alpha,
+                );
+            }
+            if active && enabled {
+                let ul_w = (r.w - (14.0 * dpi).round()).max(16.0 * dpi);
+                let ul_h = (2.0 * dpi).round().max(2.0);
+                this.surface.push_rrect(
+                    r.x + (r.w - ul_w) * 0.5,
+                    r.y + r.h - ul_h,
+                    ul_w,
+                    ul_h,
+                    ul_h * 0.5,
+                    [0.24, 0.72, 1.0, 0.95],
+                    0.0,
+                    0.0,
+                );
+            }
             if enabled {
                 this.hit_spots.push((id, r));
             }
-            ax += bw + (6.0 * dpi).round();
+            ax += bw + (4.0 * dpi).round();
         };
 
         if in_zip {
@@ -1091,14 +1153,14 @@ impl ExplorerApp {
             false,
         );
 
-        // Right-aligned escape hatch: Open in Native Explorer
+        // Right-aligned borderless escape hatch: Open in Native Explorer
         let nat_lbl = "原生资源管理器";
         let nat_tw = self
             .text
-            .get_or_rasterize(nat_lbl, font_xs, 500)
+            .get_or_rasterize(nat_lbl, font_xs, 400)
             .map(|m| m.w as f32)
             .unwrap_or(76.0 * dpi);
-        let nat_w = nat_tw + (28.0 * dpi).round();
+        let nat_w = nat_tw + (26.0 * dpi).round();
         let nat_r = RectF {
             x: w - pad - nat_w,
             y: act_by,
@@ -1107,43 +1169,43 @@ impl ExplorerApp {
         };
         if nat_r.x > ax + (6.0 * dpi) {
             let nhov = self.hover_hit == Some(HitId::ActNativeExplorer);
-            self.surface.push_rrect(
-                nat_r.x,
-                nat_r.y,
-                nat_r.w,
-                nat_r.h,
-                7.0 * dpi,
-                self.surface_fill(if nhov { 0.16 } else { 0.07 }),
-                1.0,
-                0.12,
-            );
-            self.draw_icon(
+            if nhov {
+                self.surface
+                    .push_rrect(nat_r.x, nat_r.y, nat_r.w, nat_r.h, 6.0 * dpi, self.surface_fill(0.11), 0.0, 0.0);
+            }
+            let nx0 = nat_r.x + (6.0 * dpi).round();
+            let niw = self.draw_icon(
                 "\u{E8A7}",
                 (12.0 * dpi).round() as u32,
-                nat_r.x + (7.0 * dpi).round(),
-                nat_r.y + (6.0 * dpi).round(),
-                muted,
+                nx0,
+                nat_r.y + ((nat_r.h - 12.0 * dpi) * 0.5).round(),
+                if nhov { ink } else { muted },
                 1.0,
             );
-            self.draw_text(
-                nat_lbl,
-                font_xs,
-                500,
-                nat_r.x + (23.0 * dpi).round(),
-                nat_r.y + (6.0 * dpi).round(),
-                muted,
-                1.0,
-            );
+            if let Some(m) = self.text.get_or_rasterize(nat_lbl, font_xs, 400) {
+                self.surface.push_text_ct(
+                    &m,
+                    nx0 + niw + (5.0 * dpi).round(),
+                    nat_r.y + (nat_r.h - m.h as f32) * 0.5,
+                    if nhov { ink } else { muted },
+                    1.0,
+                );
+            }
             self.hit_spots.push((HitId::ActNativeExplorer, nat_r));
         }
 
+        // 1px hairline divider below action toolbar
+        let div_y = act_y + act_h + (2.0 * dpi).round();
+        self.surface
+            .push_rrect(pad, div_y, w - pad * 2.0, 1.0, 0.0, self.surface_fill(0.11), 0.0, 0.0);
+
         // =========================================================================
-        // 4. Main Split Body: Left Sidebar + Right Content Pane
+        // 4. Open Split Body: Left Sidebar | 1px Hairline | Right Content Pane
         // =========================================================================
-        let body_y = act_y + act_h + (6.0 * dpi).round();
-        let body_h = (h - body_y - status_h - (6.0 * dpi).round()).max(100.0);
-        let side_w = (212.0 * dpi).min((w * 0.28).max(168.0 * dpi)).round();
-        let gap = (10.0 * dpi).round();
+        let body_y = div_y + (2.0 * dpi).round();
+        let body_h = (h - body_y - status_h - (2.0 * dpi).round()).max(100.0);
+        let side_w = (206.0 * dpi).min((w * 0.27).max(164.0 * dpi)).round();
+        let gap = (12.0 * dpi).round();
 
         let side_r = RectF { x: pad, y: body_y, w: side_w, h: body_h };
         let main_r = RectF {
@@ -1153,10 +1215,17 @@ impl ExplorerApp {
             h: body_h,
         };
 
-        self.surface
-            .push_rrect(side_r.x, side_r.y, side_r.w, side_r.h, 12.0 * dpi, self.surface_fill(0.06), 1.0, 0.13);
-        self.surface
-            .push_rrect(main_r.x, main_r.y, main_r.w, main_r.h, 12.0 * dpi, self.surface_fill(0.06), 1.0, 0.13);
+        // Single crisp 1px vertical hairline divider between sidebar and main content (NO outer boxes!)
+        self.surface.push_rrect(
+            side_r.x + side_r.w + (gap * 0.5).round(),
+            body_y + (4.0 * dpi).round(),
+            1.0,
+            (body_h - (8.0 * dpi).round()).max(1.0),
+            0.0,
+            self.surface_fill(0.11),
+            0.0,
+            0.0,
+        );
 
         self.render_sidebar(side_r);
 
@@ -1166,23 +1235,149 @@ impl ExplorerApp {
         }
 
         // =========================================================================
-        // 5. Bottom Status Bar
+        // 5. Open Borderless Bottom Status Bar (+ 1px top hairline)
         // =========================================================================
         let sy = h - status_h;
+        self.surface
+            .push_rrect(pad, sy, w - pad * 2.0, 1.0, 0.0, self.surface_fill(0.11), 0.0, 0.0);
         let status_left = self.build_status_left();
-        self.draw_text(&status_left, font_xs, 400, pad + (4.0 * dpi).round(), sy + (6.0 * dpi).round(), muted, 0.95);
+        self.draw_text(&status_left, font_xs, 400, pad + (4.0 * dpi).round(), sy + (7.0 * dpi).round(), muted, 0.95);
 
         if let InputFocus::Rename { ref buf, .. } = self.focus {
             let prompt = format!("重命名: {buf}|  (Enter 确认 / Esc 取消)");
-            self.draw_text_right(&prompt, font_xs, 600, w - pad - (4.0 * dpi).round(), sy + (6.0 * dpi).round(), [96, 185, 255], 1.0);
+            self.draw_text_right(&prompt, font_xs, 600, w - pad - (4.0 * dpi).round(), sy + (7.0 * dpi).round(), [96, 185, 255], 1.0);
         } else if let Some((ref msg, _)) = self.status_msg {
             let msg_copy = msg.clone();
-            self.draw_text_right(&msg_copy, font_xs, 500, w - pad - (4.0 * dpi).round(), sy + (6.0 * dpi).round(), ink, 0.95);
+            self.draw_text_right(&msg_copy, font_xs, 500, w - pad - (4.0 * dpi).round(), sy + (7.0 * dpi).round(), ink, 0.95);
         } else if let Some(right_info) = self.build_status_right() {
-            self.draw_text_right(&right_info, font_xs, 400, w - pad - (4.0 * dpi).round(), sy + (6.0 * dpi).round(), muted, 0.85);
+            self.draw_text_right(&right_info, font_xs, 400, w - pad - (4.0 * dpi).round(), sy + (7.0 * dpi).round(), muted, 0.85);
         }
 
+        // =========================================================================
+        // 6. Floating Liquid Glass Context Menu (rendered above all layers)
+        // =========================================================================
+        self.render_context_menu(w, h);
+
         let _ = self.surface.present(&[plate], self.backdrop.as_ref());
+    }
+
+    fn render_context_menu(&mut self, win_w: f32, win_h: f32) {
+        let Some(menu) = self.ctx_menu.as_ref() else {
+            return;
+        };
+        let dpi = self.dpi;
+        let items = menu.items.clone();
+        let layout = compute_layout(menu.anchor_x, menu.anchor_y, win_w, win_h, dpi, &items);
+        let mr = layout.menu_rect;
+
+        // Soft grounded elevation shadow + frosted dark/light Liquid Glass card
+        let sh = (10.0 * dpi).round();
+        self.surface.push_rrect(
+            mr.x - sh * 0.35,
+            mr.y + (4.0 * dpi).round(),
+            mr.w + sh * 0.7,
+            mr.h + sh * 0.45,
+            13.0 * dpi,
+            [0.0, 0.0, 0.0, if self.dark_mode { 0.46 } else { 0.22 }],
+            0.0,
+            0.0,
+        );
+        let bg = if self.dark_mode {
+            [0.11, 0.13, 0.18, 0.94]
+        } else {
+            [0.98, 0.99, 1.0, 0.95]
+        };
+        self.surface.push_rrect(
+            mr.x,
+            mr.y,
+            mr.w,
+            mr.h,
+            11.0 * dpi,
+            bg,
+            1.0,
+            if self.dark_mode { 0.20 } else { 0.16 },
+        );
+
+        for &sep_y in &layout.separators {
+            self.surface.push_rrect(
+                mr.x + (12.0 * dpi).round(),
+                sep_y,
+                mr.w - (24.0 * dpi).round(),
+                1.0,
+                0.0,
+                self.surface_fill(0.12),
+                0.0,
+                0.0,
+            );
+        }
+
+        let ink = self.ink();
+        let muted = self.muted();
+        let font_sm = (12.0 * dpi).round() as u32;
+        let font_xs = (10.5 * dpi).round() as u32;
+        let ico_px = (12.5 * dpi).round() as u32;
+
+        for (idx, r_m) in layout.item_rects {
+            let item = &items[idx];
+            let r = RectF {
+                x: r_m.x,
+                y: r_m.y,
+                w: r_m.w,
+                h: r_m.h,
+            };
+            let hit_id = HitId::CtxAction(item.cmd);
+            let hov = item.enabled && self.hover_hit == Some(hit_id);
+            if hov {
+                let hbg = if item.danger {
+                    [0.86, 0.24, 0.28, 0.85]
+                } else {
+                    [0.18, 0.56, 0.98, 0.82]
+                };
+                self.surface.push_rrect(r.x, r.y, r.w, r.h, 7.0 * dpi, hbg, 0.0, 0.0);
+            }
+            let col = if !item.enabled {
+                muted
+            } else if hov {
+                [255, 255, 255]
+            } else if item.danger {
+                [255, 118, 118]
+            } else {
+                ink
+            };
+            let alpha = if item.enabled { 1.0 } else { 0.38 };
+            let ix = r.x + (10.0 * dpi).round();
+            let iw = self.draw_icon(
+                item.icon,
+                ico_px,
+                ix,
+                r.y + ((r.h - ico_px as f32) * 0.5).round(),
+                col,
+                alpha,
+            );
+            if let Some(m) = self.text.get_or_rasterize(item.label, font_sm, 500) {
+                self.surface.push_text_ct(
+                    &m,
+                    ix + iw + (8.0 * dpi).round(),
+                    r.y + (r.h - m.h as f32) * 0.5,
+                    col,
+                    alpha,
+                );
+            }
+            if !item.shortcut.is_empty() {
+                if let Some(ms) = self.text.get_or_rasterize(item.shortcut, font_xs, 400) {
+                    self.surface.push_text_ct(
+                        &ms,
+                        r.x + r.w - (10.0 * dpi).round() - ms.w as f32,
+                        r.y + (r.h - ms.h as f32) * 0.5,
+                        if hov { [240, 246, 255] } else { muted },
+                        if item.enabled { 0.78 } else { 0.32 },
+                    );
+                }
+            }
+            if item.enabled {
+                self.hit_spots.push((hit_id, r));
+            }
+        }
     }
 
     fn build_status_left(&self) -> String {
@@ -1264,26 +1459,38 @@ impl ExplorerApp {
             let hov = self.hover_hit == Some(HitId::SidebarPlace(idx));
             if is_active {
                 self.surface
-                    .push_rrect(ir.x, ir.y, ir.w, ir.h, 8.0 * dpi, [0.18, 0.56, 0.98, 0.44], 1.0, 0.22);
+                    .push_rrect(ir.x, ir.y, ir.w, ir.h, 7.0 * dpi, [0.18, 0.56, 0.98, 0.24], 0.0, 0.0);
+                let pill_w = (3.0 * dpi).round().max(2.0);
+                let pill_h = (ir.h - (10.0 * dpi).round()).max(10.0);
+                self.surface.push_rrect(
+                    ir.x + 1.0,
+                    ir.y + (ir.h - pill_h) * 0.5,
+                    pill_w,
+                    pill_h,
+                    pill_w * 0.5,
+                    [0.24, 0.72, 1.0, 1.0],
+                    0.0,
+                    0.0,
+                );
             } else if hov {
                 self.surface
-                    .push_rrect(ir.x, ir.y, ir.w, ir.h, 8.0 * dpi, self.surface_fill(0.11), 0.0, 0.0);
+                    .push_rrect(ir.x, ir.y, ir.w, ir.h, 7.0 * dpi, self.surface_fill(0.08), 0.0, 0.0);
             }
             self.draw_icon(
                 p.icon_glyph,
                 ico_px,
-                ir.x + (8.0 * dpi).round(),
-                ir.y + (7.0 * dpi).round(),
-                if is_active { [255, 255, 255] } else { p.accent },
+                ir.x + (10.0 * dpi).round(),
+                ir.y + ((ir.h - ico_px as f32) * 0.5).round(),
+                if is_active { [96, 196, 255] } else { p.accent },
                 1.0,
             );
             self.draw_text(
                 &p.label,
                 font_item,
                 if is_active { 600 } else { 400 },
-                ir.x + (29.0 * dpi).round(),
+                ir.x + (31.0 * dpi).round(),
                 ir.y + (6.0 * dpi).round(),
-                if is_active { [255, 255, 255] } else { ink },
+                ink,
                 1.0,
             );
             self.hit_spots.push((HitId::SidebarPlace(idx), ir));
@@ -1293,13 +1500,14 @@ impl ExplorerApp {
         // Divider + Drives section
         y += (6.0 * dpi).round();
         self.surface
-            .push_rrect(ix + (4.0 * dpi), y, iw - (8.0 * dpi), 1.0, 0.0, self.surface_fill(0.12), 0.0, 0.0);
+            .push_rrect(ix + (4.0 * dpi), y, iw - (8.0 * dpi), 1.0, 0.0, self.surface_fill(0.11), 0.0, 0.0);
         y += (9.0 * dpi).round();
         self.draw_text("此电脑 · 驱动器", font_hdr, 600, ix + (6.0 * dpi).round(), y, muted, 0.85);
         y += (19.0 * dpi).round();
 
         let drives = self.drives.clone();
         let drv_h = (44.0 * dpi).round();
+        let drv_ico_sz = (16.0 * dpi).round();
         for (idx, d) in drives.iter().enumerate() {
             if y + drv_h > r.y + r.h - (6.0 * dpi) {
                 break;
@@ -1309,31 +1517,56 @@ impl ExplorerApp {
             let hov = self.hover_hit == Some(HitId::SidebarDrive(idx));
             if is_active {
                 self.surface
-                    .push_rrect(dr.x, dr.y, dr.w, dr.h, 8.0 * dpi, [0.18, 0.56, 0.98, 0.40], 1.0, 0.20);
+                    .push_rrect(dr.x, dr.y, dr.w, dr.h, 7.0 * dpi, [0.18, 0.56, 0.98, 0.24], 0.0, 0.0);
+                let pill_w = (3.0 * dpi).round().max(2.0);
+                let pill_h = (dr.h - (14.0 * dpi).round()).max(12.0);
+                self.surface.push_rrect(
+                    dr.x + 1.0,
+                    dr.y + (dr.h - pill_h) * 0.5,
+                    pill_w,
+                    pill_h,
+                    pill_w * 0.5,
+                    [0.24, 0.72, 1.0, 1.0],
+                    0.0,
+                    0.0,
+                );
             } else if hov {
                 self.surface
-                    .push_rrect(dr.x, dr.y, dr.w, dr.h, 8.0 * dpi, self.surface_fill(0.11), 0.0, 0.0);
+                    .push_rrect(dr.x, dr.y, dr.w, dr.h, 7.0 * dpi, self.surface_fill(0.08), 0.0, 0.0);
             }
-            self.draw_icon(
-                d.kind.icon_glyph(),
-                ico_px,
-                dr.x + (8.0 * dpi).round(),
-                dr.y + (7.0 * dpi).round(),
-                [96, 185, 255],
-                1.0,
-            );
+            if let Some((ikey, pm)) = self.shell_icons.get_for_drive(d.kind, &d.root) {
+                self.surface.push_pixmap(
+                    ikey,
+                    &pm,
+                    dr.x + (9.0 * dpi).round(),
+                    dr.y + (6.0 * dpi).round(),
+                    drv_ico_sz,
+                    drv_ico_sz,
+                    1.0,
+                    0.0,
+                );
+            } else {
+                self.draw_icon(
+                    d.kind.icon_glyph(),
+                    ico_px,
+                    dr.x + (10.0 * dpi).round(),
+                    dr.y + (7.0 * dpi).round(),
+                    [96, 185, 255],
+                    1.0,
+                );
+            }
             self.draw_text(
                 &truncate_str(&d.display_name, 16),
                 (11.5 * dpi).round() as u32,
-                500,
-                dr.x + (28.0 * dpi).round(),
+                if is_active { 600 } else { 500 },
+                dr.x + (30.0 * dpi).round(),
                 dr.y + (5.0 * dpi).round(),
                 ink,
                 1.0,
             );
 
             // Compact drive capacity bar
-            let bar_x = dr.x + (28.0 * dpi).round();
+            let bar_x = dr.x + (30.0 * dpi).round();
             let bar_y = dr.y + (23.0 * dpi).round();
             let bar_w = (dr.w - (36.0 * dpi).round()).max(20.0);
             let bar_h = (4.0 * dpi).round().max(3.0);
@@ -1401,20 +1634,34 @@ impl ExplorerApp {
                 cr.y,
                 cr.w,
                 cr.h,
-                12.0 * dpi,
-                self.surface_fill(if hov { 0.14 } else { 0.08 }),
-                1.0,
-                if hov { 0.24 } else { 0.14 },
+                10.0 * dpi,
+                self.surface_fill(if hov { 0.12 } else { 0.05 }),
+                0.0,
+                0.0,
             );
 
-            self.draw_icon(
-                d.kind.icon_glyph(),
-                ico_big,
-                cr.x + (14.0 * dpi).round(),
-                cr.y + (16.0 * dpi).round(),
-                [96, 185, 255],
-                1.0,
-            );
+            let drv_ico_sz = (24.0 * dpi).round();
+            if let Some((ikey, pm)) = self.shell_icons.get_for_drive(d.kind, &d.root) {
+                self.surface.push_pixmap(
+                    ikey,
+                    &pm,
+                    cr.x + (14.0 * dpi).round(),
+                    cr.y + (16.0 * dpi).round(),
+                    drv_ico_sz,
+                    drv_ico_sz,
+                    1.0,
+                    0.0,
+                );
+            } else {
+                self.draw_icon(
+                    d.kind.icon_glyph(),
+                    ico_big,
+                    cr.x + (14.0 * dpi).round(),
+                    cr.y + (16.0 * dpi).round(),
+                    [96, 185, 255],
+                    1.0,
+                );
+            }
             let tx = cr.x + (48.0 * dpi).round();
             let title = if d.fs_name.is_empty() {
                 d.display_name.clone()
@@ -1479,19 +1726,41 @@ impl ExplorerApp {
                     qr.y,
                     qr.w,
                     qr.h,
-                    11.0 * dpi,
-                    self.surface_fill(if hov { 0.14 } else { 0.08 }),
-                    1.0,
-                    0.13,
+                    10.0 * dpi,
+                    self.surface_fill(if hov { 0.12 } else { 0.05 }),
+                    0.0,
+                    0.0,
                 );
-                self.draw_icon(
-                    p.icon_glyph,
-                    (19.0 * dpi).round() as u32,
-                    qr.x + (14.0 * dpi).round(),
-                    qr.y + (18.0 * dpi).round(),
-                    p.accent,
-                    1.0,
-                );
+                let q_ico_sz = (20.0 * dpi).round();
+                let drew_shell = if matches!(p.target, QuickTarget::Location(Location::Dir(_))) {
+                    if let Some((ikey, pm)) = self.shell_icons.get_for_folder() {
+                        self.surface.push_pixmap(
+                            ikey,
+                            &pm,
+                            qr.x + (14.0 * dpi).round(),
+                            qr.y + ((qr.h - q_ico_sz) * 0.5).round(),
+                            q_ico_sz,
+                            q_ico_sz,
+                            1.0,
+                            0.0,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !drew_shell {
+                    self.draw_icon(
+                        p.icon_glyph,
+                        (19.0 * dpi).round() as u32,
+                        qr.x + (14.0 * dpi).round(),
+                        qr.y + (18.0 * dpi).round(),
+                        p.accent,
+                        1.0,
+                    );
+                }
                 self.draw_text(
                     &p.label,
                     font_title,
@@ -1534,15 +1803,25 @@ impl ExplorerApp {
             (SortKey::Size, "大小", 0.12, true),
         ];
 
-        // Column header strip
-        self.surface
-            .push_rrect(body.x, body.y, body.w, hdr_h, 10.0 * dpi, self.surface_fill(0.08), 0.0, 0.0);
+        // Borderless column header strip + 1px bottom hairline
         let sort_key = self.tab().sort_key;
         let sort_desc = self.tab().sort_desc;
-        let mut cx = body.x + (10.0 * dpi).round();
+        let mut cx = body.x + (6.0 * dpi).round();
         for (key, label, frac, align_r) in cols {
             let cw = (inner_w * frac).floor();
             let hr = RectF { x: cx, y: body.y, w: cw, h: hdr_h };
+            if self.hover_hit == Some(HitId::Sort(key)) {
+                self.surface.push_rrect(
+                    hr.x + 2.0,
+                    hr.y + 4.0,
+                    hr.w - 4.0,
+                    hr.h - 8.0,
+                    5.0 * dpi,
+                    self.surface_fill(0.08),
+                    0.0,
+                    0.0,
+                );
+            }
             let txt = if sort_key == key {
                 format!("{label} {}", if sort_desc { "▼" } else { "▲" })
             } else {
@@ -1565,12 +1844,14 @@ impl ExplorerApp {
             self.hit_spots.push((HitId::Sort(key), hr));
             cx += cw;
         }
+        self.surface
+            .push_rrect(body.x, body.y + hdr_h, body.w, 1.0, 0.0, self.surface_fill(0.10), 0.0, 0.0);
 
         let list_r = RectF {
             x: body.x,
-            y: body.y + hdr_h,
+            y: body.y + hdr_h + 2.0,
             w: body.w,
-            h: (body.h - hdr_h).max(1.0),
+            h: (body.h - hdr_h - 2.0).max(1.0),
         };
         self.list_rect = list_r;
 
@@ -1627,49 +1908,74 @@ impl ExplorerApp {
             let ry = list_r.y + self.viewport.row_y(row_idx);
 
             let row_bg = if selected {
-                [0.18, 0.56, 0.98, 0.42]
+                [0.18, 0.56, 0.98, 0.30]
             } else if hovered {
-                self.surface_fill(0.11)
-            } else if row_idx % 2 == 1 {
-                self.surface_fill(0.03)
+                self.surface_fill(0.08)
             } else {
                 [0.0, 0.0, 0.0, 0.0]
             };
             if row_bg[3] > 0.001 {
                 self.surface.push_rrect(
-                    list_r.x + (4.0 * dpi).round(),
+                    list_r.x + (2.0 * dpi).round(),
                     ry + 1.0,
                     inner_w,
                     row_h - 2.0,
                     6.0 * dpi,
                     row_bg,
-                    if selected { 0.8 } else { 0.0 },
-                    if selected { 0.25 } else { 0.0 },
+                    0.0,
+                    0.0,
                 );
             }
 
-            let mut rx = body.x + (10.0 * dpi).round();
+            let mut rx = body.x + (6.0 * dpi).round();
             let ty = ry + ((row_h - (15.0 * dpi)) * 0.5).round();
-            let iy = ry + ((row_h - ico_px as f32) * 0.5).round();
+            let ico_sz = match self.density {
+                ViewDensity::Comfortable => (16.0 * dpi).round(),
+                ViewDensity::Compact => (14.0 * dpi).round(),
+            };
+            let iy = ry + ((row_h - ico_sz) * 0.5).round();
             let alpha = if entry.is_hidden { 0.62 } else { 1.0 };
 
-            // Col 0: Fluent Icon + Name (or inline rename box)
+            // Col 0: Real Windows Shell Icon (with clean Fluent fallback) + Name
             let w0 = (inner_w * cols[0].2).floor();
-            self.draw_icon(entry.icon_glyph, ico_px, rx + (4.0 * dpi).round(), iy, entry.icon_accent, alpha);
-            let name_x = rx + (26.0 * dpi).round();
+            if let Some((ikey, pm)) = self.shell_icons.get_for_entry(entry.is_dir, &entry.path) {
+                self.surface
+                    .push_pixmap(ikey, &pm, rx + (4.0 * dpi).round(), iy, ico_sz, ico_sz, alpha, 0.0);
+            } else {
+                self.draw_icon(
+                    entry.icon_glyph,
+                    ico_px,
+                    rx + (4.0 * dpi).round(),
+                    ry + ((row_h - ico_px as f32) * 0.5).round(),
+                    entry.icon_accent,
+                    alpha,
+                );
+            }
+            let name_x = rx + ico_sz + (10.0 * dpi).round();
             let is_renaming = rename_target
                 .as_ref()
                 .is_some_and(|(p, _)| p == &entry.path);
             if let Some((_, ref rbuf)) = rename_target.as_ref().filter(|_| is_renaming) {
+                let ren_w = (w0 - (30.0 * dpi)).max(80.0);
                 self.surface.push_rrect(
                     name_x - (4.0 * dpi),
                     ry + (3.0 * dpi),
-                    (w0 - (30.0 * dpi)).max(80.0),
+                    ren_w,
                     row_h - (6.0 * dpi),
-                    5.0 * dpi,
-                    [0.10, 0.34, 0.68, 0.72],
-                    1.0,
-                    0.55,
+                    4.0 * dpi,
+                    [0.18, 0.56, 0.98, 0.28],
+                    0.0,
+                    0.0,
+                );
+                self.surface.push_rrect(
+                    name_x - (4.0 * dpi),
+                    ry + row_h - (4.0 * dpi),
+                    ren_w,
+                    1.5,
+                    0.0,
+                    [0.24, 0.72, 1.0, 0.95],
+                    0.0,
+                    0.0,
                 );
                 let disp = format!("{}|", truncate_str(rbuf, 42));
                 self.draw_text(&disp, font_row, 600, name_x, ty, [255, 255, 255], 1.0);
@@ -1847,19 +2153,26 @@ impl ExplorerApp {
             return;
         }
         let n = paths.len();
+        let sys_ok = write_system_clipboard_files(self.hwnd, mode, &paths);
         self.clipboard = Some(FileClipboard { mode, paths });
         let verb = match mode {
             ClipboardMode::Copy => "已复制",
             ClipboardMode::Cut => "已剪切",
         };
-        self.set_status(format!("{verb} {n} 项"));
+        if sys_ok {
+            self.set_status(format!("{verb} {n} 项（已同步系统剪贴板）"));
+        } else {
+            self.set_status(format!("{verb} {n} 项"));
+        }
     }
 
     fn action_paste(&mut self) {
         let Location::Dir(dest) = self.tab().location.clone() else {
             return;
         };
-        let Some(clip) = self.clipboard.clone() else {
+        let from_system = read_system_clipboard_files(self.hwnd);
+        let used_system = from_system.is_some();
+        let Some(clip) = from_system.or_else(|| self.clipboard.clone()) else {
             self.set_status("剪贴板为空");
             return;
         };
@@ -1867,6 +2180,9 @@ impl ExplorerApp {
             Ok(()) => {
                 if clip.mode == ClipboardMode::Cut {
                     self.clipboard = None;
+                    if used_system {
+                        clear_system_clipboard_if_cut(self.hwnd);
+                    }
                 }
                 self.refresh_current();
                 self.set_status(format!("已粘贴 {} 项", clip.paths.len()));
@@ -1972,7 +2288,59 @@ impl ExplorerApp {
         }
     }
 
+    fn execute_ctx_cmd(&mut self, cmd: CtxCmd) {
+        let target = self.ctx_target_entry.take();
+        self.ctx_menu = None;
+        match cmd {
+            CtxCmd::Open => {
+                if let Some(e) = target {
+                    self.activate_entry(&e);
+                }
+            }
+            CtxCmd::OpenNewTab => {
+                if let Some(e) = target {
+                    if e.is_dir {
+                        self.open_new_tab(Location::Dir(e.path));
+                    }
+                }
+            }
+            CtxCmd::Copy => self.action_copy(ClipboardMode::Copy),
+            CtxCmd::Cut => self.action_copy(ClipboardMode::Cut),
+            CtxCmd::Paste => self.action_paste(),
+            CtxCmd::Rename => self.begin_rename(),
+            CtxCmd::Delete => self.action_delete(false),
+            CtxCmd::NewFolder => self.action_new_folder(),
+            CtxCmd::Terminal => self.action_terminal(),
+            CtxCmd::NativeExplorer => self.action_native_explorer(),
+            CtxCmd::Properties => self.action_properties(),
+        }
+        self.render();
+    }
+
     fn on_lbutton_down(&mut self, x: f32, y: f32) {
+        // 0. If floating Liquid Glass context menu is open, handle click on menu item or dismiss cleanly
+        if let Some(ref menu) = self.ctx_menu {
+            let layout = compute_layout(
+                menu.anchor_x,
+                menu.anchor_y,
+                self.width as f32,
+                self.height as f32,
+                self.dpi,
+                &menu.items,
+            );
+            if let Some((_, cmd)) = layout.hit_test(&menu.items, x, y) {
+                self.execute_ctx_cmd(cmd);
+                return;
+            }
+            if layout.contains(x, y) {
+                // Clicked a disabled item or padding inside the menu — keep menu open without leaking click
+                return;
+            }
+            self.dismiss_ctx_menu();
+            self.render();
+            return;
+        }
+
         // 1. Check interactive scrollbar first
         if self.scrollbar_thumb.is_some() && self.scrollbar_track.contains(x, y) {
             let track = self.scrollbar_track;
@@ -2118,6 +2486,10 @@ impl ExplorerApp {
                     }
                     t.rebuild_filter(sh);
                 }
+                HitId::CtxAction(cmd) => {
+                    self.execute_ctx_cmd(cmd);
+                    return;
+                }
             }
             self.render();
             return;
@@ -2176,7 +2548,9 @@ impl ExplorerApp {
     }
 
     fn on_rbutton_up(&mut self, x: f32, y: f32) {
+        self.dismiss_ctx_menu();
         if !matches!(self.tab().location, Location::Dir(_)) || !self.list_rect.contains(x, y) {
+            self.render();
             return;
         }
         let clicked_entry = self.viewport.hit_test(y - self.list_rect.y).and_then(|row| {
@@ -2184,85 +2558,22 @@ impl ExplorerApp {
             let name = self.tab().entries[eidx].name.clone();
             if !self.tab().selected_names.contains(&name) {
                 self.select_row(row, false, false);
-                self.render();
             }
             Some(self.tab().entries[eidx].clone())
         });
 
         let has_sel = !self.tab().selected_names.is_empty();
-        let has_clip = self.clipboard.as_ref().is_some_and(|c| !c.paths.is_empty());
-
-        let cmd = unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            let add = |id: u32, text: &str, enabled: bool| {
-                let w = wide_z(text);
-                let flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
-                let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(w.as_ptr()));
-            };
-            let sep = || {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            };
-
-            if let Some(ref e) = clicked_entry {
-                add(IDM_OPEN, if e.is_dir { "打开文件夹" } else { "打开" }, true);
-                if e.is_dir {
-                    add(IDM_OPEN_NEWTAB, "在新标签页中打开", true);
-                }
-                sep();
-                add(IDM_COPY, "复制\tCtrl+C", has_sel);
-                add(IDM_CUT, "剪切\tCtrl+X", has_sel);
-                add(IDM_PASTE, "粘贴\tCtrl+V", has_clip);
-                sep();
-                add(IDM_RENAME, "重命名\tF2", has_sel);
-                add(IDM_DELETE, "删除到回收站\tDel", has_sel);
-                sep();
-            } else {
-                add(IDM_NEW_FOLDER, "新建文件夹\tCtrl+Shift+N", true);
-                add(IDM_PASTE, "粘贴\tCtrl+V", has_clip);
-                sep();
-            }
-            add(IDM_TERMINAL, "在此打开终端", true);
-            add(IDM_NATIVE_EXPLORER, "在原生资源管理器中显示", true);
-            add(IDM_PROPERTIES, "属性", true);
-
-            let mut pt = POINT { x: x as i32, y: y as i32 };
-            let _ = ClientToScreen(self.hwnd, &mut pt);
-            let chosen = TrackPopupMenuEx(
-                menu,
-                (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
-                pt.x,
-                pt.y,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            chosen.0 as u32
-        };
-
-        match cmd {
-            IDM_OPEN => {
-                if let Some(e) = clicked_entry {
-                    self.activate_entry(&e);
-                }
-            }
-            IDM_OPEN_NEWTAB => {
-                if let Some(e) = clicked_entry {
-                    if e.is_dir {
-                        self.open_new_tab(Location::Dir(e.path));
-                    }
-                }
-            }
-            IDM_COPY => self.action_copy(ClipboardMode::Copy),
-            IDM_CUT => self.action_copy(ClipboardMode::Cut),
-            IDM_PASTE => self.action_paste(),
-            IDM_RENAME => self.begin_rename(),
-            IDM_DELETE => self.action_delete(false),
-            IDM_NEW_FOLDER => self.action_new_folder(),
-            IDM_TERMINAL => self.action_terminal(),
-            IDM_NATIVE_EXPLORER => self.action_native_explorer(),
-            IDM_PROPERTIES => self.action_properties(),
-            _ => return,
-        }
+        let has_clip =
+            self.clipboard.as_ref().is_some_and(|c| !c.paths.is_empty()) || has_system_clipboard_files();
+        let items = build_explorer_menu_items(clicked_entry.as_ref().map(|e| e.is_dir), has_sel, has_clip);
+        self.ctx_target_entry = clicked_entry;
+        self.ctx_menu = Some(ContextMenuState {
+            anchor_x: x,
+            anchor_y: y,
+            items,
+        });
+        self.hover_hit = None;
+        self.hover_row = None;
         self.render();
     }
 
@@ -2289,6 +2600,26 @@ impl ExplorerApp {
                 let _ = TrackMouseEvent(&mut tme);
             }
             self.tracking_mouse = true;
+        }
+
+        if let Some(ref menu) = self.ctx_menu {
+            let layout = compute_layout(
+                menu.anchor_x,
+                menu.anchor_y,
+                self.width as f32,
+                self.height as f32,
+                self.dpi,
+                &menu.items,
+            );
+            let next_hit = layout
+                .hit_test(&menu.items, x, y)
+                .map(|(_, cmd)| HitId::CtxAction(cmd));
+            if next_hit != self.hover_hit || self.hover_row.is_some() {
+                self.hover_hit = next_hit;
+                self.hover_row = None;
+                self.render();
+            }
+            return;
         }
 
         let next_hit = self
@@ -2340,6 +2671,12 @@ impl ExplorerApp {
     }
 
     fn on_keydown(&mut self, vk: u16) {
+        if self.ctx_menu.is_some() && vk == VK_ESCAPE.0 {
+            self.dismiss_ctx_menu();
+            self.render();
+            return;
+        }
+
         let ctrl = key_down(VK_CONTROL.0);
         let shift = key_down(VK_SHIFT.0);
         let alt = key_down(VK_MENU.0);
@@ -2707,6 +3044,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let w = (lp.0 & 0xFFFF) as u32;
                 let h = ((lp.0 >> 16) & 0xFFFF) as u32;
                 if w > 0 && h > 0 {
+                    app.dismiss_ctx_menu();
                     app.width = w;
                     app.height = h;
                     let _ = app.surface.resize(w, h);
@@ -2755,6 +3093,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.on_rbutton_up(x, y);
             }
             WM_MOUSEWHEEL => {
+                app.dismiss_ctx_menu();
                 let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
                 app.viewport.scroll_by(-delta / 120.0 * app.viewport.row_height * 3.0);
                 app.tab_mut().scroll_y = app.viewport.scroll_y;

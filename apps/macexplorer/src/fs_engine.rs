@@ -16,10 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, SYSTEMTIME, WAIT_OBJECT_0,
-    WPARAM,
+    CloseHandle, GlobalFree, ERROR_IO_PENDING, FILETIME, HANDLE, HGLOBAL, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    SYSTEMTIME, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileTimeToLocalFileTime, FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic,
@@ -30,7 +30,14 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+};
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::Shell::{
@@ -121,7 +128,7 @@ pub enum SortKey {
     Size,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DriveKind {
     Fixed,
     Removable,
@@ -1149,6 +1156,232 @@ pub fn rename_item(old_path: &Path, new_name: &str) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+// =============================================================================
+// Real Windows CF_HDROP + Preferred DropEffect Clipboard Interop
+// =============================================================================
+
+/// Standard Win32 `CF_HDROP` clipboard format ID.
+const CF_HDROP_FMT: u32 = 15;
+/// Standard Win32 `DROPFILES` struct size (`pFiles: u32`, `pt: POINT`, `fNC: BOOL`, `fWide: BOOL`).
+const DROPFILES_HEADER_SIZE: usize = 20;
+/// Shell `DROPEFFECT_COPY` (1) vs `DROPEFFECT_MOVE` (2) for `Preferred DropEffect`.
+pub const DROPEFFECT_COPY: u32 = 1;
+pub const DROPEFFECT_MOVE: u32 = 2;
+
+/// Serialize paths into a Win32 `DROPFILES` wide-string (`fWide = 1`) byte buffer.
+pub fn serialize_dropfiles_wide(paths: &[PathBuf]) -> Vec<u8> {
+    let mut wide_units: Vec<u16> = Vec::new();
+    for p in paths {
+        let s = p.to_string_lossy();
+        if s.is_empty() {
+            continue;
+        }
+        wide_units.extend(s.encode_utf16());
+        wide_units.push(0);
+    }
+    if wide_units.is_empty() {
+        return Vec::new();
+    }
+    wide_units.push(0); // double-NUL terminator
+
+    let mut out = Vec::with_capacity(DROPFILES_HEADER_SIZE + wide_units.len() * 2);
+    out.extend_from_slice(&(DROPFILES_HEADER_SIZE as u32).to_le_bytes()); // pFiles
+    out.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+    out.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+    out.extend_from_slice(&0i32.to_le_bytes()); // fNC
+    out.extend_from_slice(&1i32.to_le_bytes()); // fWide = TRUE
+    for unit in wide_units {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+/// Deserialize a Win32 `DROPFILES` byte buffer (wide UTF-16LE or legacy ANSI) into paths.
+pub fn deserialize_dropfiles_wide(buf: &[u8]) -> Option<Vec<PathBuf>> {
+    if buf.len() < DROPFILES_HEADER_SIZE {
+        return None;
+    }
+    let p_files = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let f_wide = i32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    if p_files < DROPFILES_HEADER_SIZE || p_files >= buf.len() {
+        return None;
+    }
+    let payload = &buf[p_files..];
+    let mut paths = Vec::new();
+
+    if f_wide != 0 {
+        let mut units = Vec::new();
+        let mut idx = 0usize;
+        while idx + 1 < payload.len() {
+            let u = u16::from_le_bytes([payload[idx], payload[idx + 1]]);
+            idx += 2;
+            if u == 0 {
+                if units.is_empty() {
+                    break; // double-NUL terminator
+                }
+                let s = String::from_utf16_lossy(&units);
+                if !s.is_empty() {
+                    paths.push(PathBuf::from(s));
+                }
+                units.clear();
+            } else {
+                units.push(u);
+            }
+        }
+        if !units.is_empty() {
+            let s = String::from_utf16_lossy(&units);
+            if !s.is_empty() {
+                paths.push(PathBuf::from(s));
+            }
+        }
+    } else {
+        for part in payload.split(|&b| b == 0) {
+            if part.is_empty() {
+                break;
+            }
+            let s = String::from_utf8_lossy(part).to_string();
+            if !s.is_empty() {
+                paths.push(PathBuf::from(s));
+            }
+        }
+    }
+
+    if paths.is_empty() {
+        None
+    } else {
+        Some(paths)
+    }
+}
+
+struct ClipboardGuard;
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+unsafe fn alloc_global_bytes(data: &[u8]) -> Option<HGLOBAL> {
+    if data.is_empty() {
+        return None;
+    }
+    let hglobal = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len()).ok()?;
+    let ptr = GlobalLock(hglobal);
+    if ptr.is_null() {
+        let _ = GlobalFree(hglobal);
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+    let _ = GlobalUnlock(hglobal);
+    Some(hglobal)
+}
+
+/// Fast O(1) check for whether the Windows clipboard currently holds `CF_HDROP` file paths.
+pub fn has_system_clipboard_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP_FMT).is_ok() }
+}
+
+/// Publish file paths to the Windows clipboard (`CF_HDROP` + `Preferred DropEffect` for Copy=1 / Move=2).
+pub fn write_system_clipboard_files(hwnd: HWND, mode: ClipboardMode, paths: &[PathBuf]) -> bool {
+    let drop_bytes = serialize_dropfiles_wide(paths);
+    if drop_bytes.is_empty() {
+        return false;
+    }
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return false;
+        }
+        let _guard = ClipboardGuard;
+        if EmptyClipboard().is_err() {
+            return false;
+        }
+        let Some(h_drop) = alloc_global_bytes(&drop_bytes) else {
+            return false;
+        };
+        if SetClipboardData(CF_HDROP_FMT, HANDLE(h_drop.0)).is_err() {
+            let _ = GlobalFree(h_drop);
+            return false;
+        }
+
+        let fmt_effect = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if fmt_effect != 0 {
+            let effect = match mode {
+                ClipboardMode::Copy => DROPEFFECT_COPY,
+                ClipboardMode::Cut => DROPEFFECT_MOVE,
+            };
+            if let Some(h_eff) = alloc_global_bytes(&effect.to_le_bytes()) {
+                if SetClipboardData(fmt_effect, HANDLE(h_eff.0)).is_err() {
+                    let _ = GlobalFree(h_eff);
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Read `CF_HDROP` paths and `Preferred DropEffect` (Copy vs Cut) from the Windows clipboard.
+pub fn read_system_clipboard_files(hwnd: HWND) -> Option<FileClipboard> {
+    if !has_system_clipboard_files() {
+        return None;
+    }
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return None;
+        }
+        let _guard = ClipboardGuard;
+        let h_drop = GetClipboardData(CF_HDROP_FMT).ok()?;
+        if h_drop.0.is_null() {
+            return None;
+        }
+        let hg = HGLOBAL(h_drop.0);
+        let sz = GlobalSize(hg);
+        if sz < DROPFILES_HEADER_SIZE {
+            return None;
+        }
+        let ptr = GlobalLock(hg);
+        if ptr.is_null() {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(ptr as *const u8, sz);
+        let paths = deserialize_dropfiles_wide(slice);
+        let _ = GlobalUnlock(hg);
+        let paths = paths?;
+
+        let mut mode = ClipboardMode::Copy;
+        let fmt_effect = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+        if fmt_effect != 0 {
+            if let Ok(h_eff) = GetClipboardData(fmt_effect) {
+                if !h_eff.0.is_null() {
+                    let hg_eff = HGLOBAL(h_eff.0);
+                    if GlobalSize(hg_eff) >= 4 {
+                        let p_eff = GlobalLock(hg_eff);
+                        if !p_eff.is_null() {
+                            let bytes = std::slice::from_raw_parts(p_eff as *const u8, 4);
+                            let effect = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                            if (effect & DROPEFFECT_MOVE) != 0 && (effect & DROPEFFECT_COPY) == 0 {
+                                mode = ClipboardMode::Cut;
+                            }
+                            let _ = GlobalUnlock(hg_eff);
+                        }
+                    }
+                }
+            }
+        }
+        Some(FileClipboard { mode, paths })
+    }
+}
+
+/// Clear the Windows clipboard after completing a Cut/Move paste so subsequent pastes don't fail.
+pub fn clear_system_clipboard_if_cut(hwnd: HWND) {
+    unsafe {
+        if OpenClipboard(hwnd).is_ok() {
+            let _guard = ClipboardGuard;
+            let _ = EmptyClipboard();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1282,5 +1515,49 @@ mod tests {
         assert_eq!(parsed[0].name, "hello.txt");
         assert_eq!(parsed[0].size, 3);
         assert_eq!(parsed[0].modified_str, "2026/03/15 00:00");
+    }
+
+    #[test]
+    fn dropfiles_wide_roundtrip_handles_multiple_and_unicode_paths() {
+        let input = vec![
+            PathBuf::from(r"C:\Users\Demo\文档\报告 2026.pdf"),
+            PathBuf::from(r"D:\Projects\MacDock\README.md"),
+        ];
+        let bytes = serialize_dropfiles_wide(&input);
+        assert!(bytes.len() > DROPFILES_HEADER_SIZE);
+        // Header: pFiles == 20, fWide == 1
+        assert_eq!(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]), 20);
+        assert_eq!(i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]), 1);
+        // Ends with double-NUL UTF-16LE (4 zero bytes)
+        assert_eq!(&bytes[bytes.len() - 4..], &[0, 0, 0, 0]);
+
+        let parsed = deserialize_dropfiles_wide(&bytes).expect("parse wide DROPFILES");
+        assert_eq!(parsed, input);
+    }
+
+    #[test]
+    fn dropfiles_deserialize_rejects_invalid_and_supports_ansi_fallback() {
+        assert!(serialize_dropfiles_wide(&[]).is_empty());
+        assert_eq!(deserialize_dropfiles_wide(&[]), None);
+        assert_eq!(deserialize_dropfiles_wide(&[0u8; 19]), None);
+
+        // Invalid pFiles offset past buffer end
+        let mut bad = vec![0u8; 24];
+        bad[0..4].copy_from_slice(&999u32.to_le_bytes());
+        assert_eq!(deserialize_dropfiles_wide(&bad), None);
+
+        // Legacy ANSI DROPFILES (fWide == 0)
+        let mut ansi = Vec::new();
+        ansi.extend_from_slice(&(DROPFILES_HEADER_SIZE as u32).to_le_bytes());
+        ansi.extend_from_slice(&0i32.to_le_bytes());
+        ansi.extend_from_slice(&0i32.to_le_bytes());
+        ansi.extend_from_slice(&0i32.to_le_bytes());
+        ansi.extend_from_slice(&0i32.to_le_bytes()); // fWide = 0
+        ansi.extend_from_slice(b"C:\\Temp\\a.txt\0C:\\Temp\\b.txt\0\0");
+        let parsed = deserialize_dropfiles_wide(&ansi).expect("parse ANSI DROPFILES");
+        assert_eq!(
+            parsed,
+            vec![PathBuf::from(r"C:\Temp\a.txt"), PathBuf::from(r"C:\Temp\b.txt")]
+        );
     }
 }
