@@ -33,6 +33,18 @@ const ANTI_RECURSION_FLAGS: u32 = CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS;
 const WAIT_OBJECT_0: u32 = 0x0000_0000;
 const WAIT_TIMEOUT: u32 = 0x0000_0102;
 const CRASH_FALLBACK_WINDOW_MS: u32 = 300;
+const ERROR_ELEVATION_REQUIRED: u32 = 740;
+const SW_SHOWNORMAL: i32 = 1;
+
+const BYPASS_STOCK_FLAG: &[u8] = b"--bypass-stock";
+const RUNAS_VERB_W: [u16; 6] = [
+    b'r' as u16,
+    b'u' as u16,
+    b'n' as u16,
+    b'a' as u16,
+    b's' as u16,
+    0,
+];
 
 const PATH_CAP: usize = 1024;
 const CMD_CAP: usize = 4096;
@@ -128,6 +140,7 @@ extern "system" {
     fn ResumeThread(h_thread: *mut c_void) -> u32;
     fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
+    fn GetLastError() -> u32;
     #[allow(dead_code)]
     fn ExitProcess(u_exit_code: u32) -> !;
 }
@@ -136,6 +149,18 @@ extern "system" {
 extern "system" {
     fn GetAsyncKeyState(v_key: i32) -> i16;
     fn GetSystemMetrics(n_index: i32) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
 }
 
 /// Pure bypass predicate: bypass directly to stock `taskmgr.exe` whenever Shift is held
@@ -263,6 +288,46 @@ fn basename_u16(path: &[u16]) -> &[u16] {
 fn is_taskmgr_image_token(tok: &[u16]) -> bool {
     let base = basename_u16(tok);
     eq_ascii_ci(base, b"taskmgr.exe") || eq_ascii_ci(base, b"taskmgr")
+}
+
+/// Pure predicate: returns `true` only when `CreateProcessW` failed specifically with
+/// `ERROR_ELEVATION_REQUIRED` (740) and we are NOT already in a `--bypass-stock` elevated
+/// relaunch (preventing any infinite UAC or IFEO recursion loop).
+#[inline]
+fn should_fallback_to_elevated_shim(
+    create_process_ok: bool,
+    last_error: u32,
+    already_bypass_elevated: bool,
+) -> bool {
+    !create_process_ok && last_error == ERROR_ELEVATION_REQUIRED && !already_bypass_elevated
+}
+
+/// Checks if the first token after argv[0] is `--bypass-stock` (case-insensitive).
+/// If so, returns `Some(remaining_args)` so the elevated shim launches stock `taskmgr.exe`
+/// directly with `allow_elevation_fallback = false`.
+fn strip_bypass_stock_flag(after_argv0: &[u16]) -> Option<&[u16]> {
+    let (first, rest) = split_first_token(after_argv0);
+    if eq_ascii_ci(first, BYPASS_STOCK_FLAG) {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+/// Builds `--bypass-stock [extra_args]\0` for `ShellExecuteW(..., "runas", self_exe, ...)`.
+/// Rejects embedded NULs or buffer overflow.
+fn build_bypass_stock_args(extra_args: &[u16], out: &mut [u16]) -> Option<usize> {
+    let extra = trim_leading_ws(extra_args);
+    if contains_u16(extra, 0) {
+        return None;
+    }
+    let mut pos = push_ascii(out, 0, BYPASS_STOCK_FLAG)?;
+    if !extra.is_empty() {
+        pos = push_ascii(out, pos, b" ")?;
+        pos = push_u16s(out, pos, extra)?;
+    }
+    out[pos] = 0;
+    Some(pos + 1)
 }
 
 /// Checks if any token in `args` equals `--smoke-test` (case-insensitive).
@@ -531,10 +596,44 @@ where
     resumed
 }
 
+/// Elevates `macdock-ifeo-shim.exe` itself via `ShellExecuteW("runas", self_exe, "--bypass-stock ...")`
+/// so the elevated shim can spawn stock `taskmgr.exe` with `CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS`.
+/// Elevating the shim instead of `taskmgr.exe` strictly avoids re-triggering IFEO recursion.
+fn relaunch_self_elevated_for_stock_bypass(extra_args: &[u16]) -> bool {
+    let mut self_buf = [0u16; PATH_CAP];
+    let Some(self_len) = resolve_self_exe(&mut self_buf).map(|s| s.len()) else {
+        return false;
+    };
+    if self_len == 0 {
+        return false;
+    }
+    let mut params_buf = [0u16; CMD_CAP];
+    if build_bypass_stock_args(extra_args, &mut params_buf).is_none()
+        && build_bypass_stock_args(&[], &mut params_buf).is_none()
+    {
+        return false;
+    }
+    let res = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            RUNAS_VERB_W.as_ptr(),
+            self_buf.as_ptr(),
+            params_buf.as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    res > 32
+}
+
 /// Spawns stock `%SystemRoot%\System32\taskmgr.exe` without triggering IFEO recursion:
 /// `CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS` -> `DebugSetProcessKillOnExit(FALSE)` ->
 /// `DebugActiveProcessStop(pid)` -> `ResumeThread(hThread)`.
-fn launch_stock_taskmgr_bypass(extra_args: &[u16]) -> bool {
+///
+/// If called from an unelevated process and `CreateProcessW` fails with `ERROR_ELEVATION_REQUIRED`
+/// (740), falls back cleanly by elevating `macdock-ifeo-shim.exe` itself with `--bypass-stock`
+/// (never calling `ShellExecuteW` on `taskmgr.exe` and never elevating twice).
+fn launch_stock_taskmgr_bypass(extra_args: &[u16], allow_elevation_fallback: bool) -> bool {
     let mut stock_buf = [0u16; PATH_CAP];
     let Some(stock_len) = resolve_stock_taskmgr(&mut stock_buf).map(|s| s.len()) else {
         return false;
@@ -565,6 +664,10 @@ fn launch_stock_taskmgr_bypass(extra_args: &[u16]) -> bool {
         )
     };
     if ok == 0 {
+        let last_err = unsafe { GetLastError() };
+        if should_fallback_to_elevated_shim(false, last_err, !allow_elevation_fallback) {
+            return relaunch_self_elevated_for_stock_bypass(extra_args);
+        }
         return false;
     }
 
@@ -630,11 +733,18 @@ fn run_smoke_test() -> u32 {
         return 17;
     }
 
-    // 5. Verify quoted command line assembly
+    // 5. Verify quoted command line assembly and elevation fallback predicate
     let mut cmd_buf = [0u16; CMD_CAP];
     let sample_arg: [u16; 2] = [b'/' as u16, b'7' as u16];
     if build_quoted_cmdline(&stock_buf[..stock_len], &sample_arg, &mut cmd_buf).is_none() {
         return 18;
+    }
+    if !should_fallback_to_elevated_shim(false, ERROR_ELEVATION_REQUIRED, false)
+        || should_fallback_to_elevated_shim(false, ERROR_ELEVATION_REQUIRED, true)
+        || should_fallback_to_elevated_shim(false, 5, false)
+        || should_fallback_to_elevated_shim(true, ERROR_ELEVATION_REQUIRED, false)
+    {
+        return 19;
     }
 
     0
@@ -648,19 +758,28 @@ fn shim_main() -> u32 {
         return run_smoke_test();
     }
 
+    // Elevated self-relaunch path: bypass directly to stock taskmgr.exe and NEVER elevate again.
+    if let Some(after_bypass) = strip_bypass_stock_flag(after_argv0) {
+        return if launch_stock_taskmgr_bypass(after_bypass, false) {
+            0
+        } else {
+            2
+        };
+    }
+
     let passthrough = extract_passthrough_args(after_argv0);
 
     let shift_held = unsafe { GetAsyncKeyState(VK_SHIFT) } < 0;
     let clean_boot = unsafe { GetSystemMetrics(SM_CLEANBOOT) };
     if should_bypass_to_stock(shift_held, clean_boot) {
-        return if launch_stock_taskmgr_bypass(passthrough) { 0 } else { 2 };
+        return if launch_stock_taskmgr_bypass(passthrough, true) { 0 } else { 2 };
     }
 
     if try_launch_mactaskmgr(passthrough) {
         return 0;
     }
 
-    if launch_stock_taskmgr_bypass(passthrough) {
+    if launch_stock_taskmgr_bypass(passthrough, true) {
         0
     } else {
         3
@@ -881,5 +1000,47 @@ mod tests {
         assert!(!ok);
         assert!(terminated);
         assert!(closed_t && closed_p);
+    }
+
+    #[test]
+    fn elevation_fallback_triggers_only_on_740_and_never_recurses() {
+        // Unelevated CreateProcessW failed with ERROR_ELEVATION_REQUIRED (740) -> trigger fallback
+        assert!(should_fallback_to_elevated_shim(false, ERROR_ELEVATION_REQUIRED, false));
+        // Already in --bypass-stock elevated relaunch -> MUST NOT recurse
+        assert!(!should_fallback_to_elevated_shim(false, ERROR_ELEVATION_REQUIRED, true));
+        // Other errors (e.g. ACCESS_DENIED = 5, FILE_NOT_FOUND = 2) -> do not trigger elevation fallback
+        assert!(!should_fallback_to_elevated_shim(false, 5, false));
+        assert!(!should_fallback_to_elevated_shim(false, 2, false));
+        // CreateProcessW succeeded -> never trigger fallback
+        assert!(!should_fallback_to_elevated_shim(true, ERROR_ELEVATION_REQUIRED, false));
+    }
+
+    #[test]
+    fn bypass_stock_flag_roundtrip_and_sanitization() {
+        let mut out = [0u16; CMD_CAP];
+        let extra = to_u16("/7 /d");
+        let n = build_bypass_stock_args(&extra, &mut out).expect("bypass args");
+        let built = from_u16(&out[..n]);
+        assert_eq!(built, "--bypass-stock /7 /d");
+
+        let stripped = strip_bypass_stock_flag(&out[..n - 1]).expect("strip --bypass-stock");
+        assert_eq!(from_u16(stripped), "/7 /d");
+
+        // Case-insensitive flag detection
+        let upper = to_u16("--BYPASS-STOCK /4");
+        assert_eq!(from_u16(strip_bypass_stock_flag(&upper).unwrap()), "/4");
+
+        // Non-matching args return None
+        let normal = to_u16(r"C:\Windows\System32\taskmgr.exe /7");
+        assert!(strip_bypass_stock_flag(&normal).is_none());
+
+        // Embedded NUL rejected
+        let nul_extra = [b'/' as u16, 0, b'7' as u16];
+        assert!(build_bypass_stock_args(&nul_extra, &mut out).is_none());
+
+        // Empty extra args produce bare --bypass-stock
+        let n_empty = build_bypass_stock_args(&[], &mut out).expect("bare bypass args");
+        assert_eq!(from_u16(&out[..n_empty]), "--bypass-stock");
+        assert_eq!(from_u16(strip_bypass_stock_flag(&out[..n_empty - 1]).unwrap()), "");
     }
 }

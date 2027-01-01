@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [switch]$SkipTests,
     [switch]$SkipSmokeTest
@@ -28,10 +28,11 @@ try {
     cargo build --release -p winbar-a -p mactaskmgr -p macexplorer -p macdock-ifeo-shim
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 
-    $RawExe = Join-Path $Root "target\release\winbar-a.exe"
-    $TaskMgrExe = Join-Path $Root "target\release\mactaskmgr.exe"
-    $ExplorerExe = Join-Path $Root "target\release\macexplorer.exe"
-    $IfeoShimExe = Join-Path $Root "target\release\macdock-ifeo-shim.exe"
+    $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
+    $RawExe = Join-Path $TargetDir "release\winbar-a.exe"
+    $TaskMgrExe = Join-Path $TargetDir "release\mactaskmgr.exe"
+    $ExplorerExe = Join-Path $TargetDir "release\macexplorer.exe"
+    $IfeoShimExe = Join-Path $TargetDir "release\macdock-ifeo-shim.exe"
     if (-not (Test-Path $RawExe)) { throw "Missing release binary: $RawExe" }
     if (-not (Test-Path $TaskMgrExe)) { throw "Missing release binary: $TaskMgrExe" }
     if (-not (Test-Path $ExplorerExe)) { throw "Missing release binary: $ExplorerExe" }
@@ -52,7 +53,9 @@ try {
     Copy-Item $ExplorerExe (Join-Path $PortableDir "MacExplorer.exe") -Force
     Copy-Item $IfeoShimExe (Join-Path $PortableDir "macdock-ifeo-shim.exe") -Force
     Set-Content -Path (Join-Path $PortableDir "portable.flag") -Value "portable=1" -Encoding Ascii
-    Copy-Item (Join-Path $Root "nilesoft\*.nss") (Join-Path $PortableDir "nilesoft\") -Force
+    foreach ($nss in @("shell.nss", "theme.nss", "modify.nss", "archive.nss")) {
+        Copy-Item (Join-Path $Root "nilesoft\$nss") (Join-Path $PortableDir "nilesoft\$nss") -Force
+    }
     Copy-Item (Join-Path $Root "docs\使用说明.md") (Join-Path $PortableDir "使用说明.md") -Force
     Copy-Item (Join-Path $Root "LICENSE") (Join-Path $PortableDir "LICENSE") -Force
 
@@ -70,7 +73,7 @@ try {
     cargo build --release -p macdock-setup
     if ($LASTEXITCODE -ne 0) { throw "macdock-setup build failed" }
 
-    $SetupBuilt = Join-Path $Root "target\release\macdock-setup.exe"
+    $SetupBuilt = Join-Path $TargetDir "release\macdock-setup.exe"
     Copy-Item $SetupBuilt $SetupOut -Force
 
     if (-not $SkipSmokeTest) {

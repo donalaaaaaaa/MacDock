@@ -1,8 +1,49 @@
 use embed_manifest::manifest::{DpiAwareness, HeapType};
 use embed_manifest::{embed_manifest, new_manifest};
-use std::path::{Path, PathBuf};
+use std::env;
+#[cfg(windows)]
+use std::fs;
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(windows)]
 use std::process::Command;
-use std::{env, fs};
+
+fn parse_pkg_version() -> (String, u16, u16, u16) {
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let nums: Vec<u16> = pkg_ver
+        .split(['.', '-', '+'])
+        .take(3)
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    let (v1, v2, v3) = (
+        nums.first().copied().unwrap_or(0),
+        nums.get(1).copied().unwrap_or(1),
+        nums.get(2).copied().unwrap_or(0),
+    );
+    (pkg_ver, v1, v2, v3)
+}
+
+fn resolve_payload_exe(root_dir: &PathBuf) -> PathBuf {
+    if let Some(explicit) = env::var_os("MACDOCK_PAYLOAD_EXE") {
+        let p = PathBuf::from(explicit);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    let target_dir = match env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let p = PathBuf::from(dir);
+            if p.is_absolute() {
+                p
+            } else {
+                root_dir.join(p)
+            }
+        }
+        _ => root_dir.join("target"),
+    };
+    target_dir.join("release").join("winbar-a.exe")
+}
 
 #[cfg(windows)]
 fn find_rc_exe(target: &str) -> Option<PathBuf> {
@@ -49,13 +90,7 @@ fn embed_setup_resources(root_dir: &Path, target: &str) {
     let rc_path = out.join("macdock_setup.rc");
     let res_path = out.join("macdock_setup.res");
     let ico_escaped = ico.to_string_lossy().replace('\\', "\\\\");
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
-    let nums: Vec<u16> = pkg_ver.split('.').filter_map(|s| s.parse().ok()).collect();
-    let (v1, v2, v3) = (
-        nums.first().copied().unwrap_or(0),
-        nums.get(1).copied().unwrap_or(1),
-        nums.get(2).copied().unwrap_or(0),
-    );
+    let (pkg_ver, v1, v2, v3) = parse_pkg_version();
     let rc_src = format!(
         r#"1 ICON "{ico_escaped}"
 
@@ -102,11 +137,11 @@ END
 fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let root_dir = manifest_dir.parent().expect("workspace root").to_path_buf();
-    let payload_exe = env::var_os("MACDOCK_PAYLOAD_EXE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root_dir.join("target").join("release").join("winbar-a.exe"));
+    let payload_exe = resolve_payload_exe(&root_dir);
 
     println!("cargo:rerun-if-env-changed=MACDOCK_PAYLOAD_EXE");
+    println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     println!("cargo:rerun-if-changed={}", payload_exe.display());
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -120,7 +155,9 @@ fn main() {
     if env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let target = env::var("TARGET").unwrap_or_default();
         if !target.starts_with("x86_64-pc-windows-gnu") {
+            let (_, v1, v2, v3) = parse_pkg_version();
             let manifest = new_manifest("MacDock.Setup")
+                .version(v1, v2, v3, 0)
                 .heap_type(HeapType::SegmentHeap)
                 .dpi_awareness(DpiAwareness::PerMonitorV2);
             embed_manifest(manifest).expect("embed PerMonitorV2 manifest");
