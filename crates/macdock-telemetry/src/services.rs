@@ -52,8 +52,8 @@ fn read_pwstr_bounded(buf: &[u8], p: windows::core::PWSTR) -> String {
     }
     let rel = str_start - buf_start;
     let mut units = Vec::new();
-    for chunk in buf[rel..].chunks_exact(2) {
-        let code = u16::from_ne_bytes([chunk[0], chunk[1]]);
+    for &chunk in buf[rel..].as_chunks::<2>().0 {
+        let code = u16::from_ne_bytes(chunk);
         if code == 0 {
             break;
         }
@@ -182,7 +182,14 @@ pub fn list_services() -> Vec<ServiceEntry> {
     out
 }
 
+fn is_valid_service_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('\0')
+}
+
 pub fn start_service(name: &str) -> bool {
+    if !is_valid_service_name(name) {
+        return false;
+    }
     let wname: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
@@ -201,6 +208,9 @@ pub fn start_service(name: &str) -> bool {
 }
 
 pub fn stop_service(name: &str) -> bool {
+    if !is_valid_service_name(name) {
+        return false;
+    }
     let wname: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     unsafe {
         let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
@@ -270,5 +280,13 @@ mod tests {
         let mut empty_out = Vec::new();
         parse_service_entries(&unaligned[..entry_size - 1], 1, &mut empty_out);
         assert!(empty_out.is_empty());
+    }
+
+    #[test]
+    fn service_control_rejects_empty_and_nul_names() {
+        assert!(!start_service(""));
+        assert!(!stop_service(""));
+        assert!(!start_service("Spooler\0extra"));
+        assert!(!stop_service("Spooler\0extra"));
     }
 }

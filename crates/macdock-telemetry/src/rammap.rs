@@ -10,9 +10,11 @@
 //! - Combine Memory Pages (`SystemCombinePhysicalMemoryInformation = 130`)
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, OnceLock};
 
 use windows::core::{w, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_SUCCESS, HANDLE, LUID, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_SUCCESS, HANDLE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
     TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -37,6 +39,7 @@ const MEMORY_PURGE_STANDBY_LIST: u32 = 4;
 const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: u32 = 5;
 
 const PAGE_SIZE_BYTES: u64 = 4096;
+const STATUS_PRIVILEGE_NOT_HELD: i32 = 0xC000_0061_u32 as i32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RamMapAction {
@@ -187,35 +190,39 @@ pub fn enable_privilege(priv_name: PCWSTR) -> bool {
     }
 }
 
-fn resolve_nt_set_sys_info() -> Option<NtSetSystemInfoFn> {
-    unsafe {
-        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
-        let fp = GetProcAddress(ntdll, PCSTR(b"NtSetSystemInformation\0".as_ptr()))?;
-        Some(std::mem::transmute(fp))
-    }
-}
+static NT_SET_SYS_INFO: LazyLock<Option<NtSetSystemInfoFn>> = LazyLock::new(|| unsafe {
+    let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+    let fp = GetProcAddress(ntdll, PCSTR(c"NtSetSystemInformation".as_ptr().cast::<u8>()))?;
+    Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtSetSystemInfoFn>(fp))
+});
 
-fn resolve_nt_query_sys_info() -> Option<NtQuerySystemInfoFn> {
-    unsafe {
-        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
-        let fp = GetProcAddress(ntdll, PCSTR(b"NtQuerySystemInformation\0".as_ptr()))?;
-        Some(std::mem::transmute(fp))
-    }
-}
+static NT_QUERY_SYS_INFO: LazyLock<Option<NtQuerySystemInfoFn>> = LazyLock::new(|| unsafe {
+    let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+    let fp = GetProcAddress(ntdll, PCSTR(c"NtQuerySystemInformation".as_ptr().cast::<u8>()))?;
+    Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQuerySystemInfoFn>(fp))
+});
 
-fn resolve_set_system_file_cache_size() -> Option<SetSystemFileCacheSizeFn> {
-    unsafe {
-        let k32 = GetModuleHandleW(w!("kernel32.dll")).ok()?;
-        let fp = GetProcAddress(k32, PCSTR(b"SetSystemFileCacheSize\0".as_ptr()))?;
-        Some(std::mem::transmute(fp))
-    }
+static SET_SYSTEM_FILE_CACHE_SIZE: LazyLock<Option<SetSystemFileCacheSizeFn>> = LazyLock::new(|| unsafe {
+    let k32 = GetModuleHandleW(w!("kernel32.dll")).ok()?;
+    let fp = GetProcAddress(k32, PCSTR(c"SetSystemFileCacheSize".as_ptr().cast::<u8>()))?;
+    Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SetSystemFileCacheSizeFn>(fp))
+});
+
+static PROFILE_PRIV_INIT: OnceLock<bool> = OnceLock::new();
+static MEMORY_LISTS_PRIV_DENIED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_privilege_not_held_status(status: i32) -> bool {
+    status == STATUS_PRIVILEGE_NOT_HELD
 }
 
 /// Query physical memory list breakdown (Zeroed / Free / Standby / Priority-0 Standby / Modified).
 /// Requires `SeProfileSingleProcessPrivilege` (succeeds when elevated; returns `None` otherwise).
 pub fn query_memory_lists() -> Option<MemoryListSnapshot> {
-    let _ = enable_privilege(w!("SeProfileSingleProcessPrivilege"));
-    let query_fn = resolve_nt_query_sys_info()?;
+    if MEMORY_LISTS_PRIV_DENIED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let _ = *PROFILE_PRIV_INIT.get_or_init(|| enable_privilege(w!("SeProfileSingleProcessPrivilege")));
+    let query_fn = (*NT_QUERY_SYS_INFO)?;
     let mut info = SystemMemoryListInformation::default();
     let mut ret_len = 0u32;
     let status = unsafe {
@@ -227,6 +234,9 @@ pub fn query_memory_lists() -> Option<MemoryListSnapshot> {
         )
     };
     if status < 0 {
+        if is_privilege_not_held_status(status) {
+            MEMORY_LISTS_PRIV_DENIED.store(true, Ordering::Relaxed);
+        }
         return None;
     }
     let standby_pages: u64 = info
@@ -244,7 +254,7 @@ pub fn query_memory_lists() -> Option<MemoryListSnapshot> {
 }
 
 fn nt_memory_list_command(cmd: u32) -> Result<(), i32> {
-    let Some(set_fn) = resolve_nt_set_sys_info() else {
+    let Some(set_fn) = *NT_SET_SYS_INFO else {
         return Err(-1);
     };
     let status = unsafe {
@@ -262,7 +272,7 @@ fn nt_memory_list_command(cmd: u32) -> Result<(), i32> {
 }
 
 fn empty_system_working_set_kernel() -> Result<(), i32> {
-    let Some(set_cache) = resolve_set_system_file_cache_size() else {
+    let Some(set_cache) = *SET_SYSTEM_FILE_CACHE_SIZE else {
         return Err(-1);
     };
     let ok = unsafe { set_cache(usize::MAX, usize::MAX, 0) } != 0;
@@ -274,7 +284,7 @@ fn empty_system_working_set_kernel() -> Result<(), i32> {
 }
 
 fn combine_memory_pages_kernel() -> Result<u64, i32> {
-    let Some(set_fn) = resolve_nt_set_sys_info() else {
+    let Some(set_fn) = *NT_SET_SYS_INFO else {
         return Err(-1);
     };
     let mut info = MemoryCombineInformationEx::default();
@@ -420,12 +430,18 @@ pub fn run_rammap_elevated_oneshot(action: RamMapAction) -> Result<RamMapReport,
             return Err("已取消 UAC 提权授权".into());
         }
         let mut exit_code = 1u32;
+        let mut timed_out = false;
         if !sei.hProcess.0.is_null() {
             let wait = WaitForSingleObject(sei.hProcess, 15_000);
             if wait == WAIT_OBJECT_0 {
                 let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
+            } else if wait == WAIT_TIMEOUT {
+                timed_out = true;
             }
             let _ = CloseHandle(sei.hProcess);
+        }
+        if timed_out {
+            return Err("内核级内存清理执行超时".into());
         }
         if exit_code != 0 {
             return Err("内核级内存清理执行失败".into());
@@ -486,5 +502,12 @@ mod tests {
         assert!(read_avail_phys() > 0);
         // May return Some (elevated) or None (non-elevated), must never panic.
         let _ = query_memory_lists();
+    }
+
+    #[test]
+    fn privilege_not_held_status_matches_exact_ntstatus() {
+        assert!(is_privilege_not_held_status(0xC000_0061_u32 as i32));
+        assert!(!is_privilege_not_held_status(0));
+        assert!(!is_privilege_not_held_status(0xC000_0022_u32 as i32));
     }
 }

@@ -60,7 +60,7 @@ impl D3dkmtRetryBackoff {
     }
 
     pub(crate) fn can_retry(&self, now: Instant) -> bool {
-        self.next_retry_at.map_or(true, |next| now >= next)
+        self.next_retry_at.is_none_or(|next| now >= next)
     }
 
     pub(crate) fn record_failure(&mut self, now: Instant) {
@@ -133,7 +133,10 @@ impl D3dkmtQueryStatistics {
 
     fn read_u32(&self, byte_offset: usize) -> u32 {
         let bytes = self.result_bytes();
-        if byte_offset + 4 > bytes.len() {
+        let Some(end) = byte_offset.checked_add(4) else {
+            return 0;
+        };
+        if end > bytes.len() {
             return 0;
         }
         u32::from_ne_bytes([
@@ -146,7 +149,10 @@ impl D3dkmtQueryStatistics {
 
     fn read_u64(&self, byte_offset: usize) -> u64 {
         let bytes = self.result_bytes();
-        if byte_offset + 8 > bytes.len() {
+        let Some(end) = byte_offset.checked_add(8) else {
+            return 0;
+        };
+        if end > bytes.len() {
             return 0;
         }
         u64::from_ne_bytes([
@@ -238,8 +244,17 @@ impl AdapterMemoryQuery {
 impl Drop for AdapterMemoryQuery {
     fn drop(&mut self) {
         // Closing the query also releases any counters added before a partial setup failure.
-        unsafe { PdhCloseQuery(self.query) };
+        if self.query != 0 {
+            unsafe { PdhCloseQuery(self.query) };
+            self.query = 0;
+        }
     }
+}
+
+#[derive(Default)]
+struct PdhMemoryState {
+    query: Option<AdapterMemoryQuery>,
+    backoff: D3dkmtRetryBackoff,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -280,7 +295,7 @@ pub struct ProcessGpuStats {
 pub struct GpuSampler {
     adapter: Option<(IDXGIAdapter3, String, u64, u64)>,
     adapter_luid: Option<LUID>,
-    memory_query: Mutex<Option<AdapterMemoryQuery>>,
+    memory_query: Mutex<PdhMemoryState>,
     d3dkmt_meta: Option<D3dkmtAdapterMeta>,
     d3dkmt_backoff: D3dkmtRetryBackoff,
     prev_proc_running_100ns: HashMap<u32, u64>,
@@ -339,7 +354,7 @@ impl GpuSampler {
         Self {
             adapter,
             adapter_luid,
-            memory_query: Mutex::new(None),
+            memory_query: Mutex::new(PdhMemoryState::default()),
             d3dkmt_meta: None,
             d3dkmt_backoff: D3dkmtRetryBackoff::default(),
             prev_proc_running_100ns: HashMap::new(),
@@ -347,13 +362,49 @@ impl GpuSampler {
         }
     }
 
-    fn sample_adapter_memory(&self) -> Option<(u64, u64)> {
-        // Reuse one query across ticks and keep the two reads in the same collection.
-        let mut query = self.memory_query.lock().ok()?;
-        if query.is_none() {
-            *query = AdapterMemoryQuery::open(self.adapter_luid?);
+    /// Release PDH query handles and per-process GPU state while parked in standby.
+    pub fn release_standby_resources(&mut self) {
+        if let Ok(mut state) = self.memory_query.lock() {
+            state.query = None;
+            state.backoff.record_success();
         }
-        query.as_ref()?.sample()
+        self.prev_proc_running_100ns.clear();
+        self.prev_proc_running_100ns.shrink_to_fit();
+        self.last_proc_sample = None;
+    }
+
+    fn sample_adapter_memory(&self) -> Option<(u64, u64)> {
+        let luid = self.adapter_luid?;
+        let now = Instant::now();
+        // Reuse one query across ticks and keep the two reads in the same collection.
+        let mut state = self.memory_query.lock().ok()?;
+        if state.query.is_none() {
+            if !state.backoff.can_retry(now) {
+                return None;
+            }
+            match AdapterMemoryQuery::open(luid) {
+                Some(q) => {
+                    state.backoff.record_success();
+                    state.query = Some(q);
+                }
+                None => {
+                    state.backoff.record_failure(now);
+                    return None;
+                }
+            }
+        }
+        match state.query.as_ref()?.sample() {
+            Some(reading) => {
+                state.backoff.record_success();
+                Some(reading)
+            }
+            None => {
+                // Drop stale/invalidated PDH handle (e.g. after GPU TDR/driver reset) and back off before reopen.
+                state.query = None;
+                state.backoff.record_failure(now);
+                None
+            }
+        }
     }
 
     pub fn sample(&self) -> GpuTelemetry {
@@ -417,15 +468,16 @@ impl GpuSampler {
             .last_proc_sample
             .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
             .unwrap_or(0.0);
-        self.last_proc_sample = Some(now);
 
         let mut seen_pids = HashSet::with_capacity(pids.len());
         let mut next_running = HashMap::with_capacity(pids.len());
+        let mut attempted_any = false;
 
         for &pid in pids {
             if pid <= 4 || !seen_pids.insert(pid) {
                 continue;
             }
+            attempted_any = true;
             let Ok(h_proc) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
                 continue;
             };
@@ -489,7 +541,10 @@ impl GpuSampler {
             );
         }
 
-        self.prev_proc_running_100ns = next_running;
+        if !attempted_any || !result.is_empty() {
+            self.last_proc_sample = Some(now);
+            self.prev_proc_running_100ns = next_running;
+        }
         result
     }
 }
@@ -618,7 +673,7 @@ mod tests {
         let mut gs = GpuSampler {
             adapter: None,
             adapter_luid: None,
-            memory_query: Mutex::new(None),
+            memory_query: Mutex::new(PdhMemoryState::default()),
             d3dkmt_meta: None,
             d3dkmt_backoff: D3dkmtRetryBackoff::default(),
             prev_proc_running_100ns: HashMap::new(),
@@ -627,6 +682,8 @@ mod tests {
         assert!(!gs.sample().memory_usage_available);
         let stats = gs.sample_process_gpu(&[0, 4, std::process::id(), 999_999]);
         assert!(stats.is_empty());
+        gs.release_standby_resources();
+        assert!(gs.last_proc_sample.is_none());
     }
 
     #[test]

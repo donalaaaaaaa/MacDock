@@ -22,6 +22,20 @@ use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 /// `MIB_IF_ROW2::InterfaceAndOperStatusFlags` bit 1 (`FilterInterface`).
 const IF_FLAG_FILTER_INTERFACE: u8 = 0x02;
 
+/// Upper safety bound (32 MiB) for TCP/UDP extended owner-PID table allocations.
+const MAX_NET_TABLE_BYTES: usize = 32 * 1024 * 1024;
+
+pub(crate) fn next_net_table_alloc_len(size: u32) -> Option<usize> {
+    if size == 0 {
+        return None;
+    }
+    let sz = size as usize;
+    if sz > MAX_NET_TABLE_BYTES {
+        return None;
+    }
+    Some(sz.saturating_add(sz / 4).clamp(64, MAX_NET_TABLE_BYTES))
+}
+
 /// Per-process network socket counts (IPv4 + IPv6 combined).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PidNetworkStats {
@@ -122,10 +136,9 @@ impl NetworkSampler {
         }
     }
 
-    /// Sample live system RX/TX throughput (bytes/sec), active interface count, and per-PID socket counts.
-    ///
-    /// Requires no elevation and never panics on restricted hosts.
-    pub fn sample(&mut self) -> NetworkTelemetry {
+    /// Sample live system RX/TX throughput (bytes/sec) and active interface count without
+    /// enumerating per-PID TCP/UDP socket tables (lower 1 Hz overhead when `per_pid` is unused).
+    pub fn sample_throughput(&mut self) -> NetworkTelemetry {
         let now = Instant::now();
         let elapsed_secs = self
             .last_sample
@@ -143,18 +156,24 @@ impl NetworkSampler {
             }
         };
 
-        let mut per_pid: HashMap<u32, PidNetworkStats> = HashMap::new();
-        collect_tcp_v4_pids(&mut per_pid);
-        collect_tcp_v6_pids(&mut per_pid);
-        collect_udp_v4_pids(&mut per_pid);
-        collect_udp_v6_pids(&mut per_pid);
-
         NetworkTelemetry {
             rx_bytes_per_sec: rx_bps,
             tx_bytes_per_sec: tx_bps,
             active_interfaces,
-            per_pid,
+            per_pid: HashMap::new(),
         }
+    }
+
+    /// Sample live system RX/TX throughput (bytes/sec), active interface count, and per-PID socket counts.
+    ///
+    /// Requires no elevation and never panics on restricted hosts.
+    pub fn sample(&mut self) -> NetworkTelemetry {
+        let mut telemetry = self.sample_throughput();
+        collect_tcp_v4_pids(&mut telemetry.per_pid);
+        collect_tcp_v6_pids(&mut telemetry.per_pid);
+        collect_udp_v4_pids(&mut telemetry.per_pid);
+        collect_udp_v6_pids(&mut telemetry.per_pid);
+        telemetry
     }
 
     /// Only advance `last_sample` when `GetIfTable2` succeeded so a transient failure
@@ -243,7 +262,7 @@ fn query_extended_tcp_table(af: u32) -> Option<Vec<u8>> {
     }
 
     for _ in 0..3 {
-        let alloc_len = (size as usize).saturating_add((size as usize) / 4).max(64);
+        let alloc_len = next_net_table_alloc_len(size)?;
         let mut buf = vec![0u8; alloc_len];
         let mut req_size = alloc_len as u32;
         let rc = unsafe {
@@ -262,7 +281,11 @@ fn query_extended_tcp_table(af: u32) -> Option<Vec<u8>> {
             return Some(buf);
         }
         if rc == ERROR_INSUFFICIENT_BUFFER.0 {
-            size = req_size.max(size.saturating_mul(2));
+            let next_size = req_size.max(size.saturating_mul(2));
+            if next_size as usize > MAX_NET_TABLE_BYTES || next_size <= size {
+                return None;
+            }
+            size = next_size;
             continue;
         }
         return None;
@@ -281,7 +304,7 @@ fn query_extended_udp_table(af: u32) -> Option<Vec<u8>> {
     }
 
     for _ in 0..3 {
-        let alloc_len = (size as usize).saturating_add((size as usize) / 4).max(64);
+        let alloc_len = next_net_table_alloc_len(size)?;
         let mut buf = vec![0u8; alloc_len];
         let mut req_size = alloc_len as u32;
         let rc = unsafe {
@@ -300,7 +323,11 @@ fn query_extended_udp_table(af: u32) -> Option<Vec<u8>> {
             return Some(buf);
         }
         if rc == ERROR_INSUFFICIENT_BUFFER.0 {
-            size = req_size.max(size.saturating_mul(2));
+            let next_size = req_size.max(size.saturating_mul(2));
+            if next_size as usize > MAX_NET_TABLE_BYTES || next_size <= size {
+                return None;
+            }
+            size = next_size;
             continue;
         }
         return None;
@@ -459,5 +486,27 @@ mod tests {
         // Subsequent failure must preserve t1 so next delta spans the true interval.
         sampler.advance_sample_timestamp(t2, false);
         assert_eq!(sampler.last_sample, Some(t1));
+    }
+
+    #[test]
+    fn net_table_alloc_len_enforces_bounds() {
+        assert_eq!(next_net_table_alloc_len(0), None);
+        assert_eq!(next_net_table_alloc_len(16), Some(64));
+        assert_eq!(next_net_table_alloc_len(1000), Some(1250));
+        assert_eq!(
+            next_net_table_alloc_len(MAX_NET_TABLE_BYTES as u32),
+            Some(MAX_NET_TABLE_BYTES)
+        );
+        assert_eq!(next_net_table_alloc_len(MAX_NET_TABLE_BYTES as u32 + 1), None);
+        assert_eq!(next_net_table_alloc_len(u32::MAX), None);
+    }
+
+    #[test]
+    fn sample_throughput_skips_per_pid_enumeration() {
+        let mut sampler = NetworkSampler::new();
+        let snap = sampler.sample_throughput();
+        assert!(snap.per_pid.is_empty());
+        assert_eq!(snap.rx_bytes_per_sec, 0);
+        assert_eq!(snap.tx_bytes_per_sec, 0);
     }
 }
