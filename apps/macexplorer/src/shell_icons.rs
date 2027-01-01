@@ -9,8 +9,11 @@ use crate::fs_engine::DriveKind;
 
 /// Maximum number of cached shell icons (strictly bounded LRU).
 pub const MAX_SHELL_ICONS: usize = 256;
-/// Maximum number of cached WIC image thumbnails (strictly bounded LRU).
-pub const MAX_THUMBNAILS: usize = 128;
+/// Keep decoded BGRA pixels within 18 MiB even on a large, low-DPI desktop.
+const DEFAULT_THUMBNAILS: usize = 128;
+const THUMB_PIXEL_BUDGET: usize = 18 * 1024 * 1024 / 4;
+const MIN_THUMB_DIM: usize = 32;
+const MAX_THUMBNAILS: usize = THUMB_PIXEL_BUDGET / (MIN_THUMB_DIM * MIN_THUMB_DIM);
 /// Maximum icon bitmap dimension accepted from Win32 GDI (prevents OOM/overflow on malformed icons).
 pub const MAX_ICON_DIM: u32 = 1024;
 /// Maximum decoded thumbnail dimension in pixels (`<= 96x96` premultiplied BGRA).
@@ -19,6 +22,13 @@ pub const MAX_THUMB_DIM: u32 = 96;
 pub const MAX_THUMB_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// Maximum source image dimension accepted before scaling (prevents decompression bombs).
 pub const MAX_THUMB_SRC_DIM: u32 = 32_768;
+
+fn grid_cache_limits(visible_items: usize) -> (usize, u32) {
+    let slots = visible_items.clamp(DEFAULT_THUMBNAILS, MAX_THUMBNAILS);
+    let side = ((THUMB_PIXEL_BUDGET / slots) as f64).sqrt() as u32;
+    // Use coarse steps so small resizes do not repeatedly invalidate the cache.
+    (slots, (side / 16 * 16).min(MAX_THUMB_DIM))
+}
 
 /// Returns `true` for image formats supported by the WIC thumbnail decoder.
 pub fn is_supported_thumbnail_ext(path: &Path) -> bool {
@@ -104,6 +114,8 @@ pub fn icon_key_for_entry(is_dir: bool, path: &Path) -> ShellIconKey {
 pub struct BoundedLruCache<K, V> {
     capacity: usize,
     tick: u64,
+    frame_start: u64,
+    frame_slots: usize,
     map: HashMap<K, (u64, V)>,
 }
 
@@ -113,8 +125,24 @@ impl<K: Eq + Hash, V> BoundedLruCache<K, V> {
         Self {
             capacity: cap,
             tick: 0,
+            frame_start: 0,
+            frame_slots: cap,
             map: HashMap::with_capacity(cap.min(256)),
         }
+    }
+
+    // Count each key only once per paint. Once all slots are in use by this frame,
+    // a miss must use the fallback instead of evicting another visible item and retrying.
+    fn begin_frame(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+        if self.map.len() > self.capacity {
+            let mut ages: Vec<_> = self.map.values().map(|(tick, _)| *tick).collect();
+            let discard = ages.len() - self.capacity;
+            let cutoff = *ages.select_nth_unstable(discard).1;
+            self.map.retain(|_, (tick, _)| *tick >= cutoff);
+        }
+        self.frame_start = self.tick;
+        self.frame_slots = self.capacity;
     }
 
     #[cfg(test)]
@@ -136,6 +164,9 @@ impl<K: Eq + Hash, V> BoundedLruCache<K, V> {
         self.tick = self.tick.wrapping_add(1);
         let now = self.tick;
         if let Some((last_used, val)) = self.map.get_mut(key) {
+            if *last_used <= self.frame_start {
+                self.frame_slots = self.frame_slots.saturating_sub(1);
+            }
             *last_used = now;
             Some(val)
         } else {
@@ -147,6 +178,9 @@ impl<K: Eq + Hash, V> BoundedLruCache<K, V> {
         self.tick = self.tick.wrapping_add(1);
         let now = self.tick;
         if let Some(entry) = self.map.get_mut(&key) {
+            if entry.0 <= self.frame_start {
+                self.frame_slots = self.frame_slots.saturating_sub(1);
+            }
             *entry = (now, value);
             return;
         }
@@ -163,6 +197,7 @@ impl<K: Eq + Hash, V> BoundedLruCache<K, V> {
             });
         }
         self.map.insert(key, (now, value));
+        self.frame_slots = self.frame_slots.saturating_sub(1);
     }
 
     #[cfg(test)]
@@ -487,6 +522,7 @@ mod win_extract {
         lru: BoundedLruCache<ShellIconKey, Option<(u64, Arc<Pixmap>)>>,
         lru_large: BoundedLruCache<ShellIconKey, Option<(u64, Arc<Pixmap>)>>,
         thumb_lru: BoundedLruCache<ThumbKey, Option<(u64, Arc<Pixmap>)>>,
+        thumb_dim: u32,
         wic_factory: Option<IWICImagingFactory>,
         wic_init_attempted: bool,
     }
@@ -496,10 +532,25 @@ mod win_extract {
             Self {
                 lru: BoundedLruCache::new(MAX_SHELL_ICONS),
                 lru_large: BoundedLruCache::new(MAX_SHELL_ICONS),
-                thumb_lru: BoundedLruCache::new(MAX_THUMBNAILS),
+                thumb_lru: BoundedLruCache::new(DEFAULT_THUMBNAILS),
+                thumb_dim: MAX_THUMB_DIM,
                 wic_factory: None,
                 wic_init_attempted: false,
             }
+        }
+
+        pub fn begin_frame(&mut self) {
+            self.lru.begin_frame(MAX_SHELL_ICONS);
+            self.lru_large.begin_frame(MAX_SHELL_ICONS);
+        }
+
+        pub fn begin_grid(&mut self, visible_items: usize) {
+            let (slots, dim) = grid_cache_limits(visible_items);
+            if dim != self.thumb_dim {
+                self.thumb_lru.map.clear();
+                self.thumb_dim = dim;
+            }
+            self.thumb_lru.begin_frame(slots);
         }
 
         fn ensure_wic_factory(&mut self) -> Option<&IWICImagingFactory> {
@@ -522,6 +573,9 @@ mod win_extract {
             if let Some(cached) = self.lru.get(&key) {
                 return (cached.clone(), false);
             }
+            if self.lru.frame_slots == 0 {
+                return (None, false);
+            }
             if *remaining_budget == 0 {
                 return (None, true);
             }
@@ -538,6 +592,9 @@ mod win_extract {
             let key = icon_key_for_entry(is_dir, path);
             if let Some(cached) = self.lru_large.get(&key) {
                 return (cached.clone(), false);
+            }
+            if self.lru_large.frame_slots == 0 {
+                return (None, false);
             }
             if *remaining_budget == 0 {
                 return (None, true);
@@ -564,14 +621,18 @@ mod win_extract {
             if let Some(cached) = self.thumb_lru.get(&key) {
                 return (cached.clone(), false);
             }
+            if self.thumb_lru.frame_slots == 0 {
+                return (None, false);
+            }
             if *remaining_budget == 0 {
                 return (None, true);
             }
             *remaining_budget -= 1;
 
+            let dim = self.thumb_dim;
             let decoded = self
                 .ensure_wic_factory()
-                .and_then(|fac| decode_wic_thumbnail(fac, path, MAX_THUMB_DIM))
+                .and_then(|fac| decode_wic_thumbnail(fac, path, dim))
                 .map(|(w, h, pm)| {
                     let hkey = hash_key("me_thm", &[thumb_key_hash(&key), w as u64, h as u64]);
                     (hkey, Arc::new(pm))
@@ -650,16 +711,16 @@ mod win_extract {
             if let Some(cached) = self.lru.get(&key) {
                 return cached.clone();
             }
-            let extracted = query_shgfi_icon(root, FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_ICON | SHGFI_SMALLICON)
+            let extracted = query_shgfi_icon(root, FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_ICON | SHGFI_LARGEICON)
                 .or_else(|| {
                     query_shgfi_icon(
                         "drive",
                         FILE_ATTRIBUTE_DIRECTORY,
-                        SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+                        SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
                     )
                 })
                 .map(|(w, h, pm)| {
-                    let hkey = hash_key("me_ico", &[key_hash(&key), w as u64, h as u64]);
+                    let hkey = hash_key("me_ico_drv", &[key_hash(&key), w as u64, h as u64]);
                     (hkey, Arc::new(pm))
                 });
             self.lru.insert(key, extracted.clone());
@@ -678,6 +739,47 @@ pub use win_extract::ShellIconCache;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_keeps_decoded_pixels_bounded_for_large_views() {
+        for count in [1, 128, 512, 560, 2100, MAX_THUMBNAILS, usize::MAX] {
+            let (capacity, side) = grid_cache_limits(count);
+            assert!(capacity >= count.min(MAX_THUMBNAILS));
+            assert!((MIN_THUMB_DIM as u32..=MAX_THUMB_DIM).contains(&side));
+            assert!(capacity * (side as usize).pow(2) <= THUMB_PIXEL_BUDGET);
+        }
+    }
+
+    #[test]
+    fn static_thumbnail_grid_stops_requesting_more_frames_even_past_capacity() {
+        // A failed decode is cached too. Vary the key without requiring actual images or COM.
+        let path = std::env::temp_dir().join("macexplorer-thumbnail-cache-test").join("absent.jpg");
+        for items in [96, 187, 200, 560, MAX_THUMBNAILS + 100] {
+            let mut icons = ShellIconCache::new();
+            let per_frame = if items > MAX_THUMBNAILS { MAX_THUMBNAILS } else { 6 };
+            let mut attempts = 0;
+            for _ in 0..=items.div_ceil(per_frame) {
+                icons.begin_frame();
+                icons.begin_grid(items);
+                let mut remaining = per_frame;
+                let mut deferred = false;
+                for key in 0..items {
+                    deferred |= icons.get_thumbnail_budgeted(&path, key as u64, 1, &mut remaining).1;
+                }
+                attempts += per_frame - remaining;
+                if !deferred {
+                    break;
+                }
+            }
+            assert_eq!(attempts, items.min(MAX_THUMBNAILS));
+            icons.begin_grid(items);
+            let mut budget = 6;
+            for key in 0..items {
+                assert!(!icons.get_thumbnail_budgeted(&path, key as u64, 1, &mut budget).1);
+            }
+            assert_eq!(budget, 6);
+        }
+    }
 
     #[test]
     fn shell_icon_key_classifies_folders_extensions_and_unique_executables() {

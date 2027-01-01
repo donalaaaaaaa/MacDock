@@ -54,7 +54,8 @@ impl BootGuard {
         let Ok(raw) = fs::read_to_string(&self.path) else {
             return Vec::new();
         };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let raw = raw.trim_start_matches('\u{feff}');
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
             return Vec::new();
         };
         val.get("unclean_starts")

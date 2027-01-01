@@ -120,10 +120,10 @@ impl VirtualViewport {
         row as f32 * self.safe_row_height() - cur
     }
 
-    /// Map a viewport-local Y coordinate to a row index, if within bounds.
+    /// Map a viewport-local Y coordinate in `[0, viewport_height)` to a row index.
     pub fn hit_test(&self, local_y: f32) -> Option<usize> {
         let vh = self.safe_viewport_height();
-        if !local_y.is_finite() || local_y < 0.0 || local_y > vh || self.total_rows == 0 || vh <= 0.0 {
+        if !local_y.is_finite() || local_y < 0.0 || local_y >= vh || self.total_rows == 0 {
             return None;
         }
         let raw_scroll = if self.scroll_y.is_finite() { self.scroll_y } else { 0.0 };
@@ -177,6 +177,21 @@ mod tests {
         vp.ensure_row_visible(500_050);
         assert!(vp.row_y(500_050) + vp.row_height <= vp.viewport_height + 0.01);
         assert!(vp.scrollbar_thumb(560.0, 24.0).is_some());
+    }
+
+    #[test]
+    fn hit_test_excludes_the_bottom_edge_and_overscan_after_scrolling() {
+        let mut vp = VirtualViewport::new(40, 28.0, 476.0);
+        for first in [0, 3, 23] {
+            vp.set_scroll(first as f32 * vp.row_height);
+            assert_eq!(vp.hit_test(-1.0), None);
+            assert_eq!(vp.hit_test(0.0), Some(first));
+            assert_eq!(vp.hit_test(475.0), Some(first + 16));
+            assert_eq!(vp.hit_test(476.0), None);
+        }
+        vp.set_scroll(14.0);
+        assert_eq!(vp.hit_test(475.0), Some(17));
+        assert_eq!(vp.hit_test(476.0), None);
     }
 
     #[test]

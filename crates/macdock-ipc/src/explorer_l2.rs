@@ -95,12 +95,17 @@ pub struct ExplorerL2Status {
 
 impl ExplorerL2Status {
     fn value_is_macexplorer(val: &RegValue) -> bool {
-        match val {
-            RegValue::Sz(s) | RegValue::ExpandSz(s) => {
-                s.to_ascii_lowercase().contains("macexplorer.exe")
-            }
-            _ => false,
-        }
+        let (RegValue::Sz(command) | RegValue::ExpandSz(command)) = val else {
+            return false;
+        };
+        // A third-party handler can mention MacExplorer.exe in its arguments.
+        let command = command.trim_start();
+        let exe = match command.strip_prefix('"') {
+            Some(quoted) => quoted.split_once('"').map(|(path, _)| path),
+            None => command.split_whitespace().next(),
+        };
+        exe.and_then(|path| path.rsplit(['\\', '/']).next())
+            .is_some_and(|name| name.eq_ignore_ascii_case("MacExplorer.exe"))
     }
 
     fn value_clears_delegate_execute(val: &RegValue) -> bool {
@@ -516,97 +521,122 @@ fn enable_with_backend<R: RegBackend>(
     Ok(())
 }
 
+/// Returns true when removing our command without a snapshot. Verify the delegate
+/// first so a failure leaves the command identifiable for retry.
+fn restore_association<R: RegBackend>(
+    backend: &mut R,
+    subkey: &str,
+    saved_command: Option<&RegValue>,
+    saved_delegate: Option<&RegValue>,
+) -> Result<bool, &'static str> {
+    let (root, view) = (RegRoot::Hkcu, RegView::Native64);
+    let [command, delegate] = TARGET_VALUE_NAMES.map(|name| backend.read(root, view, subkey, name));
+    // After a lost manifest, re-enabling can snapshot our own command and empty
+    // delegate. Treat that pair as missing so a later disable cannot re-install it.
+    let stale_own_snapshot = saved_command.is_some_and(ExplorerL2Status::value_is_macexplorer);
+    let saved_command = saved_command.filter(|_| !stale_own_snapshot);
+    let saved_delegate = saved_delegate.filter(|value| {
+        !stale_own_snapshot || !ExplorerL2Status::value_clears_delegate_execute(value)
+    });
+    let cleanup = saved_command.is_none() && ExplorerL2Status::value_is_macexplorer(&command);
+    let target_command = match saved_command {
+        Some(value) => value,
+        None if cleanup => &RegValue::Absent,
+        None => &command,
+    };
+    let target_delegate = match saved_delegate {
+        Some(value) => value,
+        None if cleanup && ExplorerL2Status::value_clears_delegate_execute(&delegate) => {
+            &RegValue::Absent
+        }
+        None => &delegate,
+    };
+    for (name, current, target) in [
+        (EXPLORER_DELEGATE_EXECUTE_VALUE_NAME, &delegate, target_delegate),
+        (EXPLORER_DEFAULT_VALUE_NAME, &command, target_command),
+    ] {
+        if current != target && !backend.write(root, view, subkey, name, target) {
+            return Err(name);
+        }
+        let actual = backend.read(root, view, subkey, name);
+        if actual != *target
+            || (name.is_empty() && ExplorerL2Status::value_is_macexplorer(&actual))
+        {
+            return Err(name);
+        }
+    }
+    Ok(cleanup)
+}
+
 fn disable_with_backend<R: RegBackend>(
     backend: &mut R,
     manifest_path: &Path,
 ) -> Result<ExplorerL2DisableReport, ExplorerL2Error> {
-    let mut manifest_restored = 0usize;
-    let mut manifest_remaining = 0usize;
-
-    if manifest_path.is_file() {
-        let mut manifest = RestoreManifest::load(manifest_path);
-        let mut remaining = Vec::new();
-        for entry in manifest.entries.drain(..).rev() {
-            if entry.tag != EXPLORER_L2_MANIFEST_TAG {
-                remaining.push(entry);
-                continue;
-            }
-            if !is_allowed_restore_target(entry.root, &entry.subkey, &entry.value_name)
-                || entry.root != RegRoot::Hkcu
-                || entry.view != RegView::Native64
-                || !TARGET_SUBKEYS
+    let mut manifest = RestoreManifest::load(manifest_path);
+    let original_len = manifest.entries.len();
+    manifest.entries.retain(|entry| {
+        entry.tag != EXPLORER_L2_MANIFEST_TAG
+            || (entry.root == RegRoot::Hkcu
+                && entry.view == RegView::Native64
+                && is_allowed_restore_target(entry.root, &entry.subkey, &entry.value_name)
+                && TARGET_SUBKEYS
                     .iter()
                     .any(|s| entry.subkey.eq_ignore_ascii_case(s))
-                || !TARGET_VALUE_NAMES
+                && TARGET_VALUE_NAMES
                     .iter()
-                    .any(|v| entry.value_name.eq_ignore_ascii_case(v))
-            {
-                // Drop disallowed/tampered manifest entries instead of writing arbitrary registry keys.
-                continue;
+                    .any(|v| entry.value_name.eq_ignore_ascii_case(v)))
+    });
+    let mut report = ExplorerL2DisableReport {
+        manifest_restored: 0,
+        manifest_remaining: 0,
+        cleared_directory: false,
+        cleared_drive: false,
+    };
+    let mut cleanup_errors = Vec::new();
+    for subkey in TARGET_SUBKEYS {
+        let matches_subkey = |entry: &RegEntrySnapshot| {
+            entry.tag == EXPLORER_L2_MANIFEST_TAG && entry.subkey.eq_ignore_ascii_case(subkey)
+        };
+        let [command, delegate] = TARGET_VALUE_NAMES.map(|name| {
+            manifest
+                .entries
+                .iter()
+                .find(|entry| matches_subkey(entry) && entry.value_name.eq_ignore_ascii_case(name))
+                .map(|entry| &entry.previous)
+        });
+        match restore_association(backend, subkey, command, delegate) {
+            Ok(cleared) => {
+                let before = manifest.entries.len();
+                manifest.entries.retain(|entry| !matches_subkey(entry));
+                report.manifest_restored += before - manifest.entries.len();
+                report.cleared_directory |= cleared && subkey == EXPLORER_DIR_COMMAND_SUBKEY;
+                report.cleared_drive |= cleared && subkey == EXPLORER_DRIVE_COMMAND_SUBKEY;
             }
-            if backend.write(
-                entry.root,
-                entry.view,
-                &entry.subkey,
-                &entry.value_name,
-                &entry.previous,
-            ) {
-                manifest_restored += 1;
-            } else {
-                manifest_remaining += 1;
-                remaining.push(entry);
+            Err(name) if command.is_none() && delegate.is_none() => {
+                let value = if name.is_empty() { "(default)" } else { name };
+                cleanup_errors.push(format!(r"HKCU\{subkey} [{value}]"));
+            }
+            Err(_) => {
+                // Retain both snapshots even if the delegate already matched its baseline.
+                report.manifest_remaining +=
+                    manifest.entries.iter().filter(|e| matches_subkey(e)).count();
             }
         }
-        remaining.reverse();
-        manifest.entries = remaining;
+    }
+    if manifest.entries.len() != original_len {
         manifest
             .save_atomic(manifest_path)
             .map_err(|e| ExplorerL2Error::ManifestIo(e.to_string()))?;
     }
-
-    // Defensive cleanup of Directory, Drive, and Recycle Bin CLSID in case manifest was deleted
-    // or out of sync. Clears both (default) and DelegateExecute when removing a MacExplorer.exe
-    // override; never touches third-party handlers restored from manifest.
-    let mut cleared_directory = false;
-    let mut cleared_drive = false;
-    for subkey in TARGET_SUBKEYS {
-        let cur = backend.read(
-            RegRoot::Hkcu,
-            RegView::Native64,
-            subkey,
-            EXPLORER_DEFAULT_VALUE_NAME,
-        );
-        if ExplorerL2Status::value_is_macexplorer(&cur) {
-            let cleared_cmd = backend.write(
-                RegRoot::Hkcu,
-                RegView::Native64,
-                subkey,
-                EXPLORER_DEFAULT_VALUE_NAME,
-                &RegValue::Absent,
-            );
-            let _ = backend.write(
-                RegRoot::Hkcu,
-                RegView::Native64,
-                subkey,
-                EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
-                &RegValue::Absent,
-            );
-            if cleared_cmd {
-                if subkey == EXPLORER_DIR_COMMAND_SUBKEY {
-                    cleared_directory = true;
-                } else if subkey == EXPLORER_DRIVE_COMMAND_SUBKEY {
-                    cleared_drive = true;
-                }
-            }
-        }
+    if !cleanup_errors.is_empty() {
+        return Err(ExplorerL2Error::RegistryWriteFailed(format!(
+            "could not clear or verify {} association(s) ({}), {} manifest entries pending",
+            cleanup_errors.len(),
+            cleanup_errors.join(", "),
+            report.manifest_remaining
+        )));
     }
-
-    Ok(ExplorerL2DisableReport {
-        manifest_restored,
-        manifest_remaining,
-        cleared_directory,
-        cleared_drive,
-    })
+    Ok(report)
 }
 
 fn read_status_with_backend<R: RegBackend>(backend: &R) -> ExplorerL2Status {
@@ -661,17 +691,18 @@ pub fn enable_explorer_l2(exe_path: &Path, manifest_path: &Path) -> Result<(), E
     Ok(())
 }
 
-/// Disables HKCU Directory, Drive & Recycle Bin L2 Explorer takeover by replaying
-/// `RestoreManifest` (`tag = "explorer_l2"`) and defensively clearing any lingering MacExplorer
-/// command values.
+/// Restores HKCU Directory, Drive & Recycle Bin associations. Check `manifest_remaining`
+/// for the number of snapshots retained for retry. Cleanup failures without snapshots
+/// return `ExplorerL2Error::RegistryWriteFailed`.
 pub fn disable_explorer_l2(
     manifest_path: &Path,
 ) -> Result<ExplorerL2DisableReport, ExplorerL2Error> {
     let mut reg = LiveWindowsReg;
-    let report = disable_with_backend(&mut reg, manifest_path)?;
+    let result = disable_with_backend(&mut reg, manifest_path);
+    // Other associations may already have changed when one fails.
     #[cfg(windows)]
     notify_shell_assoc_changed();
-    Ok(report)
+    result
 }
 
 /// Reads the current live HKCU `Directory`, `Drive`, and Recycle Bin CLSID `shell\open\command`
@@ -778,6 +809,7 @@ mod tests {
         fail_drive_writes: bool,
         fail_target: Option<(String, String)>,
         deny_all_writes: bool,
+        ignore_writes: bool,
         write_calls: usize,
     }
 
@@ -841,6 +873,9 @@ mod tests {
 
             if self.deny_all_writes {
                 return false;
+            }
+            if self.ignore_writes {
+                return true;
             }
             if self.fail_drive_writes
                 && subkey.eq_ignore_ascii_case(EXPLORER_DRIVE_COMMAND_SUBKEY)
@@ -1449,6 +1484,129 @@ mod tests {
         assert_eq!(remaining_manifest.entries.len(), 1);
         assert_eq!(remaining_manifest.entries[0].tag, "taskmgr_ifeo");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disable_retries_both_snapshots_when_one_value_fails_to_restore() {
+        let dir = unique_temp_dir("retry_pair");
+        let exe = dir.join("MacExplorer.exe");
+        fs::write(&exe, b"stub").unwrap();
+        let manifest = RestoreManifest::manifest_path(&dir);
+        let key = EXPLORER_DIR_COMMAND_SUBKEY;
+        let command = RegValue::ExpandSz(r#""%ProgramFiles%\Files.exe" "%1""#.into());
+        let delegate = RegValue::Sz("{11dbb47c-a525-400b-9e80-a54615a090c0}".into());
+
+        for failed_name in TARGET_VALUE_NAMES {
+            let mut reg = MockReg::default();
+            reg.write(RegRoot::Hkcu, RegView::Native64, key, "", &command);
+            reg.write(RegRoot::Hkcu, RegView::Native64, key, "DelegateExecute", &delegate);
+            let before = read_status_with_backend(&reg);
+            enable_with_backend(&mut reg, &exe, &manifest, true).unwrap();
+            reg.fail_target = Some((key.into(), failed_name.into()));
+
+            let partial = disable_with_backend(&mut reg, &manifest).unwrap();
+            assert_eq!((partial.manifest_restored, partial.manifest_remaining), (4, 2));
+            assert!(!partial.cleared_directory);
+            let pending = RestoreManifest::load(&manifest);
+            assert_eq!(pending.entries.len(), 2);
+            assert!(pending.entries.iter().all(|entry| entry.subkey == key));
+            let status = read_status_with_backend(&reg);
+            assert!(status.is_directory_active(), "the menu must still offer disable");
+            if failed_name.is_empty() {
+                assert_eq!(status.directory_delegate_execute, delegate);
+            }
+
+            reg.fail_target = None;
+            reg.ignore_writes = true;
+            let unverified = disable_with_backend(&mut reg, &manifest).unwrap();
+            assert_eq!(unverified.manifest_remaining, 2);
+            assert_eq!(RestoreManifest::load(&manifest), pending);
+
+            reg.ignore_writes = false;
+            let retry = disable_with_backend(&mut reg, &manifest).unwrap();
+            assert_eq!((retry.manifest_restored, retry.manifest_remaining), (2, 0));
+            assert_eq!(read_status_with_backend(&reg), before);
+            assert!(RestoreManifest::load(&manifest).entries.is_empty());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disable_after_reenabling_with_a_lost_manifest_does_not_reapply_our_command() {
+        let dir = unique_temp_dir("replaced_manifest");
+        let exe = dir.join("MacExplorer.exe");
+        fs::write(&exe, b"stub").unwrap();
+        let mut reg = MockReg::default();
+        let original = read_status_with_backend(&reg);
+        enable_with_backend(&mut reg, &exe, &dir.join("old.json"), true).unwrap();
+        let manifest = dir.join("current.json");
+        enable_with_backend(&mut reg, &exe, &manifest, true).unwrap();
+        let report = disable_with_backend(&mut reg, &manifest).unwrap();
+        assert_eq!(report.manifest_remaining, 0);
+        assert_eq!(read_status_with_backend(&reg), original);
+        assert!(RestoreManifest::load(&manifest).entries.is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disable_without_manifest_reports_failed_deletes_and_can_retry() {
+        let dir = unique_temp_dir("retry_cleanup");
+        let exe = dir.join("MacExplorer.exe");
+        fs::write(&exe, b"stub").unwrap();
+        let manifest = RestoreManifest::manifest_path(&dir);
+        let mut reg = MockReg::default();
+        enable_with_backend(&mut reg, &exe, &manifest, true).unwrap();
+        fs::remove_file(&manifest).unwrap();
+
+        reg.deny_all_writes = true;
+        let err = disable_with_backend(&mut reg, &manifest).unwrap_err();
+        assert!(matches!(err, ExplorerL2Error::RegistryWriteFailed(_)));
+        for key in TARGET_SUBKEYS {
+            assert!(err.to_string().contains(key));
+        }
+        assert!(read_status_with_backend(&reg).is_fully_active());
+
+        reg.deny_all_writes = false;
+        let rb = EXPLORER_RECYCLE_BIN_COMMAND_SUBKEY;
+        reg.fail_target = Some((rb.into(), "DelegateExecute".into()));
+        let err = disable_with_backend(&mut reg, &manifest).unwrap_err();
+        assert!(err.to_string().contains("DelegateExecute"));
+        let status = read_status_with_backend(&reg);
+        assert!(!status.is_directory_active() && !status.is_drive_active());
+        assert!(status.is_recycle_bin_active() && status.is_recycle_bin_delegate_overridden());
+
+        reg.fail_target = Some((rb.into(), String::new()));
+        assert!(disable_with_backend(&mut reg, &manifest).is_err());
+        assert!(read_status_with_backend(&reg).is_recycle_bin_active());
+        reg.fail_target = None;
+        reg.ignore_writes = true;
+        assert!(disable_with_backend(&mut reg, &manifest).is_err());
+        reg.ignore_writes = false;
+        disable_with_backend(&mut reg, &manifest).unwrap();
+        assert!(!read_status_with_backend(&reg).is_macdock_active());
+        assert!(!manifest.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disable_without_manifest_keeps_third_party_commands_and_nonempty_delegates() {
+        let dir = unique_temp_dir("keep_third_party");
+        let manifest = RestoreManifest::manifest_path(&dir);
+        let mut reg = MockReg::default();
+        let ours = format_shell_open_command(&dir.join("MacExplorer.exe"));
+        let other = RegValue::Sz(r#""C:\Tools\OtherMacExplorer.exe" "MacExplorer.exe""#.into());
+        let delegate = RegValue::Sz("{11111111-2222-3333-4444-555555555555}".into());
+        let (root, view) = (RegRoot::Hkcu, RegView::Native64);
+        reg.write(root, view, EXPLORER_DIR_COMMAND_SUBKEY, "", &ours);
+        reg.write(root, view, EXPLORER_DIR_COMMAND_SUBKEY, "DelegateExecute", &delegate);
+        reg.write(root, view, EXPLORER_DRIVE_COMMAND_SUBKEY, "", &other);
+
+        let report = disable_with_backend(&mut reg, &manifest).unwrap();
+        assert!(report.cleared_directory && !report.cleared_drive);
+        let status = read_status_with_backend(&reg);
+        assert_eq!(status.directory_delegate_execute, delegate);
+        assert_eq!(status.drive_command, other);
         let _ = fs::remove_dir_all(&dir);
     }
 

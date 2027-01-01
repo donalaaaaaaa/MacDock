@@ -1,17 +1,21 @@
-//! Low-overhead DXGI GPU hardware telemetry (adapter name, Dedicated & Shared VRAM usage/budget)
+//! DXGI adapter identity and capacity, PDH adapter-wide dedicated and shared memory usage,
 //! plus per-process GPU VRAM/utilization telemetry via dynamically loaded `gdi32.dll!D3DKMTQueryStatistics`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Interface, PCSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+use windows::core::{w, Interface, HSTRING, PCSTR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LUID};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::Performance::{
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetRawCounterValue, PdhOpenQueryW,
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_RAW_COUNTER,
+};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 const D3DKMT_QUERYSTATISTICS_ADAPTER: u32 = 0;
@@ -170,15 +174,99 @@ struct D3dkmtAdapterMeta {
     node_count: u32,
 }
 
+// Address the same physical node (0) as DXGI, independently of adapter enumeration order.
+fn adapter_memory_path(luid: LUID, counter: &str) -> String {
+    format!(
+        r"\GPU Adapter Memory(luid_0x{:08X}_0x{:08X}_phys_0)\{counter}",
+        luid.HighPart as u32, luid.LowPart
+    )
+}
+
+fn adapter_memory_bytes(dedicated: PDH_RAW_COUNTER, shared: PDH_RAW_COUNTER) -> Option<(u64, u64)> {
+    // PDH can succeed with a missing instance. Both gauges must contain valid byte counts.
+    let bytes = |raw: PDH_RAW_COUNTER| match raw.CStatus {
+        PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA => u64::try_from(raw.FirstValue).ok(),
+        _ => None,
+    };
+    Some((bytes(dedicated)?, bytes(shared)?))
+}
+
+struct AdapterMemoryQuery {
+    query: isize,
+    dedicated: isize,
+    shared: isize,
+}
+
+impl AdapterMemoryQuery {
+    fn open(luid: LUID) -> Option<Self> {
+        let mut query = 0;
+        if unsafe { PdhOpenQueryW(None, 0, &mut query) } != ERROR_SUCCESS.0 {
+            return None;
+        }
+        let mut counters = Self {
+            query,
+            dedicated: 0,
+            shared: 0,
+        };
+        let dedicated = HSTRING::from(adapter_memory_path(luid, "Dedicated Usage"));
+        let shared = HSTRING::from(adapter_memory_path(luid, "Shared Usage"));
+        unsafe {
+            if PdhAddEnglishCounterW(query, &dedicated, 0, &mut counters.dedicated) != ERROR_SUCCESS.0
+                || PdhAddEnglishCounterW(query, &shared, 0, &mut counters.shared) != ERROR_SUCCESS.0
+            {
+                return None;
+            }
+        }
+        Some(counters)
+    }
+
+    fn sample(&self) -> Option<(u64, u64)> {
+        let mut dedicated = PDH_RAW_COUNTER::default();
+        let mut shared = PDH_RAW_COUNTER::default();
+        unsafe {
+            if PdhCollectQueryData(self.query) != ERROR_SUCCESS.0
+                || PdhGetRawCounterValue(self.dedicated, None, &mut dedicated) != ERROR_SUCCESS.0
+                || PdhGetRawCounterValue(self.shared, None, &mut shared) != ERROR_SUCCESS.0
+            {
+                return None;
+            }
+        }
+        adapter_memory_bytes(dedicated, shared)
+    }
+}
+
+impl Drop for AdapterMemoryQuery {
+    fn drop(&mut self) {
+        // Closing the query also releases any counters added before a partial setup failure.
+        unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GpuTelemetry {
     pub adapter_name: String,
+    /// Both adapter-wide usage counters are valid, including legitimate zero readings.
+    pub memory_usage_available: bool,
     pub dedicated_used_bytes: u64,
+    /// DXGI budget for the calling process only.
     pub dedicated_budget_bytes: u64,
     pub dedicated_total_bytes: u64,
     pub shared_used_bytes: u64,
     pub shared_total_bytes: u64,
+    /// Valid when memory_usage_available is true and dedicated_total_bytes is nonzero.
     pub vram_pct: f32,
+}
+
+impl GpuTelemetry {
+    fn set_memory_usage(&mut self, usage: Option<(u64, u64)>) {
+        self.memory_usage_available = usage.is_some();
+        (self.dedicated_used_bytes, self.shared_used_bytes) = usage.unwrap_or_default();
+        self.vram_pct = if self.dedicated_total_bytes > 0 {
+            (self.dedicated_used_bytes as f64 * 100.0 / self.dedicated_total_bytes as f64).min(100.0) as f32
+        } else {
+            0.0
+        };
+    }
 }
 
 /// Per-process GPU memory commitment and engine utilization snapshot.
@@ -192,6 +280,7 @@ pub struct ProcessGpuStats {
 pub struct GpuSampler {
     adapter: Option<(IDXGIAdapter3, String, u64, u64)>,
     adapter_luid: Option<LUID>,
+    memory_query: Mutex<Option<AdapterMemoryQuery>>,
     d3dkmt_meta: Option<D3dkmtAdapterMeta>,
     d3dkmt_backoff: D3dkmtRetryBackoff,
     prev_proc_running_100ns: HashMap<u32, u64>,
@@ -250,11 +339,21 @@ impl GpuSampler {
         Self {
             adapter,
             adapter_luid,
+            memory_query: Mutex::new(None),
             d3dkmt_meta: None,
             d3dkmt_backoff: D3dkmtRetryBackoff::default(),
             prev_proc_running_100ns: HashMap::new(),
             last_proc_sample: None,
         }
+    }
+
+    fn sample_adapter_memory(&self) -> Option<(u64, u64)> {
+        // Reuse one query across ticks and keep the two reads in the same collection.
+        let mut query = self.memory_query.lock().ok()?;
+        if query.is_none() {
+            *query = AdapterMemoryQuery::open(self.adapter_luid?);
+        }
+        query.as_ref()?.sample()
     }
 
     pub fn sample(&self) -> GpuTelemetry {
@@ -264,23 +363,18 @@ impl GpuSampler {
                 ..Default::default()
             };
         };
-        let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        let mut non_local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        unsafe {
-            let _ = ad3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local);
-            let _ = ad3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut non_local);
-        }
-        let denom = if ded_total > 0 { ded_total } else { local.Budget.max(1) };
-        let vram_pct = ((local.CurrentUsage as f64 / denom as f64) * 100.0).clamp(0.0, 100.0) as f32;
-        GpuTelemetry {
+        let mut info = GpuTelemetry {
             adapter_name: name.clone(),
-            dedicated_used_bytes: local.CurrentUsage,
-            dedicated_budget_bytes: local.Budget,
             dedicated_total_bytes: ded_total,
-            shared_used_bytes: non_local.CurrentUsage,
             shared_total_bytes: shr_total,
-            vram_pct,
+            ..Default::default()
+        };
+        let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        if unsafe { ad3.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local) }.is_ok() {
+            info.dedicated_budget_bytes = local.Budget;
         }
+        info.set_memory_usage(self.sample_adapter_memory());
+        info
     }
 
     /// Sample per-process GPU VRAM usage (dedicated/shared bytes) and utilization percentage
@@ -444,6 +538,69 @@ mod tests {
     }
 
     #[test]
+    fn adapter_memory_paths_select_the_full_dxgi_luid() {
+        let mut luid = LUID {
+            HighPart: 0,
+            LowPart: 0x12c03,
+        };
+        assert_eq!(
+            adapter_memory_path(luid, "Dedicated Usage"),
+            r"\GPU Adapter Memory(luid_0x00000000_0x00012C03_phys_0)\Dedicated Usage"
+        );
+        luid.HighPart = -2;
+        assert_eq!(
+            adapter_memory_path(luid, "Shared Usage"),
+            r"\GPU Adapter Memory(luid_0xFFFFFFFE_0x00012C03_phys_0)\Shared Usage"
+        );
+    }
+
+    #[test]
+    fn adapter_memory_requires_two_valid_nonnegative_gauges() {
+        use windows::Win32::System::Performance::PDH_CSTATUS_NO_INSTANCE;
+
+        let dedicated = PDH_RAW_COUNTER {
+            CStatus: PDH_CSTATUS_NEW_DATA,
+            FirstValue: 5 << 30,
+            ..Default::default()
+        };
+        let mut shared = PDH_RAW_COUNTER {
+            CStatus: PDH_CSTATUS_VALID_DATA,
+            ..Default::default()
+        };
+        assert_eq!(adapter_memory_bytes(dedicated, shared), Some((5 << 30, 0)));
+        shared.FirstValue = -1;
+        assert_eq!(adapter_memory_bytes(dedicated, shared), None);
+        shared.FirstValue = 42;
+        shared.CStatus = PDH_CSTATUS_NO_INSTANCE;
+        assert_eq!(adapter_memory_bytes(dedicated, shared), None);
+        assert_eq!(adapter_memory_bytes(shared, dedicated), None);
+    }
+
+    #[test]
+    fn adapter_memory_pct_uses_capacity_and_distinguishes_zero_from_unavailable() {
+        let mut info = GpuTelemetry {
+            dedicated_total_bytes: 8000,
+            dedicated_budget_bytes: 4000,
+            ..Default::default()
+        };
+        info.set_memory_usage(Some((1500, 80)));
+        assert!(info.memory_usage_available);
+        assert_eq!(info.vram_pct, 18.75);
+        assert_eq!(info.shared_used_bytes, 80);
+        info.set_memory_usage(None);
+        assert!(!info.memory_usage_available);
+        assert_eq!((info.dedicated_used_bytes, info.shared_used_bytes, info.vram_pct), (0, 0, 0.0));
+        info.set_memory_usage(Some((0, 0)));
+        assert!(info.memory_usage_available);
+        info.set_memory_usage(Some((9000, 0)));
+        assert_eq!(info.vram_pct, 100.0);
+        info.dedicated_total_bytes = 0;
+        info.set_memory_usage(Some((1500, 80)));
+        assert_eq!(info.vram_pct, 0.0);
+        assert_eq!(info.dedicated_used_bytes, 1500);
+    }
+
+    #[test]
     fn d3dkmt_struct_layout_matches_wddm_x64_abi() {
         #[cfg(target_pointer_width = "64")]
         {
@@ -461,11 +618,13 @@ mod tests {
         let mut gs = GpuSampler {
             adapter: None,
             adapter_luid: None,
+            memory_query: Mutex::new(None),
             d3dkmt_meta: None,
             d3dkmt_backoff: D3dkmtRetryBackoff::default(),
             prev_proc_running_100ns: HashMap::new(),
             last_proc_sample: None,
         };
+        assert!(!gs.sample().memory_usage_available);
         let stats = gs.sample_process_gpu(&[0, 4, std::process::id(), 999_999]);
         assert!(stats.is_empty());
     }

@@ -373,7 +373,8 @@ impl RestoreManifest {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let raw = raw.trim_start_matches('\u{feff}');
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
             return Self::default();
         };
         let mut entries = Vec::new();
@@ -674,6 +675,35 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["restore_manifest.json"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_strips_utf8_bom_saved_by_windows_editors() {
+        let dir = std::env::temp_dir().join(format!(
+            "macdock_restore_bom_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let manifest_path = RestoreManifest::manifest_path(&dir);
+
+        let mut m = RestoreManifest::default();
+        m.record_once(RegEntrySnapshot {
+            tag: "explorer_l2".into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: crate::explorer_l2::EXPLORER_DIR_COMMAND_SUBKEY.into(),
+            value_name: "".into(),
+            previous: RegValue::Sz(r#""C:\ThirdParty\FM.exe" "%1""#.into()),
+        });
+        m.save_atomic(&manifest_path).expect("save manifest");
+        let body = fs::read_to_string(&manifest_path).expect("read manifest");
+        fs::write(&manifest_path, format!("\u{feff}{body}")).expect("write bom manifest");
+
+        let loaded = RestoreManifest::load(&manifest_path);
+        assert_eq!(loaded, m);
 
         let _ = fs::remove_dir_all(&dir);
     }

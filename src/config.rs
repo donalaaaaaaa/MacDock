@@ -318,7 +318,8 @@ impl Config {
                             .filter_map(|v| v.as_str().map(str::to_string))
                             .filter(|s| is_safe_pinned_target(s))
                             .collect();
-                        if !list.is_empty() {
+                        // An explicit [] means the user unpinned every app.
+                        if arr.is_empty() || !list.is_empty() {
                             return Self { pinned: list };
                         }
                     } else {
@@ -426,6 +427,25 @@ mod tests {
         );
         assert!(format_autostart_command(Path::new(r"\\evil\share\MacDock.exe"), false).is_none());
         assert!(format_autostart_command(Path::new("C:\\Bad\"Path\\MacDock.exe"), false).is_none());
+    }
+
+    #[test]
+    fn saved_empty_pins_survive_reload_but_missing_and_legacy_pins_are_initialized() {
+        let dir = std::env::temp_dir().join(format!("macdock_empty_pins_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        Config { pinned: Vec::new() }.save_to_path(&path);
+        let loaded = Config::load_from_path(&path, || panic!("rediscovered pins after unpinning all"));
+        assert!(loaded.pinned.is_empty());
+
+        for json in [r#"{"version":1,"pinned":[]}"#, r#"{"version":2}"#] {
+            std::fs::write(&path, json).unwrap();
+            let loaded = Config::load_from_path(&path, || vec![r"C:\Apps\default.exe".into()]);
+            assert_eq!(loaded.pinned, [r"C:\Apps\default.exe"]);
+        }
+        let backup = std::fs::read_to_string(path.with_extension("json.corrupt")).unwrap();
+        assert_eq!(backup, r#"{"version":2}"#);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

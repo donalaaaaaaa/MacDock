@@ -58,16 +58,47 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 const APP_NAME: &str = "MacDock";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const PAYLOAD_EXE: &[u8] = include_bytes!(env!("MACDOCK_EMBED_EXE"));
-const PAYLOAD_TASKMGR_EXE: &[u8] = include_bytes!(env!("MACDOCK_EMBED_TASKMGR_EXE"));
-const PAYLOAD_EXPLORER_EXE: &[u8] = include_bytes!(env!("MACDOCK_EMBED_EXPLORER_EXE"));
-const PAYLOAD_IFEO_SHIM_EXE: &[u8] = include_bytes!(env!("MACDOCK_EMBED_IFEO_SHIM_EXE"));
+#[cfg(any(not(test), macdock_supplied_payloads))]
+const PAYLOAD_BINARIES: [&[u8]; 4] = [
+    include_bytes!(env!("MACDOCK_EMBED_EXE")),
+    include_bytes!(env!("MACDOCK_EMBED_TASKMGR_EXE")),
+    include_bytes!(env!("MACDOCK_EMBED_EXPLORER_EXE")),
+    include_bytes!(env!("MACDOCK_EMBED_IFEO_SHIM_EXE")),
+];
+
+// Distinct, non-PE fixtures for clean-checkout unit tests only.
+#[cfg(all(test, not(macdock_supplied_payloads)))]
+const PAYLOAD_BINARIES: [&[u8]; 4] = [
+    &[b'D'; 1025],
+    &[b'T'; 2050],
+    &[b'E'; 3075],
+    &[b'S'; 4100],
+];
+
+const fn is_pe_image(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 || !matches!(bytes, [b'M', b'Z', ..]) {
+        return false;
+    }
+    let offset = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+    offset >= 64 && offset <= bytes.len() && matches!(bytes.split_at(offset).1, [b'P', b'E', 0, 0, ..])
+}
+
+// Enforce the payload check even for a manual installer build or -SkipTests.
+#[cfg(not(test))]
+const _: () = {
+    let mut i = 0;
+    while i < PAYLOAD_BINARIES.len() {
+        assert!(is_pe_image(PAYLOAD_BINARIES[i]), "Invalid MacDock PE payload");
+        i += 1;
+    }
+};
+
 const PAYLOAD_NILESOFT_SHELL: &[u8] = include_bytes!("../../nilesoft/shell.nss");
 const PAYLOAD_NILESOFT_THEME: &[u8] = include_bytes!("../../nilesoft/theme.nss");
 const PAYLOAD_NILESOFT_MODIFY: &[u8] = include_bytes!("../../nilesoft/modify.nss");
 const PAYLOAD_NILESOFT_ARCHIVE: &[u8] = include_bytes!("../../nilesoft/archive.nss");
 const PAYLOAD_GUIDE_MD: &str = include_str!("../../docs/使用说明.md");
-const RESTORE_CMD: &str = "@echo off\r\nchcp 65001 >nul\r\n\"%~dp0MacDock.exe\" --restore\r\necho Windows 11 原生任务栏已恢复。\r\ntimeout /t 2 >nul\r\n";
+const RESTORE_CMD: &str = include_str!("../../scripts/restore-taskbar.cmd");
 
 fn installed_payload_filenames() -> [&'static str; 4] {
     [
@@ -80,12 +111,7 @@ fn installed_payload_filenames() -> [&'static str; 4] {
 
 fn installed_payload_binaries() -> [(&'static str, &'static [u8]); 4] {
     let names = installed_payload_filenames();
-    [
-        (names[0], PAYLOAD_EXE),
-        (names[1], PAYLOAD_TASKMGR_EXE),
-        (names[2], PAYLOAD_EXPLORER_EXE),
-        (names[3], PAYLOAD_IFEO_SHIM_EXE),
-    ]
+    std::array::from_fn(|i| (names[i], PAYLOAD_BINARIES[i]))
 }
 
 fn estimated_install_size_kb(uninst_bytes: usize) -> u32 {
@@ -492,6 +518,7 @@ fn resolve_trusted_restore_exe(self_exe: &Path) -> Option<PathBuf> {
 
 fn check_ifeo_disable_result(
     res: Result<macdock_ipc::ifeo::IfeoDisableReport, macdock_ipc::ifeo::IfeoError>,
+    still_active: bool,
 ) -> Option<String> {
     match res {
         Ok(report) => {
@@ -505,6 +532,8 @@ fn check_ifeo_disable_result(
                     "任务管理器 IFEO 恢复清单仍有 {} 项未能还原。",
                     report.manifest_remaining
                 ))
+            } else if still_active {
+                Some("复查发现任务管理器 IFEO 接管仍在生效。".to_string())
             } else {
                 None
             }
@@ -515,6 +544,7 @@ fn check_ifeo_disable_result(
 
 fn check_explorer_l2_disable_result(
     res: Result<macdock_ipc::explorer_l2::ExplorerL2DisableReport, macdock_ipc::explorer_l2::ExplorerL2Error>,
+    still_active: bool,
 ) -> Option<String> {
     match res {
         Ok(report) => {
@@ -523,6 +553,8 @@ fn check_explorer_l2_disable_result(
                     "文件资源管理器接管恢复清单仍有 {} 项未能还原。",
                     report.manifest_remaining
                 ))
+            } else if still_active {
+                Some("复查发现文件资源管理器接管仍在生效。".to_string())
             } else {
                 None
             }
@@ -1048,67 +1080,89 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
 }
 
 fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Result<(), String> {
-    stop_running_apps();
-
     let install_dir = explicit_dir
         .or_else(read_existing_install_dir)
         .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
         .ok_or_else(|| "未找到已安装的 MacDock 目录".to_string())?;
     validate_install_dir(&install_dir)?;
     ensure_path_chain_no_reparse(&install_dir)?;
+    stop_running_apps();
 
     // SECURITY (P0): NEVER execute MacDock.exe from the unprivileged HKCU InstallLocation!
     // Resolve MacDock.exe strictly from the uninstaller's own executable directory after
     // verifying directory trust and non-reparse-point safety.
-    if let Some(trusted_restore_exe) = std::env::current_exe()
+    let restore = std::env::current_exe()
         .ok()
         .and_then(|cur| resolve_trusted_restore_exe(&cur))
-    {
-        let _ = Command::new(&trusted_restore_exe)
-            .arg("--restore")
-            .creation_flags(CREATE_NO_WINDOW.0)
-            .status();
+        .map(|exe| {
+            Command::new(exe)
+                .arg("--restore")
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .status()
+        });
+
+    finish_uninstall(&install_dir, restore, touch_system, rollback_takeovers, unregister_windows)
+}
+
+fn rollback_takeovers(install_dir: &Path) -> [Option<String>; 2] {
+    let local_data = install_dir.join("data");
+    let data_dir = if install_dir.join("portable.flag").is_file() || local_data.join("config.json").is_file() {
+        local_data
+    } else {
+        std::env::var_os("APPDATA")
+            .map(|dir| PathBuf::from(dir).join("WinBarA"))
+            .unwrap_or(local_data)
+    };
+    let manifest = macdock_ipc::restore::RestoreManifest::manifest_path(&data_dir);
+    let ifeo = macdock_ipc::ifeo::disable_taskmgr_ifeo(&manifest);
+    let explorer = macdock_ipc::explorer_l2::disable_explorer_l2(&manifest);
+    [
+        check_ifeo_disable_result(ifeo, macdock_ipc::ifeo::is_taskmgr_ifeo_enabled()),
+        check_explorer_l2_disable_result(explorer, macdock_ipc::explorer_l2::is_explorer_l2_enabled()),
+    ]
+}
+
+fn unregister_windows() {
+    if let Some(desktop) = known_folder(&FOLDERID_Desktop) {
+        let _ = fs::remove_file(desktop.join("MacDock.lnk"));
+    }
+    if let Some(programs) = known_folder(&FOLDERID_Programs) {
+        let sm_dir = programs.join(APP_NAME);
+        for &lnk in STARTMENU_ALLOWLIST_FILES {
+            let _ = fs::remove_file(sm_dir.join(lnk));
+        }
+        if fs::read_dir(&sm_dir).map(|mut rd| rd.next().is_none()).unwrap_or(false) {
+            let _ = fs::remove_dir(&sm_dir);
+        }
     }
 
-    let mut failures: Vec<String> = Vec::new();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_SET_VALUE, &mut hkey).is_ok() {
+            let _ = RegDeleteValueW(hkey, RUN_VALUE);
+            let _ = RegCloseKey(hkey);
+        }
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_SUBKEY);
+    }
+}
 
+fn finish_uninstall(
+    install_dir: &Path,
+    restore: Option<std::io::Result<std::process::ExitStatus>>,
+    touch_system: bool,
+    rollback: impl FnOnce(&Path) -> [Option<String>; 2],
+    unregister: impl FnOnce(),
+) -> Result<(), String> {
+    if let Some(result) = restore {
+        let status = result.map_err(|e| format!("无法运行 MacDock.exe --restore：{e}"))?;
+        if !status.success() {
+            return Err(format!("MacDock.exe --restore 恢复失败 ({status})，请重试卸载。"));
+        }
+    }
     if touch_system {
-        if let Some(desktop) = known_folder(&FOLDERID_Desktop) {
-            let _ = fs::remove_file(desktop.join("MacDock.lnk"));
-        }
-        if let Some(programs) = known_folder(&FOLDERID_Programs) {
-            let sm_dir = programs.join(APP_NAME);
-            for &lnk in STARTMENU_ALLOWLIST_FILES {
-                let _ = fs::remove_file(sm_dir.join(lnk));
-            }
-            if fs::read_dir(&sm_dir).map(|mut rd| rd.next().is_none()).unwrap_or(false) {
-                let _ = fs::remove_dir(&sm_dir);
-            }
-        }
-
-        unsafe {
-            let mut hkey = HKEY::default();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_SET_VALUE, &mut hkey).is_ok() {
-                let _ = RegDeleteValueW(hkey, RUN_VALUE);
-                let _ = RegCloseKey(hkey);
-            }
-            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_SUBKEY);
-        }
-
-        let manifest_path = std::env::var_os("APPDATA")
-            .map(|a| macdock_ipc::restore::RestoreManifest::manifest_path(&PathBuf::from(a).join("WinBarA")))
-            .unwrap_or_else(|| install_dir.join("data").join("restore_manifest.json"));
-
-        // Dual-view (64-bit + WOW6432Node) HKLM IFEO cleanup for taskmgr.exe
-        if let Some(err) = check_ifeo_disable_result(macdock_ipc::ifeo::disable_taskmgr_ifeo(&manifest_path)) {
-            failures.push(err);
-        }
-
-        // HKCU Directory & Drive L2 Explorer takeover rollback
-        if let Some(err) =
-            check_explorer_l2_disable_result(macdock_ipc::explorer_l2::disable_explorer_l2(&manifest_path))
-        {
-            failures.push(err);
+        let failures: Vec<_> = rollback(install_dir).into_iter().flatten().collect();
+        if !failures.is_empty() {
+            return Err(failures.join("\n"));
         }
     }
 
@@ -1117,25 +1171,22 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
     let running_from_inside = std::env::current_exe()
         .ok()
         .and_then(|cur| fs::canonicalize(cur).ok())
-        .zip(fs::canonicalize(&install_dir).ok())
+        .zip(fs::canonicalize(install_dir).ok())
         .is_some_and(|(cur, dir)| cur.starts_with(&dir));
 
-    if let Err(err) = remove_allowlisted_contents(&install_dir, running_from_inside) {
-        failures.push(err);
+    remove_allowlisted_contents(install_dir, running_from_inside)?;
+    if touch_system {
+        unregister();
     }
 
-    if running_from_inside && ensure_not_reparse_point(&install_dir).is_ok() {
-        if let Ok(raw) = build_self_delete_cmd_arg(&uninst, &install_dir) {
+    if running_from_inside && ensure_not_reparse_point(install_dir).is_ok() {
+        if let Ok(raw) = build_self_delete_cmd_arg(&uninst, install_dir) {
             let _ = Command::new(system_cmd_exe())
                 .current_dir(std::env::temp_dir())
                 .raw_arg(raw)
                 .creation_flags(CREATE_NO_WINDOW.0)
                 .spawn();
         }
-    }
-
-    if !failures.is_empty() {
-        return Err(failures.join("\n"));
     }
 
     Ok(())
@@ -2092,7 +2143,7 @@ mod tests {
             cleared_wow6432: false,
             needs_elevation: true,
         };
-        assert!(check_ifeo_disable_result(Ok(elev_report)).is_some());
+        assert!(check_ifeo_disable_result(Ok(elev_report), false).is_some());
 
         let ok_ifeo = macdock_ipc::ifeo::IfeoDisableReport {
             manifest_restored: 2,
@@ -2101,7 +2152,8 @@ mod tests {
             cleared_wow6432: true,
             needs_elevation: false,
         };
-        assert!(check_ifeo_disable_result(Ok(ok_ifeo)).is_none());
+        assert!(check_ifeo_disable_result(Ok(ok_ifeo.clone()), true).is_some());
+        assert!(check_ifeo_disable_result(Ok(ok_ifeo), false).is_none());
 
         let partial_l2 = macdock_ipc::explorer_l2::ExplorerL2DisableReport {
             manifest_restored: 1,
@@ -2109,7 +2161,7 @@ mod tests {
             cleared_directory: true,
             cleared_drive: false,
         };
-        assert!(check_explorer_l2_disable_result(Ok(partial_l2)).is_some());
+        assert!(check_explorer_l2_disable_result(Ok(partial_l2), false).is_some());
 
         let ok_l2 = macdock_ipc::explorer_l2::ExplorerL2DisableReport {
             manifest_restored: 2,
@@ -2117,7 +2169,68 @@ mod tests {
             cleared_directory: true,
             cleared_drive: true,
         };
-        assert!(check_explorer_l2_disable_result(Ok(ok_l2)).is_none());
+        assert!(check_explorer_l2_disable_result(Ok(ok_l2.clone()), true).is_some());
+        assert!(check_explorer_l2_disable_result(Ok(ok_l2), false).is_none());
+    }
+
+    #[test]
+    fn failed_restore_preserves_registration_and_recovery_files_until_retry() {
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let dir = std::env::temp_dir().join(format!("macdock_uninstall_retry_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("data")).unwrap();
+        let files = [
+            "Uninstall.exe",
+            "MacDock.exe",
+            "MacExplorer.exe",
+            "MacTaskMgr.exe",
+            "macdock-ifeo-shim.exe",
+            "恢复原生任务栏.cmd",
+            "恢复原生任务管理器_IFEO.reg",
+            "data/restore_manifest.json",
+        ];
+        for file in files {
+            fs::write(dir.join(file), b"original").unwrap();
+        }
+
+        for failure in [Err(ErrorKind::PermissionDenied.into()), Ok(ExitStatus::from_raw(1223))] {
+            let err = finish_uninstall(
+                &dir,
+                Some(failure),
+                true,
+                |_| panic!("failed --restore must stop before further changes"),
+                || panic!("unregistered after failed --restore"),
+            ).unwrap_err();
+            assert!(err.contains("--restore"));
+        }
+
+        let err = finish_uninstall(
+            &dir,
+            Some(Ok(ExitStatus::from_raw(0))),
+            true,
+            |_| {
+                let failed = macdock_ipc::explorer_l2::ExplorerL2Error::RegistryWriteFailed("DelegateExecute".into());
+                [None, check_explorer_l2_disable_result(Err(failed), false)]
+            },
+            || panic!("unregistered after failed rollback"),
+        ).unwrap_err();
+        assert!(err.contains("DelegateExecute"));
+        for file in files {
+            assert_eq!(fs::read(dir.join(file)).unwrap(), b"original");
+        }
+
+        let mut registered = true;
+        finish_uninstall(
+            &dir,
+            Some(Ok(ExitStatus::from_raw(0))),
+            true,
+            |_| [None, None],
+            || registered = false,
+        ).unwrap();
+        assert!(!registered);
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -2141,11 +2254,10 @@ mod tests {
 
         let binaries = installed_payload_binaries();
         for (name, bytes) in binaries {
-            assert!(
-                bytes.len() > 2 && &bytes[..2] == b"MZ",
-                "embedded payload {name} must be a valid PE binary"
-            );
+            assert_eq!(is_pe_image(bytes), cfg!(macdock_supplied_payloads), "unexpected payload {name}");
         }
+        #[cfg(not(macdock_supplied_payloads))]
+        assert_eq!(binaries.map(|(_, bytes)| bytes[0]), *b"DTES");
 
         let all_bins_bytes: usize = binaries.iter().map(|(_, data)| data.len()).sum();
         let extra_bytes = PAYLOAD_NILESOFT_SHELL.len()
@@ -2158,7 +2270,7 @@ mod tests {
 
         let base_kb = estimated_install_size_kb(0);
         assert_eq!(base_kb, (all_bins_bytes + extra_bytes).div_ceil(1024) as u32);
-        assert!(base_kb > (PAYLOAD_EXE.len() / 1024) as u32);
+        assert!(base_kb > (binaries[0].1.len() / 1024) as u32);
 
         let sample_uninst_bytes = 512 * 1024;
         assert_eq!(

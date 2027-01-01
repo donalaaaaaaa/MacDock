@@ -37,8 +37,8 @@ use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyS
 use windows::Win32::UI::Shell::{
     BHID_PropertyStore, BHID_SFUIObject, IExtractIconW, IShellItem, IShellItemImageFactory,
     SHCreateItemFromIDList, SHCreateItemFromParsingName, SHDefExtractIconW, SHEmptyRecycleBinW,
-    SHFileOperationW, SHQueryRecycleBinW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_NOERRORUI, FO_DELETE, GIL_NOTFILENAME, SHFILEOPSTRUCTW, SHQUERYRBINFO,
+    SHFileOperationW, SHQueryRecycleBinW, ShellExecuteW, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING,
+    FO_DELETE, GIL_NOTFILENAME, SHFILEOPSTRUCTW, SHQUERYRBINFO,
     SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK,
     SIIGBF_ICONONLY,
 };
@@ -63,6 +63,7 @@ const PKEY_AUMID: PROPERTYKEY = PROPERTYKEY {
     fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
     pid: 5,
 };
+const WINDOWS_EXPLORER_APP: &str = r"shell:AppsFolder\Microsoft.Windows.Explorer";
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -80,12 +81,19 @@ pub fn window_pid(h: HWND) -> u32 {
 }
 
 fn store_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
+    store_string_allow_empty(store, key).filter(|s| !s.is_empty())
+}
+
+fn store_string_allow_empty(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
     unsafe {
         let pv = store.GetValue(key).ok()?;
+        if pv.is_empty() {
+            return Some(String::new());
+        }
         let p = PropVariantToStringAlloc(&pv).ok()?;
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const c_void));
-        s.filter(|s| !s.is_empty())
+        s
     }
 }
 
@@ -109,8 +117,36 @@ pub fn link_arguments(parsing: &str) -> Option<String> {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
         let store: IPropertyStore = item.BindToHandler(None, &BHID_PropertyStore).ok()?;
-        store_string(&store, &PKEY_LINK_ARGUMENTS)
+        // An empty argument list is distinct from a failed property read.
+        store_string_allow_empty(&store, &PKEY_LINK_ARGUMENTS)
     }
+}
+
+fn is_explorer_path_or_app(target: &str) -> bool {
+    let path = target.replace('/', r"\");
+    path.eq_ignore_ascii_case(WINDOWS_EXPLORER_APP)
+        || path.eq_ignore_ascii_case(&system_root_exe("explorer.exe"))
+}
+
+/// Route only a plain Windows Explorer launch. A shortcut may specify a folder or /select.
+pub fn is_windows_explorer_target(target: &str) -> bool {
+    if !crate::config::is_safe_pinned_target(target) {
+        return false;
+    }
+    if target.to_ascii_lowercase().ends_with(".lnk") {
+        return link_target(target).is_some_and(|exe| is_explorer_path_or_app(&exe))
+            && link_arguments(target).is_some_and(|args| args.trim().is_empty());
+    }
+    is_explorer_path_or_app(target)
+}
+
+fn pinned_apps_folder_target(path: &str) -> Option<String> {
+    let apps = format!(r"shell:AppsFolder\{}", item_aumid(path)?);
+    // Importing only the AUMID would discard a shortcut's specific destination.
+    if apps.eq_ignore_ascii_case(WINDOWS_EXPLORER_APP) && !is_windows_explorer_target(path) {
+        return None;
+    }
+    Some(apps)
 }
 
 /// Safely normalize a dropped or pinned `.lnk` shortcut:
@@ -123,8 +159,7 @@ pub fn normalize_shortcut_target(path: &str) -> String {
     if crate::config::is_unc_or_device_path(path) || !path.to_ascii_lowercase().ends_with(".lnk") {
         return path.to_string();
     }
-    if let Some(aumid) = item_aumid(path) {
-        let apps = format!(r"shell:AppsFolder\{aumid}");
+    if let Some(apps) = pinned_apps_folder_target(path) {
         if crate::config::is_safe_pinned_target(&apps)
             && display_name(&apps).is_some()
             && extract_icon(&apps, 32).is_some()
@@ -132,8 +167,7 @@ pub fn normalize_shortcut_target(path: &str) -> String {
             return apps;
         }
     }
-    let has_args = link_arguments(path).is_some_and(|a| !a.trim().is_empty());
-    if !has_args {
+    if link_arguments(path).is_some_and(|args| args.trim().is_empty()) {
         if let Some(exe) = link_target(path)
             .filter(|e| !crate::config::is_unc_or_device_path(e) && std::path::Path::new(e).is_file())
         {
@@ -322,10 +356,7 @@ fn resolve_pidl_to_target(pidl_bytes: &[u8]) -> Option<String> {
                     && !crate::config::is_unc_or_device_path(s)
                     && std::path::Path::new(s).exists()
             }) {
-                if let Some(aumid) = item_aumid(&path) {
-                    return Some(format!(r"shell:AppsFolder\{aumid}"));
-                }
-                return Some(path);
+                return Some(pinned_apps_folder_target(&path).unwrap_or(path));
             }
         }
         // 2. Check PropertyStore AUMID (for MSIX / Store / UWP pinned apps like ChatGPT/Codex)
@@ -407,7 +438,7 @@ pub fn discover_pinned_apps() -> Vec<String> {
 
     if out.is_empty() {
         for cand in [
-            r"shell:AppsFolder\Microsoft.Windows.Explorer",
+            WINDOWS_EXPLORER_APP,
             r"shell:AppsFolder\MSEdge",
             r"shell:AppsFolder\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
             r"shell:AppsFolder\windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
@@ -1288,23 +1319,30 @@ pub fn format_recycle_tooltip(items: u64, bytes: u64) -> String {
 }
 
 /// Move local files/folders dragged onto the Dock Trash icon into the Windows Recycle Bin (`FOF_ALLOWUNDO`).
-pub fn move_paths_to_recycle_bin(hwnd: HWND, paths: &[String]) -> bool {
+pub fn move_paths_to_recycle_bin(hwnd: HWND, paths: &[String]) -> Result<bool, String> {
+    move_paths_to_recycle_bin_with(hwnd, paths, |op| unsafe { SHFileOperationW(op) })
+}
+
+fn move_paths_to_recycle_bin_with(
+    hwnd: HWND,
+    paths: &[String],
+    operate: impl FnOnce(&mut SHFILEOPSTRUCTW) -> i32,
+) -> Result<bool, String> {
+    if paths.is_empty() {
+        return Ok(false);
+    }
     let mut zz: Vec<u16> = Vec::new();
-    let mut valid_count = 0usize;
-    for raw in paths {
-        let p = raw.trim();
-        if p.is_empty()
+    for p in paths {
+        // FOF_ALLOWUNDO needs full paths. Reject the whole drop before acting on a subset.
+        if !std::path::Path::new(p).is_absolute()
+            || p.contains(['*', '?'])
             || p.chars().any(|c| c.is_control())
             || crate::config::is_unc_or_device_path(p)
         {
-            continue;
+            return Err("请拖入带有完整本地路径的文件或文件夹。".into());
         }
         zz.extend(p.encode_utf16());
         zz.push(0);
-        valid_count += 1;
-    }
-    if valid_count == 0 {
-        return false;
     }
     zz.push(0);
 
@@ -1313,11 +1351,17 @@ pub fn move_paths_to_recycle_bin(hwnd: HWND, paths: &[String]) -> bool {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(zz.as_ptr()),
         pTo: PCWSTR::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI).0 as u16,
+        fFlags: (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING).0 as u16,
         ..Default::default()
     };
-    let rc = unsafe { SHFileOperationW(&mut op) };
-    rc == 0 && !op.fAnyOperationsAborted.as_bool()
+    let rc = operate(&mut op);
+    if op.fAnyOperationsAborted.as_bool() {
+        Ok(false)
+    } else if rc != 0 {
+        Err(format!("移动到回收站失败（错误码 {rc}）"))
+    } else {
+        Ok(true)
+    }
 }
 
 /// Empty the Windows Recycle Bin using Windows' standard confirmation dialog (zero accidental loss).
@@ -1350,6 +1394,85 @@ pub fn open_native_recycle_bin() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_target_matches_only_the_system_path_or_exact_apps_folder_id() {
+        let explorer = system_root_exe("explorer.exe");
+        assert!(is_windows_explorer_target(&explorer));
+        assert!(is_windows_explorer_target(&explorer.to_ascii_uppercase().replace('\\', "/")));
+        assert!(is_windows_explorer_target(r"shell:AppsFolder\Microsoft.Windows.Explorer"));
+        assert!(is_windows_explorer_target("SHELL:AppsFolder/microsoft.windows.explorer"));
+        assert!(!is_windows_explorer_target("explorer.exe"));
+        assert!(!is_windows_explorer_target(r"C:\Apps\explorer.exe"));
+        assert!(!is_windows_explorer_target(r"shell:AppsFolder\Microsoft.Windows.Explorer.Other"));
+        assert!(!is_windows_explorer_target(&format!("{explorer} /select,x")));
+    }
+
+    #[test]
+    fn explorer_shortcuts_keep_their_specific_target_even_with_an_explorer_aumid() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, IPersistFile, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        let dir = std::env::temp_dir().join(format!("macdock_links_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let explorer = system_root_exe("explorer.exe");
+        let other = dir.join("explorer.exe");
+        std::fs::write(&other, []).unwrap();
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        assert!(!is_windows_explorer_target(dir.join("missing.lnk").to_str().unwrap()));
+        for (name, target, args, expected) in [
+            ("plain.lnk", explorer.as_str(), "", true),
+            ("folder.lnk", explorer.as_str(), r"/select,C:\sample", false),
+            ("other.lnk", other.to_str().unwrap(), "", false),
+        ] {
+            let path = dir.join(name);
+            let path = path.to_str().unwrap();
+            unsafe {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+                link.SetPath(PCWSTR(wide(target).as_ptr())).unwrap();
+                if !args.is_empty() {
+                    link.SetArguments(PCWSTR(wide(args).as_ptr())).unwrap();
+                }
+                let store: IPropertyStore = link.cast().unwrap();
+                let id = windows::core::PROPVARIANT::from("Microsoft.Windows.Explorer");
+                store.SetValue(&PKEY_AUMID, &id).unwrap();
+                let file: IPersistFile = link.cast().unwrap();
+                file.Save(PCWSTR(wide(path).as_ptr()), true).unwrap();
+            }
+            assert_eq!(item_aumid(path).as_deref(), Some("Microsoft.Windows.Explorer"));
+            assert_eq!(is_windows_explorer_target(path), expected, "{name}");
+            assert_eq!(pinned_apps_folder_target(path).is_some(), expected, "{name}");
+            if !args.is_empty() {
+                assert_eq!(normalize_shortcut_target(path), path);
+            }
+        }
+        unsafe { CoUninitialize() };
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recycle_drop_requests_permanent_delete_warning_and_reports_incomplete_operations() {
+        let paths = [r"C:\drop\one.txt".into(), r"C:\drop\two".into()];
+        for (rc, aborted, success) in [(0, false, true), (0, true, false), (5, false, false)] {
+            let result = move_paths_to_recycle_bin_with(HWND::default(), &paths, |op| {
+                assert_eq!(op.wFunc, FO_DELETE);
+                assert_eq!(op.fFlags, (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING).0 as u16);
+                op.fAnyOperationsAborted = BOOL::from(aborted);
+                rc
+            });
+            assert_eq!(result.is_err(), rc != 0);
+            assert_eq!(result.unwrap_or(false), success);
+        }
+    }
+
+    #[test]
+    fn recycle_drop_rejects_invalid_batches_before_submitting_any_files() {
+        for invalid in ["", "relative.txt", r"\\host\share\x", r"C:\drop\*", "C:\\drop\\x\0y"] {
+            let paths = [r"C:\drop\one.txt".into(), invalid.into()];
+            let result = move_paths_to_recycle_bin_with(HWND::default(), &paths, |_| panic!("unexpected delete"));
+            assert!(result.is_err());
+        }
+    }
 
     #[test]
     fn format_recycle_tooltip_handles_empty_and_units() {

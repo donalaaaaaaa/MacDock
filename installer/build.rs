@@ -162,15 +162,22 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     println!("cargo:rerun-if-changed=build.rs");
 
+    // Cargo shares this build script between normal builds and unit tests.
+    // The release pipeline supplies explicit paths to exercise the real payloads in tests.
+    println!("cargo:rustc-check-cfg=cfg(macdock_supplied_payloads)");
+    let supplied = PAYLOADS.iter().any(|(key, _, _)| {
+        env::var_os(key).is_some_and(|path| !path.is_empty())
+    });
+    if supplied {
+        println!("cargo:rustc-cfg=macdock_supplied_payloads");
+    }
     for (env_var, default_bin, emit_var) in PAYLOADS {
         println!("cargo:rerun-if-env-changed={env_var}");
         let payload_exe = resolve_payload_exe(&root_dir, env_var, default_bin);
-        println!("cargo:rerun-if-changed={}", payload_exe.display());
-        assert!(
-            payload_exe.is_file(),
-            "Payload binary ({default_bin}) not found at {}. Run `cargo build --release -p winbar-a -p mactaskmgr -p macexplorer -p macdock-ifeo-shim` first.",
-            payload_exe.display()
-        );
+        if supplied {
+            assert!(payload_exe.is_file(), "Missing payload {default_bin}: {}", payload_exe.display());
+        }
+        // include_bytes! tracks the files in every build that actually embeds them.
         println!("cargo:rustc-env={emit_var}={}", payload_exe.display());
     }
 

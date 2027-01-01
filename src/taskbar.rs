@@ -27,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const ABS_AUTOHIDE: isize = 1;
+const TASKBAR_STATE_MASK: isize = ABS_AUTOHIDE | windows::Win32::UI::Shell::ABS_ALWAYSONTOP as isize;
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const WINEVENT_OUTOFCONTEXT: u32 = 0;
 
@@ -149,6 +150,7 @@ fn read_backup_from(path: &Path) -> Option<isize> {
         .trim()
         .parse::<isize>()
         .ok()
+        .filter(|state| state & !TASKBAR_STATE_MASK == 0)
 }
 
 fn save_backup_once_at(path: &Path, state: isize) {
@@ -172,10 +174,22 @@ fn peek_backup() -> Option<isize> {
     read_backup_from(&p)
 }
 
-fn clear_backup() {
-    if let Some(p) = state_backup_path() {
-        let _ = std::fs::remove_file(p);
+fn restore_saved_state(
+    original: Option<isize>,
+    backup: Option<&Path>,
+    set_state: impl FnOnce(isize) -> bool,
+) -> bool {
+    // A running instance may already have restored and removed its backup before --restore.
+    let Some(state) = original.or_else(|| backup.and_then(read_backup_from)) else {
+        return true;
+    };
+    if !set_state(state) {
+        return false;
     }
+    if let Some(path) = backup {
+        let _ = std::fs::remove_file(path);
+    }
+    true
 }
 
 fn appbar_data(h: HWND, state: isize) -> APPBARDATA {
@@ -316,11 +330,11 @@ pub fn unreserve_bottom() {
     }
 }
 
-pub fn restore(force: bool) {
+pub fn restore(force: bool) -> bool {
     unreserve_bottom();
     let hidden = HIDDEN.swap(false, Ordering::AcqRel);
     if !hidden && !force {
-        return;
+        return true;
     }
     unwatch();
     // Resolve explorer_taskbar() BEFORE clearing the on-disk crash backup so a temporary
@@ -329,21 +343,26 @@ pub fn restore(force: bool) {
         if hidden {
             HIDDEN.store(true, Ordering::Release);
         }
-        return;
+        return false;
     };
-    let restore_state = if HAS_ORIGINAL.swap(false, Ordering::AcqRel) {
-        ORIGINAL_STATE.load(Ordering::Acquire)
-    } else {
-        peek_backup().unwrap_or(0)
-    };
+    let original = HAS_ORIGINAL
+        .load(Ordering::Acquire)
+        .then(|| ORIGINAL_STATE.load(Ordering::Acquire));
+    let restored = restore_saved_state(original, state_backup_path().as_deref(), |state| {
+        let mut d = appbar_data(main, state);
+        unsafe { SHAppBarMessage(ABM_SETSTATE, &mut d) != 0 }
+    });
+    if restored {
+        HAS_ORIGINAL.store(false, Ordering::Release);
+    } else if hidden {
+        HIDDEN.store(true, Ordering::Release);
+    }
     unsafe {
-        let mut d = appbar_data(main, restore_state);
-        SHAppBarMessage(ABM_SETSTATE, &mut d);
         for b in all_bars() {
             let _ = ShowWindow(b, SW_SHOW);
         }
     }
-    clear_backup();
+    restored
 }
 
 /// Pure fullscreen geometry & window-class classifier supporting borderless games,
@@ -673,6 +692,41 @@ mod tests {
         assert_eq!(read_backup_from(&path), Some(0));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_restore_only_writes_a_known_taskbar_state_once() {
+        let path = std::env::temp_dir().join(format!("macdock_restore_{}.txt", std::process::id()));
+        for (state, has_backup) in [(0, true), (ABS_AUTOHIDE, true), (ABS_AUTOHIDE, false)] {
+            if has_backup {
+                save_backup_once_at(&path, state);
+            }
+            let mut writes = Vec::new();
+            let mut set_state = |value| {
+                writes.push(value);
+                true
+            };
+            assert!(restore_saved_state(Some(state), Some(&path), &mut set_state));
+            assert!(!path.exists());
+            assert!(restore_saved_state(None, Some(&path), &mut set_state));
+            assert_eq!(writes, [state]);
+        }
+    }
+
+    #[test]
+    fn crash_restore_retries_failed_writes_and_skips_invalid_backups() {
+        let path = std::env::temp_dir().join(format!("macdock_crash_restore_{}.txt", std::process::id()));
+        save_backup_once_at(&path, ABS_AUTOHIDE);
+        assert!(!restore_saved_state(None, Some(&path), |_| false));
+        assert_eq!(read_backup_from(&path), Some(ABS_AUTOHIDE));
+        assert!(restore_saved_state(None, Some(&path), |state| state == ABS_AUTOHIDE));
+        assert!(!path.exists());
+
+        for invalid in ["invalid", "-1", "4"] {
+            std::fs::write(&path, invalid).unwrap();
+            restore_saved_state(None, Some(&path), |_| panic!("invalid taskbar state"));
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

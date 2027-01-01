@@ -8,7 +8,7 @@ mod fs_engine;
 mod recycle_bin;
 mod shell_icons;
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -21,7 +21,8 @@ use context_menu::{
 use fs_engine::{
     breadcrumbs, classify_file, clear_system_clipboard_if_cut, clipboard_sequence_number, compress_paths_to_zip,
     create_new_folder, delete_items, enumerate_dir, enumerate_drives, enumerate_zip_entries, extract_zip_to_folder,
-    filter_and_sort, format_drive_gb, format_size, has_system_clipboard_files, is_unc_or_device_path, is_zip_path,
+    filter_and_sort, format_drive_gb, format_size, has_system_clipboard_files, is_already_in_dir,
+    is_unc_or_device_path, is_zip_path,
     open_in_native_explorer, open_recycle_bin, open_terminal_here, open_with_shell, paste_items,
     paths_on_same_drive, quick_places, read_system_clipboard_files, rename_item, resolve_user_location,
     show_properties, transfer_items_to_dir, write_system_clipboard_files, ClipboardMode, DirWatcher, DriveInfo,
@@ -60,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, ShowWindowAsync, TranslateMessage, CS_DBLCLKS, HMENU,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     ICON_BIG, ICON_SMALL, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
@@ -89,7 +90,7 @@ struct RectF {
 
 impl RectF {
     fn contains(self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
     }
 }
 
@@ -173,12 +174,12 @@ impl GridMetrics {
             return None;
         }
         let col = (rel_x / stride_x).floor() as usize;
-        if col >= self.cols || (rel_x - col as f32 * stride_x) > self.cell_w {
+        if col >= self.cols || (rel_x - col as f32 * stride_x) >= self.cell_w {
             return None;
         }
         let abs_y = local_y + scroll_y.max(0.0);
         let row = (abs_y / self.row_stride).floor() as usize;
-        if (abs_y - row as f32 * self.row_stride) > self.cell_h {
+        if (abs_y - row as f32 * self.row_stride) >= self.cell_h {
             return None;
         }
         let idx = row.checked_mul(self.cols)?.checked_add(col)?;
@@ -244,10 +245,11 @@ enum DangerConfirmKind {
     EmptyRecycleBin,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct DangerConfirmState {
     kind: DangerConfirmKind,
     armed_at: Instant,
+    selection: HashSet<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,6 +306,8 @@ struct ExplorerTab {
     sort_desc: bool,
     scroll_y: f32,
     selected_names: HashSet<String>,
+    selection_totals: OnceCell<(usize, u64)>,
+    archive_bytes: u64,
     anchor_row: Option<usize>,
     cursor_row: Option<usize>,
     load_error: Option<String>,
@@ -325,6 +329,8 @@ impl ExplorerTab {
             sort_desc: is_recycle,
             scroll_y: 0.0,
             selected_names: HashSet::new(),
+            selection_totals: OnceCell::new(),
+            archive_bytes: 0,
             anchor_row: None,
             cursor_row: None,
             load_error: None,
@@ -339,6 +345,47 @@ impl ExplorerTab {
         } else {
             entry.name.clone()
         }
+    }
+
+    fn is_selected(&self, entry: &FsEntry) -> bool {
+        if matches!(self.location, Location::RecycleBin) {
+            self.selected_names.contains(entry.path.to_string_lossy().as_ref())
+        } else {
+            self.selected_names.contains(&entry.name)
+        }
+    }
+
+    fn selection_mut(&mut self) -> &mut HashSet<String> {
+        self.selection_totals.take();
+        &mut self.selected_names
+    }
+
+    fn defer_selection_for_drag(&self, row: usize, ctrl: bool, shift: bool) -> bool {
+        matches!(self.location, Location::Dir(_))
+            && !ctrl
+            && !shift
+            && self.selected_names.len() > 1
+            && self.filtered.get(row).is_some_and(|&idx| self.is_selected(&self.entries[idx]))
+    }
+
+    fn selection_totals(&self) -> (usize, u64) {
+        *self.selection_totals.get_or_init(|| {
+            if self.selected_names.is_empty() {
+                return (0, 0);
+            }
+            let mut count = 0;
+            let mut bytes = 0u64;
+            for &idx in &self.filtered {
+                let entry = &self.entries[idx];
+                if self.is_selected(entry) {
+                    count += 1;
+                    if !entry.is_dir {
+                        bytes = bytes.saturating_add(entry.size);
+                    }
+                }
+            }
+            (count, bytes)
+        })
     }
 
     fn reload(&mut self, show_hidden: bool) {
@@ -413,6 +460,11 @@ impl ExplorerTab {
                 }
             }
         }
+        self.archive_bytes = if matches!(self.location, Location::RecycleBin | Location::ZipArchive(_)) {
+            self.entries.iter().fold(0u64, |total, entry| total.saturating_add(entry.size))
+        } else {
+            0
+        };
         self.rebuild_filter(show_hidden);
     }
 
@@ -425,14 +477,15 @@ impl ExplorerTab {
             self.sort_key,
             self.sort_desc,
         );
-        // Prune vanished selections
+        // A reload can change sizes even when all the selected names survive.
+        self.selection_totals.take();
         if !self.selected_names.is_empty() {
-            let valid: HashSet<String> = self
+            self.selected_names = self
                 .filtered
                 .iter()
+                .filter(|&&idx| self.is_selected(&self.entries[idx]))
                 .map(|&idx| self.selection_key_for(&self.entries[idx]))
                 .collect();
-            self.selected_names.retain(|n| valid.contains(n));
         }
         if let Some(cur) = self.cursor_row {
             if self.filtered.is_empty() {
@@ -461,7 +514,7 @@ impl ExplorerTab {
         }
         self.search.clear();
         self.scroll_y = 0.0;
-        self.selected_names.clear();
+        self.selection_mut().clear();
         self.anchor_row = None;
         self.cursor_row = None;
         self.reload(show_hidden);
@@ -501,7 +554,7 @@ impl ExplorerTab {
         self.filtered
             .iter()
             .map(|&idx| &self.entries[idx])
-            .filter(|e| self.selected_names.contains(&self.selection_key_for(e)))
+            .filter(|entry| self.is_selected(entry))
             .collect()
     }
 
@@ -513,7 +566,7 @@ impl ExplorerTab {
             .iter()
             .filter_map(|&idx| {
                 let entry = self.entries.get(idx)?;
-                if self.selected_names.contains(&self.selection_key_for(entry)) {
+                if self.is_selected(entry) {
                     self.recycle_entries.get(idx).cloned()
                 } else {
                     None
@@ -588,6 +641,11 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 
 fn key_down(vk: u16) -> bool {
     unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+fn is_repeated_delete(vk: u16, key_data: isize) -> bool {
+    // WM_KEYDOWN bit 30 distinguishes auto-repeat from a fresh key press.
+    vk == VK_DELETE.0 && key_data & (1 << 30) != 0
 }
 
 impl ExplorerApp {
@@ -737,12 +795,19 @@ impl ExplorerApp {
     }
 
     fn is_confirm_armed(&self, kind: DangerConfirmKind) -> bool {
-        self.danger_confirm
-            .is_some_and(|c| c.kind == kind && c.armed_at.elapsed() < DANGER_CONFIRM_WINDOW)
+        self.danger_confirm.as_ref().is_some_and(|c| {
+            c.kind == kind
+                && c.armed_at.elapsed() < DANGER_CONFIRM_WINDOW
+                && c.selection == self.tab().selected_names
+        })
     }
 
     fn disarm_confirm(&mut self) {
-        if self.danger_confirm.take().is_some() && !self.smoke_only {
+        if self.danger_confirm.take().is_none() {
+            return;
+        }
+        self.status_msg = None;
+        if !self.smoke_only {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_CONFIRM_RESET);
             }
@@ -753,6 +818,7 @@ impl ExplorerApp {
         self.danger_confirm = Some(DangerConfirmState {
             kind,
             armed_at: Instant::now(),
+            selection: self.tab().selected_names.clone(),
         });
         if !self.smoke_only {
             unsafe {
@@ -769,14 +835,18 @@ impl ExplorerApp {
         }
     }
 
-    fn open_new_tab(&mut self, loc: Location) {
-        let show_hidden = self.show_hidden;
-        self.tabs.push(ExplorerTab::new(loc, show_hidden));
-        self.active_tab = self.tabs.len() - 1;
+    fn location_changed(&mut self) {
+        self.cancel_drag();
         self.focus = InputFocus::None;
         self.dismiss_ctx_menu();
         self.disarm_confirm();
         self.sync_watcher();
+    }
+
+    fn open_new_tab(&mut self, loc: Location) {
+        self.tabs.push(ExplorerTab::new(loc, self.show_hidden));
+        self.active_tab = self.tabs.len() - 1;
+        self.location_changed();
     }
 
     fn close_tab(&mut self, idx: usize) {
@@ -793,10 +863,7 @@ impl ExplorerApp {
             } else if idx < self.active_tab {
                 self.active_tab -= 1;
             }
-            self.focus = InputFocus::None;
-            self.dismiss_ctx_menu();
-            self.disarm_confirm();
-            self.sync_watcher();
+            self.location_changed();
         }
     }
 
@@ -806,13 +873,11 @@ impl ExplorerApp {
             self.drives = enumerate_drives();
         }
         self.tab_mut().navigate(loc, show_hidden, true);
-        self.focus = InputFocus::None;
-        self.dismiss_ctx_menu();
-        self.disarm_confirm();
-        self.sync_watcher();
+        self.location_changed();
     }
 
     fn refresh_current(&mut self) {
+        self.cancel_drag();
         let show_hidden = self.show_hidden;
         self.drives = enumerate_drives();
         self.tab_mut().reload(show_hidden);
@@ -821,11 +886,20 @@ impl ExplorerApp {
     }
 
     fn refresh_current_on_fs_change(&mut self) {
+        self.cancel_drag();
+        self.disarm_confirm();
         let show_hidden = self.show_hidden;
         if matches!(self.tab().location, Location::ThisPc) {
             self.drives = enumerate_drives();
         }
         self.tab_mut().reload(show_hidden);
+    }
+
+    fn apply_search(&mut self) {
+        self.cancel_drag();
+        self.disarm_confirm();
+        let show_hidden = self.show_hidden;
+        self.tab_mut().rebuild_filter(show_hidden);
     }
 
     fn has_fresh_internal_clipboard(&self) -> bool {
@@ -1009,6 +1083,12 @@ impl ExplorerApp {
         self.drag_drop_target = None;
     }
 
+    fn update_drag_target(&mut self) {
+        self.drag_drop_target = self.drag_state.as_ref().filter(|drag| drag.active).and_then(|drag| {
+            self.resolve_drop_target(drag.cur_x, drag.cur_y, &drag.paths)
+        });
+    }
+
     fn is_valid_drop_dir(&self, target_dir: &Path, dragged_paths: &[PathBuf], allow_current_dir: bool) -> bool {
         if is_unc_or_device_path(target_dir) {
             return false;
@@ -1084,10 +1164,7 @@ impl ExplorerApp {
             return;
         }
 
-        if self
-            .danger_confirm
-            .is_some_and(|c| c.armed_at.elapsed() >= DANGER_CONFIRM_WINDOW)
-        {
+        if self.danger_confirm.as_ref().is_some_and(|c| !self.is_confirm_armed(c.kind)) {
             self.disarm_confirm();
         }
 
@@ -1101,6 +1178,7 @@ impl ExplorerApp {
 
         self.hit_spots.clear();
         self.scrollbar_thumb = None;
+        self.shell_icons.begin_frame();
         self.surface.begin_frame();
 
         let (wx, wy) = self.surface.origin();
@@ -1861,9 +1939,9 @@ impl ExplorerApp {
         let Some(menu) = self.ctx_menu.as_ref() else {
             return;
         };
-        let dpi = self.dpi;
         let items = menu.items.clone();
-        let layout = compute_layout(menu.anchor_x, menu.anchor_y, win_w, win_h, dpi, &items);
+        let layout = compute_layout(menu.anchor_x, menu.anchor_y, win_w, win_h, self.dpi, &items);
+        let dpi = layout.scale;
         let mr = layout.menu_rect;
 
         // Soft grounded elevation shadow + frosted dark/light Liquid Glass card
@@ -1985,13 +2063,12 @@ impl ExplorerApp {
                 if count == 0 {
                     "回收站为空".to_string()
                 } else {
-                    let sum_bytes: u64 = tab.recycle_entries.iter().map(|e| e.size).sum();
-                    let total_bytes = if sum_bytes == 0 && tab.recycle_summary.1 > 0 {
+                    let total_bytes = if tab.archive_bytes == 0 {
                         tab.recycle_summary.1
                     } else {
-                        sum_bytes
+                        tab.archive_bytes
                     };
-                    let sel_count = tab.selected_entries().len();
+                    let sel_count = tab.selected_names.len();
                     if sel_count == 0 {
                         format!("回收站 · 共 {count} 项 · 总计 {}", format_size(total_bytes))
                     } else {
@@ -2004,23 +2081,19 @@ impl ExplorerApp {
             }
             Location::Dir(_) => {
                 let total = tab.filtered.len();
-                let sel_entries = tab.selected_entries();
+                let (sel_count, sel_bytes) = tab.selection_totals();
                 let watch_tag = if self.watcher.is_some() { " · ● 实时监控" } else { "" };
-                if sel_entries.is_empty() {
+                if sel_count == 0 {
                     format!("共 {total} 项{watch_tag}")
+                } else if sel_bytes > 0 {
+                    format!("共 {total} 项 · 已选 {sel_count} 项 ({}){watch_tag}", format_size(sel_bytes))
                 } else {
-                    let sel_bytes: u64 = sel_entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
-                    if sel_bytes > 0 {
-                        format!("共 {total} 项 · 已选 {} 项 ({}){watch_tag}", sel_entries.len(), format_size(sel_bytes))
-                    } else {
-                        format!("共 {total} 项 · 已选 {} 项{watch_tag}", sel_entries.len())
-                    }
+                    format!("共 {total} 项 · 已选 {sel_count} 项{watch_tag}")
                 }
             }
             Location::ZipArchive(_) => {
                 let total = tab.filtered.len();
-                let total_bytes: u64 = tab.entries.iter().map(|e| e.size).sum();
-                format!("ZIP 压缩包只读预览 · 共 {total} 项 · 解压后约 {}", format_size(total_bytes))
+                format!("ZIP 压缩包只读预览 · 共 {total} 项 · 解压后约 {}", format_size(tab.archive_bytes))
             }
         }
     }
@@ -2141,7 +2214,8 @@ impl ExplorerApp {
 
         let drives = self.drives.clone();
         let drv_h = (44.0 * dpi).round();
-        let drv_ico_sz = (16.0 * dpi).round();
+        let drv_ico_sz = (22.0 * dpi).round();
+        let drv_fallback_px = (18.0 * dpi).round() as u32;
         for (idx, d) in drives.iter().enumerate() {
             if y + drv_h > r.y + r.h - (6.0 * dpi) {
                 break;
@@ -2188,8 +2262,8 @@ impl ExplorerApp {
                 self.surface.push_pixmap(
                     ikey,
                     &pm,
-                    dr.x + (9.0 * dpi).round(),
-                    dr.y + (6.0 * dpi).round(),
+                    dr.x + (8.0 * dpi).round(),
+                    dr.y + ((dr.h - drv_ico_sz) * 0.5).round(),
                     drv_ico_sz,
                     drv_ico_sz,
                     1.0,
@@ -2198,27 +2272,28 @@ impl ExplorerApp {
             } else {
                 self.draw_icon(
                     d.kind.icon_glyph(),
-                    ico_px,
+                    drv_fallback_px,
                     dr.x + (10.0 * dpi).round(),
-                    dr.y + (7.0 * dpi).round(),
+                    dr.y + ((dr.h - drv_fallback_px as f32) * 0.5).round(),
                     [96, 185, 255],
                     1.0,
                 );
             }
+            let text_x = dr.x + (35.0 * dpi).round();
             self.draw_text(
                 &truncate_str(&d.display_name, 16),
                 (11.5 * dpi).round() as u32,
                 if is_active { 600 } else { 500 },
-                dr.x + (30.0 * dpi).round(),
+                text_x,
                 dr.y + (5.0 * dpi).round(),
                 ink,
                 1.0,
             );
 
             // Compact drive capacity bar
-            let bar_x = dr.x + (30.0 * dpi).round();
+            let bar_x = text_x;
             let bar_y = dr.y + (23.0 * dpi).round();
-            let bar_w = (dr.w - (36.0 * dpi).round()).max(20.0);
+            let bar_w = (dr.w - (41.0 * dpi).round()).max(20.0);
             let bar_h = (4.0 * dpi).round().max(3.0);
             self.surface
                 .push_rrect(bar_x, bar_y, bar_w, bar_h, bar_h * 0.5, self.surface_fill(0.14), 0.0, 0.0);
@@ -2428,6 +2503,14 @@ impl ExplorerApp {
         self.surface.pop_scissor();
     }
 
+    fn schedule_icon_hydration(&mut self) {
+        if !self.pending_icon_hydrate && !self.smoke_only {
+            self.pending_icon_hydrate = unsafe {
+                PostMessageW(self.hwnd, WM_ICON_HYDRATE, WPARAM(0), LPARAM(0)).is_ok()
+            };
+        }
+    }
+
     fn render_file_list(&mut self, body: RectF) {
         let dpi = self.dpi;
         let hdr_h = (30.0 * dpi).round();
@@ -2569,8 +2652,7 @@ impl ExplorerApp {
         for row_idx in vis.first..vis.end {
             let Some(&eidx) = self.tab().filtered.get(row_idx) else { continue };
             let entry = self.tab().entries[eidx].clone();
-            let sel_key = self.tab().selection_key_for(&entry);
-            let selected = self.tab().selected_names.contains(&sel_key);
+            let selected = self.tab().is_selected(&entry);
             let is_drop = matches!(self.drag_drop_target, Some(DropTarget::Row(di, _)) if di == row_idx);
             let hovered = self.hover_row == Some(row_idx);
             let ry = list_r.y + self.viewport.row_y(row_idx);
@@ -2721,11 +2803,8 @@ impl ExplorerApp {
         }
         self.surface.pop_scissor();
 
-        if deferred_icons && !self.pending_icon_hydrate && !self.smoke_only {
-            self.pending_icon_hydrate = true;
-            unsafe {
-                let _ = PostMessageW(self.hwnd, WM_ICON_HYDRATE, WPARAM(0), LPARAM(0));
-            }
+        if deferred_icons {
+            self.schedule_icon_hydration();
         }
 
         // Interactive scrollbar
@@ -2886,7 +2965,11 @@ impl ExplorerApp {
         self.viewport.set_scroll(self.tab().scroll_y);
         self.tab_mut().scroll_y = self.viewport.scroll_y;
 
-        let vis = self.viewport.visible_rows();
+        // Only the current viewport should spend the synchronous decode budget.
+        let vis = VirtualViewport { overscan_rows: 0, ..self.viewport }.visible_rows();
+        // Reserve for a partially scrolled row too so scrolling keeps the same decode size.
+        let rows = (list_r.h / metrics.row_stride).ceil() as usize + 1;
+        self.shell_icons.begin_grid(total_items.min(rows * metrics.cols));
         let rename_target = match &self.focus {
             InputFocus::Rename { old_path, buf } => Some((old_path.clone(), buf.clone())),
             _ => None,
@@ -2909,8 +2992,7 @@ impl ExplorerApp {
                     break;
                 };
                 let entry = self.tab().entries[eidx].clone();
-                let sel_key = self.tab().selection_key_for(&entry);
-                let selected = self.tab().selected_names.contains(&sel_key);
+                let selected = self.tab().is_selected(&entry);
                 let is_drop = matches!(self.drag_drop_target, Some(DropTarget::Row(di, _)) if di == item_idx);
                 let hovered = self.hover_row == Some(item_idx);
                 let card = metrics.item_rect(list_r.x, list_r.y, self.viewport.scroll_y, item_idx);
@@ -3069,11 +3151,8 @@ impl ExplorerApp {
         }
         self.surface.pop_scissor();
 
-        if deferred && !self.pending_icon_hydrate && !self.smoke_only {
-            self.pending_icon_hydrate = true;
-            unsafe {
-                let _ = PostMessageW(self.hwnd, WM_ICON_HYDRATE, WPARAM(0), LPARAM(0));
-            }
+        if deferred {
+            self.schedule_icon_hydration();
         }
 
         // Interactive scrollbar
@@ -3157,9 +3236,9 @@ impl ExplorerApp {
                     .unwrap_or("")
                     .to_string();
                 self.refresh_current();
-                self.tab_mut().selected_names.clear();
+                self.tab_mut().selection_mut().clear();
                 if !new_name.is_empty() {
-                    self.tab_mut().selected_names.insert(new_name.clone());
+                    self.tab_mut().selection_mut().insert(new_name.clone());
                 }
                 self.set_status(format!("已重命名为 {new_name}"));
             }
@@ -3179,8 +3258,8 @@ impl ExplorerApp {
                     .unwrap_or("新建文件夹")
                     .to_string();
                 self.refresh_current();
-                self.tab_mut().selected_names.clear();
-                self.tab_mut().selected_names.insert(name.clone());
+                self.tab_mut().selection_mut().clear();
+                self.tab_mut().selection_mut().insert(name.clone());
                 self.focus = InputFocus::Rename {
                     old_path: created,
                     buf: name,
@@ -3201,13 +3280,7 @@ impl ExplorerApp {
             return;
         }
         let n = paths.len();
-        let sys_ok = write_system_clipboard_files(self.hwnd, mode, &paths);
-        self.clipboard = Some(FileClipboard { mode, paths });
-        self.clipboard_seq = if sys_ok {
-            Some(clipboard_sequence_number())
-        } else {
-            None
-        };
+        let sys_ok = self.set_file_clipboard(FileClipboard { mode, paths });
         let verb = match mode {
             ClipboardMode::Copy => "已复制",
             ClipboardMode::Cut => "已剪切",
@@ -3219,12 +3292,20 @@ impl ExplorerApp {
         }
     }
 
+    fn set_file_clipboard(&mut self, clip: FileClipboard) -> bool {
+        let synced = write_system_clipboard_files(self.hwnd, clip.mode, &clip.paths);
+        self.clipboard = Some(clip);
+        self.clipboard_seq = synced.then(clipboard_sequence_number);
+        synced
+    }
+
     fn action_paste(&mut self) {
         let Location::Dir(dest) = self.tab().location.clone() else {
             return;
         };
         // Always check fresh external/system CF_HDROP clipboard first; only fall back to
         // internal clipboard if it has not been superseded by an external clipboard write.
+        let before = clipboard_sequence_number();
         let from_system = read_system_clipboard_files(self.hwnd);
         let used_system = from_system.is_some();
         let clip = if let Some(sys_clip) = from_system {
@@ -3236,21 +3317,33 @@ impl ExplorerApp {
             self.clipboard_seq = None;
             None
         };
-        let Some(clip) = clip else {
+        let Some(mut clip) = clip else {
             self.set_status("剪贴板为空");
             return;
         };
         match paste_items(self.hwnd, &clip, &dest) {
-            Ok(()) => {
+            Ok(0) => self.set_status("所选项目已在目标文件夹中"),
+            Ok(count) => {
+                let skipped = clip.paths.len().saturating_sub(count);
                 if clip.mode == ClipboardMode::Cut {
                     self.clipboard = None;
                     self.clipboard_seq = None;
-                    if used_system {
-                        clear_system_clipboard_if_cut(self.hwnd);
+                    // A shell transfer can take long enough for the user to copy something else.
+                    if clipboard_sequence_number() == before {
+                        if skipped > 0 {
+                            clip.paths.retain(|p| is_already_in_dir(p, &dest));
+                            self.set_file_clipboard(clip);
+                        } else if used_system {
+                            clear_system_clipboard_if_cut(self.hwnd);
+                        }
                     }
                 }
                 self.refresh_current_on_fs_change();
-                self.set_status(format!("已粘贴 {} 项", clip.paths.len()));
+                if skipped == 0 {
+                    self.set_status(format!("已粘贴 {count} 项"));
+                } else {
+                    self.set_status(format!("已粘贴 {count} 项，跳过 {skipped} 个同目录项目"));
+                }
             }
             Err(e) => self.set_status(e),
         }
@@ -3268,7 +3361,7 @@ impl ExplorerApp {
         let n = paths.len();
         match delete_items(self.hwnd, &paths, !permanent) {
             Ok(()) => {
-                self.tab_mut().selected_names.clear();
+                self.tab_mut().selection_mut().clear();
                 self.refresh_current();
                 self.set_status(if permanent {
                     format!("已永久删除 {n} 项")
@@ -3486,8 +3579,8 @@ impl ExplorerApp {
                     self.set_status(format!("已解压并打开「{folder_name}」"));
                 } else {
                     self.refresh_current_on_fs_change();
-                    self.tab_mut().selected_names.clear();
-                    self.tab_mut().selected_names.insert(folder_name.clone());
+                    self.tab_mut().selection_mut().clear();
+                    self.tab_mut().selection_mut().insert(folder_name.clone());
                     self.set_status(format!("已解压至「{folder_name}」"));
                 }
             }
@@ -3517,8 +3610,8 @@ impl ExplorerApp {
                     .unwrap_or("归档.zip")
                     .to_string();
                 self.refresh_current_on_fs_change();
-                self.tab_mut().selected_names.clear();
-                self.tab_mut().selected_names.insert(archive_name.clone());
+                self.tab_mut().selection_mut().clear();
+                self.tab_mut().selection_mut().insert(archive_name.clone());
                 self.set_status(format!("已创建压缩包「{archive_name}」"));
             }
             Err(e) => self.set_status(e),
@@ -3567,12 +3660,12 @@ impl ExplorerApp {
             Location::Dir(dest) => {
                 let is_move = key_down(VK_SHIFT.0) && paths_on_same_drive(&paths, &dest);
                 match transfer_items_to_dir(self.hwnd, &paths, &dest, is_move) {
-                    Ok(()) => {
+                    Ok(0) => self.set_status("所选项目已在目标文件夹中"),
+                    Ok(count) => {
                         self.refresh_current_on_fs_change();
                         self.set_status(format!(
-                            "已{} {} 项至当前文件夹",
+                            "已{} {count} 项至当前文件夹",
                             if is_move { "移动" } else { "复制" },
-                            paths.len()
                         ));
                     }
                     Err(e) => self.set_status(e),
@@ -3592,7 +3685,7 @@ impl ExplorerApp {
         self.render();
     }
 
-    fn on_lbutton_up(&mut self) {
+    fn on_lbutton_up(&mut self, x: f32, y: f32) {
         if self.dragging_scrollbar.take().is_some() {
             unsafe {
                 let _ = ReleaseCapture();
@@ -3604,13 +3697,15 @@ impl ExplorerApp {
             unsafe {
                 let _ = ReleaseCapture();
             }
-            let target = self.drag_drop_target.take();
+            self.drag_drop_target = None;
             if drag.active {
-                if let Some(drop_target) = target {
+                // Scrolling or changing the layout can move a different folder under the cursor.
+                if let Some(drop_target) = self.resolve_drop_target(x, y, &drag.paths) {
                     let target_dir = drop_target.dir().to_path_buf();
                     let is_copy = key_down(VK_CONTROL.0);
                     match transfer_items_to_dir(self.hwnd, &drag.paths, &target_dir, !is_copy) {
-                        Ok(()) => {
+                        Ok(0) => self.set_status("所选项目已在目标文件夹中"),
+                        Ok(count) => {
                             self.refresh_current_on_fs_change();
                             let dest_name = target_dir
                                 .file_name()
@@ -3619,9 +3714,8 @@ impl ExplorerApp {
                                 .map(|s| s.to_string())
                                 .unwrap_or_else(|| target_dir.to_string_lossy().to_string());
                             self.set_status(format!(
-                                "已{} {} 项至「{dest_name}」",
+                                "已{} {count} 项至「{dest_name}」",
                                 if is_copy { "复制" } else { "移动" },
-                                drag.paths.len()
                             ));
                         }
                         Err(e) => self.set_status(e),
@@ -3649,22 +3743,21 @@ impl ExplorerApp {
                         .map(|&i| self.tab().selection_key_for(&self.tab().entries[i]))
                 })
                 .collect();
+            let selection = self.tab_mut().selection_mut();
             if !ctrl {
-                self.tab_mut().selected_names.clear();
+                selection.clear();
             }
-            for k in keys {
-                self.tab_mut().selected_names.insert(k);
-            }
+            selection.extend(keys);
             self.tab_mut().cursor_row = Some(row);
         } else if ctrl {
-            if !self.tab_mut().selected_names.remove(&key) {
-                self.tab_mut().selected_names.insert(key);
+            if !self.tab_mut().selection_mut().remove(&key) {
+                self.tab_mut().selection_mut().insert(key);
             }
             self.tab_mut().anchor_row = Some(row);
             self.tab_mut().cursor_row = Some(row);
         } else {
-            self.tab_mut().selected_names.clear();
-            self.tab_mut().selected_names.insert(key);
+            self.tab_mut().selection_mut().clear();
+            self.tab_mut().selection_mut().insert(key);
             self.tab_mut().anchor_row = Some(row);
             self.tab_mut().cursor_row = Some(row);
         }
@@ -3791,12 +3884,8 @@ impl ExplorerApp {
             match id {
                 HitId::Tab(i) => {
                     if i < self.tabs.len() {
-                        if self.active_tab != i {
-                            self.disarm_confirm();
-                        }
                         self.active_tab = i;
-                        self.focus = InputFocus::None;
-                        self.sync_watcher();
+                        self.location_changed();
                     }
                 }
                 HitId::TabClose(i) => self.close_tab(i),
@@ -3820,15 +3909,13 @@ impl ExplorerApp {
                 HitId::NavBack => {
                     let sh = self.show_hidden;
                     if self.tab_mut().go_back(sh) {
-                        self.disarm_confirm();
-                        self.sync_watcher();
+                        self.location_changed();
                     }
                 }
                 HitId::NavForward => {
                     let sh = self.show_hidden;
                     if self.tab_mut().go_forward(sh) {
-                        self.disarm_confirm();
-                        self.sync_watcher();
+                        self.location_changed();
                     }
                 }
                 HitId::NavUp => {
@@ -3853,9 +3940,8 @@ impl ExplorerApp {
                     self.focus = InputFocus::SearchBox;
                 }
                 HitId::ClearSearch => {
-                    let sh = self.show_hidden;
                     self.tab_mut().search.clear();
-                    self.tab_mut().rebuild_filter(sh);
+                    self.apply_search();
                     self.focus = InputFocus::None;
                 }
                 HitId::ActNewFolder => self.action_new_folder(),
@@ -3866,6 +3952,8 @@ impl ExplorerApp {
                 HitId::ActProperties => self.action_properties(),
                 HitId::ActTerminal => self.action_terminal(),
                 HitId::ActToggleHidden => {
+                    self.disarm_confirm();
+                    self.cancel_drag();
                     self.show_hidden = !self.show_hidden;
                     let sh = self.show_hidden;
                     for t in &mut self.tabs {
@@ -3937,16 +4025,7 @@ impl ExplorerApp {
             if let Some(row) = self.hit_test_file_item(x, y) {
                 let ctrl = key_down(VK_CONTROL.0);
                 let shift = key_down(VK_SHIFT.0);
-                let already_selected = self
-                    .tab()
-                    .filtered
-                    .get(row)
-                    .map(|&eidx| {
-                        let k = self.tab().selection_key_for(&self.tab().entries[eidx]);
-                        self.tab().selected_names.contains(&k)
-                    })
-                    .unwrap_or(false);
-                let preserve_multi = !ctrl && !shift && already_selected && self.tab().selected_names.len() > 1;
+                let preserve_multi = self.tab().defer_selection_for_drag(row, ctrl, shift);
                 if !preserve_multi {
                     self.select_row(row, ctrl, shift);
                 }
@@ -3975,7 +4054,7 @@ impl ExplorerApp {
                     }
                 }
             } else {
-                self.tab_mut().selected_names.clear();
+                self.tab_mut().selection_mut().clear();
                 self.disarm_confirm();
             }
             self.render();
@@ -4038,8 +4117,7 @@ impl ExplorerApp {
         }
         let clicked_entry = self.hit_test_file_item(x, y).and_then(|row| {
             let &eidx = self.tab().filtered.get(row)?;
-            let sel_key = self.tab().selection_key_for(&self.tab().entries[eidx]);
-            if !self.tab().selected_names.contains(&sel_key) {
+            if !self.tab().is_selected(&self.tab().entries[eidx]) {
                 self.select_row(row, false, false);
             }
             Some(self.tab().entries[eidx].clone())
@@ -4096,8 +4174,7 @@ impl ExplorerApp {
                 }
             }
             if drag.active {
-                let paths = drag.paths.clone();
-                self.drag_drop_target = self.resolve_drop_target(x, y, &paths);
+                self.update_drag_target();
                 self.render();
             }
             return;
@@ -4173,9 +4250,8 @@ impl ExplorerApp {
             InputFocus::SearchBox | InputFocus::None => {
                 if !key_down(VK_CONTROL.0) && !key_down(VK_MENU.0) && !matches!(self.tab().location, Location::ThisPc) {
                     if self.tab().search.chars().count() < 48 {
-                        let sh = self.show_hidden;
                         self.tab_mut().search.push(ch);
-                        self.tab_mut().rebuild_filter(sh);
+                        self.apply_search();
                         self.render();
                     }
                 }
@@ -4239,16 +4315,14 @@ impl ExplorerApp {
             }
             InputFocus::SearchBox => {
                 if vk == VK_ESCAPE.0 {
-                    let sh = self.show_hidden;
                     self.tab_mut().search.clear();
-                    self.tab_mut().rebuild_filter(sh);
+                    self.apply_search();
                     self.focus = InputFocus::None;
                     self.render();
                     return;
                 } else if vk == VK_BACK.0 {
-                    let sh = self.show_hidden;
                     self.tab_mut().search.pop();
-                    self.tab_mut().rebuild_filter(sh);
+                    self.apply_search();
                     self.render();
                     return;
                 } else if vk == VK_RETURN.0 {
@@ -4295,11 +4369,9 @@ impl ExplorerApp {
                         .iter()
                         .map(|&i| self.tab().selection_key_for(&self.tab().entries[i]))
                         .collect();
-                    let t = self.tab_mut();
-                    t.selected_names.clear();
-                    for n in all {
-                        t.selected_names.insert(n);
-                    }
+                    let selected = self.tab_mut().selection_mut();
+                    selected.clear();
+                    selected.extend(all);
                     self.disarm_confirm();
                     self.render();
                     return;
@@ -4320,6 +4392,8 @@ impl ExplorerApp {
                     return;
                 }
                 'H' => {
+                    self.disarm_confirm();
+                    self.cancel_drag();
                     self.show_hidden = !self.show_hidden;
                     let sh = self.show_hidden;
                     for t in &mut self.tabs {
@@ -4340,8 +4414,7 @@ impl ExplorerApp {
                         } else {
                             (self.active_tab + 1) % self.tabs.len()
                         };
-                        self.disarm_confirm();
-                        self.sync_watcher();
+                        self.location_changed();
                         self.render();
                     }
                     return;
@@ -4354,8 +4427,7 @@ impl ExplorerApp {
             if vk == VK_LEFT.0 {
                 let sh = self.show_hidden;
                 if self.tab_mut().go_back(sh) {
-                    self.disarm_confirm();
-                    self.sync_watcher();
+                    self.location_changed();
                     self.render();
                 }
                 return;
@@ -4363,8 +4435,7 @@ impl ExplorerApp {
             if vk == VK_RIGHT.0 {
                 let sh = self.show_hidden;
                 if self.tab_mut().go_forward(sh) {
-                    self.disarm_confirm();
-                    self.sync_watcher();
+                    self.location_changed();
                     self.render();
                 }
                 return;
@@ -4404,9 +4475,8 @@ impl ExplorerApp {
             }
             x if x == VK_BACK.0 => {
                 if !self.tab().search.is_empty() {
-                    let sh = self.show_hidden;
                     self.tab_mut().search.pop();
-                    self.tab_mut().rebuild_filter(sh);
+                    self.apply_search();
                     self.render();
                 } else if let Some(parent) = self.tab().location.parent() {
                     self.navigate_current(parent);
@@ -4421,11 +4491,10 @@ impl ExplorerApp {
                     self.disarm_confirm();
                     self.set_status("已取消确认");
                 } else if !self.tab().search.is_empty() {
-                    let sh = self.show_hidden;
                     self.tab_mut().search.clear();
-                    self.tab_mut().rebuild_filter(sh);
+                    self.apply_search();
                 } else {
-                    self.tab_mut().selected_names.clear();
+                    self.tab_mut().selection_mut().clear();
                 }
                 self.render();
             }
@@ -4571,6 +4640,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return LRESULT(0);
     }
     if msg == WM_DESTROY {
+        let _ = windows::Win32::UI::WindowsAndMessaging::RemovePropW(hwnd, macdock_ipc::pipe::EXPLORER_RECYCLE_BIN);
         PostQuitMessage(0);
         return LRESULT(0);
     }
@@ -4655,7 +4725,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.on_lbutton_down(x, y);
             }
             WM_LBUTTONUP => {
-                app.on_lbutton_up();
+                let (x, y) = lparam_xy(lp);
+                app.on_lbutton_up(x, y);
             }
             WM_DROPFILES => {
                 let hdrop = HDROP(wp.0 as *mut _);
@@ -4673,35 +4744,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (x, y) = lparam_xy(lp);
                 app.on_rbutton_up(x, y);
             }
-            WM_KILLFOCUS => {
-                let mut changed = false;
-                if app.drag_state.is_some() {
-                    app.cancel_drag();
-                    changed = true;
-                }
-                if app.ctx_menu.is_some() {
-                    app.dismiss_ctx_menu();
-                    changed = true;
-                }
-                if changed {
+            WM_CAPTURECHANGED => {
+                let was_dragging = app.drag_state.take().is_some();
+                if app.dragging_scrollbar.take().is_some() || was_dragging {
+                    app.drag_drop_target = None;
                     app.render();
                 }
             }
-            WM_ACTIVATE => {
-                let active_state = (wp.0 & 0xFFFF) as u32;
-                if active_state == WA_INACTIVE {
-                    let mut changed = false;
-                    if app.drag_state.is_some() {
-                        app.cancel_drag();
-                        changed = true;
-                    }
-                    if app.ctx_menu.is_some() {
-                        app.dismiss_ctx_menu();
-                        changed = true;
-                    }
-                    if changed {
-                        app.render();
-                    }
+            WM_KILLFOCUS | WM_ACTIVATE if msg == WM_KILLFOCUS || (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+                if app.drag_state.is_some() || app.ctx_menu.is_some() || app.danger_confirm.is_some() {
+                    app.cancel_drag();
+                    app.dismiss_ctx_menu();
+                    app.disarm_confirm();
+                    app.render();
                 }
             }
             WM_MOUSEWHEEL => {
@@ -4713,6 +4768,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let mult = if app.density == ViewDensity::Grid { 1.0 } else { 3.0 };
                     app.viewport.scroll_by(-delta / 120.0 * app.viewport.row_height * mult);
                     app.tab_mut().scroll_y = app.viewport.scroll_y;
+                    app.update_drag_target();
                     app.render();
                 }
             }
@@ -4722,7 +4778,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                app.on_keydown(wp.0 as u16);
+                let vk = wp.0 as u16;
+                if !is_repeated_delete(vk, lp.0) {
+                    app.on_keydown(vk);
+                }
             }
             WM_IPC_CMD => {
                 app.process_ipc_queue();
@@ -4803,6 +4862,11 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
         );
         DragAcceptFiles(hwnd, true);
         if visible {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetPropW(
+                hwnd,
+                macdock_ipc::pipe::EXPLORER_RECYCLE_BIN,
+                windows::Win32::Foundation::HANDLE(hwnd.0),
+            );
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
@@ -4915,6 +4979,10 @@ fn main() {
 
     // Single-instance check: if MacExplorer is already open, send OpenRecycleBin / OpenPath / Activate and exit in <5ms.
     let ipc_cmd = if req_recycle_bin {
+        if macdock_ipc::pipe::running_explorer_supports_recycle_bin() == Some(false) {
+            open_recycle_bin();
+            return;
+        }
         IpcCommand::OpenRecycleBin { new_tab: true }
     } else if let Some(ref p) = raw_path {
         IpcCommand::OpenPath {
@@ -4982,6 +5050,53 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_repeat_does_not_count_as_a_new_confirmation() {
+        assert!(!is_repeated_delete(VK_DELETE.0, 1));
+        assert!(is_repeated_delete(VK_DELETE.0, (1 << 30) | 1));
+        assert!(!is_repeated_delete(VK_DOWN.0, (1 << 30) | 1));
+    }
+
+    #[test]
+    fn selection_deferral_and_status_follow_the_current_view() {
+        let mut tab = ExplorerTab::new(Location::ThisPc, false);
+        tab.location = Location::Dir(PathBuf::from(r"C:\sample"));
+        for name in ["one.txt", "two.txt"] {
+            tab.entries.push(FsEntry {
+                name: name.into(),
+                path: Path::new(r"C:\sample").join(name),
+                is_dir: false,
+                is_hidden: false,
+                size: 32,
+                modified_filetime: 0,
+                modified_str: String::new(),
+                type_label: String::new(),
+                icon_glyph: "",
+                icon_accent: [0; 3],
+            });
+            tab.selection_mut().insert(name.into());
+        }
+        tab.rebuild_filter(false);
+        assert!(tab.defer_selection_for_drag(0, false, false));
+        assert!(!tab.defer_selection_for_drag(0, true, false));
+        assert_eq!(tab.selection_totals(), (2, 64));
+        tab.selection_mut().remove("one.txt");
+        assert_eq!(tab.selection_totals(), (1, 32));
+        tab.entries[1].size = 80;
+        tab.rebuild_filter(false);
+        assert_eq!(tab.selection_totals(), (1, 80));
+        tab.selection_mut().insert("one.txt".into());
+        tab.location = Location::ZipArchive(PathBuf::from("sample.zip"));
+        assert!(!tab.defer_selection_for_drag(0, false, false));
+        tab.location = Location::RecycleBin;
+        let keys = tab.entries.iter().map(|e| tab.selection_key_for(e)).collect();
+        *tab.selection_mut() = keys;
+        assert!(!tab.defer_selection_for_drag(0, false, false));
+        tab.search = "one".into();
+        tab.rebuild_filter(false);
+        assert_eq!(tab.selection_totals(), (1, 32));
+    }
 
     #[test]
     fn maximized_nccalcsize_inset_aligns_client_rect_with_work_area() {

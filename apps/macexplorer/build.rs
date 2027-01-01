@@ -72,6 +72,11 @@ fn embed_win32_resources(target: &str) {
     let rc_src = format!(
         r#"1 ICON "{ico_escaped}"
 
+MACDOCK_OPEN_RECYCLE_BIN MACDOCK_FEATURE
+BEGIN
+    1
+END
+
 1 VERSIONINFO
 FILEVERSION {ver_commas}
 PRODUCTVERSION {ver_commas}

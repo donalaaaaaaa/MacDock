@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
@@ -35,6 +35,7 @@ use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent,
     WaitForMultipleObjects, WaitForSingleObject, INFINITE,
 };
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetPropW};
 
 use crate::restore::wide_z;
 
@@ -43,6 +44,17 @@ const MAX_IPC_MESSAGE_BYTES: usize = 64 * 1024;
 const PIPE_CREATE_MAX_RETRIES: usize = 20;
 const PIPE_CREATE_RETRY_DELAY_MS: u32 = 100;
 const FALLBACK_POLL_SLICE_MS: u32 = 200;
+
+// A successful pipe write alone does not indicate that an older Explorer understood
+// the command. The same capability name is embedded in the companion's resources.
+pub const EXPLORER_RECYCLE_BIN: PCWSTR = w!("MACDOCK_OPEN_RECYCLE_BIN");
+
+pub fn running_explorer_supports_recycle_bin() -> Option<bool> {
+    unsafe {
+        let hwnd = FindWindowW(w!("MacExplorerGlassWnd"), None).ok()?;
+        Some(GetPropW(hwnd, EXPLORER_RECYCLE_BIN).0 == hwnd.0)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum IpcCommand {

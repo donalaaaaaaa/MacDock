@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, FILETIME, HANDLE, HGLOBAL, HWND,
     INVALID_HANDLE_VALUE, LPARAM, SYSTEMTIME, WAIT_OBJECT_0, WPARAM,
@@ -28,7 +28,7 @@ use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_W
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileTimeToLocalFileTime, FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic,
     FindExSearchNameMatch, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
-    ReadDirectoryChangesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+    MoveFileW, ReadDirectoryChangesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
@@ -1344,6 +1344,22 @@ pub fn next_available_zip_path(dest_dir: &Path, paths: &[PathBuf]) -> Result<Pat
     Err("目标压缩包重名数量已达上限".to_string())
 }
 
+/// Only a successful exclusive create gives us a directory we may clean up on failure.
+fn create_extract_temp_dir(dest_dir: &Path) -> Result<PathBuf, String> {
+    for n in 0..1000 {
+        let temp = dest_dir.with_file_name(format!(".macexplorer-extract-{}-{n}.tmp", std::process::id()));
+        if temp.as_os_str().eq_ignore_ascii_case(dest_dir.as_os_str()) {
+            continue;
+        }
+        match std::fs::create_dir(&temp) {
+            Ok(()) => return Ok(temp),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建临时解压目录失败: {e}")),
+        }
+    }
+    Err("无法分配唯一的临时解压目录".to_string())
+}
+
 /// Extract a local `.zip` archive into a non-colliding sibling folder using Windows' built-in
 /// `%SystemRoot%\System32\tar.exe` after pre-scanning central directory entries against Zip-Slip.
 pub fn extract_zip_to_folder(zip_path: &Path) -> Result<PathBuf, String> {
@@ -1380,7 +1396,7 @@ pub fn extract_zip_to_folder(zip_path: &Path) -> Result<PathBuf, String> {
         .and_then(|s| s.to_str())
         .unwrap_or("解压文件");
     let dest_dir = next_available_dir_path(parent, stem)?;
-    std::fs::create_dir(&dest_dir).map_err(|e| format!("创建解压目录失败: {e}"))?;
+    let temp_dir = create_extract_temp_dir(&dest_dir)?;
 
     let tar_exe = system_root_path(r"System32\tar.exe");
     let output = Command::new(&tar_exe)
@@ -1388,13 +1404,16 @@ pub fn extract_zip_to_folder(zip_path: &Path) -> Result<PathBuf, String> {
         .arg("-xf")
         .arg(zip_path)
         .arg("-C")
-        .arg(&dest_dir)
+        .arg(&temp_dir)
         .output();
 
-    match output {
-        Ok(out) if out.status.success() => Ok(dest_dir),
+    let result = match output {
+        Ok(out) if out.status.success() => {
+            // MoveFileW also refuses a destination created while tar was running.
+            unsafe { MoveFileW(&HSTRING::from(temp_dir.as_path()), &HSTRING::from(dest_dir.as_path())) }
+                .map_err(|e| format!("解压目录重命名失败: {e}"))
+        }
         Ok(out) => {
-            let _ = std::fs::remove_dir(&dest_dir);
             let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
             if err_txt.is_empty() {
                 Err(format!("解压失败（退出码 {:?}）", out.status.code()))
@@ -1402,11 +1421,15 @@ pub fn extract_zip_to_folder(zip_path: &Path) -> Result<PathBuf, String> {
                 Err(format!("解压失败: {err_txt}"))
             }
         }
-        Err(e) => {
-            let _ = std::fs::remove_dir(&dest_dir);
-            Err(format!("无法启动系统解压工具 tar.exe: {e}"))
+        Err(e) => Err(format!("无法启动系统解压工具 tar.exe: {e}")),
+    };
+    if let Err(err) = result {
+        if let Err(e) = std::fs::remove_dir_all(&temp_dir) {
+            return Err(format!("临时解压目录「{}」清理失败: {e}。{err}", temp_dir.display()));
         }
+        return Err(err);
     }
+    Ok(dest_dir)
 }
 
 /// Compress one or more local files/folders inside `dest_dir` into a non-colliding `.zip` archive
@@ -1502,45 +1525,55 @@ pub fn paths_on_same_drive(paths: &[PathBuf], dest_dir: &Path) -> bool {
     !paths.is_empty() && paths.iter().all(|p| drive_letter_ascii(p) == Some(dest_drv))
 }
 
-/// Copy or move files/folders into `dest_dir` via `SHFileOperationW` with Undo & collision auto-rename.
+fn transfer_path_key(path: &Path) -> PathBuf {
+    PathBuf::from(normalize_dir_path(path).to_string_lossy().to_lowercase())
+}
+
+/// Compare the source's parent without probing the source after a move.
+pub fn is_already_in_dir(path: &Path, dest_dir: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| transfer_path_key(parent) == transfer_path_key(dest_dir))
+}
+
+/// Return the number of items submitted to the shell, skipping same-directory moves.
 pub fn transfer_items_to_dir(
     hwnd: HWND,
     paths: &[PathBuf],
     dest_dir: &Path,
     is_move: bool,
-) -> Result<(), String> {
+) -> Result<usize, String> {
+    transfer_items_with(hwnd, paths, dest_dir, is_move, |op| unsafe { SHFileOperationW(op) })
+}
+
+fn transfer_items_with(
+    hwnd: HWND,
+    paths: &[PathBuf],
+    dest_dir: &Path,
+    is_move: bool,
+    submit: impl FnOnce(&mut SHFILEOPSTRUCTW) -> i32,
+) -> Result<usize, String> {
     if paths.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     if is_unc_or_device_path(dest_dir) || !dest_dir.is_dir() {
         return Err("目标文件夹无效或为受限路径".to_string());
     }
-    let norm_dest = normalize_dir_path(dest_dir);
-    let norm_dest_lc = norm_dest.to_string_lossy().to_lowercase();
+    let norm_dest = transfer_path_key(dest_dir);
     let mut valid_paths = Vec::with_capacity(paths.len());
     for p in paths {
         if is_unc_or_device_path(p) {
             return Err("已阻止传输远程 UNC 或设备路径".to_string());
         }
-        let norm_p = normalize_dir_path(p);
-        let norm_p_lc = norm_p.to_string_lossy().to_lowercase();
-        if norm_dest_lc == norm_p_lc
-            || norm_dest_lc.starts_with(&format!("{}\\", norm_p_lc.trim_end_matches('\\')))
-        {
+        if norm_dest.starts_with(transfer_path_key(p)) {
             return Err("无法将文件夹复制或移动到自身或其子文件夹内".to_string());
         }
-        if is_move {
-            if let Some(parent) = p.parent() {
-                let norm_parent_lc = normalize_dir_path(parent).to_string_lossy().to_lowercase();
-                if norm_parent_lc == norm_dest_lc {
-                    continue;
-                }
-            }
+        if is_move && is_already_in_dir(p, dest_dir) {
+            continue;
         }
         valid_paths.push(p.clone());
     }
     if valid_paths.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let from = wide_zz_paths(&valid_paths);
     let to = wide_zz_paths(&[dest_dir.to_path_buf()]);
@@ -1553,9 +1586,9 @@ pub fn transfer_items_to_dir(
         fFlags: (FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION).0 as u16,
         ..Default::default()
     };
-    let rc = unsafe { SHFileOperationW(&mut op) };
+    let rc = submit(&mut op);
     if rc == 0 && !op.fAnyOperationsAborted.as_bool() {
-        Ok(())
+        Ok(valid_paths.len())
     } else if op.fAnyOperationsAborted.as_bool() {
         Err("已取消文件传输".to_string())
     } else {
@@ -1564,7 +1597,7 @@ pub fn transfer_items_to_dir(
 }
 
 /// Copy or move files/folders into `dest_dir` via `SHFileOperationW` with Undo & collision auto-rename.
-pub fn paste_items(hwnd: HWND, clip: &FileClipboard, dest_dir: &Path) -> Result<(), String> {
+pub fn paste_items(hwnd: HWND, clip: &FileClipboard, dest_dir: &Path) -> Result<usize, String> {
     transfer_items_to_dir(hwnd, &clip.paths, dest_dir, clip.mode == ClipboardMode::Cut)
 }
 
@@ -2086,6 +2119,61 @@ mod tests {
     }
 
     #[test]
+    fn cut_paste_skips_same_directory_and_counts_only_submitted_paths() {
+        let dir = std::env::temp_dir().join(format!("macexplorer_paste_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let local = dir.join("memo.txt");
+        std::fs::write(&local, b"keep").unwrap();
+        let mut clip = FileClipboard {
+            mode: ClipboardMode::Cut,
+            paths: vec![local.clone()],
+        };
+        let hwnd = HWND::default();
+        assert_eq!(paste_items(hwnd, &clip, &dir), Ok(0));
+        assert_eq!(std::fs::read(&local).unwrap(), b"keep");
+        assert!(is_already_in_dir(Path::new(r"C:\Docs\memo.txt"), Path::new("c:/docs/")));
+        assert!(is_already_in_dir(Path::new(r"D:\memo.txt"), Path::new("D:")));
+
+        let other = dir.join("source");
+        std::fs::create_dir(&other).unwrap();
+        let incoming = other.join("incoming.txt");
+        std::fs::write(&incoming, b"move").unwrap();
+        clip.paths.push(incoming.clone());
+        let moved = transfer_items_with(hwnd, &clip.paths, &dir, true, |op| {
+            let (func, from) = (op.wFunc, op.pFrom);
+            assert_eq!(func, FO_MOVE);
+            // The shell receives a NUL-terminated source list for the duration of this call.
+            assert_eq!(unsafe { from.to_string() }.unwrap(), incoming.to_string_lossy());
+            0
+        });
+        assert_eq!(moved, Ok(1));
+        assert_eq!(transfer_items_with(hwnd, &clip.paths, &dir, false, |_| 0), Ok(2));
+        clip.paths.retain(|p| is_already_in_dir(p, &dir));
+        assert_eq!(clip.paths, [local]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn transfer_rejects_invalid_targets_and_propagates_shell_failures() {
+        let dir = std::env::temp_dir().join(format!("macexplorer_transfer_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let hwnd = HWND::default();
+        let paths = [dir.join("memo.txt")];
+        assert_eq!(transfer_items_to_dir(hwnd, &[], &dir, true), Ok(0));
+        let invalid = transfer_items_with(hwnd, std::slice::from_ref(&dir), &dir, true, |_| {
+            panic!("a move into itself must not reach the shell")
+        });
+        assert!(invalid.is_err());
+        assert!(transfer_items_with(hwnd, &paths, &dir, false, |_| 5).is_err());
+        let cancelled = transfer_items_with(hwnd, &paths, &dir, false, |op| {
+            op.fAnyOperationsAborted = true.into();
+            0
+        });
+        assert_eq!(cancelled.unwrap_err(), "已取消文件传输");
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn dropfiles_wide_roundtrip_handles_multiple_and_unicode_paths() {
         let input = vec![
             PathBuf::from(r"C:\Users\Demo\文档\报告 2026.pdf"),
@@ -2350,6 +2438,47 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_zip_discards_partial_output_and_retry_uses_original_name() {
+        let dir = std::env::temp_dir().join(format!("macexplorer_damaged_zip_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let paths = ["first.txt", "second.txt", "third.txt"].map(|name| dir.join(name));
+        for path in &paths {
+            std::fs::write(path, b"test payload").unwrap();
+        }
+        let archive = compress_paths_to_zip(&paths, &dir).unwrap();
+        let dest = archive.with_extension("");
+        let reserved = create_extract_temp_dir(&dest).unwrap();
+        std::fs::write(reserved.join("keep"), b"unrelated").unwrap();
+        let before = std::fs::read_dir(&dir).unwrap().count();
+
+        // Corrupt only the second payload, leaving the central directory readable.
+        let intact = std::fs::read(&archive).unwrap();
+        let mut damaged = intact.clone();
+        let (second, _) = damaged
+            .windows(4)
+            .enumerate()
+            .filter(|(_, sig)| *sig == b"PK\x03\x04")
+            .nth(1)
+            .unwrap();
+        let header = &damaged[second..];
+        let name_len = u16::from_le_bytes([header[26], header[27]]) as usize;
+        let extra_len = u16::from_le_bytes([header[28], header[29]]) as usize;
+        damaged[second + 30 + name_len + extra_len + 1] ^= 1;
+        std::fs::write(&archive, damaged).unwrap();
+        assert_eq!(enumerate_zip_entries(&archive).unwrap().len(), 3);
+        let err = extract_zip_to_folder(&archive).unwrap_err();
+        assert!(err.starts_with("解压失败"), "{err}");
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
+        assert_eq!(std::fs::read(reserved.join("keep")).unwrap(), b"unrelated");
+
+        std::fs::write(&archive, intact).unwrap();
+        assert_eq!(extract_zip_to_folder(&archive).unwrap(), dest);
+        assert_eq!(std::fs::read(dest.join("second.txt")).unwrap(), b"test payload");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

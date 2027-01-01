@@ -1,0 +1,7 @@
+# Statically link the MSVC CRT so MacDock, MacExplorer, MacTaskMgr, and MacDock-Setup
+# run out-of-the-box on clean Windows 11 machines without requiring VCRUNTIME140.dll.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

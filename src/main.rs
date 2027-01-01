@@ -14,6 +14,7 @@ pub(crate) use macdock_glass::{display, draw, gpu, text, wallpaper};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,9 +49,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 // ============================================================================
 const PLATE_H_DIP: f32 = 52.0;
 const PLATE_RADIUS_DIP: f32 = 20.0;
-const BOTTOM_GAP_DIP: f32 = 10.0;
-const RIGHT_GAP_DIP: f32 = 12.0;
-const RESERVE_DIP: f32 = 66.0;
+const BOTTOM_GAP_DIP: f32 = 12.0;
+const RIGHT_GAP_DIP: f32 = 16.0;
+const RESERVE_DIP: f32 = 68.0;
 const ICON_SIZE_DIP: f32 = 36.0;
 const MIN_ICON_SIZE_DIP: f32 = 24.0;
 const ICON_SLOT_DIP: f32 = 42.0;
@@ -97,6 +98,7 @@ const ROLE_NOTIFY_CAL: usize = 7;
 // Special Dock slot sentinels (leftmost Start button & rightmost Recycle Bin icon, no divider line)
 const DOCK_IDX_START: isize = -1;
 const DOCK_IDX_TRASH: isize = -2;
+const DOCK_IDX_MORE: isize = -3;
 
 // Context menu IDs
 const CMD_LAUNCH_NEW: u32 = 101;
@@ -349,6 +351,7 @@ struct BarGeometry {
     slot_dip: f32,
     gap_dip: f32,
     pad_x_dip: f32,
+    visible_apps: usize,
 }
 
 /// Compute screen-space window geometry for the dedicated hover tooltip GlassSurface.
@@ -395,41 +398,37 @@ fn compute_bar_geometry(mon: RECT, dpi: f32, dock_item_count: usize, tray_width_
         bottom: y + plate_h,
     };
 
-    let mon_w_dip = (mon.right - mon.left) as f32 / dpi;
-    let total_slots = (2 + dock_item_count).max(2); // Start + apps + rightmost Recycle Bin (no divider)
+    // Work in physical pixels for both bounds so the two windows cannot overlap
+    // due to a fractional DPI rounding difference.
+    let mon_w = mon.right - mon.left;
+    let max_dock_right = tray_left - (DOCK_TRAY_SAFE_GAP_DIP * dpi).round() as i32;
+    let max_width_px = (max_dock_right - mon.left - right_gap).max(1);
+    let max_width = max_width_px as f32 / dpi;
+    let centered_width = (2 * (max_dock_right - mon.left) - mon_w) as f32 / dpi;
+    let min_shrink = MIN_ICON_SIZE_DIP / ICON_SIZE_DIP;
+    let smallest = (20.0 / (ICON_SIZE_DIP * dpi)).clamp(0.45, min_shrink);
+    let slots_width = max_width - 2.0 * DOCK_PAD_X_DIP * 0.75;
+    let max_slots = ((slots_width / smallest + DOCK_GAP_DIP) / (ICON_SLOT_DIP + DOCK_GAP_DIP))
+        .floor().max(4.0) as usize;
+    let total_slots = (dock_item_count + 2).min(max_slots);
+    // Start and Trash stay put. On overflow, one more slot pages through the apps.
+    let visible_apps = if dock_item_count + 2 > max_slots { max_slots - 3 } else { dock_item_count };
     let natural_slots_w =
         total_slots as f32 * ICON_SLOT_DIP + (total_slots.saturating_sub(1)) as f32 * DOCK_GAP_DIP;
     let natural_w_dip = DOCK_PAD_X_DIP * 2.0 + natural_slots_w;
 
-    // Maximum width while staying centered with >= 16dp clearance before the right-corner capsule
-    let right_occupied_dip = RIGHT_GAP_DIP + tray_width_dip + DOCK_TRAY_SAFE_GAP_DIP;
-    let max_centered_w_dip = ((mon_w_dip * 0.5 - right_occupied_dip) * 2.0).max(180.0);
-    // Absolute max width if we ever shift slightly left (extreme 30+ app case)
-    let max_total_w_dip = (mon_w_dip - RIGHT_GAP_DIP - right_occupied_dip).max(180.0);
-
-    let min_shrink = MIN_ICON_SIZE_DIP / ICON_SIZE_DIP;
-    let shrink = if natural_w_dip <= max_centered_w_dip {
-        1.0
-    } else if natural_w_dip * min_shrink <= max_centered_w_dip {
-        (max_centered_w_dip / natural_w_dip).clamp(min_shrink, 1.0)
-    } else if natural_w_dip * min_shrink <= max_total_w_dip {
-        min_shrink
-    } else {
-        (max_total_w_dip / natural_w_dip).clamp(0.45, min_shrink)
-    };
+    let preferred = (centered_width.max(180.0) / natural_w_dip).clamp(min_shrink, 1.0);
+    let pad_x_dip = (DOCK_PAD_X_DIP * preferred.max(0.75)).min(max_width * 0.25);
+    let shrink = preferred.min((max_width - pad_x_dip * 2.0) / natural_slots_w);
 
     let icon_dip = ICON_SIZE_DIP * shrink;
     let slot_dip = ICON_SLOT_DIP * shrink;
     let gap_dip = DOCK_GAP_DIP * shrink;
-    let pad_x_dip = DOCK_PAD_X_DIP * shrink.max(0.75);
     let dock_w_dip =
         pad_x_dip * 2.0 + total_slots as f32 * slot_dip + (total_slots.saturating_sub(1)) as f32 * gap_dip;
-    let dock_w = (dock_w_dip * dpi).round() as i32;
+    let dock_w = ((dock_w_dip * dpi).round() as i32).min(max_width_px);
 
-    let mon_w = mon.right - mon.left;
-    let safe_gap_px = (DOCK_TRAY_SAFE_GAP_DIP * dpi).round() as i32;
     let mut dock_left = mon.left + (mon_w - dock_w) / 2;
-    let max_dock_right = tray_left - safe_gap_px;
     if dock_left + dock_w > max_dock_right {
         dock_left = (max_dock_right - dock_w).max(mon.left + right_gap);
     }
@@ -449,6 +448,7 @@ fn compute_bar_geometry(mon: RECT, dpi: f32, dock_item_count: usize, tray_width_
         slot_dip,
         gap_dip,
         pad_x_dip,
+        visible_apps,
     }
 }
 
@@ -492,6 +492,7 @@ struct App {
     icon_cache: HashMap<(String, u32), Option<Arc<Pixmap>>>,
     pinned_meta: HashMap<String, (shell::AppIdentity, String)>,
     items: Vec<DockItem>,
+    first_dock_app: usize,
     start_logo: Pixmap,
     start_logo_hi: Pixmap,
     start_logo_px: u32,
@@ -715,6 +716,7 @@ impl App {
             icon_cache: HashMap::new(),
             pinned_meta: HashMap::new(),
             items: Vec::new(),
+            first_dock_app: 0,
             start_logo,
             start_logo_hi,
             start_logo_px,
@@ -1007,6 +1009,7 @@ impl App {
         let dpi = self.display.scale;
         let prev_icon_dip = self.geom.icon_dip;
         self.geom = compute_bar_geometry(self.display.rect, dpi, self.items.len(), self.tray_width_dip());
+        self.first_dock_app = self.first_dock_app.min(self.items.len().saturating_sub(self.geom.visible_apps));
         self.ensure_start_logo_size();
 
         // If dynamic shrink changed the physical icon size, refresh 1:1 Lanczos-3 bitmaps cleanly
@@ -1373,7 +1376,7 @@ impl App {
             self.close_winlist();
             return;
         };
-        if item.windows.len() < 2 {
+        if item.windows.len() < 2 || !(self.first_dock_app..self.first_dock_app + self.geom.visible_apps).contains(&idx) {
             self.close_winlist();
             return;
         }
@@ -1389,7 +1392,7 @@ impl App {
 
         let slot_cx = dr.left
             + ((self.geom.pad_x_dip
-                + (idx + 1) as f32 * (self.geom.slot_dip + self.geom.gap_dip)
+                + (idx - self.first_dock_app + 1) as f32 * (self.geom.slot_dip + self.geom.gap_dip)
                 + self.geom.slot_dip * 0.5)
                 * dpi)
                 .round() as i32;
@@ -1870,6 +1873,16 @@ impl App {
         }
     }
 
+    fn refresh_ime(&mut self) {
+        let next = ime::read_state(self.own_pid, self.last_ext_fg, Some(self.ime_state));
+        if next.target_hwnd != 0 {
+            self.last_ext_fg = next.target_hwnd;
+        }
+        self.tray_dirty |= next.is_chinese != self.ime_state.is_chinese || next.lang_id != self.ime_state.lang_id;
+        // Identical labels can still belong to different foreground windows.
+        self.ime_state = next;
+    }
+
     fn poll_tick(&mut self) {
         if self.started_at.elapsed() >= Duration::from_secs(10) {
             if let Some(ref mut g) = self.boot_guard {
@@ -1924,14 +1937,7 @@ impl App {
             self.tray_dirty = true;
         }
 
-        let ime_now = ime::read_state(self.own_pid, self.last_ext_fg, Some(self.ime_state));
-        if ime_now.target_hwnd != 0 {
-            self.last_ext_fg = ime_now.target_hwnd;
-        }
-        if ime_now.is_chinese != self.ime_state.is_chinese || ime_now.lang_id != self.ime_state.lang_id {
-            self.ime_state = ime_now;
-            self.tray_dirty = true;
-        }
+        self.refresh_ime();
 
         let now = Instant::now();
         let quick_open = self.open_flyout == OpenFlyout::QuickControl;
@@ -1954,7 +1960,9 @@ impl App {
                 || fast.charging != self.sys_state.charging
                 || fast.wifi_connected != self.sys_state.wifi_connected
                 || fast.wifi_on != self.sys_state.wifi_on
+                || fast.wifi_name != self.sys_state.wifi_name
                 || fast.bt_on != self.sys_state.bt_on
+                || fast.bt_available != self.sys_state.bt_available
                 || fast.power_saver != self.sys_state.power_saver
                 || fast.dark_mode != self.sys_state.dark_mode
                 || fast.brightness != self.sys_state.brightness;
@@ -2284,10 +2292,11 @@ impl App {
         let apps_x0 = pad + pad_x + stride;
         let mut dragged_overlay: Option<(usize, f32)> = None;
 
-        for (idx, item) in self.items.iter().enumerate() {
+        let visible = self.geom.visible_apps;
+        for (idx, item) in self.items.iter().enumerate().skip(self.first_dock_app).take(visible) {
             if self.dock_dragging && idx == self.drag_from_idx {
                 let lo = apps_x0 + slot_w * 0.5;
-                let hi = apps_x0 + (self.items.len().saturating_sub(1)) as f32 * stride + slot_w * 0.5;
+                let hi = apps_x0 + (visible.saturating_sub(1)) as f32 * stride + slot_w * 0.5;
                 let clamped_x = clamp_drag_center_x(pad + self.drag_cursor_x, lo, hi);
                 dragged_overlay = Some((idx, clamped_x));
                 continue;
@@ -2304,7 +2313,8 @@ impl App {
                 idx
             };
 
-            let ic_cx = (apps_x0 + visual_slot as f32 * stride + slot_w * 0.5).round();
+            let slot = visual_slot.saturating_sub(self.first_dock_app);
+            let ic_cx = (apps_x0 + slot as f32 * stride + slot_w * 0.5).round();
             let scale = 1.0 + (HOVER_MAX_SCALE - 1.0) * item.hover_t;
             let lift = HOVER_MAX_LIFT_DIP * dpi * item.hover_t;
 
@@ -2391,8 +2401,22 @@ impl App {
             }
         }
 
-        // 2b. Rightmost Recycle Bin icon (no divider line; same slot stride & hover lift as apps)
-        let trash_cx = (apps_x0 + self.items.len() as f32 * stride + slot_w * 0.5).round();
+        let mut trash_cx = (apps_x0 + visible as f32 * stride + slot_w * 0.5).round();
+        if visible < self.items.len() {
+            let dot = (3.0 * dpi).min(slot_w / 7.0).max(1.0);
+            let ink = if dark { 1.0 } else { 0.12 };
+            let hovered = self.dock_hover_idx == Some(DOCK_IDX_MORE);
+            let color = [ink, ink, ink, if hovered { 1.0 } else { 0.72 }];
+            for i in -1..=1 {
+                let left = trash_cx + i as f32 * dot * 2.0 - dot * 0.5;
+                self.dock_gpu.push_rrect(left, center_y - dot * 0.5, dot, dot, dot * 0.5, color, 0.0, 0.0);
+            }
+            if show_tip_ready && hovered {
+                let label = format!("切换应用 · {}–{} / {}", self.first_dock_app + 1, self.first_dock_app + visible, self.items.len());
+                tooltip = Some((wx as f32 + trash_cx, label));
+            }
+            trash_cx += stride;
+        }
         let trash_full_now = self.trash_items > 0;
         let trash_scale = 1.0 + (HOVER_MAX_SCALE - 1.0) * self.dock_trash_hover_t;
         let trash_lift = HOVER_MAX_LIFT_DIP * dpi * self.dock_trash_hover_t;
@@ -2405,7 +2429,7 @@ impl App {
             self.dock_gpu
                 .push_glow(trash_cx - 22.0 * dpi, center_y - 18.0 * dpi, 44.0 * dpi, 40.0 * dpi, gcol);
         }
-        if self.dock_trash_hover_t < 0.01 {
+        if self.dock_trash_hover_t < 0.01 && self.trash_icon_px as f32 <= icon_base.round() {
             let pm = if trash_full_now { &self.trash_full } else { &self.trash_empty };
             let tkey = draw::hash_key("trash_1x", &[pm.width() as u64, trash_full_now as u64]);
             let iw = pm.width() as f32;
@@ -4648,7 +4672,28 @@ impl App {
     // Mouse, Drag-Reorder & Drop-Pin Handlers
     // ------------------------------------------------------------------------
     fn dock_hit_index(&self, lx: f32) -> Option<isize> {
-        dock_hit_index_for_geom(&self.geom, self.display.scale, self.items.len(), lx)
+        let hit = dock_hit_index_for_geom(&self.geom, self.display.scale, self.items.len(), lx)?;
+        Some(if hit < 0 { hit } else { hit + self.first_dock_app as isize })
+    }
+
+    fn change_dock_page(&mut self, forward: bool) {
+        let visible = self.geom.visible_apps;
+        if visible >= self.items.len() || self.dock_pressed_idx.is_some() {
+            return;
+        }
+        self.close_winlist();
+        self.hide_dock_tooltip();
+        let last = self.items.len() - visible;
+        self.first_dock_app = match (forward, self.first_dock_app) {
+            (true, start) if start == last => 0,
+            (true, start) => (start + visible).min(last),
+            (false, 0) => last,
+            (false, start) => start.saturating_sub(visible),
+        };
+        self.dock_hover_idx = self.dock_cursor.and_then(|(x, _)| self.dock_hit_index(x));
+        self.dock_hover_since = Instant::now();
+        self.dock_dirty = true;
+        self.ensure_anim_timer();
     }
 
     fn dock_app_insert_index(&self, lx: f32) -> usize {
@@ -4659,7 +4704,7 @@ impl App {
         let apps_x0 = (self.geom.pad_x_dip + self.geom.slot_dip + self.geom.gap_dip) * dpi;
         let stride = (self.geom.slot_dip + self.geom.gap_dip) * dpi;
         let raw = ((lx - apps_x0) / stride).floor() as isize;
-        raw.clamp(0, self.items.len() as isize - 1) as usize
+        self.first_dock_app + raw.clamp(0, self.geom.visible_apps as isize - 1) as usize
     }
 
     fn on_dock_mouse_move(&mut self, x: f32, y: f32) {
@@ -4776,6 +4821,7 @@ impl App {
         match target_idx {
             Some(DOCK_IDX_START) => shell::open_native_start_menu(),
             Some(DOCK_IDX_TRASH) => launch_macexplorer_recycle_bin(),
+            Some(DOCK_IDX_MORE) => self.change_dock_page(true),
             Some(i) if i >= 0 && (i as usize) < self.items.len() => {
                 let it = &self.items[i as usize];
                 if it.windows.len() >= 2 {
@@ -4784,10 +4830,8 @@ impl App {
                     }
                 } else if let Some(h) = it.primary_hwnd() {
                     shell::focus_or_toggle_minimize(h);
-                } else if it.key == "exe_name:explorer.exe" {
-                    launch_macexplorer_or_stock(None);
-                } else if config::is_safe_pinned_target(&it.target) {
-                    shell::launch(&it.target);
+                } else {
+                    launch_dock_target(&it.target);
                 }
             }
             _ => {}
@@ -4835,10 +4879,12 @@ impl App {
 
         // Dropped directly onto the rightmost Recycle Bin icon -> move files/folders to Recycle Bin.
         if has_pt && self.dock_hit_index(pt.x as f32) == Some(DOCK_IDX_TRASH) {
-            if shell::move_paths_to_recycle_bin(self.ctrl_hwnd, &dropped_paths) {
-                self.refresh_trash_state();
-                self.render_dirty(true);
+            if let Err(message) = shell::move_paths_to_recycle_bin(self.ctrl_hwnd, &dropped_paths) {
+                takeover::show_error_dialog("回收站", &message);
             }
+            // A partial transfer can still have changed the item count.
+            self.refresh_trash_state();
+            self.render_dirty(false);
             return;
         }
 
@@ -4943,10 +4989,7 @@ impl App {
             match cmd {
                 CMD_LAUNCH_NEW => {
                     if let Some(i) = idx.filter(|&i| i >= 0 && (i as usize) < self.items.len()) {
-                        let target = &self.items[i as usize].target;
-                        if config::is_safe_pinned_target(target) {
-                            shell::launch(target);
-                        }
+                        launch_dock_target(&self.items[i as usize].target);
                     }
                 }
                 CMD_TOGGLE_PIN => {
@@ -5352,6 +5395,7 @@ impl App {
             Some(TrayZone::Chevron) => self.toggle_flyout(OpenFlyout::TrayOverflow),
             Some(TrayZone::Ime) => {
                 self.close_flyout();
+                self.refresh_ime();
                 if ime::toggle(self.ime_state) {
                     self.ime_state.is_chinese = !self.ime_state.is_chinese;
                     self.tray_dirty = true;
@@ -6378,6 +6422,10 @@ fn should_queue_during_reentrancy(msg: u32, taskbar_created_msg: u32) -> bool {
     )
 }
 
+fn controller_is_ending(msg: u32, wp: WPARAM) -> bool {
+    msg == WM_DESTROY || (msg == WM_ENDSESSION && wp.0 != 0)
+}
+
 fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPARAM) {
     if msg == app.taskbar_created_msg && role == ROLE_CTRL {
         taskbar::hide();
@@ -6473,7 +6521,7 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
             sysctl::invalidate_audio_cache();
             app.sys_force_poll = true;
         }
-        (ROLE_CTRL, WM_QUERYENDSESSION | WM_ENDSESSION | WM_DESTROY) => {
+        (ROLE_CTRL, _) if controller_is_ending(msg, wp) => {
             app.shutdown();
         }
 
@@ -6483,6 +6531,7 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
             app.on_dock_mouse_move(x, y);
         }
         (ROLE_DOCK, WM_MOUSELEAVE) => app.on_dock_mouse_leave(),
+        (ROLE_DOCK, WM_MOUSEWHEEL) => app.change_dock_page(((wp.0 >> 16) as i16) < 0),
         (ROLE_DOCK, WM_LBUTTONDOWN) => {
             let (x, _) = lparam_xy(lp);
             app.on_dock_left_down(x);
@@ -6607,6 +6656,10 @@ unsafe extern "system" fn hit_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         if msg == WM_MOUSEACTIVATE {
             return Some(LRESULT(MA_NOACTIVATE as isize));
         }
+        if msg == WM_QUERYENDSESSION {
+            // The session can still be cancelled by the user or another application.
+            return Some(LRESULT(1));
+        }
         let role = ROLES.with(|r| {
             r.try_borrow()
                 .ok()
@@ -6618,7 +6671,7 @@ unsafe extern "system" fn hit_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let Ok(mut guard) = cell.try_borrow_mut() else {
                 // Emergency teardown if Windows is logging off/shutting down while a nested modal
                 // loop (e.g. TrackPopupMenu) currently holds APP borrowed.
-                if role == ROLE_CTRL && matches!(msg, WM_QUERYENDSESSION | WM_ENDSESSION | WM_DESTROY) {
+                if role == ROLE_CTRL && controller_is_ending(msg, wp) {
                     hotkeys::stop();
                     notify_cal::restore_dnd_on_exit();
                     taskbar::restore(false);
@@ -6659,9 +6712,6 @@ unsafe extern "system" fn hit_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
         });
 
-        if msg == WM_QUERYENDSESSION {
-            return Some(LRESULT(1));
-        }
         None
     }));
     if let Ok(Some(res)) = handled {
@@ -6833,28 +6883,54 @@ fn find_macexplorer_exe() -> Option<std::path::PathBuf> {
 fn dock_hit_index_for_geom(geom: &BarGeometry, dpi: f32, item_count: usize, lx: f32) -> Option<isize> {
     let pad_x = geom.pad_x_dip * dpi;
     let stride = (geom.slot_dip + geom.gap_dip) * dpi;
-    let total = 2 + item_count;
+    let has_more = item_count > geom.visible_apps;
+    let total = 2 + geom.visible_apps + usize::from(has_more);
     let raw = ((lx - pad_x + geom.gap_dip * dpi * 0.5) / stride).floor() as isize;
     let slot = raw.clamp(0, total as isize - 1);
     if slot == 0 {
         Some(DOCK_IDX_START)
     } else if slot == total as isize - 1 {
         Some(DOCK_IDX_TRASH)
+    } else if has_more && slot == total as isize - 2 {
+        Some(DOCK_IDX_MORE)
     } else {
         Some(slot - 1)
     }
 }
 
+fn explorer_image_supports_recycle_bin(exe: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{Owned, PCWSTR};
+    use windows::Win32::System::LibraryLoader::{FindResourceW, LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE};
+
+    let path: Vec<_> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let Ok(module) = LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE) else {
+            return false;
+        };
+        let module = Owned::new(module);
+        !FindResourceW(*module, macdock_ipc::pipe::EXPLORER_RECYCLE_BIN, w!("MACDOCK_FEATURE")).is_invalid()
+    }
+}
+
 fn launch_macexplorer_recycle_bin() {
-    let pipe = macdock_ipc::pipe::pipe_path("MacExplorer");
-    let cmd = macdock_ipc::pipe::IpcCommand::OpenRecycleBin { new_tab: true };
-    if macdock_ipc::pipe::try_send(&pipe, &cmd, 80).is_ok() {
+    if let Some(supported) = macdock_ipc::pipe::running_explorer_supports_recycle_bin() {
+        let cmd = macdock_ipc::pipe::IpcCommand::OpenRecycleBin { new_tab: true };
+        if supported && macdock_ipc::pipe::try_send(&macdock_ipc::pipe::pipe_path("MacExplorer"), &cmd, 80).is_ok() {
+            return;
+        }
+    } else if let Some(exe) = find_macexplorer_exe().filter(|p| explorer_image_supports_recycle_bin(p)) {
+        shell::launch_with_args(&exe.to_string_lossy(), "--recycle-bin");
         return;
     }
-    if let Some(exe) = find_macexplorer_exe() {
-        shell::launch_with_args(&exe.to_string_lossy(), "--recycle-bin");
-    } else {
-        shell::open_native_recycle_bin();
+    shell::open_native_recycle_bin();
+}
+
+fn launch_dock_target(target: &str) {
+    if shell::is_windows_explorer_target(target) {
+        launch_macexplorer_or_stock(None);
+    } else if config::is_safe_pinned_target(target) {
+        shell::launch(target);
     }
 }
 
@@ -6905,6 +6981,13 @@ fn quit_running_instance() -> bool {
     }
 }
 
+fn acquire_instance(name: windows::core::PCWSTR) -> windows::core::Result<Option<OwnedHandle>> {
+    let mutex = unsafe { CreateMutexW(None, false, name) }?;
+    let status = unsafe { windows::Win32::Foundation::GetLastError() };
+    let handle = unsafe { OwnedHandle::from_raw_handle(mutex.0) };
+    Ok((status != windows::Win32::Foundation::ERROR_ALREADY_EXISTS).then_some(handle))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--portable") {
@@ -6933,65 +7016,21 @@ fn main() {
     }
     if args.iter().any(|a| a == "--restore") {
         let no_elevate = args.iter().any(|a| a == "--no-elevate");
-        let _ = quit_running_instance();
+        let stopped = quit_running_instance();
         tray::restore_on_panic();
-        taskbar::restore(true);
-        if let Some(dir) = config::data_dir() {
-            let mpath = macdock_ipc::restore::RestoreManifest::manifest_path(&dir);
-            if mpath.is_file() {
-                let mut manifest = macdock_ipc::restore::RestoreManifest::load(&mpath);
-                let (ok_n, fail_n) = manifest.replay_rollback(None);
-                let _ = manifest.save_atomic(&mpath);
-                println!("WinBarA: restore manifest replayed (restored={ok_n}, remaining={fail_n}).");
-            }
-            match macdock_ipc::ifeo::disable_taskmgr_ifeo(&mpath) {
-                Ok(report) => {
-                    if report.manifest_restored > 0 || report.cleared_native64 || report.cleared_wow6432 {
-                        println!(
-                            "WinBarA: Task Manager IFEO cleaned (manifest_restored={}, cleared64={}, cleared32={}).",
-                            report.manifest_restored, report.cleared_native64, report.cleared_wow6432
-                        );
-                    }
-                    if report.needs_elevation || macdock_ipc::ifeo::is_taskmgr_ifeo_enabled() {
-                        if !no_elevate {
-                            match takeover::disable_ifeo_flow(Some(dir.clone()), true) {
-                                Ok(_) => {
-                                    println!("WinBarA: Task Manager IFEO cleaned via Administrator elevation.");
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "WinBarA: HKLM Task Manager IFEO cleanup failed ({e}). \
-                                         Re-run `MacDock.exe --restore` as Administrator, or import `{}`.",
-                                        macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME
-                                    );
-                                }
-                            }
-                        } else {
-                            eprintln!(
-                                "WinBarA: HKLM Task Manager IFEO is still active and requires Administrator elevation. \
-                                 Re-run `MacDock.exe --restore` as Administrator, or run `--generate-ifeo-recovery` and import `{}`.",
-                                macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("WinBarA: Task Manager IFEO cleanup warning: {e}");
-                }
-            }
-            match macdock_ipc::explorer_l2::disable_explorer_l2(&mpath) {
-                Ok(report) => {
-                    if report.manifest_restored > 0 || report.cleared_directory || report.cleared_drive {
-                        println!(
-                            "WinBarA: Explorer L2 takeover cleaned (manifest_restored={}, cleared_directory={}, cleared_drive={}).",
-                            report.manifest_restored, report.cleared_directory, report.cleared_drive
-                        );
-                    }
-                }
-                Err(e) => {
-                    eprintln!("WinBarA: Explorer L2 cleanup warning: {e}");
-                }
-            }
+        let taskbar_restored = taskbar::restore(true);
+        // Each owner must validate and consume its own snapshots. Generic replay could
+        // remove half of an Explorer association before its other value was restored.
+        let restored = takeover::emergency_disable_all_l2(!no_elevate, false);
+        let still_running = !stopped && unsafe { FindWindowW(w!("WinBarACtrl"), None) }.is_ok();
+        if still_running {
+            eprintln!("WinBarA: running instance did not exit; retry --restore.");
+        }
+        if !taskbar_restored {
+            eprintln!("WinBarA: Windows taskbar restore failed; retry after Explorer is ready.");
+        }
+        if still_running || !taskbar_restored || !restored {
+            std::process::exit(1);
         }
         println!("WinBarA: native Windows taskbar restored.");
         return;
@@ -7043,6 +7082,16 @@ fn main() {
         return;
     }
 
+    // Duplicate launches must never register as crashes or restore a running Dock's taskbar.
+    let _instance = match acquire_instance(w!("Local\\WinBarA_BalancedLiquidGlass_Mutex")) {
+        Ok(Some(handle)) => handle,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("WinBarA: could not acquire instance mutex: {e}");
+            return;
+        }
+    };
+
     // Persistent crash-loop watchdog (boot_guard.json): auto-rollback if >=3 unclean starts in 60s.
     let mut boot_guard = config::data_dir().map(|d| macdock_ipc::safety::BootGuard::new(&d));
     if let Some(ref mut g) = boot_guard {
@@ -7063,11 +7112,6 @@ fn main() {
         taskbar::restore(false);
         prev_hook(info);
     }));
-
-    let _mutex = unsafe { CreateMutexW(None, false, w!("Local\\WinBarA_BalancedLiquidGlass_Mutex")) };
-    if unsafe { windows::Win32::Foundation::GetLastError() } == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
-        return;
-    }
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -7114,6 +7158,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_query_and_cancel_keep_the_controller_running() {
+        assert!(!controller_is_ending(WM_QUERYENDSESSION, WPARAM(0)));
+        assert!(!controller_is_ending(WM_ENDSESSION, WPARAM(0)));
+        assert!(controller_is_ending(WM_ENDSESSION, WPARAM(1)));
+        assert!(controller_is_ending(WM_DESTROY, WPARAM(0)));
+    }
+
+    #[test]
+    fn duplicate_instances_are_rejected_until_the_original_exits() {
+        let name = shell::wide(&format!(r"Local\MacDock_Test_{}", std::process::id()));
+        let name_ptr = windows::core::PCWSTR(name.as_ptr());
+        let first = acquire_instance(name_ptr).unwrap().unwrap();
+        for _ in 0..3 {
+            assert!(acquire_instance(name_ptr).unwrap().is_none());
+        }
+        drop(first);
+        assert!(acquire_instance(name_ptr).unwrap().is_some());
+    }
 
     #[test]
     fn companion_exe_prefers_standalone_sibling_and_rejects_unc_override() {
@@ -7182,8 +7246,8 @@ mod tests {
     fn variant_a_geometry_keeps_clock_capsule_anchored_bottom_right() {
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let g = compute_bar_geometry(mon, 1.0, 6, 204.0);
-        assert_eq!(g.tray_rect.right, 1920 - 12);
-        assert_eq!(g.tray_rect.bottom, 1080 - 10);
+        assert_eq!(g.tray_rect.right, 1920 - 16);
+        assert_eq!(g.tray_rect.bottom, 1080 - 12);
         assert_eq!(g.tray_rect.bottom - g.tray_rect.top, 52);
         assert_eq!(g.dock_rect.bottom, g.tray_rect.bottom);
         assert!((g.icon_dip - 36.0).abs() < 0.01);
@@ -7196,7 +7260,26 @@ mod tests {
         let g = compute_bar_geometry(mon, 1.0, 32, 204.0);
         assert!(g.icon_dip < 36.0 && g.icon_dip >= 24.0 - 0.1);
         assert!(g.dock_rect.right + 16 <= g.tray_rect.left);
-        assert_eq!(g.tray_rect.right, 1920 - 12);
+        assert_eq!(g.tray_rect.right, 1920 - 16);
+    }
+
+    #[test]
+    fn high_dpi_dock_keeps_more_and_trash_inside_the_reserved_width() {
+        for (width, scale, count) in [(1920, 2.0, 36), (1280, 1.5, 30), (1920, 1.5, 50), (1366, 1.75, 80)] {
+            let mon = RECT { left: -width, top: 0, right: 0, bottom: 1080 };
+            let g = compute_bar_geometry(mon, scale, count, 204.0);
+            assert!(g.dock_rect.left >= mon.left);
+            assert!(g.dock_rect.right + (16.0 * scale).round() as i32 <= g.tray_rect.left);
+            assert!(g.visible_apps > 0 && g.visible_apps < count);
+            let center = |slot: usize| {
+                (g.pad_x_dip + slot as f32 * (g.slot_dip + g.gap_dip) + g.slot_dip * 0.5) * scale
+            };
+            let more = center(g.visible_apps + 1);
+            let trash = center(g.visible_apps + 2);
+            assert!(trash < (g.dock_rect.right - g.dock_rect.left) as f32);
+            assert_eq!(dock_hit_index_for_geom(&g, scale, count, more), Some(DOCK_IDX_MORE));
+            assert_eq!(dock_hit_index_for_geom(&g, scale, count, trash), Some(DOCK_IDX_TRASH));
+        }
     }
 
     #[test]

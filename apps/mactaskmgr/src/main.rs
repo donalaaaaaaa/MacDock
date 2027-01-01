@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,8 +36,8 @@ use macdock_telemetry::startup::{list_startup_items, set_startup_enabled, Startu
 use macdock_telemetry::HistoryRing;
 use tiny_skia::{IntSize, Pixmap};
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{w, Owned, PCWSTR};
+use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
@@ -45,6 +46,10 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -109,7 +114,7 @@ struct RectF {
 
 impl RectF {
     fn contains(self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
     }
 }
 
@@ -165,10 +170,24 @@ struct ProcessDetailMeta {
     refreshed_at: Instant,
 }
 
+type CachedIcon = (u64, Arc<Pixmap>);
+type IconCache = HashMap<(String, u32), Option<CachedIcon>>;
+
 struct ContextMenuState {
     x: f32,
     y: f32,
     items: Vec<CtxMenuItem>,
+    // Only the global RAMMap menu has no row target.
+    target: Option<Rc<Selection>>,
+}
+
+impl ContextMenuState {
+    fn matches_selection(&self, selected: Option<&Rc<Selection>>) -> bool {
+        match &self.target {
+            Some(target) => selected.is_some_and(|s| Rc::ptr_eq(s, target)),
+            None => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -178,10 +197,165 @@ enum ProcRow {
     Child { proc_idx: usize },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ProcSelection {
-    Group(String),
-    Pid(u32),
+struct SelectedProcess {
+    pid: u32,
+    name: String,
+    parent_pid: u32,
+    session_id: u32,
+    handle: Option<Owned<HANDLE>>,
+}
+
+fn filetime_ticks(time: FILETIME) -> u64 {
+    ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64
+}
+
+// Keep the selected instances pinned through the PID-based control calls. A PID
+// already recycled between sampling and the click must not bind to its new owner.
+fn pin_process(pid: u32, sampled_at: u64) -> Option<Owned<HANDLE>> {
+    unsafe {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+        let handle = Owned::new(OpenProcess(access, false, pid).ok()?);
+        let mut created = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        GetProcessTimes(*handle, &mut created, &mut exit, &mut kernel, &mut user).ok()?;
+        (filetime_ticks(created) <= sampled_at).then_some(handle)
+    }
+}
+
+impl SelectedProcess {
+    fn new(p: &ProcessEntry, handle: Option<Owned<HANDLE>>) -> Self {
+        Self {
+            pid: p.pid,
+            name: p.name.clone(),
+            parent_pid: p.parent_pid,
+            session_id: p.session_id,
+            handle,
+        }
+    }
+
+    fn matches(&self, p: &ProcessEntry) -> bool {
+        self.pid == p.pid
+            && self.name == p.name
+            && self.parent_pid == p.parent_pid
+            && self.session_id == p.session_id
+    }
+
+    fn is_running(&self) -> bool {
+        self.handle.as_ref().is_some_and(|h| unsafe { WaitForSingleObject(**h, 0) == WAIT_TIMEOUT })
+    }
+}
+
+enum Selection {
+    Group { key: String, primary_pid: u32, members: Vec<SelectedProcess> },
+    Pid(SelectedProcess),
+    Startup(StartupItem),
+    Service(ServiceEntry),
+}
+
+impl Selection {
+    fn group(group: &ProcessGroup, process_at: impl Fn(usize) -> Option<SelectedProcess>) -> Option<Self> {
+        let mut members = group.member_indices.iter().copied().map(process_at).collect::<Option<Vec<_>>>()?;
+        if !members.iter().any(|p| p.pid == group.primary_pid) {
+            return None;
+        }
+        members.sort_unstable_by_key(|p| p.pid);
+        Some(Self::Group { key: group.key.clone(), primary_pid: group.primary_pid, members })
+    }
+
+    fn matches_group(&self, group: &ProcessGroup, processes: &[ProcessEntry]) -> bool {
+        let Self::Group { key, primary_pid, members } = self else { return false };
+        group.key == *key
+            && group.primary_pid == *primary_pid
+            && group.member_indices.len() == members.len()
+            && group.member_indices.iter().all(|&i| {
+                let Some(p) = processes.get(i) else { return false };
+                members.binary_search_by_key(&p.pid, |m| m.pid).is_ok_and(|j| members[j].matches(p))
+            })
+    }
+
+    fn members(&self) -> &[SelectedProcess] {
+        match self {
+            Self::Group { members, .. } => members,
+            Self::Pid(p) => std::slice::from_ref(p),
+            _ => &[],
+        }
+    }
+
+    fn primary_pid(&self) -> Option<u32> {
+        match self {
+            Self::Group { primary_pid, .. } => Some(*primary_pid),
+            Self::Pid(p) => Some(p.pid),
+            _ => None,
+        }
+    }
+
+    fn checked_pids(&self, is_running: impl Fn(&SelectedProcess) -> bool) -> Option<Vec<u32>> {
+        let members = self.members();
+        if members.is_empty() || !members.iter().all(is_running) {
+            return None;
+        }
+        Some(members.iter().map(|p| p.pid).collect())
+    }
+
+    fn process_row(
+        &self,
+        tab: Tab,
+        rows: &[ProcRow],
+        details: &[usize],
+        groups: &[ProcessGroup],
+        processes: &[ProcessEntry],
+    ) -> Option<usize> {
+        match (tab, self) {
+            (Tab::Details, Self::Pid(p)) => {
+                details.iter().position(|&i| processes.get(i).is_some_and(|q| p.matches(q)))
+            }
+            (Tab::Processes, Self::Pid(p)) => rows.iter().position(|r| {
+                matches!(r, ProcRow::Child { proc_idx } if processes.get(*proc_idx).is_some_and(|q| p.matches(q)))
+            }),
+            (Tab::Processes, Self::Group { .. }) => rows.iter().position(|r| {
+                let ProcRow::Group { group_idx } = r else { return false };
+                groups.get(*group_idx).is_some_and(|g| self.matches_group(g, processes))
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn same_startup_item(a: &StartupItem, b: &StartupItem) -> bool {
+    a.scope == b.scope && a.name == b.name && a.enabled == b.enabled && a.command == b.command
+}
+
+fn toggle_startup_item(
+    target: &StartupItem,
+    current: &[StartupItem],
+    set_enabled: impl FnOnce(&StartupItem, bool) -> bool,
+) -> Option<bool> {
+    let item = current.iter().find(|s| same_startup_item(s, target))?;
+    Some(set_enabled(item, !target.enabled))
+}
+
+fn row_in_view(viewport: &VirtualViewport, row: usize) -> bool {
+    let visible = VirtualViewport { overscan_rows: 0, ..*viewport }.visible_rows();
+    (visible.first..visible.end).contains(&row)
+}
+
+fn edit_search(search: &mut String, focused: &mut bool, ch: char) -> bool {
+    match ch {
+        '\u{1b}' => search.clear(),
+        '\u{8}' => {
+            search.pop();
+        }
+        _ if !ch.is_control() => {
+            if search.chars().count() < 48 {
+                search.push(ch);
+            }
+        }
+        _ => return false,
+    }
+    *focused = ch != '\u{1b}';
+    true
 }
 
 struct TaskMgrApp {
@@ -195,7 +369,7 @@ struct TaskMgrApp {
     height: u32,
 
     text: DirectWriteCache,
-    icon_cache: HashMap<String, Option<(u64, Arc<Pixmap>)>>,
+    icon_cache: IconCache,
     elevated: bool,
     tab: Tab,
     sort_col: SortCol,
@@ -211,6 +385,7 @@ struct TaskMgrApp {
     net_info: NetworkTelemetry,
     mem_lists: Option<MemoryListSnapshot>,
     processes: Vec<ProcessEntry>,
+    process_sample_time: u64,
     groups: Vec<ProcessGroup>,
     rows: Vec<ProcRow>,
     expanded_groups: HashSet<String>,
@@ -228,10 +403,8 @@ struct TaskMgrApp {
     io_hist: HistoryRing,
 
     viewport: VirtualViewport,
-    selection: Option<ProcSelection>,
+    selection: Option<Rc<Selection>>,
     selected_path_cache: Option<(u32, Option<String>)>,
-    selected_startup: Option<String>,
-    selected_service: Option<String>,
     hover_row: Option<usize>,
     hover_hit: Option<HitId>,
     tracking_mouse: bool,
@@ -267,6 +440,29 @@ fn str_hash(s: &str) -> u64 {
     h.finish()
 }
 
+fn cached_exe_icon(
+    cache: &mut IconCache,
+    exe_path: Option<&str>,
+    size: u32,
+    extract: impl FnOnce(&str) -> Option<(u32, u32, Vec<u8>)>,
+) -> Option<CachedIcon> {
+    let path = exe_path.filter(|s| !s.is_empty())?;
+    let key = (path.to_owned(), size);
+    if let Some(icon) = cache.get(&key) {
+        return icon.clone();
+    }
+    if cache.len() >= 220 {
+        cache.clear();
+    }
+    let icon = extract(path).and_then(|(w, h, bgra)| {
+        let pm = Pixmap::from_vec(bgra, IntSize::from_wh(w, h)?)?;
+        let texture = hash_key("tm_ico", &[str_hash(path), size as u64, w as u64, h as u64]);
+        Some((texture, Arc::new(pm)))
+    });
+    cache.insert(key, icon.clone());
+    icon
+}
+
 fn format_bytes_mb(b: u64) -> String {
     let mb = b as f64 / (1024.0 * 1024.0);
     if mb >= 1024.0 {
@@ -282,6 +478,20 @@ fn format_bytes_mb(b: u64) -> String {
 
 fn format_bytes_gb(b: u64) -> String {
     format!("{:.1} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn gpu_percent(info: &GpuTelemetry) -> Option<f32> {
+    (info.memory_usage_available && info.dedicated_total_bytes > 0).then_some(info.vram_pct)
+}
+
+fn gpu_memory_label(info: &GpuTelemetry) -> String {
+    if !info.memory_usage_available {
+        return "—".to_string();
+    }
+    if info.dedicated_total_bytes == 0 {
+        return format!("共享已用 {}", format_bytes_mb(info.shared_used_bytes));
+    }
+    format!("{} / {}", format_bytes_gb(info.dedicated_used_bytes), format_bytes_gb(info.dedicated_total_bytes))
 }
 
 fn format_rate(bps: u64) -> String {
@@ -745,6 +955,7 @@ impl TaskMgrApp {
             net_info: NetworkTelemetry::default(),
             mem_lists: None,
             processes: Vec::new(),
+            process_sample_time: 0,
             groups: Vec::new(),
             rows: Vec::new(),
             expanded_groups: HashSet::new(),
@@ -761,8 +972,6 @@ impl TaskMgrApp {
             viewport: VirtualViewport::new(0, 32.0 * dpi, 400.0),
             selection: None,
             selected_path_cache: None,
-            selected_startup: None,
-            selected_service: None,
             hover_row: None,
             hover_hit: None,
             tracking_mouse: false,
@@ -781,10 +990,12 @@ impl TaskMgrApp {
         app.refresh_wallpaper_backdrop(true);
         app.sample_telemetry();
         let ram_init = app.summary.ram_pct;
-        let gpu_init = app.gpu_info.vram_pct;
+        let gpu_init = gpu_percent(&app.gpu_info);
         for _ in 0..59 {
             app.ram_hist.push(ram_init);
-            app.gpu_hist.push(gpu_init);
+            if let Some(pct) = gpu_init {
+                app.gpu_hist.push(pct);
+            }
         }
         app.startup_items = list_startup_items();
         app.services = list_services();
@@ -820,6 +1031,7 @@ impl TaskMgrApp {
     }
 
     fn sample_telemetry(&mut self) {
+        self.process_sample_time = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
         let (sum, procs) = self.sampler.sample();
         let vis_pids = visible_window_pids();
         self.groups = group_processes(&procs, &vis_pids);
@@ -831,15 +1043,24 @@ impl TaskMgrApp {
 
         self.cpu_hist.push(self.summary.cpu_pct);
         self.ram_hist.push(self.summary.ram_pct);
-        self.gpu_hist.push(self.gpu_info.vram_pct);
+        if let Some(pct) = gpu_percent(&self.gpu_info) {
+            self.gpu_hist.push(pct);
+        }
         self.io_hist
             .push(self.summary.total_io_bytes_per_sec as f32 / (1024.0 * 1024.0));
 
         // Prune exited or reused PIDs from lazy detail metadata cache without extra Win32 calls.
         if !self.detail_meta_cache.is_empty() {
             let live: HashMap<u32, &str> = self.processes.iter().map(|p| (p.pid, p.name.as_str())).collect();
+            let old_len = self.detail_meta_cache.len();
             self.detail_meta_cache
                 .retain(|pid, meta| live.get(pid).is_some_and(|&n| n == meta.name));
+            if self.detail_meta_cache.len() < old_len {
+                let paths: HashSet<&str> = self.detail_meta_cache.values()
+                    .filter_map(|m| m.exe_path.as_deref())
+                    .collect();
+                self.icon_cache.retain(|(path, _), _| paths.contains(path.as_str()));
+            }
         }
 
         self.rebuild_rows();
@@ -851,6 +1072,7 @@ impl TaskMgrApp {
             if entry.name == name {
                 if allow_ttl_refresh && entry.refreshed_at.elapsed() >= DETAIL_META_TTL {
                     entry.priority = query_process_priority(pid);
+                    entry.exe_path = query_process_path(pid);
                     entry.refreshed_at = now;
                 }
                 return;
@@ -874,9 +1096,7 @@ impl TaskMgrApp {
         if let Some(entry) = self.detail_meta_cache.get_mut(&pid) {
             if entry.name == name {
                 entry.priority = query_process_priority(pid);
-                if entry.exe_path.is_none() {
-                    entry.exe_path = query_process_path(pid);
-                }
+                entry.exe_path = query_process_path(pid);
                 entry.refreshed_at = now;
                 return (entry.priority, entry.exe_path.clone());
             }
@@ -1048,88 +1268,93 @@ impl TaskMgrApp {
         self.viewport.total_rows = count;
         self.viewport.set_scroll(self.viewport.scroll_y);
         self.hover_row = self.hover_row.filter(|&r| r < count);
-    }
-
-    fn icon_for_exe(&mut self, key: &str, exe_path: Option<&str>) -> Option<(u64, Arc<Pixmap>)> {
-        if let Some(cached) = self.icon_cache.get(key) {
-            return cached.clone();
-        }
-        if self.icon_cache.len() >= 220 {
-            let live_keys: HashSet<&str> = self.groups.iter().map(|g| g.key.as_str()).collect();
-            self.icon_cache.retain(|k, _| live_keys.contains(k.as_str()));
-            if self.icon_cache.len() >= 220 {
-                self.icon_cache.clear();
+        if let Some(selected) = self.selection.as_deref() {
+            let exited = selected.members().iter().any(|p| p.handle.is_some() && !p.is_running());
+            if exited || self.selected_row().is_none() {
+                self.clear_selection();
             }
         }
-        let icon = exe_path.and_then(|path| {
-            let (w, h, bgra) = extract_exe_icon_bgra(path)?;
-            let sz = IntSize::from_wh(w, h)?;
-            let pm = Pixmap::from_vec(bgra, sz)?;
-            let hkey = hash_key("tm_ico", &[str_hash(key), w as u64, h as u64]);
-            Some((hkey, Arc::new(pm)))
-        });
-        self.icon_cache.insert(key.to_string(), icon.clone());
-        icon
+        if self.ctx_menu.as_ref().is_some_and(|menu| !menu.matches_selection(self.selection.as_ref())) {
+            self.ctx_menu = None;
+        }
     }
 
-    fn group_icon(&mut self, key: &str, primary_pid: u32) -> Option<(u64, Arc<Pixmap>)> {
-        if let Some(cached) = self.icon_cache.get(key) {
-            return cached.clone();
-        }
-        if self.icon_cache.len() >= 220 {
-            let live_keys: HashSet<&str> = self.groups.iter().map(|g| g.key.as_str()).collect();
-            self.icon_cache.retain(|k, _| live_keys.contains(k.as_str()));
-            if self.icon_cache.len() >= 220 {
-                self.icon_cache.clear();
-            }
-        }
-        let icon = query_process_path(primary_pid).and_then(|path| {
-            let (w, h, bgra) = extract_exe_icon_bgra(&path)?;
-            let sz = IntSize::from_wh(w, h)?;
-            let pm = Pixmap::from_vec(bgra, sz)?;
-            let hkey = hash_key("tm_ico", &[str_hash(key), w as u64, h as u64]);
-            Some((hkey, Arc::new(pm)))
-        });
-        self.icon_cache.insert(key.to_string(), icon.clone());
-        icon
-    }
-
-    fn selected_primary_pid(&self) -> Option<u32> {
-        match self.selection.as_ref()? {
-            ProcSelection::Pid(pid) => Some(*pid),
-            ProcSelection::Group(key) => self
-                .groups
+    fn group_icon(&mut self, group: &ProcessGroup, size: u32) -> Option<CachedIcon> {
+        let pid = group.primary_pid;
+        if !self.detail_meta_cache.contains_key(&pid) {
+            let name = group
+                .member_indices
                 .iter()
-                .find(|g| &g.key == key)
-                .map(|g| g.primary_pid),
+                .filter_map(|&i| self.processes.get(i))
+                .find(|p| p.pid == pid)?
+                .name
+                .clone();
+            self.ensure_detail_meta(pid, &name, false);
+        }
+        let path = self.detail_meta_cache.get(&pid)?.exe_path.as_deref();
+        cached_exe_icon(&mut self.icon_cache, path, size, extract_exe_icon_bgra)
+    }
+
+    fn selected_row(&self) -> Option<usize> {
+        let selected = self.selection.as_deref()?;
+        match (self.tab, selected) {
+            (Tab::Startup, Selection::Startup(item)) => self.filtered_startup.iter().position(|&i| {
+                self.startup_items.get(i).is_some_and(|s| same_startup_item(s, item))
+            }),
+            (Tab::Services, Selection::Service(svc)) => self.filtered_services.iter().position(|&i| {
+                self.services.get(i)
+                    .is_some_and(|s| s.name == svc.name && s.pid == svc.pid && s.state == svc.state)
+            }),
+            _ => selected.process_row(self.tab, &self.rows, &self.filtered_details, &self.groups, &self.processes),
         }
     }
 
-    fn selected_target_pids(&self) -> Vec<u32> {
-        match self.selection.as_ref() {
-            Some(ProcSelection::Pid(pid)) => vec![*pid],
-            Some(ProcSelection::Group(key)) => self
-                .groups
-                .iter()
-                .find(|g| &g.key == key)
-                .map(|g| {
-                    g.member_indices
-                        .iter()
-                        .filter_map(|&i| self.processes.get(i).map(|p| p.pid))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            None => Vec::new(),
+    fn visible_selected_row(&self) -> Option<usize> {
+        self.selected_row().filter(|&row| row_in_view(&self.viewport, row))
+    }
+
+    fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selected_path_cache = None;
+        if self.ctx_menu.as_ref().is_some_and(|menu| menu.target.is_some()) {
+            self.ctx_menu = None;
         }
     }
 
-    fn update_selected_path_cache(&mut self) {
-        if let Some(pid) = self.selected_primary_pid() {
-            let need = self.selected_path_cache.as_ref().map(|(p, _)| *p != pid).unwrap_or(true);
-            if need {
-                self.selected_path_cache = Some((pid, query_process_path(pid)));
-            }
+    fn select_row(&mut self, row: usize) -> Option<Rc<Selection>> {
+        let process_at = |i: usize| {
+            let p = self.processes.get(i)?;
+            Some(SelectedProcess::new(p, pin_process(p.pid, self.process_sample_time)))
+        };
+        let selected = match self.tab {
+            Tab::Processes => match self.rows.get(row)? {
+                ProcRow::Group { group_idx } => Selection::group(self.groups.get(*group_idx)?, process_at)?,
+                ProcRow::Child { proc_idx } => Selection::Pid(process_at(*proc_idx)?),
+                ProcRow::Section { .. } => return None,
+            },
+            Tab::Details => Selection::Pid(process_at(*self.filtered_details.get(row)?)?),
+            Tab::Startup => Selection::Startup(self.startup_items.get(*self.filtered_startup.get(row)?)?.clone()),
+            Tab::Services => Selection::Service(self.services.get(*self.filtered_services.get(row)?)?.clone()),
+            Tab::Performance => return None,
+        };
+        let selected = Rc::new(selected);
+        self.ctx_menu = None;
+        self.selected_path_cache = selected.primary_pid().map(|pid| (pid, query_process_path(pid)));
+        self.selection = Some(selected.clone());
+        Some(selected)
+    }
+
+    fn prepare_table(&mut self, list_r: RectF, row_h: f32, count: usize) -> Option<usize> {
+        self.table_rect = list_r;
+        self.viewport.row_height = row_h;
+        self.viewport.viewport_height = list_r.h;
+        self.viewport.total_rows = count;
+        self.viewport.set_scroll(self.viewport.scroll_y);
+        let selected = self.visible_selected_row();
+        if selected.is_none() && self.selection.is_some() {
+            self.clear_selection();
         }
+        selected
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -1413,6 +1638,7 @@ impl TaskMgrApp {
         let (cpu_val_rgb, cpu_stroke, cpu_fill) = pal.metric_chart(self.summary.cpu_pct, false);
         let (ram_val_rgb, ram_stroke, ram_fill) = pal.metric_chart(self.summary.ram_pct, false);
         let (gpu_val_rgb, gpu_stroke, gpu_fill) = pal.metric_chart(self.gpu_info.vram_pct, false);
+        let gpu_pct = gpu_percent(&self.gpu_info);
         let (io_val_rgb, io_stroke, io_fill) = if self.summary.total_io_bytes_per_sec >= 200 * 1024 * 1024 {
             (pal.warn_rgb, pal.warn_rgba, pal.warn_fill)
         } else {
@@ -1457,16 +1683,16 @@ impl TaskMgrApp {
             (
                 "\u{E7F4}",
                 "GPU 显存",
-                format!("{:.0}%", self.gpu_info.vram_pct),
-                format!(
-                    "{} / {}",
-                    format_bytes_gb(self.gpu_info.dedicated_used_bytes),
-                    format_bytes_gb(self.gpu_info.dedicated_total_bytes)
-                ),
+                gpu_pct.map_or_else(|| "—".to_string(), |pct| format!("{pct:.0}%")),
+                if self.gpu_info.memory_usage_available {
+                    gpu_memory_label(&self.gpu_info)
+                } else {
+                    "显存用量不可用".to_string()
+                },
                 gpu_val_rgb,
                 gpu_stroke,
                 gpu_fill,
-                self.gpu_hist.as_slice().to_vec(),
+                gpu_pct.map(|_| self.gpu_hist.as_slice().to_vec()).unwrap_or_default(),
                 100.0f32,
             ),
             (
@@ -1658,7 +1884,7 @@ impl TaskMgrApp {
                 let msg_copy = truncate_str(msg, 56);
                 let scol = if is_err { pal.crit_rgb } else { pal.ok_rgb };
                 self.draw_text(&msg_copy, font_sm, 500, ax + (10.0 * dpi).round(), fy + (7.0 * dpi).round(), scol, 1.0);
-            } else if let Some(pid) = self.selected_primary_pid() {
+            } else if let Some(pid) = self.selection.as_deref().and_then(Selection::primary_pid) {
                 if let Some((_, Some(ref pth))) = self.selected_path_cache.as_ref().filter(|(p, _)| *p == pid) {
                     let s = format!("右键操作  ·  {}", truncate_str(pth, 56));
                     self.draw_text(&s, font_xs, 400, ax + (10.0 * dpi).round(), fy + (8.0 * dpi).round(), muted, 0.85);
@@ -1859,11 +2085,7 @@ impl TaskMgrApp {
             w: body.w,
             h: (body.h - hdr_h - (6.0 * dpi).round()).max(1.0),
         };
-        self.table_rect = list_r;
-        self.viewport.row_height = row_h;
-        self.viewport.viewport_height = list_r.h;
-        self.viewport.total_rows = self.rows.len();
-        self.viewport.set_scroll(self.viewport.scroll_y);
+        let selected_row = self.prepare_table(list_r, row_h, self.rows.len());
 
         let mem_heat_cap = (self.summary.ram_total_bytes / 6).clamp(512 * 1024 * 1024, 3 * 1024 * 1024 * 1024) as f32;
         let vis = self.viewport.visible_rows();
@@ -1902,7 +2124,7 @@ impl TaskMgrApp {
                 }
                 ProcRow::Group { group_idx } => {
                     let Some(g) = self.groups.get(group_idx).cloned() else { continue };
-                    let selected = self.selection.as_ref() == Some(&ProcSelection::Group(g.key.clone()));
+                    let selected = selected_row == Some(row_idx);
                     let hovered = self.hover_row == Some(row_idx);
                     if selected || hovered {
                         let bg = if selected {
@@ -1952,7 +2174,7 @@ impl TaskMgrApp {
                     let ico_x = chev_x + chev_w + (2.0 * dpi).round();
                     let ico_sz = (16.0 * dpi).round();
                     let ico_y = ry + ((row_h - ico_sz) * 0.5).round();
-                    if let Some((ikey, pm)) = self.group_icon(&g.key, g.primary_pid) {
+                    if let Some((ikey, pm)) = self.group_icon(&g, ico_sz as u32) {
                         self.surface.push_pixmap(ikey, &pm, ico_x, ico_y, ico_sz, ico_sz, 1.0, 0.0);
                     } else {
                         let fallback = match g.category {
@@ -2086,7 +2308,7 @@ impl TaskMgrApp {
                 }
                 ProcRow::Child { proc_idx, .. } => {
                     let Some(p) = self.processes.get(proc_idx).cloned() else { continue };
-                    let selected = self.selection.as_ref() == Some(&ProcSelection::Pid(p.pid));
+                    let selected = selected_row == Some(row_idx);
                     let hovered = self.hover_row == Some(row_idx);
                     if selected || hovered {
                         let bg = if selected {
@@ -2200,6 +2422,13 @@ impl TaskMgrApp {
         let (cpu_val_rgb, cpu_stroke, cpu_fill) = pal.metric_chart(self.summary.cpu_pct, true);
         let (ram_val_rgb, ram_stroke, ram_fill) = pal.metric_chart(self.summary.ram_pct, true);
         let (gpu_val_rgb, gpu_stroke, gpu_fill) = pal.metric_chart(self.gpu_info.vram_pct, true);
+        let gpu_pct = gpu_percent(&self.gpu_info);
+        let mut gpu_value = gpu_memory_label(&self.gpu_info);
+        let mut adapter = truncate_str(&self.gpu_info.adapter_name, 34);
+        if let Some(pct) = gpu_pct {
+            gpu_value.push_str(&format!(" ({pct:.1}%)"));
+            adapter.push_str(&format!(" · 共享已用 {}", format_bytes_mb(self.gpu_info.shared_used_bytes)));
+        }
         let (io_val_rgb, io_stroke, io_fill) = if self.summary.total_io_bytes_per_sec >= 200 * 1024 * 1024 {
             (pal.warn_rgb, pal.warn_rgba, pal.warn_fill)
         } else {
@@ -2254,24 +2483,15 @@ impl TaskMgrApp {
             (
                 "\u{E7F4}",
                 "GPU 显存",
-                format!(
-                    "{} / {} ({:.1}%)",
-                    format_bytes_gb(self.gpu_info.dedicated_used_bytes),
-                    format_bytes_gb(self.gpu_info.dedicated_total_bytes),
-                    self.gpu_info.vram_pct
-                ),
-                format!(
-                    "{} · 共享已用 {}",
-                    truncate_str(&self.gpu_info.adapter_name, 34),
-                    format_bytes_mb(self.gpu_info.shared_used_bytes)
-                ),
+                gpu_value,
+                adapter,
                 "100%",
                 "50%",
                 "0%",
                 gpu_val_rgb,
                 gpu_stroke,
                 gpu_fill,
-                self.gpu_hist.as_slice().to_vec(),
+                gpu_pct.map(|_| self.gpu_hist.as_slice().to_vec()).unwrap_or_default(),
                 100.0f32,
             ),
             (
@@ -2307,6 +2527,9 @@ impl TaskMgrApp {
             self.draw_text(title, font_t, 600, x + iw + (9.0 * dpi).round(), y + (2.0 * dpi).round(), ink, 1.0);
             self.draw_text_right(&val, font_t, 700, x + cw - (4.0 * dpi).round(), y + (2.0 * dpi).round(), val_rgb, 1.0);
             self.draw_text(&sub, font_s, 400, x + 2.0, y + (24.0 * dpi).round(), muted, 0.92);
+            if hist.is_empty() {
+                continue;
+            }
 
             let axis_w = (32.0 * dpi).round();
             let gx = x + axis_w;
@@ -2371,11 +2594,7 @@ impl TaskMgrApp {
             w: body.w,
             h: (body.h - hdr_h - (6.0 * dpi).round()).max(1.0),
         };
-        self.table_rect = list_r;
-        self.viewport.row_height = row_h;
-        self.viewport.viewport_height = list_r.h;
-        self.viewport.total_rows = self.filtered_startup.len();
-        self.viewport.set_scroll(self.viewport.scroll_y);
+        let selected_row = self.prepare_table(list_r, row_h, self.filtered_startup.len());
 
         let vis = self.viewport.visible_rows();
         self.surface.push_scissor(list_r.x, list_r.y, list_r.w, list_r.h);
@@ -2383,7 +2602,7 @@ impl TaskMgrApp {
             let Some(&idx) = self.filtered_startup.get(row_idx) else { continue };
             let Some(item) = self.startup_items.get(idx).cloned() else { continue };
             let ry = list_r.y + self.viewport.row_y(row_idx);
-            let selected = self.selected_startup.as_deref() == Some(item.name.as_str());
+            let selected = selected_row == Some(row_idx);
             let hovered = self.hover_row == Some(row_idx);
             if selected || hovered {
                 let bg = if selected { pal.selected_row_bg } else { self.subtle(0.07) };
@@ -2461,11 +2680,7 @@ impl TaskMgrApp {
             w: body.w,
             h: (body.h - hdr_h - (6.0 * dpi).round()).max(1.0),
         };
-        self.table_rect = list_r;
-        self.viewport.row_height = row_h;
-        self.viewport.viewport_height = list_r.h;
-        self.viewport.total_rows = self.filtered_services.len();
-        self.viewport.set_scroll(self.viewport.scroll_y);
+        let selected_row = self.prepare_table(list_r, row_h, self.filtered_services.len());
 
         let vis = self.viewport.visible_rows();
         self.surface.push_scissor(list_r.x, list_r.y, list_r.w, list_r.h);
@@ -2473,7 +2688,7 @@ impl TaskMgrApp {
             let Some(&idx) = self.filtered_services.get(row_idx) else { continue };
             let Some(svc) = self.services.get(idx).cloned() else { continue };
             let ry = list_r.y + self.viewport.row_y(row_idx);
-            let selected = self.selected_service.as_deref() == Some(svc.name.as_str());
+            let selected = selected_row == Some(row_idx);
             let hovered = self.hover_row == Some(row_idx);
             if selected || hovered {
                 let bg = if selected { pal.selected_row_bg } else { self.subtle(0.07) };
@@ -2578,11 +2793,7 @@ impl TaskMgrApp {
             w: body.w,
             h: (body.h - hdr_h - (6.0 * dpi).round()).max(1.0),
         };
-        self.table_rect = list_r;
-        self.viewport.row_height = row_h;
-        self.viewport.viewport_height = list_r.h;
-        self.viewport.total_rows = self.filtered_details.len();
-        self.viewport.set_scroll(self.viewport.scroll_y);
+        let selected_row = self.prepare_table(list_r, row_h, self.filtered_details.len());
 
         let mem_heat_cap = (self.summary.ram_total_bytes / 6).clamp(512 * 1024 * 1024, 3 * 1024 * 1024 * 1024) as f32;
         let vis = self.viewport.visible_rows();
@@ -2608,7 +2819,7 @@ impl TaskMgrApp {
         self.surface.push_scissor(list_r.x, list_r.y, list_r.w, list_r.h);
         for (row_idx, p) in vis_procs {
             let ry = list_r.y + self.viewport.row_y(row_idx);
-            let selected = self.selection.as_ref() == Some(&ProcSelection::Pid(p.pid));
+            let selected = selected_row == Some(row_idx);
             let hovered = self.hover_row == Some(row_idx);
             if selected || hovered {
                 let bg = if selected { pal.selected_row_bg } else { self.subtle(0.07) };
@@ -2643,8 +2854,10 @@ impl TaskMgrApp {
             let ico_x = rx + (8.0 * dpi).round();
             let ico_sz = (15.0 * dpi).round();
             let ico_y = ry + ((row_h - ico_sz) * 0.5).round();
-            let icon_key = p.name.to_lowercase();
-            if let Some((ikey, pm)) = self.icon_for_exe(&icon_key, exe_path.as_deref()) {
+            let icon = cached_exe_icon(
+                &mut self.icon_cache, exe_path.as_deref(), ico_sz as u32, extract_exe_icon_bgra,
+            );
+            if let Some((ikey, pm)) = icon {
                 self.surface.push_pixmap(ikey, &pm, ico_x, ico_y, ico_sz, ico_sz, 1.0, 0.0);
             } else {
                 self.draw_icon("\u{E756}", (12.0 * dpi).round() as u32, ico_x + 1.0, ico_y + 1.0, muted, 0.80);
@@ -2872,6 +3085,7 @@ impl TaskMgrApp {
             x: anchor_x,
             y: (anchor_y - est_h - 8.0 * self.dpi).max(8.0 * self.dpi),
             items,
+            target: None,
         });
         self.render();
     }
@@ -2915,19 +3129,14 @@ impl TaskMgrApp {
         );
     }
 
-    fn trigger_trim_selected(&mut self) {
-        let pids = self.selected_target_pids();
-        if pids.is_empty() {
-            self.set_status("请先选中一个应用或进程", true);
-            return;
-        }
+    fn trigger_trim_selected(&mut self, pids: &[u32]) {
         let (cnt, freed) = if pids.len() == 1 {
             match trim_process_memory(pids[0]) {
                 Some(b) => (1, b),
                 None => (0, 0),
             }
         } else {
-            trim_group_memory(&pids)
+            trim_group_memory(pids)
         };
         if cnt > 0 {
             self.sample_telemetry();
@@ -2937,15 +3146,10 @@ impl TaskMgrApp {
         }
     }
 
-    fn trigger_kill_selected(&mut self) {
-        let pids = self.selected_target_pids();
-        if pids.is_empty() {
-            self.set_status("请先选中一个应用或进程", true);
-            return;
-        }
+    fn trigger_kill_selected(&mut self, pids: &[u32]) {
         let mut ok_n = 0usize;
         let mut denied = 0usize;
-        for pid in pids {
+        for &pid in pids {
             match terminate_process(pid) {
                 ActionResult::Ok => ok_n += 1,
                 ActionResult::AccessDenied => denied += 1,
@@ -2962,15 +3166,10 @@ impl TaskMgrApp {
         }
     }
 
-    fn trigger_kill_tree_selected(&mut self) {
-        let pids = self.selected_target_pids();
-        if pids.is_empty() {
-            self.set_status("请先选中一个应用或进程", true);
-            return;
-        }
+    fn trigger_kill_tree_selected(&mut self, pids: &[u32]) {
         let mut total_killed = 0usize;
         let mut last_err: Option<String> = None;
-        for pid in pids {
+        for &pid in pids {
             match kill_process_tree(pid) {
                 Ok(n) => total_killed = total_killed.saturating_add(n),
                 Err(e) => last_err = Some(e),
@@ -2987,70 +3186,16 @@ impl TaskMgrApp {
     }
 
     fn step_selection(&mut self, delta: isize) {
-        match self.tab {
-            Tab::Processes => {
-                if self.rows.is_empty() {
-                    return;
-                }
-                let cur = self
-                    .rows
-                    .iter()
-                    .position(|r| match (r, &self.selection) {
-                        (ProcRow::Group { group_idx }, Some(ProcSelection::Group(k))) => {
-                            self.groups.get(*group_idx).is_some_and(|g| &g.key == k)
-                        }
-                        (ProcRow::Child { proc_idx, .. }, Some(ProcSelection::Pid(pid))) => {
-                            self.processes.get(*proc_idx).is_some_and(|p| p.pid == *pid)
-                        }
-                        _ => false,
-                    })
-                    .unwrap_or(0);
-
-                let Some(next) = compute_next_selectable_row(&self.rows, cur, delta) else {
-                    return;
-                };
-                match self.rows.get(next) {
-                    Some(ProcRow::Group { group_idx }) => {
-                        if let Some(g) = self.groups.get(*group_idx) {
-                            self.selection = Some(ProcSelection::Group(g.key.clone()));
-                        }
-                    }
-                    Some(ProcRow::Child { proc_idx, .. }) => {
-                        if let Some(p) = self.processes.get(*proc_idx) {
-                            self.selection = Some(ProcSelection::Pid(p.pid));
-                        }
-                    }
-                    _ => {}
-                }
-                self.update_selected_path_cache();
-                self.viewport.ensure_row_visible(next);
-                self.render();
-            }
-            Tab::Details => {
-                if self.filtered_details.is_empty() {
-                    return;
-                }
-                let cur = self
-                    .filtered_details
-                    .iter()
-                    .position(|&pi| match self.selection {
-                        Some(ProcSelection::Pid(pid)) => self.processes.get(pi).is_some_and(|p| p.pid == pid),
-                        _ => false,
-                    })
-                    .unwrap_or(0);
-                let Some(next) = compute_next_detail_row(self.filtered_details.len(), cur, delta) else {
-                    return;
-                };
-                if let Some(&pi) = self.filtered_details.get(next) {
-                    if let Some(p) = self.processes.get(pi) {
-                        self.selection = Some(ProcSelection::Pid(p.pid));
-                    }
-                }
-                self.update_selected_path_cache();
-                self.viewport.ensure_row_visible(next);
-                self.render();
-            }
-            _ => {}
+        let cur = self.selected_row().unwrap_or(0);
+        let next = match self.tab {
+            Tab::Processes => compute_next_selectable_row(&self.rows, cur, delta),
+            Tab::Details => compute_next_detail_row(self.filtered_details.len(), cur, delta),
+            _ => None,
+        };
+        if let Some(row) = next {
+            self.select_row(row);
+            self.viewport.ensure_row_visible(row);
+            self.render();
         }
     }
 
@@ -3061,17 +3206,17 @@ impl TaskMgrApp {
             self.expanded_groups.insert(key.to_string());
         }
         self.rebuild_rows();
-        self.render();
     }
 
     fn on_double_click(&mut self, x: f32, y: f32) {
-        if self.tab == Tab::Processes && self.table_rect.contains(x, y) {
+        if self.ctx_menu.is_none() && self.tab == Tab::Processes && self.table_rect.contains(x, y) {
             if let Some(row_idx) = self.viewport.hit_test(y - self.table_rect.y) {
                 if let Some(ProcRow::Group { group_idx }) = self.rows.get(row_idx) {
                     if let Some(g) = self.groups.get(*group_idx) {
                         if g.member_indices.len() > 1 {
                             let key = g.key.clone();
                             self.toggle_group_expand(&key);
+                            self.render();
                         }
                     }
                 }
@@ -3080,34 +3225,96 @@ impl TaskMgrApp {
     }
 
     fn execute_ctx_cmd(&mut self, cmd: CtxCmd) {
-        self.ctx_menu = None;
-        match cmd {
-            CtxCmd::ToggleExpand => {
-                if let Some(ProcSelection::Group(ref key)) = self.selection.clone() {
-                    self.toggle_group_expand(key);
+        let Some(menu) = self.ctx_menu.take() else { return };
+        if menu.matches_selection(self.selection.as_ref()) && menu.items.iter().any(|item| item.cmd == cmd) {
+            match (menu.target.as_deref(), cmd) {
+                (None, CtxCmd::RamMap(action)) => self.execute_rammap(action),
+                (Some(target), _) => self.execute_selected_cmd(target, cmd),
+                _ => {}
+            }
+        }
+        self.render();
+    }
+
+    fn execute_selected_cmd(&mut self, target: &Selection, cmd: CtxCmd) {
+        if self.visible_selected_row().is_none() {
+            self.clear_selection();
+            return;
+        }
+        match (target, cmd) {
+            (Selection::Group { key, .. }, CtxCmd::ToggleExpand) => {
+                self.toggle_group_expand(key);
+                return;
+            }
+            (Selection::Startup(item), CtxCmd::ToggleStartup) => {
+                self.startup_items = list_startup_items();
+                match toggle_startup_item(item, &self.startup_items, set_startup_enabled) {
+                    Some(true) => {
+                        self.startup_items = list_startup_items();
+                        self.selection = Some(Rc::new(Selection::Startup(StartupItem {
+                            enabled: !item.enabled,
+                            ..item.clone()
+                        })));
+                        let action = if item.enabled { "禁用" } else { "启用" };
+                        self.set_status(format!("已{action}启动项 {}", item.name), false);
+                    }
+                    Some(false) => self.set_status("修改启动项失败（系统级项需管理员权限）", true),
+                    None => self.set_status("启动项已变更，请重新选择", true),
+                }
+                self.rebuild_rows();
+                return;
+            }
+            (Selection::Service(svc), CtxCmd::StartService | CtxCmd::StopService) => {
+                self.services = list_services();
+                self.rebuild_rows();
+                if self.visible_selected_row().is_none() {
+                    self.set_status("服务已变更，请重新选择", true);
                     return;
                 }
-            }
-            CtxCmd::TrimSel => self.trigger_trim_selected(),
-            CtxCmd::EcoMode => {
-                let pids = self.selected_target_pids();
-                if pids.is_empty() {
-                    self.set_status("请先选中一个应用或进程", true);
+                let (action, ok) = if cmd == CtxCmd::StartService {
+                    ("启动", start_service(&svc.name))
                 } else {
-                    let ok = pids.iter().filter(|&&p| set_efficiency_mode(p, true) == ActionResult::Ok).count();
-                    if ok > 0 {
-                        self.set_status(format!("已为 {ok} 个进程开启效能模式 (EcoQoS)"), false);
-                    } else {
-                        self.set_status("权限不足：请点击「管理员提权」后重试", true);
-                    }
+                    ("停止", stop_service(&svc.name))
+                };
+                if ok {
+                    self.services = list_services();
+                    self.rebuild_rows();
+                    self.set_status(format!("已请求{action}服务 {}", svc.name), false);
+                } else {
+                    self.set_status(format!("{action}服务失败（需管理员权限）"), true);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        let Some(pid) = target.primary_pid() else { return };
+        if matches!(target, Selection::Group { .. }) {
+            // A new member can join between timer ticks without invalidating any held handle.
+            let (_, processes) = SystemSampler::new().sample();
+            let groups = group_processes(&processes, &visible_window_pids());
+            if !groups.iter().any(|g| target.matches_group(g, &processes)) {
+                self.clear_selection();
+                self.set_status("进程组已变更，请重新选择", true);
+                return;
+            }
+        }
+        let Some(pids) = target.checked_pids(SelectedProcess::is_running) else {
+            self.clear_selection();
+            self.set_status("进程已退出或无法核实进程身份，请重新选择", true);
+            return;
+        };
+        match cmd {
+            CtxCmd::TrimSel => self.trigger_trim_selected(&pids),
+            CtxCmd::EcoMode => {
+                let ok = pids.iter().filter(|&&p| set_efficiency_mode(p, true) == ActionResult::Ok).count();
+                if ok > 0 {
+                    self.set_status(format!("已为 {ok} 个进程开启效能模式 (EcoQoS)"), false);
+                } else {
+                    self.set_status("权限不足：请点击「管理员提权」后重试", true);
                 }
             }
             CtxCmd::SetPriority(prio) => {
-                let Some(pid) = self.selected_primary_pid() else {
-                    self.set_status("请先选中一个进程", true);
-                    self.render();
-                    return;
-                };
                 if is_protected_pid(pid) {
                     self.set_status(format!("受保护的系统或自身进程 (PID {pid})，禁止修改优先级"), true);
                 } else {
@@ -3129,11 +3336,6 @@ impl TaskMgrApp {
                 }
             }
             CtxCmd::SuspendProcess => {
-                let Some(pid) = self.selected_primary_pid() else {
-                    self.set_status("请先选中一个进程", true);
-                    self.render();
-                    return;
-                };
                 if is_protected_pid(pid) {
                     self.set_status(format!("受保护的系统或自身进程 (PID {pid})，禁止暂停"), true);
                 } else {
@@ -3144,11 +3346,6 @@ impl TaskMgrApp {
                 }
             }
             CtxCmd::ResumeProcess => {
-                let Some(pid) = self.selected_primary_pid() else {
-                    self.set_status("请先选中一个进程", true);
-                    self.render();
-                    return;
-                };
                 if is_protected_pid(pid) {
                     self.set_status(format!("受保护的系统或自身进程 (PID {pid})，无需恢复"), true);
                 } else {
@@ -3159,19 +3356,7 @@ impl TaskMgrApp {
                 }
             }
             CtxCmd::CopyProcessPath => {
-                let Some(pid) = self.selected_primary_pid() else {
-                    self.set_status("请先选中一个进程", true);
-                    self.render();
-                    return;
-                };
-                let cached_path = self
-                    .processes
-                    .iter()
-                    .find(|p| p.pid == pid)
-                    .and_then(|p| cached_detail_meta_for(&self.detail_meta_cache, p))
-                    .and_then(|m| m.exe_path.clone());
-                let path = cached_path.or_else(|| query_process_path(pid));
-                if let Some(pth) = path {
+                if let Some(pth) = query_process_path(pid) {
                     if copy_text_to_clipboard(&pth) {
                         self.set_status(format!("已复制映像路径：{}", truncate_str(&pth, 42)), false);
                     } else {
@@ -3182,61 +3367,14 @@ impl TaskMgrApp {
                 }
             }
             CtxCmd::OpenLocation => {
-                if let Some(pid) = self.selected_primary_pid() {
-                    if open_process_location(pid) != ActionResult::Ok {
-                        self.set_status("无法读取该系统进程路径（可能需要管理员权限）", true);
-                    }
+                if open_process_location(pid) != ActionResult::Ok {
+                    self.set_status("无法读取该系统进程路径（可能需要管理员权限）", true);
                 }
             }
-            CtxCmd::KillTask => self.trigger_kill_selected(),
-            CtxCmd::KillTree => self.trigger_kill_tree_selected(),
-            CtxCmd::ToggleStartup => {
-                if let Some(ref name) = self.selected_startup.clone() {
-                    if let Some(item) = self.startup_items.iter().find(|i| &i.name == name).cloned() {
-                        if set_startup_enabled(&item, !item.enabled) {
-                            self.startup_items = list_startup_items();
-                            self.rebuild_rows();
-                            self.set_status(
-                                format!(
-                                    "已{}启动项 {}",
-                                    if !item.enabled { "启用" } else { "禁用" },
-                                    item.name
-                                ),
-                                false,
-                            );
-                        } else {
-                            self.set_status("修改启动项失败（系统级项需管理员权限）", true);
-                        }
-                    }
-                }
-            }
-            CtxCmd::StartService => {
-                if let Some(ref name) = self.selected_service.clone() {
-                    if start_service(name) {
-                        self.services = list_services();
-                        self.rebuild_rows();
-                        self.set_status(format!("已请求启动服务 {name}"), false);
-                    } else {
-                        self.set_status("启动服务失败（需管理员权限）", true);
-                    }
-                }
-            }
-            CtxCmd::StopService => {
-                if let Some(ref name) = self.selected_service.clone() {
-                    if stop_service(name) {
-                        self.services = list_services();
-                        self.rebuild_rows();
-                        self.set_status(format!("已请求停止服务 {name}"), false);
-                    } else {
-                        self.set_status("停止服务失败（需管理员权限）", true);
-                    }
-                }
-            }
-            CtxCmd::RamMap(action) => {
-                self.execute_rammap(action);
-            }
+            CtxCmd::KillTask => self.trigger_kill_selected(&pids),
+            CtxCmd::KillTree => self.trigger_kill_tree_selected(&pids),
+            _ => {}
         }
-        self.render();
     }
 
     fn on_right_click(&mut self, x: f32, y: f32) {
@@ -3251,7 +3389,7 @@ impl TaskMgrApp {
             self.open_rammap_menu(r.x, r.y);
             return;
         }
-        if self.tab == Tab::Performance || !self.table_rect.contains(x, y) {
+        if self.tab == Tab::Performance || !self.table_rect.contains(x, y) || self.scrollbar_track.contains(x, y) {
             self.render();
             return;
         }
@@ -3259,42 +3397,19 @@ impl TaskMgrApp {
             self.render();
             return;
         };
+        let Some(target) = self.select_row(row) else {
+            self.render();
+            return;
+        };
         let mut items = Vec::new();
         match self.tab {
             Tab::Processes => {
-                let mut is_multi_group = false;
-                let mut is_expanded = false;
-                let mut single_pid_info: Option<(u32, String)> = None;
-                match self.rows.get(row) {
-                    Some(ProcRow::Group { group_idx }) => {
-                        if let Some(g) = self.groups.get(*group_idx) {
-                            is_multi_group = g.member_indices.len() > 1;
-                            is_expanded = self.expanded_groups.contains(&g.key);
-                            if !is_multi_group {
-                                if let Some(&pi) = g.member_indices.first() {
-                                    if let Some(p) = self.processes.get(pi) {
-                                        single_pid_info = Some((p.pid, p.name.clone()));
-                                    }
-                                }
-                            }
-                            self.selection = Some(ProcSelection::Group(g.key.clone()));
-                            self.update_selected_path_cache();
-                        } else {
-                            return;
-                        }
-                    }
-                    Some(ProcRow::Child { proc_idx }) => {
-                        if let Some(p) = self.processes.get(*proc_idx) {
-                            single_pid_info = Some((p.pid, p.name.clone()));
-                            self.selection = Some(ProcSelection::Pid(p.pid));
-                            self.update_selected_path_cache();
-                        } else {
-                            return;
-                        }
-                    }
-                    _ => return,
-                }
+                let is_multi_group = target.members().len() > 1;
                 if is_multi_group {
+                    let is_expanded = matches!(
+                        target.as_ref(),
+                        Selection::Group { key, .. } if self.expanded_groups.contains(key)
+                    );
                     items.push(CtxMenuItem {
                         cmd: CtxCmd::ToggleExpand,
                         icon: if is_expanded { "\u{E70D}" } else { "\u{E76C}" },
@@ -3331,8 +3446,8 @@ impl TaskMgrApp {
                     danger: false,
                     separator_before: false,
                 });
-                if let Some((pid, name)) = single_pid_info {
-                    let (cur_prio, _) = self.refresh_detail_meta_now(pid, &name);
+                if let [p] = target.members() {
+                    let (cur_prio, _) = self.refresh_detail_meta_now(p.pid, &p.name);
                     items.extend(build_priority_menu_items(cur_prio, true));
                     items.push(CtxMenuItem {
                         cmd: CtxCmd::SuspendProcess,
@@ -3365,14 +3480,7 @@ impl TaskMgrApp {
                 });
             }
             Tab::Details => {
-                let Some(&proc_idx) = self.filtered_details.get(row) else {
-                    return;
-                };
-                let Some(p) = self.processes.get(proc_idx).cloned() else {
-                    return;
-                };
-                self.selection = Some(ProcSelection::Pid(p.pid));
-                self.update_selected_path_cache();
+                let Selection::Pid(p) = target.as_ref() else { return };
                 let (cur_prio, _) = self.refresh_detail_meta_now(p.pid, &p.name);
 
                 items.push(CtxMenuItem {
@@ -3420,45 +3528,35 @@ impl TaskMgrApp {
                 });
             }
             Tab::Startup => {
-                if let Some(&idx) = self.filtered_startup.get(row) {
-                    if let Some(item) = self.startup_items.get(idx) {
-                        let enabled = item.enabled;
-                        self.selected_startup = Some(item.name.clone());
-                        items.push(CtxMenuItem {
-                            cmd: CtxCmd::ToggleStartup,
-                            icon: "\u{E7E8}",
-                            label: if enabled { "禁用此启动项" } else { "启用此启动项" }.to_string(),
-                            danger: enabled,
-                            separator_before: false,
-                        });
-                    }
-                }
+                let Selection::Startup(item) = target.as_ref() else { return };
+                items.push(CtxMenuItem {
+                    cmd: CtxCmd::ToggleStartup,
+                    icon: "\u{E7E8}",
+                    label: if item.enabled { "禁用此启动项" } else { "启用此启动项" }.to_string(),
+                    danger: item.enabled,
+                    separator_before: false,
+                });
             }
             Tab::Services => {
-                if let Some(&idx) = self.filtered_services.get(row) {
-                    if let Some(svc) = self.services.get(idx) {
-                        self.selected_service = Some(svc.name.clone());
-                        items.push(CtxMenuItem {
-                            cmd: CtxCmd::StartService,
-                            icon: "\u{E768}",
-                            label: "启动服务".to_string(),
-                            danger: false,
-                            separator_before: false,
-                        });
-                        items.push(CtxMenuItem {
-                            cmd: CtxCmd::StopService,
-                            icon: "\u{E71A}",
-                            label: "停止服务".to_string(),
-                            danger: true,
-                            separator_before: false,
-                        });
-                    }
-                }
+                items.push(CtxMenuItem {
+                    cmd: CtxCmd::StartService,
+                    icon: "\u{E768}",
+                    label: "启动服务".to_string(),
+                    danger: false,
+                    separator_before: false,
+                });
+                items.push(CtxMenuItem {
+                    cmd: CtxCmd::StopService,
+                    icon: "\u{E71A}",
+                    label: "停止服务".to_string(),
+                    danger: true,
+                    separator_before: false,
+                });
             }
             Tab::Performance => {}
         }
         if !items.is_empty() {
-            self.ctx_menu = Some(ContextMenuState { x, y, items });
+            self.ctx_menu = Some(ContextMenuState { x, y, items, target: Some(target) });
         }
         self.render();
     }
@@ -3499,10 +3597,13 @@ impl TaskMgrApp {
             }
         }
 
-        // Check group expand chevron hit first
-        if let Some((key, _)) = self.chevron_rects.iter().find(|(_, r)| r.contains(x, y)).cloned() {
-            self.toggle_group_expand(&key);
-            return;
+        // Overscan rows also have chevrons, clipped by the table scissor.
+        if self.table_rect.contains(x, y) {
+            if let Some((key, _)) = self.chevron_rects.iter().find(|(_, r)| r.contains(x, y)).cloned() {
+                self.toggle_group_expand(&key);
+                self.render();
+                return;
+            }
         }
 
         let hit = self
@@ -3585,10 +3686,7 @@ impl TaskMgrApp {
                     }
                 }
                 HitId::ActStockTaskMgr => launch_stock_taskmgr(),
-                HitId::CtxAction(cmd) => {
-                    self.execute_ctx_cmd(cmd);
-                    return;
-                }
+                HitId::CtxAction(_) => return,
             }
             self.render();
             return;
@@ -3597,46 +3695,7 @@ impl TaskMgrApp {
         // Row selection
         if self.tab != Tab::Performance && self.table_rect.contains(x, y) {
             if let Some(row) = self.viewport.hit_test(y - self.table_rect.y) {
-                match self.tab {
-                    Tab::Processes => match self.rows.get(row) {
-                        Some(ProcRow::Group { group_idx }) => {
-                            if let Some(g) = self.groups.get(*group_idx) {
-                                self.selection = Some(ProcSelection::Group(g.key.clone()));
-                                self.update_selected_path_cache();
-                            }
-                        }
-                        Some(ProcRow::Child { proc_idx, .. }) => {
-                            if let Some(p) = self.processes.get(*proc_idx) {
-                                self.selection = Some(ProcSelection::Pid(p.pid));
-                                self.update_selected_path_cache();
-                            }
-                        }
-                        _ => {}
-                    },
-                    Tab::Details => {
-                        if let Some(&proc_idx) = self.filtered_details.get(row) {
-                            if let Some(p) = self.processes.get(proc_idx) {
-                                self.selection = Some(ProcSelection::Pid(p.pid));
-                                self.update_selected_path_cache();
-                            }
-                        }
-                    }
-                    Tab::Startup => {
-                        if let Some(&idx) = self.filtered_startup.get(row) {
-                            if let Some(item) = self.startup_items.get(idx) {
-                                self.selected_startup = Some(item.name.clone());
-                            }
-                        }
-                    }
-                    Tab::Services => {
-                        if let Some(&idx) = self.filtered_services.get(row) {
-                            if let Some(svc) = self.services.get(idx) {
-                                self.selected_service = Some(svc.name.clone());
-                            }
-                        }
-                    }
-                    Tab::Performance => {}
-                }
+                self.select_row(row);
                 self.render();
             }
         }
@@ -3858,22 +3917,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_CHAR => {
                 if let Some(ch) = char::from_u32(wp.0 as u32) {
-                    if ch == '\u{8}' {
-                        app.search.pop();
-                        app.rebuild_rows();
+                    if ch == '\u{1b}' && app.ctx_menu.take().is_some() {
                         app.render();
-                    } else if ch == '\u{1b}' {
-                        if app.ctx_menu.is_some() {
-                            app.ctx_menu = None;
-                        } else {
-                            app.search.clear();
-                            app.search_focused = false;
-                            app.rebuild_rows();
-                        }
-                        app.render();
-                    } else if !ch.is_control() && app.search.chars().count() < 48 {
+                    } else if edit_search(&mut app.search, &mut app.search_focused, ch) {
                         app.ctx_menu = None;
-                        app.search.push(ch);
                         app.rebuild_rows();
                         app.render();
                     }
@@ -3890,15 +3937,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         app.render();
                     }
                     0x46 if ctrl => {
+                        app.ctx_menu = None;
                         app.search_focused = true;
                         app.render();
                     }
+                    _ if app.ctx_menu.is_some() => {}
                     0x26 => app.step_selection(-1),
                     0x28 => app.step_selection(1),
                     0x21 => app.step_selection(-10),
                     0x22 => app.step_selection(10),
                     0x2E if !app.search_focused && matches!(app.tab, Tab::Processes | Tab::Details) => {
-                        app.trigger_kill_selected();
+                        if let Some(target) = app.selection.clone() {
+                            app.execute_selected_cmd(&target, CtxCmd::KillTask);
+                        } else {
+                            app.set_status("请先选中一个应用或进程", true);
+                        }
                         app.render();
                     }
                     _ => {}
@@ -4093,6 +4146,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unavailable_gpu_counters_are_distinct_from_zero_usage_and_shared_only_adapters() {
+        let mut info = GpuTelemetry { dedicated_total_bytes: 8 << 30, ..Default::default() };
+        assert_eq!(gpu_percent(&info), None);
+        assert_eq!(gpu_memory_label(&info), "—");
+        info.memory_usage_available = true;
+        assert_eq!(gpu_percent(&info), Some(0.0));
+        assert_eq!(gpu_memory_label(&info), "0.0 GB / 8.0 GB");
+        info.dedicated_total_bytes = 0;
+        info.shared_used_bytes = 512 << 20;
+        assert_eq!(gpu_percent(&info), None);
+        assert_eq!(gpu_memory_label(&info), "共享已用 512 MB");
+    }
+
+    #[test]
     fn truncate_str_and_unicode_search_never_panic_on_multibyte_utf8() {
         let cjk = "微信客户端🚀任务管理器测试";
         assert_eq!(truncate_str(cjk, 4), "微信客户…");
@@ -4198,6 +4265,143 @@ mod tests {
             session_id: 1,
             base_priority: 8,
         }
+    }
+
+    #[test]
+    fn table_hit_and_selection_exclude_the_clipped_overscan_row() {
+        let table = RectF { x: 16.0, y: 155.0, w: 1120.0, h: 476.0 };
+        let mut vp = VirtualViewport::new(40, 28.0, table.h);
+        assert!(table.contains(table.x, table.y));
+        assert!(table.contains(100.0, 630.0));
+        assert!(!table.contains(100.0, 631.0));
+        assert!(!table.contains(table.x + table.w, 630.0));
+        assert!(row_in_view(&vp, 16));
+        assert!(!row_in_view(&vp, 17));
+        vp.set_scroll(28.0);
+        assert!(!row_in_view(&vp, 0));
+        assert!(row_in_view(&vp, 17));
+        assert!(!row_in_view(&vp, 18));
+    }
+
+    #[test]
+    fn group_actions_require_the_same_visible_group_primary_and_live_members() {
+        let mut procs = vec![
+            sample_proc(500003, "worker.exe", 1.0, 2, 1),
+            sample_proc(500001, "worker.exe", 0.0, 1, 1),
+        ];
+        let mut groups = group_processes(&procs, &HashSet::new());
+        let rows = [ProcRow::Group { group_idx: 0 }];
+        let target = Selection::group(&groups[0], |i| Some(SelectedProcess::new(&procs[i], None))).unwrap();
+        assert_eq!(target.process_row(Tab::Processes, &rows, &[], &groups, &procs), Some(0));
+        assert_eq!(target.checked_pids(|_| true), Some(vec![500001, 500003]));
+        assert_eq!(target.checked_pids(|p| p.pid != 500003), None);
+        assert_eq!(target.checked_pids(SelectedProcess::is_running), None);
+        assert_eq!(target.process_row(Tab::Details, &rows, &[0, 1], &groups, &procs), None);
+        assert_eq!(target.process_row(Tab::Processes, &[], &[], &groups, &procs), None);
+
+        groups[0].member_indices.reverse();
+        procs[0].cpu_pct = 42.0;
+        assert!(target.matches_group(&groups[0], &procs));
+        groups[0].primary_pid = 500001;
+        assert!(!target.matches_group(&groups[0], &procs));
+        groups[0].primary_pid = 500003;
+        procs[1].pid = 500015;
+        assert!(!target.matches_group(&groups[0], &procs));
+        procs[1].pid = 500001;
+        procs.push(sample_proc(500015, "worker.exe", 0.0, 1, 1));
+        assert!(!target.matches_group(&group_processes(&procs, &HashSet::new())[0], &procs));
+    }
+
+    #[test]
+    fn typed_search_collapsing_a_group_and_pid_reuse_invalidate_hidden_targets() {
+        let mut procs = vec![
+            sample_proc(500001, "worker.exe", 1.0, 2, 1),
+            sample_proc(500015, "worker.exe", 0.0, 1, 1),
+        ];
+        let target = Selection::Pid(SelectedProcess::new(&procs[0], None));
+        let rows = [ProcRow::Group { group_idx: 0 }, ProcRow::Child { proc_idx: 0 }];
+        assert_eq!(target.process_row(Tab::Processes, &rows, &[], &[], &procs), Some(1));
+        assert_eq!(target.process_row(Tab::Processes, &rows[..1], &[], &[], &procs), None);
+        assert_eq!(target.process_row(Tab::Details, &[], &[1, 0], &[], &procs), Some(1));
+        assert_eq!(target.checked_pids(|_| true), Some(vec![500001]));
+
+        let mut search = String::new();
+        let mut focused = false;
+        assert!(edit_search(&mut search, &mut focused, '1'));
+        assert!(focused);
+        assert!(edit_search(&mut search, &mut focused, '5'));
+        let filtered = build_details_rows(&procs, &HashMap::new(), &search, SortCol::Pid, false);
+        assert_eq!(filtered, vec![1]);
+        assert_eq!(target.process_row(Tab::Details, &[], &filtered, &[], &procs), None);
+        assert!(edit_search(&mut search, &mut focused, '\u{8}'));
+        assert!(focused);
+        assert!(edit_search(&mut search, &mut focused, '\u{1b}'));
+        assert!(!focused && search.is_empty());
+        procs[0].parent_pid = 55;
+        assert_eq!(target.process_row(Tab::Details, &[], &[0], &[], &procs), None);
+    }
+
+    #[test]
+    fn menu_is_bound_to_the_original_selection_even_if_a_pid_is_reselected() {
+        let p = sample_proc(500001, "launch.exe", 0.0, 1, 1);
+        let selected = Rc::new(Selection::Pid(SelectedProcess::new(&p, None)));
+        let menu = ContextMenuState { x: 0.0, y: 0.0, items: vec![], target: Some(selected.clone()) };
+        assert!(menu.matches_selection(Some(&selected)));
+        assert!(!menu.matches_selection(None));
+        let replacement = Rc::new(Selection::Pid(SelectedProcess::new(&p, None)));
+        assert!(!menu.matches_selection(Some(&replacement)));
+        let next = sample_proc(500003, "launch.exe", 0.0, 1, 1);
+        let other = Rc::new(Selection::Pid(SelectedProcess::new(&next, None)));
+        assert!(!menu.matches_selection(Some(&other)));
+    }
+
+    #[test]
+    fn startup_toggle_rechecks_scope_state_and_command_before_writing() {
+        let user = StartupItem {
+            name: "Updater".into(),
+            command: "update.exe".into(),
+            scope: StartupScope::CurrentUser,
+            enabled: true,
+        };
+        let machine = StartupItem { scope: StartupScope::LocalMachine, enabled: false, ..user.clone() };
+        let mut items = vec![user.clone(), machine.clone()];
+        let mut writes = Vec::new();
+        for target in [&machine, &user] {
+            let result = toggle_startup_item(target, &items, |item, enable| {
+                writes.push((item.scope, enable));
+                true
+            });
+            assert_eq!(result, Some(true));
+        }
+        assert_eq!(writes, [(StartupScope::LocalMachine, true), (StartupScope::CurrentUser, false)]);
+        assert_eq!(toggle_startup_item(&machine, &items, |_, _| false), Some(false));
+        items[1].enabled = true;
+        assert_eq!(toggle_startup_item(&machine, &items, |_, _| panic!()), None);
+        items[1].enabled = false;
+        items[1].command = "replacement.exe".into();
+        assert_eq!(toggle_startup_item(&machine, &items, |_, _| panic!()), None);
+        items[0].enabled = false;
+        assert_eq!(toggle_startup_item(&machine, &items[..1], |_, _| panic!()), None);
+    }
+
+    #[test]
+    fn executable_icons_and_gpu_keys_are_scoped_to_full_path_and_pixel_size() {
+        let mut cache = IconCache::new();
+        let a = r"C:\First\launch.exe";
+        let b = r"C:\Second\launch.exe";
+        let extract = |path: &str| Some((1, 1, vec![if path == a { 1 } else { 2 }, 0, 0, 255]));
+        assert!(cached_exe_icon(&mut cache, None, 15, |_| panic!()).is_none());
+        assert!(cache.is_empty());
+        assert!(cached_exe_icon(&mut cache, Some(r"C:\Missing\launch.exe"), 15, |_| None).is_none());
+        let first = cached_exe_icon(&mut cache, Some(a), 15, extract).unwrap();
+        let again = cached_exe_icon(&mut cache, Some(a), 15, |_| panic!()).unwrap();
+        let second = cached_exe_icon(&mut cache, Some(b), 15, extract).unwrap();
+        let group = cached_exe_icon(&mut cache, Some(a), 16, extract).unwrap();
+        assert!(Arc::ptr_eq(&first.1, &again.1));
+        assert_eq!(first.0, again.0);
+        assert_ne!(first.1.data(), second.1.data());
+        assert_ne!(first.0, second.0);
+        assert_ne!(first.0, group.0);
     }
 
     #[test]

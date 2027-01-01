@@ -35,7 +35,7 @@ pub struct MenuRect {
 
 impl MenuRect {
     pub fn contains(self, px: f32, py: f32) -> bool {
-        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
     }
 }
 
@@ -60,6 +60,7 @@ pub struct ContextMenuState {
 #[derive(Clone, Debug)]
 pub struct ContextMenuLayout {
     pub menu_rect: MenuRect,
+    pub scale: f32,
     pub separators: Vec<f32>,
     pub item_rects: Vec<(usize, MenuRect)>,
 }
@@ -303,15 +304,18 @@ pub fn compute_layout(
     dpi: f32,
     items: &[CtxMenuItem],
 ) -> ContextMenuLayout {
-    let dpi = dpi.max(0.5);
-    let pad_x = (6.0 * dpi).round();
-    let pad_y = (6.0 * dpi).round();
-    let row_h = (30.0 * dpi).round();
-    let sep_h = (9.0 * dpi).round();
-    let margin = (8.0 * dpi).round();
-
+    // The window's minimum tracking size is in physical pixels. Fit the entire menu,
+    // including separators, and use the same scale for drawing and hit testing.
     let sep_count = items.iter().filter(|i| i.separator_before).count();
-    let menu_w = (224.0 * dpi).round().min((win_w - margin * 2.0).max(120.0 * dpi));
+    let height_dip = 2.0 * (8.0 + 6.0) + 30.0 * items.len() as f32 + 9.0 * sep_count as f32;
+    let scale = dpi.max(0.5).min(win_w / 240.0).min(win_h / height_dip).max(0.5);
+    let pad_x = (6.0 * scale).round();
+    let pad_y = (6.0 * scale).round();
+    let sep_h = (9.0 * scale).round();
+    let margin = (8.0 * scale).round();
+    let rows_space = win_h - 2.0 * (margin + pad_y) - sep_count as f32 * sep_h;
+    let row_h = (30.0 * scale).round().min((rows_space / items.len().max(1) as f32).floor()).max(1.0);
+    let menu_w = (224.0 * scale).round().min((win_w - margin * 2.0).max(1.0));
     let menu_h = pad_y * 2.0 + items.len() as f32 * row_h + sep_count as f32 * sep_h;
 
     let max_x = (win_w - menu_w - margin).max(margin);
@@ -340,6 +344,7 @@ pub fn compute_layout(
     }
 
     ContextMenuLayout {
+        scale,
         menu_rect: MenuRect {
             x: mx,
             y: my,
@@ -412,6 +417,19 @@ mod tests {
         let tl = compute_layout(-20.0, -10.0, 800.0, 600.0, 1.0, &items);
         assert_eq!(tl.menu_rect.x, 8.0);
         assert_eq!(tl.menu_rect.y, 8.0);
+    }
+
+    #[test]
+    fn zip_menu_last_action_fits_small_hidpi_clients() {
+        let items = build_explorer_menu_items(Some(false), true, false, true);
+        for (width, height, dpi) in [(920.0, 500.0, 1.5), (760.0, 480.0, 2.0), (760.0, 480.0, 3.0)] {
+            let layout = compute_layout(width, height, width, height, dpi, &items);
+            let menu = layout.menu_rect;
+            assert!(menu.x + menu.w <= width && menu.y + menu.h <= height);
+            let &(index, last) = layout.item_rects.last().unwrap();
+            assert!(last.y + last.h < height);
+            assert_eq!(layout.hit_test(&items, last.x + 2.0, last.y + last.h / 2.0), Some((index, CtxCmd::Properties)));
+        }
     }
 
     #[test]

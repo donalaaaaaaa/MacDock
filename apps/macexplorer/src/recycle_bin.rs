@@ -341,10 +341,8 @@ pub fn query_recycle_bin_summary() -> (u64, u64) {
     }
 }
 
-/// Resolve a destination path that NEVER overwrites an existing file, folder, or symlink.
-/// Appends ` (2)`, ` (3)`, ... before the extension for files (`stem (2).ext`), or at the end
-/// for extensionless files and folders (`name (2)`).
-pub fn resolve_non_colliding_path(target: &Path) -> PathBuf {
+/// Place the suffix according to the incoming item, even if the existing item has another type.
+fn resolve_non_colliding_path(target: &Path, incoming_is_dir: bool) -> PathBuf {
     if fs::symlink_metadata(target).is_err() {
         return target.to_path_buf();
     }
@@ -358,11 +356,7 @@ pub fn resolve_non_colliding_path(target: &Path) -> PathBuf {
         return target.to_path_buf();
     }
 
-    let existing_is_dir = fs::symlink_metadata(target)
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
-
-    let (stem, ext) = if existing_is_dir {
+    let (stem, ext) = if incoming_is_dir {
         (file_name.as_str(), None)
     } else {
         match (
@@ -385,7 +379,10 @@ pub fn resolve_non_colliding_path(target: &Path) -> PathBuf {
         }
     }
 
-    parent.join(format!("{file_name} (restored)"))
+    parent.join(match ext {
+        Some(e) => format!("{stem} (restored).{e}"),
+        None => format!("{stem} (restored)"),
+    })
 }
 
 fn validate_restore_target(path: &Path) -> Result<(), String> {
@@ -439,8 +436,8 @@ fn notify_shell_recycle_change(updated_item: Option<&Path>, updated_dir: Option<
 /// Restore a single Recycle Bin entry with zero data loss:
 /// - Rejects UNC/device paths and `..` traversal
 /// - Recreates missing parent directories
-/// - Resolves name collisions via `resolve_non_colliding_path`
-/// - Moves `$R` via `MoveFileExW(MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH)` (fallback `fs::rename`)
+/// - Numbers files before their extension and folders after their full name
+/// - Moves the payload without replacing a file created after the name check
 /// - Removes `$I` metadata file and notifies Windows Shell (`SHChangeNotify`)
 pub fn restore_entry(entry: &RecycleEntry) -> Result<PathBuf, String> {
     validate_restore_target(&entry.original_path)?;
@@ -460,24 +457,22 @@ pub fn restore_entry(entry: &RecycleEntry) -> Result<PathBuf, String> {
         fs::create_dir_all(parent).map_err(|e| format!("无法重建原目录: {e}"))?;
     }
 
-    let dest = resolve_non_colliding_path(&entry.original_path);
+    let dest = resolve_non_colliding_path(&entry.original_path, entry.is_dir);
     let wsrc = wide_z(&entry.r_path.to_string_lossy());
     let wdst = wide_z(&dest.to_string_lossy());
 
-    let move_ok = unsafe {
+    // A competing restore may have claimed the name. Never retry with a replacing rename.
+    unsafe {
         MoveFileExW(
             PCWSTR(wsrc.as_ptr()),
             PCWSTR(wdst.as_ptr()),
             MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH,
         )
-        .is_ok()
-    };
-
-    if !move_ok {
-        fs::rename(&entry.r_path, &dest).map_err(|e| format!("还原「{}」失败: {e}", entry.original_name))?;
     }
+    .map_err(|e| format!("还原「{}」失败: {e}", entry.original_name))?;
 
     let _ = fs::remove_file(&entry.i_path);
+    #[cfg(not(test))]
     notify_shell_recycle_change(Some(&dest), Some(parent));
     Ok(dest)
 }
@@ -731,32 +726,77 @@ mod tests {
 
         // File collision: report.txt -> report (2).txt -> report (3).txt
         let report = root.join("report.txt");
-        assert_eq!(resolve_non_colliding_path(&report), report);
+        assert_eq!(resolve_non_colliding_path(&report, false), report);
 
         fs::write(&report, b"v1").expect("write report.txt");
-        let report2 = resolve_non_colliding_path(&report);
+        let report2 = resolve_non_colliding_path(&report, false);
         assert_eq!(report2, root.join("report (2).txt"));
 
         fs::write(&report2, b"v2").expect("write report (2).txt");
-        let report3 = resolve_non_colliding_path(&report);
+        let report3 = resolve_non_colliding_path(&report, false);
         assert_eq!(report3, root.join("report (3).txt"));
 
         // Extensionless file: Makefile -> Makefile (2)
         let mf = root.join("Makefile");
         fs::write(&mf, b"all:").expect("write Makefile");
-        assert_eq!(resolve_non_colliding_path(&mf), root.join("Makefile (2)"));
+        assert_eq!(resolve_non_colliding_path(&mf, false), root.join("Makefile (2)"));
 
         // Folder collision: Proj -> Proj (2)
         let proj = root.join("Proj");
         fs::create_dir(&proj).expect("create Proj dir");
-        assert_eq!(resolve_non_colliding_path(&proj), root.join("Proj (2)"));
+        assert_eq!(resolve_non_colliding_path(&proj, true), root.join("Proj (2)"));
 
         // Folder with dot in name: Proj.v1 -> Proj.v1 (2)
         let proj_dot = root.join("Proj.v1");
         fs::create_dir(&proj_dot).expect("create Proj.v1 dir");
-        assert_eq!(resolve_non_colliding_path(&proj_dot), root.join("Proj.v1 (2)"));
+        assert_eq!(resolve_non_colliding_path(&proj_dot, true), root.join("Proj.v1 (2)"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_cross_type_collisions_preserves_zip_extension_and_dotted_folder_name() {
+        let root = std::env::temp_dir().join(format!("macexplorer_rb_cross_{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = RecycleEntry {
+            i_path: root.join("$I001.zip"),
+            r_path: root.join("$R001.zip"),
+            original_path: root.join("报告.zip"),
+            original_name: "报告.zip".into(),
+            original_dir: root.to_string_lossy().into(),
+            is_dir: false,
+            size: 4,
+            deleted_filetime: 0,
+            deleted_unix_secs: 0,
+            deleted_str: String::new(),
+        };
+        fs::create_dir(&file.original_path).unwrap();
+        fs::write(file.original_path.join("keep"), b"existing").unwrap();
+        fs::write(&file.i_path, b"meta").unwrap();
+        fs::write(&file.r_path, b"data").unwrap();
+        let restored = restore_entry(&file).unwrap();
+        assert_eq!(restored, root.join("报告 (2).zip"));
+        assert!(crate::fs_engine::is_zip_path(&restored));
+        assert_eq!(fs::read(&restored).unwrap(), b"data");
+        assert_eq!(fs::read(file.original_path.join("keep")).unwrap(), b"existing");
+
+        let folder = RecycleEntry {
+            i_path: root.join("$I002.v1"),
+            r_path: root.join("$R002.v1"),
+            original_path: root.join("项目.v1"),
+            original_name: "项目.v1".into(),
+            is_dir: true,
+            ..file
+        };
+        fs::write(&folder.original_path, b"existing").unwrap();
+        fs::write(&folder.i_path, b"meta").unwrap();
+        fs::create_dir(&folder.r_path).unwrap();
+        fs::write(folder.r_path.join("child"), b"data").unwrap();
+        let restored = restore_entry(&folder).unwrap();
+        assert_eq!(restored, root.join("项目.v1 (2)"));
+        assert_eq!(fs::read(restored.join("child")).unwrap(), b"data");
+        assert_eq!(fs::read(&folder.original_path).unwrap(), b"existing");
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
