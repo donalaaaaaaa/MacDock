@@ -57,11 +57,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect,
-    IsIconic, IsZoomed, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+    IsIconic, IsZoomed, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
     SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, CS_DBLCLKS, HMENU, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL,
     IDC_ARROW, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SIZE_RESTORED,
-    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE,
     WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
@@ -72,6 +72,7 @@ const TIMER_TELEMETRY: usize = 1;
 const WM_IPC_ACTIVATE: u32 = WM_APP + 1;
 const WM_IPC_THEME_SYNC: u32 = WM_APP + 2;
 const WM_BACKDROP_READY: u32 = WM_APP + 3;
+const WM_IPC_SHUTDOWN_IF_HIDDEN: u32 = WM_APP + 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const DETAIL_META_TTL: Duration = Duration::from_secs(3);
 
@@ -369,6 +370,7 @@ struct TaskMgrApp {
     width: u32,
     height: u32,
     smoke_only: bool,
+    standby: bool,
     fast_first_tick_pending: bool,
     pending_backdrop: Arc<Mutex<Option<(isize, wallpaper::WallpaperStrip)>>>,
 
@@ -892,18 +894,17 @@ impl Palette {
 
 impl TaskMgrApp {
     fn new(hwnd: HWND, smoke_only: bool) -> windows::core::Result<Self> {
-        // Collect fast process/network/memory snapshot in parallel with D3D11 + DComp startup.
-        // Heavy PDH GPU counter opening (~180ms) is deferred to the first post-paint timer tick.
+        // Collect kernel-only process/network/memory snapshot in parallel with D3D11 + DComp startup.
+        // Never call USER32 EnumWindows/GetWindowTextLengthW on a worker thread while the main thread
+        // joins it (cross-thread WM_GETTEXTLENGTH would deadlock); visible_window_pids runs on the main thread.
         let init_worker = std::thread::spawn(|| {
             let mut sampler = SystemSampler::new();
             let mut net_sampler = NetworkSampler::new();
             let sample_time = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
             let (summary, processes) = sampler.sample();
-            let vis_pids = visible_window_pids();
-            let groups = group_processes(&processes, &vis_pids);
             let net_info = net_sampler.sample();
             let mem_lists = query_memory_lists();
-            (sampler, net_sampler, sample_time, summary, processes, groups, net_info, mem_lists)
+            (sampler, net_sampler, sample_time, summary, processes, net_info, mem_lists)
         });
 
         let disp = Display::from_hwnd(hwnd);
@@ -929,11 +930,20 @@ impl TaskMgrApp {
                     return;
                 }
                 match cmd {
-                    IpcCommand::Activate | IpcCommand::Ping => unsafe {
+                    IpcCommand::Activate => unsafe {
                         let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_IPC_ACTIVATE, WPARAM(0), LPARAM(0));
                     },
+                    IpcCommand::Ping => {}
                     IpcCommand::Shutdown => unsafe {
                         let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    },
+                    IpcCommand::ShutdownIfHidden => unsafe {
+                        let _ = PostMessageW(
+                            HWND(raw_hwnd as *mut _),
+                            WM_IPC_SHUTDOWN_IF_HIDDEN,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
                     },
                     IpcCommand::ThemeSync { dark_mode } => unsafe {
                         let _ = PostMessageW(
@@ -948,18 +958,18 @@ impl TaskMgrApp {
             }))
         };
 
-        let (sampler, net_sampler, process_sample_time, summary, processes, groups, net_info, mem_lists) =
+        let (sampler, net_sampler, process_sample_time, summary, processes, net_info, mem_lists) =
             init_worker.join().unwrap_or_else(|_| {
                 let mut s = SystemSampler::new();
                 let mut ns = NetworkSampler::new();
                 let ts = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
                 let (sum, procs) = s.sample();
-                let vis = visible_window_pids();
-                let grps = group_processes(&procs, &vis);
                 let ni = ns.sample();
                 let ml = query_memory_lists();
-                (s, ns, ts, sum, procs, grps, ni, ml)
+                (s, ns, ts, sum, procs, ni, ml)
             });
+        let vis_pids = visible_window_pids();
+        let groups = group_processes(&processes, &vis_pids);
 
         let mut app = Self {
             hwnd,
@@ -971,6 +981,7 @@ impl TaskMgrApp {
             width: w,
             height: h,
             smoke_only,
+            standby: false,
             fast_first_tick_pending: !smoke_only,
             pending_backdrop: Arc::new(Mutex::new(None)),
             text: DirectWriteCache::with_capacity(512),
@@ -1083,6 +1094,68 @@ impl TaskMgrApp {
         if mon_id == self.backdrop_monitor {
             self.dark_mode = read_windows_dark_mode().unwrap_or_else(|| strip.is_dark());
             self.backdrop = SharedBackdrop::upload(&strip).ok();
+        }
+    }
+
+    fn enter_standby(&mut self) {
+        self.standby = true;
+        self.fast_first_tick_pending = false;
+        self.ctx_menu = None;
+        self.clear_selection();
+        self.processes.clear();
+        self.groups.clear();
+        self.rows.clear();
+        self.filtered_details.clear();
+        self.detail_meta_cache.clear();
+        self.startup_items.clear();
+        self.filtered_startup.clear();
+        self.services.clear();
+        self.filtered_services.clear();
+        self.icon_cache.clear();
+        self.backdrop = None;
+        self.backdrop_monitor = 0;
+        self.surface.clear_texture_cache();
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_TELEMETRY);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        macdock_glass::gpu::trim_gpu();
+        macdock_glass::gpu::trim_process_working_set();
+    }
+
+    fn sample_telemetry_fast(&mut self) {
+        self.process_sample_time = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
+        let (sum, procs) = self.sampler.sample();
+        let vis_pids = visible_window_pids();
+        self.groups = group_processes(&procs, &vis_pids);
+        self.summary = sum;
+        self.processes = procs;
+        self.net_info = self.net_sampler.sample();
+        self.mem_lists = query_memory_lists();
+        self.cpu_hist.push(self.summary.cpu_pct);
+        self.ram_hist.push(self.summary.ram_pct);
+        let io_mb = (self.summary.total_io_bytes_per_sec as f64 / (1024.0 * 1024.0)) as f32;
+        self.io_hist.push(io_mb);
+        self.rebuild_rows();
+    }
+
+    fn wake_from_standby(&mut self) {
+        self.standby = false;
+        self.refresh_wallpaper_backdrop(true);
+        self.sample_telemetry_fast();
+        if self.tab == Tab::Startup {
+            self.startup_items = list_startup_items();
+            self.rebuild_rows();
+        } else if self.tab == Tab::Services {
+            self.services = list_services();
+            self.rebuild_rows();
+        }
+        self.render();
+        self.fast_first_tick_pending = true;
+        unsafe {
+            SetTimer(self.hwnd, TIMER_TELEMETRY, 120, None);
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.hwnd);
         }
     }
 
@@ -3712,9 +3785,16 @@ impl TaskMgrApp {
                     };
                     let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(cmd), LPARAM(0));
                 },
-                HitId::WinClose => unsafe {
-                    let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                },
+                HitId::WinClose => {
+                    if self.smoke_only {
+                        unsafe {
+                            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    } else {
+                        self.enter_standby();
+                        return;
+                    }
+                }
                 HitId::Sort(c) => {
                     if self.sort_col == c {
                         self.sort_desc = !self.sort_desc;
@@ -4029,8 +4109,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             WM_IPC_ACTIVATE => {
-                let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
-                let _ = SetForegroundWindow(hwnd);
+                if app.standby {
+                    app.wake_from_standby();
+                } else {
+                    let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            WM_IPC_SHUTDOWN_IF_HIDDEN => {
+                if app.standby {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
             }
             _ => {}
         }
@@ -4160,7 +4249,13 @@ fn main() {
         std::process::exit(run_smoke_test());
     }
 
-    if try_send(&pipe_path("MacTaskMgr"), &IpcCommand::Activate, 120).is_ok() {
+    let req_standby = args.iter().any(|a| a.eq_ignore_ascii_case("--standby"));
+    let ipc_cmd = if req_standby {
+        IpcCommand::Ping
+    } else {
+        IpcCommand::Activate
+    };
+    if try_send(&pipe_path("MacTaskMgr"), &ipc_cmd, 120).is_ok() {
         return;
     }
 
@@ -4168,7 +4263,8 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    let hwnd = match create_main_window(true) {
+    // Create window hidden first so DComp commits frame 1 before ShowWindow (zero invisible ghost window).
+    let hwnd = match create_main_window(false) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("MacTaskMgr window error: {e}");
@@ -4176,7 +4272,7 @@ fn main() {
             return;
         }
     };
-    let app = match TaskMgrApp::new(hwnd, false) {
+    let mut app = match TaskMgrApp::new(hwnd, false) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("MacTaskMgr init error: {e}");
@@ -4188,15 +4284,22 @@ fn main() {
         }
     };
 
-    APP.with(|c| {
-        *c.borrow_mut() = Some(app);
-        if let Some(a) = c.borrow_mut().as_mut() {
-            a.render();
+    if req_standby {
+        app.enter_standby();
+        APP.with(|c| {
+            *c.borrow_mut() = Some(app);
+        });
+    } else {
+        app.render();
+        APP.with(|c| {
+            *c.borrow_mut() = Some(app);
+        });
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            // First fast tick fills in PDH GPU counters shortly after frame 1 is already visible.
+            SetTimer(hwnd, TIMER_TELEMETRY, 120, None);
         }
-    });
-    unsafe {
-        // First fast tick fills in PDH GPU counters shortly after frame 1 is already visible.
-        SetTimer(hwnd, TIMER_TELEMETRY, 120, None);
     }
 
     let mut msg = MSG::default();

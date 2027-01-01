@@ -58,10 +58,10 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect,
     IsIconic, IsZoomed, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, ShowWindowAsync, TranslateMessage, CS_DBLCLKS, HMENU,
+    SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, CS_DBLCLKS, HMENU,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     ICON_BIG, ICON_SMALL, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
     WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
@@ -588,6 +588,7 @@ struct ExplorerApp {
     width: u32,
     height: u32,
     smoke_only: bool,
+    standby: bool,
 
     text: DirectWriteCache,
     shell_icons: ShellIconCache,
@@ -707,6 +708,7 @@ impl ExplorerApp {
             width: w,
             height: h,
             smoke_only,
+            standby: false,
             text: DirectWriteCache::with_capacity(512),
             shell_icons: ShellIconCache::new(),
             show_hidden: false,
@@ -898,10 +900,42 @@ impl ExplorerApp {
         self.location_changed();
     }
 
+    fn enter_standby(&mut self) {
+        self.standby = true;
+        self.cancel_drag();
+        self.focus = InputFocus::None;
+        self.dismiss_ctx_menu();
+        self.disarm_confirm();
+        self.watcher = None;
+        self.tabs = vec![ExplorerTab::new(Location::ThisPc, self.show_hidden)];
+        self.active_tab = 0;
+        self.backdrop = None;
+        self.backdrop_mon = 0;
+        self.surface.clear_texture_cache();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        macdock_glass::gpu::trim_gpu();
+        macdock_glass::gpu::trim_process_working_set();
+    }
+
+    fn wake_for_location(&mut self, loc: Location) {
+        self.standby = false;
+        self.drives = enumerate_drives();
+        self.tabs = vec![ExplorerTab::new(loc, self.show_hidden)];
+        self.active_tab = 0;
+        self.location_changed();
+        self.ensure_backdrop(true);
+    }
+
     fn close_tab(&mut self, idx: usize) {
         if self.tabs.len() <= 1 {
-            unsafe {
-                let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            if self.smoke_only {
+                unsafe {
+                    let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            } else {
+                self.enter_standby();
             }
             return;
         }
@@ -977,6 +1011,8 @@ impl ExplorerApp {
         if cmds.is_empty() {
             return;
         }
+        let mut need_present = false;
+        let mut need_show = false;
         for cmd in cmds {
             match cmd {
                 IpcCommand::OpenPath { path, new_tab } => {
@@ -986,22 +1022,20 @@ impl ExplorerApp {
                     } else {
                         resolve_user_location(&clean_path).unwrap_or(Location::ThisPc)
                     };
-                    if new_tab {
+                    if self.standby {
+                        self.wake_for_location(loc);
+                    } else if new_tab {
                         self.open_new_tab(loc);
                     } else {
                         self.navigate_current(loc);
                     }
-                    unsafe {
-                        if IsIconic(self.hwnd).as_bool() {
-                            let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
-                        } else {
-                            let _ = ShowWindowAsync(self.hwnd, SW_SHOW);
-                        }
-                        let _ = SetForegroundWindow(self.hwnd);
-                    }
+                    need_present = true;
+                    need_show = true;
                 }
                 IpcCommand::OpenRecycleBin { new_tab } => {
-                    if let Some(existing_idx) = self
+                    if self.standby {
+                        self.wake_for_location(Location::RecycleBin);
+                    } else if let Some(existing_idx) = self
                         .tabs
                         .iter()
                         .position(|t| matches!(t.location, Location::RecycleBin))
@@ -1015,32 +1049,48 @@ impl ExplorerApp {
                     } else {
                         self.navigate_current(Location::RecycleBin);
                     }
-                    unsafe {
-                        if IsIconic(self.hwnd).as_bool() {
-                            let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
-                        } else {
-                            let _ = ShowWindowAsync(self.hwnd, SW_SHOW);
-                        }
-                        let _ = SetForegroundWindow(self.hwnd);
-                    }
+                    need_present = true;
+                    need_show = true;
                 }
-                IpcCommand::Activate | IpcCommand::Ping => unsafe {
-                    if IsIconic(self.hwnd).as_bool() {
-                        let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
-                    } else {
-                        let _ = ShowWindowAsync(self.hwnd, SW_SHOW);
+                IpcCommand::Activate => {
+                    if self.standby {
+                        self.wake_for_location(Location::ThisPc);
                     }
-                    let _ = SetForegroundWindow(self.hwnd);
-                },
+                    need_present = true;
+                    need_show = true;
+                }
+                IpcCommand::Ping => {}
                 IpcCommand::ThemeSync { dark_mode } => {
                     self.dark_mode = dark_mode;
+                    if !self.standby {
+                        need_present = true;
+                    }
                 }
                 IpcCommand::Shutdown => unsafe {
                     let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 },
+                IpcCommand::ShutdownIfHidden => {
+                    if self.standby {
+                        unsafe {
+                            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
             }
         }
-        self.render();
+        if need_present {
+            self.render();
+        }
+        if need_show {
+            unsafe {
+                if IsIconic(self.hwnd).as_bool() {
+                    let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                } else {
+                    let _ = ShowWindow(self.hwnd, SW_SHOW);
+                }
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+        }
     }
 
     fn ink(&self) -> [u8; 3] {
@@ -3938,9 +3988,16 @@ impl ExplorerApp {
                     };
                     let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(sc as usize), LPARAM(0));
                 },
-                HitId::WinClose => unsafe {
-                    let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                },
+                HitId::WinClose => {
+                    if self.smoke_only {
+                        unsafe {
+                            let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    } else {
+                        self.enter_standby();
+                        return;
+                    }
+                }
                 HitId::NavBack => {
                     let sh = self.show_hidden;
                     if self.tab_mut().go_back(sh) {
@@ -4906,8 +4963,6 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
                 macdock_ipc::pipe::EXPLORER_RECYCLE_BIN,
                 windows::Win32::Foundation::HANDLE(hwnd.0),
             );
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
         }
         Ok(hwnd)
     }
@@ -5008,6 +5063,7 @@ fn main() {
         std::process::exit(run_smoke_test());
     }
 
+    let req_standby = args.iter().any(|a| a.eq_ignore_ascii_case("--standby"));
     let req_recycle_bin = args.iter().any(|a| a.eq_ignore_ascii_case("--recycle-bin"));
     let req_new_tab = args.iter().any(|a| a == "--new-tab");
     let raw_path = args
@@ -5016,8 +5072,10 @@ fn main() {
         .map(|a| sanitize_cli_path_arg(a))
         .filter(|p| !p.is_empty());
 
-    // Single-instance check: if MacExplorer is already open, send OpenRecycleBin / OpenPath / Activate and exit in <5ms.
-    let ipc_cmd = if req_recycle_bin {
+    // Single-instance check: if MacExplorer is already open (or warm in standby), wake via IPC in <5ms.
+    let ipc_cmd = if req_standby {
+        IpcCommand::Ping
+    } else if req_recycle_bin {
         if macdock_ipc::pipe::running_explorer_supports_recycle_bin() == Some(false) {
             open_recycle_bin();
             return;
@@ -5040,7 +5098,9 @@ fn main() {
         return;
     }
 
-    let initial_loc = if req_recycle_bin {
+    let initial_loc = if req_standby {
+        Location::ThisPc
+    } else if req_recycle_bin {
         Location::RecycleBin
     } else {
         raw_path
@@ -5053,6 +5113,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
+    // Create window hidden first so DComp commits frame 1 before ShowWindow (zero ghost frame).
     let Ok(hwnd) = create_main_window(true) else {
         unsafe { CoUninitialize() };
         return;
@@ -5064,7 +5125,15 @@ fn main() {
         }
         return;
     };
-    app.render();
+    if req_standby {
+        app.enter_standby();
+    } else {
+        app.render();
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
 
     APP.with(|cell| {
         *cell.borrow_mut() = Some(app);

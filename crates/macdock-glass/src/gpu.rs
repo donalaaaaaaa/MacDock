@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetLayeredWindowAttributes, SetWindowPos,
     ShowWindow, HMENU, HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, SWP_NOACTIVATE, SW_HIDE,
@@ -172,6 +172,21 @@ pub fn trim_gpu() {
             core.ctx.Flush();
             if let Ok(dxgi3) = core.dev.cast::<IDXGIDevice3>() {
                 dxgi3.Trim();
+            }
+        }
+    }
+}
+
+/// Hint Windows to trim idle pages from the current process working set (used during warm standby).
+pub fn trim_process_working_set() {
+    type SetWsExFn = unsafe extern "system" fn(windows::Win32::Foundation::HANDLE, usize, usize, u32) -> i32;
+    unsafe {
+        if let Ok(k32) = GetModuleHandleW(w!("kernel32.dll")) {
+            if let Some(fp) = GetProcAddress(k32, s!("SetProcessWorkingSetSizeEx")) {
+                let f: SetWsExFn = std::mem::transmute(fp);
+                // Pseudo-handle -1 always refers to the current process on Windows.
+                let cur_proc = windows::Win32::Foundation::HANDLE(-1isize as *mut _);
+                let _ = f(cur_proc, usize::MAX, usize::MAX, 0);
             }
         }
     }

@@ -64,6 +64,7 @@ pub enum IpcCommand {
     OpenRecycleBin { new_tab: bool },
     ThemeSync { dark_mode: bool },
     Shutdown,
+    ShutdownIfHidden,
 }
 
 impl IpcCommand {
@@ -81,6 +82,7 @@ impl IpcCommand {
                 serde_json::json!({ "op": "theme_sync", "dark_mode": dark_mode })
             }
             Self::Shutdown => serde_json::json!({ "op": "shutdown" }),
+            Self::ShutdownIfHidden => serde_json::json!({ "op": "shutdown_if_hidden" }),
         };
         format!("{val}\n")
     }
@@ -101,6 +103,7 @@ impl IpcCommand {
                 dark_mode: v.get("dark_mode").and_then(|b| b.as_bool()).unwrap_or(false),
             }),
             "shutdown" => Some(Self::Shutdown),
+            "shutdown_if_hidden" => Some(Self::ShutdownIfHidden),
             _ => None,
         }
     }
@@ -654,6 +657,7 @@ mod tests {
             IpcCommand::OpenRecycleBin { new_tab: false },
             IpcCommand::ThemeSync { dark_mode: true },
             IpcCommand::Shutdown,
+            IpcCommand::ShutdownIfHidden,
         ];
         for c in cmds {
             let line = c.to_json_line();

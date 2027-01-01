@@ -458,27 +458,48 @@ pub struct ProcessGroup {
 }
 
 /// Enumerate PIDs that currently own at least one visible top-level application window.
+/// Never calls `GetWindowTextLengthW` on our own process's windows (prevents cross-thread
+/// `WM_GETTEXTLENGTH` deadlocks during startup) or hung windows.
 pub fn visible_window_pids() -> HashSet<u32> {
+    struct Ctx {
+        self_pid: u32,
+        pids: HashSet<u32>,
+    }
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
-        if IsWindowVisible(hwnd).as_bool() && GetWindowTextLengthW(hwnd) > 0 {
-            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
-            if (ex & WS_EX_TOOLWINDOW.0) == 0 && owner.0.is_null() {
-                let mut pid = 0u32;
-                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if pid > 4 {
-                    let set = &mut *(lp.0 as *mut HashSet<u32>);
-                    set.insert(pid);
-                }
-            }
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+        if !owner.0.is_null() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid <= 4 {
+            return BOOL(1);
+        }
+        let ctx = &mut *(lp.0 as *mut Ctx);
+        if pid == ctx.self_pid {
+            ctx.pids.insert(pid);
+            return BOOL(1);
+        }
+        if GetWindowTextLengthW(hwnd) > 0 {
+            ctx.pids.insert(pid);
         }
         BOOL(1)
     }
-    let mut set = HashSet::with_capacity(64);
+    let mut ctx = Ctx {
+        self_pid: std::process::id(),
+        pids: HashSet::with_capacity(64),
+    };
     unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&mut set as *mut _ as isize));
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
     }
-    set
+    ctx.pids
 }
 
 pub fn is_windows_system_process(name: &str, pid: u32) -> bool {

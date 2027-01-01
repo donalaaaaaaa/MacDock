@@ -33,15 +33,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetCursorPos, GetMessageW, IsWindow, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, HMENU, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
-    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IsWindow, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
+    ShowWindow, TrackPopupMenu, TranslateMessage, ASFW_ANY, HMENU, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE,
+    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // ============================================================================
@@ -79,6 +79,7 @@ const WM_DEVICECHANGE: u32 = 0x0219;
 const TIMER_ANIM: usize = 1;
 const TIMER_POLL: usize = 2;
 const TIMER_TRAY_STOP: usize = 3;
+const TIMER_PREWARM: usize = 4;
 const HOTKEY_EXIT_ID: i32 = 1;
 const CB_APPBAR: u32 = WM_APP + 10;
 const WM_QUICK_DATA: u32 = WM_APP + 45;
@@ -938,6 +939,7 @@ impl App {
                 b'Q' as u32,
             );
             SetTimer(self.ctrl_hwnd, TIMER_POLL, 500, None);
+            SetTimer(self.ctrl_hwnd, TIMER_PREWARM, 1200, None);
         }
         self.dock_dirty = true;
         self.tray_dirty = true;
@@ -963,7 +965,19 @@ impl App {
             let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(self.ctrl_hwnd, TIMER_POLL);
             let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(self.ctrl_hwnd, TIMER_ANIM);
             let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(self.ctrl_hwnd, TIMER_TRAY_STOP);
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(self.ctrl_hwnd, TIMER_PREWARM);
         }
+        // Cleanly exit hidden standby companions so quitting MacDock leaves zero background processes.
+        let _ = macdock_ipc::pipe::try_send(
+            &macdock_ipc::pipe::pipe_path("MacExplorer"),
+            &macdock_ipc::pipe::IpcCommand::ShutdownIfHidden,
+            20,
+        );
+        let _ = macdock_ipc::pipe::try_send(
+            &macdock_ipc::pipe::pipe_path("MacTaskMgr"),
+            &macdock_ipc::pipe::IpcCommand::ShutdownIfHidden,
+            20,
+        );
         self.anim_running = false;
         self.dock_hit.hide();
         self.dock_gpu.hide();
@@ -6488,6 +6502,12 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
                     tray::stop();
                 }
             }
+            TIMER_PREWARM => {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(app.ctrl_hwnd, TIMER_PREWARM);
+                }
+                prewarm_companions_standby();
+            }
             _ => {}
         },
         (ROLE_CTRL, WM_HOTKEY) if wp.0 as i32 == HOTKEY_EXIT_ID => {
@@ -6857,7 +6877,25 @@ fn find_mactaskmgr_exe() -> Option<std::path::PathBuf> {
     )
 }
 
+fn prewarm_companions_standby() {
+    if let Some(exe) = find_macexplorer_exe() {
+        let pipe = macdock_ipc::pipe::pipe_path("MacExplorer");
+        if macdock_ipc::pipe::try_send(&pipe, &macdock_ipc::pipe::IpcCommand::Ping, 10).is_err() {
+            shell::spawn_exe_direct(&exe.to_string_lossy(), Some("--standby"));
+        }
+    }
+    if let Some(exe) = find_mactaskmgr_exe() {
+        let pipe = macdock_ipc::pipe::pipe_path("MacTaskMgr");
+        if macdock_ipc::pipe::try_send(&pipe, &macdock_ipc::pipe::IpcCommand::Ping, 10).is_err() {
+            shell::spawn_exe_direct(&exe.to_string_lossy(), Some("--standby"));
+        }
+    }
+}
+
 fn launch_mactaskmgr_or_stock() {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     let pipe = macdock_ipc::pipe::pipe_path("MacTaskMgr");
     if macdock_ipc::pipe::try_send(&pipe, &macdock_ipc::pipe::IpcCommand::Activate, 80).is_ok() {
         return;
@@ -6938,6 +6976,9 @@ fn explorer_image_supports_recycle_bin(exe: &std::path::Path) -> bool {
 }
 
 fn launch_macexplorer_recycle_bin() {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     if let Some(supported) = macdock_ipc::pipe::running_explorer_supports_recycle_bin() {
         let cmd = macdock_ipc::pipe::IpcCommand::OpenRecycleBin { new_tab: true };
         if supported && macdock_ipc::pipe::try_send(&macdock_ipc::pipe::pipe_path("MacExplorer"), &cmd, 80).is_ok() {
@@ -6959,6 +7000,9 @@ fn launch_dock_target(target: &str) {
 }
 
 fn launch_macexplorer_or_stock(path: Option<&str>) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     let safe_path = path.filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()) && !config::is_unc_or_device_path(s));
     let pipe = macdock_ipc::pipe::pipe_path("MacExplorer");
     let cmd = macdock_ipc::pipe::IpcCommand::OpenPath {
