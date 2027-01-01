@@ -1063,7 +1063,8 @@ impl App {
             let ov_rad = (14.0 * dpi).round() as i32;
             let chev_center_x = tr.left + (18.0 * dpi).round() as i32;
             let max_right = self.display.rect.right - (RIGHT_GAP_DIP * dpi).round() as i32;
-            let x = (chev_center_x - w / 2).clamp(self.display.rect.left + 8, max_right - w);
+            let min_x = self.display.rect.left + 8;
+            let x = (chev_center_x - w / 2).clamp(min_x, (max_right - w).max(min_x));
             let y = tr.top - gap - h;
             if !self.overflow_hit.visible {
                 self.capture_flyout_live_backdrop(RECT {
@@ -1189,7 +1190,8 @@ impl App {
             let h = (h_dip * dpi).round() as i32;
             let m_rad = (18.0 * dpi).round() as i32;
             let max_right = self.display.rect.right - (RIGHT_GAP_DIP * dpi).round() as i32;
-            let x = dr.left.clamp(self.display.rect.left + 8, max_right - w);
+            let min_x = self.display.rect.left + 8;
+            let x = dr.left.clamp(min_x, (max_right - w).max(min_x));
             let y = dr.top - gap - h;
             if !self.startmenu_hit.visible {
                 self.capture_flyout_live_backdrop(RECT {
@@ -1351,7 +1353,8 @@ impl App {
                 * dpi)
                 .round() as i32;
         let max_right = self.display.rect.right - (RIGHT_GAP_DIP * dpi).round() as i32;
-        let x = (slot_cx - w / 2).clamp(self.display.rect.left + 8, max_right - w);
+        let min_x = self.display.rect.left + 8;
+        let x = (slot_cx - w / 2).clamp(min_x, (max_right - w).max(min_x));
         let y = dr.top - gap - h;
         if !self.winlist_hit.visible {
             self.flush_clear_dock_tooltip();
@@ -6783,6 +6786,7 @@ fn main() {
         Err(e) => {
             eprintln!("WinBarA init error: {e}");
             taskbar::restore(false);
+            sysctl::clear_audio_cache();
             unsafe { CoUninitialize() };
             return;
         }
@@ -6809,6 +6813,7 @@ fn main() {
             a.shutdown();
         }
     });
+    sysctl::clear_audio_cache();
     unsafe {
         CoUninitialize();
     }

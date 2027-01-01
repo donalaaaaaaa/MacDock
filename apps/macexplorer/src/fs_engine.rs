@@ -883,6 +883,10 @@ impl DirWatcher {
                     let wait = WaitForMultipleObjects(&handles, false, INFINITE);
                     if wait == WAIT_OBJECT_0 || stop_flag_bg.load(AtomicOrdering::Acquire) {
                         let _ = CancelIoEx(dir_h, Some(&ov));
+                        // Wait until the kernel finishes cancelling the async IRP before
+                        // dropping stack-allocated `ov` and `buf` (prevents stack UAF).
+                        let mut ignored = 0u32;
+                        let _ = GetOverlappedResult(dir_h, &ov, &mut ignored, true);
                         break;
                     }
                     let mut bytes = 0u32;
@@ -955,9 +959,17 @@ pub fn open_with_shell(path: &Path) -> bool {
     }
 }
 
+fn system_root_path(rel: &str) -> String {
+    let root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    format!("{}\\{}", root.trim_end_matches(['\\', '/']), rel)
+}
+
 pub fn open_recycle_bin() {
     let verb = wide_z("open");
-    let exe = wide_z("explorer.exe");
+    let exe = wide_z(&system_root_path("explorer.exe"));
     let args = wide_z("shell:RecycleBinFolder");
     unsafe {
         let _ = ShellExecuteW(
@@ -972,32 +984,36 @@ pub fn open_recycle_bin() {
 }
 
 pub fn open_terminal_here(dir: &Path) {
+    // Pass `dir` via ShellExecuteW's `lpDirectory` instead of interpolating it into a shell
+    // command string, completely eliminating quote/metacharacter command injection.
+    if !dir.is_dir() {
+        return;
+    }
     let verb = wide_z("open");
+    let wdir = wide_z(&dir.to_string_lossy());
     let wt = wide_z("wt.exe");
-    let dir_s = dir.to_string_lossy();
-    let args = wide_z(&format!("-d \"{dir_s}\""));
+    let wt_args = wide_z("-d .");
     let ok = unsafe {
         ShellExecuteW(
             HWND::default(),
             PCWSTR(verb.as_ptr()),
             PCWSTR(wt.as_ptr()),
-            PCWSTR(args.as_ptr()),
-            PCWSTR::null(),
+            PCWSTR(wt_args.as_ptr()),
+            PCWSTR(wdir.as_ptr()),
             SW_SHOWNORMAL,
         )
         .0 as isize
             > 32
     };
     if !ok {
-        let cmd = wide_z("cmd.exe");
-        let cargs = wide_z(&format!("/K cd /d \"{dir_s}\""));
+        let cmd = wide_z(&system_root_path(r"System32\cmd.exe"));
         unsafe {
             let _ = ShellExecuteW(
                 HWND::default(),
                 PCWSTR(verb.as_ptr()),
                 PCWSTR(cmd.as_ptr()),
-                PCWSTR(cargs.as_ptr()),
                 PCWSTR::null(),
+                PCWSTR(wdir.as_ptr()),
                 SW_SHOWNORMAL,
             );
         }
@@ -1020,7 +1036,7 @@ pub fn open_in_native_explorer(target: Option<&Path>, fallback_dir: Option<&Path
         }
     }
     let verb = wide_z("open");
-    let exe = wide_z("explorer.exe");
+    let exe = wide_z(&system_root_path("explorer.exe"));
     let arg_str = fallback_dir
         .or(target)
         .map(|p| format!("\"{}\"", p.to_string_lossy()))

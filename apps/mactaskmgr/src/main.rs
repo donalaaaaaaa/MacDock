@@ -2507,7 +2507,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     if msg == WM_NCHITTEST {
         let sx = (lp.0 & 0xFFFF) as i16 as i32;
         let sy = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
-        let res = APP.with(|c| c.borrow().as_ref().map(|a| a.hit_test_nc(sx, sy)));
+        let res = APP.with(|c| {
+            c.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|a| a.hit_test_nc(sx, sy)))
+        });
         if let Some(code) = res {
             return LRESULT(code);
         }

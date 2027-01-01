@@ -2,6 +2,7 @@
 //! (supports HKCU/HKLM and dual 64-bit / WOW6432Node views for Explorer & Task Manager takeover).
 
 use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
@@ -229,12 +230,45 @@ pub fn write_reg_value(root: RegRoot, view: RegView, subkey: &str, value_name: &
     }
 }
 
+/// Reject NTFS symlinks/junctions (`FILE_ATTRIBUTE_REPARSE_POINT`) to prevent symlink overwrite attacks.
+fn is_reparse_point(path: &Path) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    fs::symlink_metadata(path)
+        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        .unwrap_or(false)
+}
+
+/// Strict allowlist of registry targets that `RestoreManifest::replay_rollback` is allowed to mutate.
+/// Prevents an unprivileged attacker tampering with `restore_manifest.json` from writing arbitrary
+/// HKLM/HKCU keys when `--restore` runs elevated.
+pub fn is_allowed_restore_target(root: RegRoot, subkey: &str, value_name: &str) -> bool {
+    match root {
+        RegRoot::Hklm => {
+            subkey.eq_ignore_ascii_case(
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe",
+            ) && value_name.eq_ignore_ascii_case("Debugger")
+        }
+        RegRoot::Hkcu => {
+            (subkey.eq_ignore_ascii_case(r"Software\Classes\Directory\shell\open\command")
+                && value_name.is_empty())
+                || (subkey.eq_ignore_ascii_case(r"Software\Classes\Drive\shell\open\command")
+                    && value_name.is_empty())
+                || (subkey.eq_ignore_ascii_case(
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3",
+                ) && value_name.eq_ignore_ascii_case("Settings"))
+        }
+    }
+}
+
 impl RestoreManifest {
     pub fn manifest_path(data_dir: &Path) -> PathBuf {
         data_dir.join("restore_manifest.json")
     }
 
     pub fn load(path: &Path) -> Self {
+        if is_reparse_point(path) {
+            return Self::default();
+        }
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
@@ -286,8 +320,20 @@ impl RestoreManifest {
 
     /// Persist atomically via `.json.tmp` + rename BEFORE mutating Windows registry.
     pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
+        if is_reparse_point(path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to overwrite symlink/reparse point manifest",
+            ));
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            if is_reparse_point(parent) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing to write manifest into reparse point directory",
+                ));
+            }
         }
         let arr: Vec<serde_json::Value> = self
             .entries
@@ -311,7 +357,13 @@ impl RestoreManifest {
             })
             .collect();
         let doc = serde_json::json!({ "version": 1, "entries": arr });
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        if is_reparse_point(&tmp) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to write temp manifest to reparse point",
+            ));
+        }
         fs::write(&tmp, serde_json::to_string_pretty(&doc).unwrap_or_default())?;
         fs::rename(&tmp, path)
     }
@@ -340,6 +392,11 @@ impl RestoreManifest {
             let matches = tag_filter.map(|t| entry.tag == t).unwrap_or(true);
             if !matches {
                 remaining.push(entry);
+                continue;
+            }
+            if !is_allowed_restore_target(entry.root, &entry.subkey, &entry.value_name) {
+                // Drop disallowed/tampered entries rather than writing arbitrary registry paths.
+                failed += 1;
                 continue;
             }
             if write_reg_value(entry.root, entry.view, &entry.subkey, &entry.value_name, &entry.previous) {
@@ -401,5 +458,34 @@ mod tests {
         );
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn restore_target_allowlist_blocks_arbitrary_hklm_and_hkcu_writes() {
+        assert!(is_allowed_restore_target(
+            RegRoot::Hklm,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe",
+            "Debugger",
+        ));
+        assert!(is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"Software\Classes\Directory\shell\open\command",
+            "",
+        ));
+        assert!(!is_allowed_restore_target(
+            RegRoot::Hklm,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+            "Shell",
+        ));
+        assert!(!is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"Software\Classes\Folder\shell\open\command",
+            "",
+        ));
+        assert!(!is_allowed_restore_target(
+            RegRoot::Hklm,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+            "Evil",
+        ));
     }
 }

@@ -162,6 +162,16 @@ pub fn invalidate_audio_cache() {
     });
 }
 
+/// Drop all thread-local Core Audio COM interfaces BEFORE `CoUninitialize()` runs so
+/// `IUnknown::Release()` never fires after COM teardown on thread exit.
+pub fn clear_audio_cache() {
+    AUDIO_CACHE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = None;
+        }
+    });
+}
+
 pub fn read_volume() -> (f32, bool) {
     let try_read = |force| {
         with_audio_endpoint(force, |ep| unsafe {
@@ -638,9 +648,21 @@ fn extract_bt_mac_hex(s: &str) -> Option<String> {
             && bytes[i + 11] == b':'
             && bytes[i + 14] == b':'
         {
-            let slice = &lower[i..i + 17];
-            let hex: String = slice.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-            if hex.len() == 12 {
+            let window = &bytes[i..i + 17];
+            let mut hex = String::with_capacity(12);
+            let mut all_hex = true;
+            for (idx, &b) in window.iter().enumerate() {
+                if idx == 2 || idx == 5 || idx == 8 || idx == 11 || idx == 14 {
+                    continue;
+                }
+                if b.is_ascii_hexdigit() {
+                    hex.push(b as char);
+                } else {
+                    all_hex = false;
+                    break;
+                }
+            }
+            if all_hex && hex.len() == 12 {
                 return Some(hex);
             }
         }
@@ -1037,6 +1059,7 @@ pub fn set_brightness(pct: u8) -> bool {
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
     let ok = connect_wmi().is_some_and(|svc| set_brightness_wmi_on_svc(&svc, pct));
     if com {
+        clear_audio_cache();
         unsafe { CoUninitialize() };
     }
     ok
@@ -1233,6 +1256,7 @@ pub fn spawn_full_refresh(slot: Arc<Mutex<SysState>>) {
             s.dark_mode = dark_mode;
         }
         if com {
+            clear_audio_cache();
             unsafe { CoUninitialize() };
         }
     });
@@ -1261,6 +1285,12 @@ mod tests {
         );
         assert_eq!(
             extract_bt_mac_hex("BluetoothLE#BluetoothLEa0:b1:c2:d3:e4:f5-f1:7c:b1:4b:ab:40"),
+            Some("f17cb14bab40".to_string())
+        );
+        // Must never panic on multibyte UTF-8 characters adjacent to colons
+        assert_eq!(extract_bt_mac_hex("蓝牙:耳机:测试:中文:设备:名称"), None);
+        assert_eq!(
+            extract_bt_mac_hex("蓝牙-f1:7c:b1:4b:ab:40-耳机"),
             Some("f17cb14bab40".to_string())
         );
     }
