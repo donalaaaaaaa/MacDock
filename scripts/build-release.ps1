@@ -5,7 +5,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "staging.ps1")
 $Root = Split-Path -Parent $PSScriptRoot
+$PreviousPayloads = @{}
 Push-Location $Root
 
 try {
@@ -18,27 +20,36 @@ try {
 
     Write-Host "=== MacDock v$Version Release Build ===" -ForegroundColor Cyan
 
-    if (-not $SkipTests) {
-        Write-Host "[1/5] Running unit tests..." -ForegroundColor Yellow
-        cargo test
-        if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
-    }
-
-    Write-Host "[2/5] Building release MacDock + MacTaskMgr + MacExplorer + IFEO shim binaries..." -ForegroundColor Yellow
-    cargo build --release -p winbar-a -p mactaskmgr -p macexplorer -p macdock-ifeo-shim
+    Write-Host "[1/5] Building release MacDock + MacTaskMgr + MacExplorer + IFEO shim binaries..." -ForegroundColor Yellow
+    cargo build --release --locked -p winbar-a -p mactaskmgr -p macexplorer -p macdock-ifeo-shim
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 
-    $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
+    $TargetDir = if ($env:CARGO_TARGET_DIR) { (Get-Item -LiteralPath $env:CARGO_TARGET_DIR).FullName } else { Join-Path $Root "target" }
     $RawExe = Join-Path $TargetDir "release\winbar-a.exe"
     $TaskMgrExe = Join-Path $TargetDir "release\mactaskmgr.exe"
     $ExplorerExe = Join-Path $TargetDir "release\macexplorer.exe"
     $IfeoShimExe = Join-Path $TargetDir "release\macdock-ifeo-shim.exe"
-    if (-not (Test-Path $RawExe)) { throw "Missing release binary: $RawExe" }
-    if (-not (Test-Path $TaskMgrExe)) { throw "Missing release binary: $TaskMgrExe" }
-    if (-not (Test-Path $ExplorerExe)) { throw "Missing release binary: $ExplorerExe" }
-    if (-not (Test-Path $IfeoShimExe)) { throw "Missing release binary: $IfeoShimExe" }
+    $Payloads = @{
+        MACDOCK_PAYLOAD_EXE = $RawExe
+        MACDOCK_PAYLOAD_TASKMGR_EXE = $TaskMgrExe
+        MACDOCK_PAYLOAD_EXPLORER_EXE = $ExplorerExe
+        MACDOCK_PAYLOAD_IFEO_SHIM_EXE = $IfeoShimExe
+    }
+    foreach ($name in $Payloads.Keys) {
+        $path = $Payloads[$name]
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing release binary: $path" }
+        $PreviousPayloads[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $path)
+    }
+
+    if (-not $SkipTests) {
+        Write-Host "[2/5] Testing the entire workspace with release payloads..." -ForegroundColor Yellow
+        cargo test --workspace --locked
+        if ($LASTEXITCODE -ne 0) { throw "cargo test --workspace failed" }
+    }
 
     $DistDir = Join-Path $Root "dist"
+    New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
     $PortableName = "MacDock-v$Version-portable"
     $PortableDir = Join-Path $DistDir $PortableName
     $ExplorerDir = Join-Path $DistDir "MacExplorer"
@@ -48,9 +59,9 @@ try {
 
     Write-Host "[3/5] Staging Portable Edition ($PortableName) & standalone companion folders..." -ForegroundColor Yellow
     # Stage into a clean temporary directory for the .zip archive so live user data\ in $PortableDir is NEVER wiped.
-    $ZipStageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("MacDock_ZipStage_" + [guid]::NewGuid().ToString("N"))
-    $ZipStageDir = Join-Path $ZipStageRoot $PortableName
+    $ZipStage = New-MacDockStage -Purpose ZipStage
     try {
+        $ZipStageDir = Join-Path $ZipStage.Path $PortableName
         New-Item -ItemType Directory -Path (Join-Path $ZipStageDir "nilesoft") -Force | Out-Null
         Copy-Item $RawExe (Join-Path $ZipStageDir "MacDock.exe") -Force
         Copy-Item $TaskMgrExe (Join-Path $ZipStageDir "MacTaskMgr.exe") -Force
@@ -63,14 +74,12 @@ try {
         Copy-Item (Join-Path $Root "docs\使用说明.md") (Join-Path $ZipStageDir "使用说明.md") -Force
         Copy-Item (Join-Path $Root "LICENSE") (Join-Path $ZipStageDir "LICENSE") -Force
 
-        $RestoreCmd = "@echo off`r`nchcp 65001 >nul`r`n`"%~dp0MacDock.exe`" --restore`r`necho Windows 11 原生任务栏已恢复。`r`ntimeout /t 2 >nul`r`n"
-        [System.IO.File]::WriteAllText((Join-Path $ZipStageDir "恢复原生任务栏.cmd"), $RestoreCmd, [System.Text.UTF8Encoding]::new($false))
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot "restore-taskbar.cmd") -Destination (Join-Path $ZipStageDir "恢复原生任务栏.cmd") -Force
         $IfeoRegOut = Join-Path $ZipStageDir "恢复原生任务管理器_IFEO.reg"
-        $regProc = Start-Process -FilePath (Join-Path $ZipStageDir "MacDock.exe") -ArgumentList @("--generate-ifeo-recovery", "`"$IfeoRegOut`"") -Wait -PassThru
+        $regProc = Start-Process -FilePath (Join-Path $ZipStageDir "MacDock.exe") -ArgumentList @("--generate-ifeo-recovery", "`"$IfeoRegOut`"") -WindowStyle Hidden -Wait -PassThru
         if ($regProc.ExitCode -ne 0 -or -not (Test-Path $IfeoRegOut)) { throw "Failed to generate offline IFEO recovery .reg" }
 
-        if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
-        Compress-Archive -Path $ZipStageDir -DestinationPath $PortableZip -CompressionLevel Optimal -Force
+        Compress-Archive -LiteralPath $ZipStageDir -DestinationPath $PortableZip -CompressionLevel Optimal -Force
 
         # Update decoupled standalone companion folders (dist\MacExplorer & dist\MacTaskMgr)
         New-Item -ItemType Directory -Path $ExplorerDir -Force | Out-Null
@@ -85,15 +94,11 @@ try {
             Copy-Item $_.FullName -Destination $PortableDir -Recurse -Force
         }
     } finally {
-        if (Test-Path $ZipStageRoot) { Remove-Item $ZipStageRoot -Recurse -Force -ErrorAction SilentlyContinue }
+        Remove-MacDockStage -Stage $ZipStage
     }
 
     Write-Host "[4/5] Building Native Windows Installer ($SetupOut)..." -ForegroundColor Yellow
-    $env:MACDOCK_PAYLOAD_EXE = $RawExe
-    $env:MACDOCK_PAYLOAD_TASKMGR_EXE = $TaskMgrExe
-    $env:MACDOCK_PAYLOAD_EXPLORER_EXE = $ExplorerExe
-    $env:MACDOCK_PAYLOAD_IFEO_SHIM_EXE = $IfeoShimExe
-    cargo build --release -p macdock-setup
+    cargo build --release --locked -p macdock-setup
     if ($LASTEXITCODE -ne 0) { throw "macdock-setup build failed" }
 
     $SetupBuilt = Join-Path $TargetDir "release\macdock-setup.exe"
@@ -101,30 +106,33 @@ try {
 
     if (-not $SkipSmokeTest) {
         Write-Host "[5/5] Running portable & payload smoke test..." -ForegroundColor Yellow
-        $SmokeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("MacDock_Smoke_" + [guid]::NewGuid().ToString("N"))
+        $SmokeStage = New-MacDockStage -Purpose Smoke
         try {
-            New-Item -ItemType Directory -Path $SmokeDir -Force | Out-Null
+            $SmokeDir = $SmokeStage.Path
             Copy-Item (Join-Path $PortableDir "MacDock.exe") $SmokeDir -Force
             Copy-Item (Join-Path $PortableDir "portable.flag") $SmokeDir -Force
-            $smokeProc = Start-Process -FilePath (Join-Path $SmokeDir "MacDock.exe") -ArgumentList "--smoke-test" -Wait -PassThru
+            $smokeProc = Start-Process -FilePath (Join-Path $SmokeDir "MacDock.exe") -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
             if ($smokeProc.ExitCode -ne 0) { throw "MacDock portable smoke-test failed (exit=$($smokeProc.ExitCode))" }
             if (-not (Test-Path (Join-Path $SmokeDir "data\config.json"))) {
                 throw "Portable mode did not write config.json under local data\ directory"
             }
-            $shimProc = Start-Process -FilePath (Join-Path $PortableDir "macdock-ifeo-shim.exe") -ArgumentList "--smoke-test" -Wait -PassThru
+            $shimProc = Start-Process -FilePath (Join-Path $PortableDir "macdock-ifeo-shim.exe") -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
             if ($shimProc.ExitCode -ne 0) { throw "macdock-ifeo-shim smoke-test failed (exit=$($shimProc.ExitCode))" }
-            $tmProc = Start-Process -FilePath (Join-Path $PortableDir "MacTaskMgr.exe") -ArgumentList "--smoke-test" -Wait -PassThru
+            $tmProc = Start-Process -FilePath (Join-Path $PortableDir "MacTaskMgr.exe") -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
             if ($tmProc.ExitCode -ne 0) { throw "MacTaskMgr smoke-test failed (exit=$($tmProc.ExitCode))" }
-            $exProc = Start-Process -FilePath (Join-Path $PortableDir "MacExplorer.exe") -ArgumentList "--smoke-test" -Wait -PassThru
+            $exProc = Start-Process -FilePath (Join-Path $PortableDir "MacExplorer.exe") -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
             if ($exProc.ExitCode -ne 0) { throw "MacExplorer smoke-test failed (exit=$($exProc.ExitCode))" }
             Write-Host "      All 4 binaries (MacDock/MacTaskMgr/MacExplorer/IFEO shim) smoke tests & data\config.json verified OK." -ForegroundColor DarkGreen
         } finally {
-            if (Test-Path $SmokeDir) { Remove-Item $SmokeDir -Recurse -Force -ErrorAction SilentlyContinue }
+            Remove-MacDockStage -Stage $SmokeStage
         }
     }
 
     Write-Host "`n=== Build Complete ===" -ForegroundColor Green
     Get-Item $PortableZip, $SetupOut | Select-Object Name, @{N="SizeMB";E={[math]::Round($_.Length / 1MB, 2)}}, FullName | Format-Table -AutoSize
 } finally {
+    foreach ($name in $PreviousPayloads.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $PreviousPayloads[$name])
+    }
     Pop-Location
 }

@@ -18,8 +18,8 @@
 ## 核心特性
 
 - **双胶囊底部布局 + 原生废纸篓**：
-  - **居中液态玻璃 Dock**：`52dp` 高、`20dp` 圆角、自动预留底部 `66dp` AppBar 工作区（Explorer 重启自愈）、全屏自动让位、自动防无边框最大化窗口遮挡（Electron/Codex）、多应用平滑缩容、拖拽排序、拖入 `.exe/.lnk` 固定、多窗口分组与悬停列表。
-  - **最右侧实时废纸篓图标（无分割线）**：差量轮询实时切换空/满样式，悬浮显示项数与体积，左键直开 `MacExplorer` 原生回收站，右键支持原生确认清空，**拖入文件/文件夹直接移至回收站**。
+  - **居中液态玻璃 Dock**：`52dp` 高、`20dp` 圆角、自动预留底部 `68dp` AppBar 工作区（Explorer 重启自愈）、全屏自动让位、自动防无边框最大化窗口遮挡（Electron/Codex）、多应用平滑缩容、拖拽排序、拖入 `.exe/.lnk` 固定、多窗口分组与悬停列表。
+  - **最右侧的废纸篓图标**与应用区之间没有分割线。图标实时显示空满状态，悬停时显示项数与体积。左键打开 `MacExplorer` 回收站，旧版组件缺少兼容标记时回退到系统回收站。拖入本地文件或文件夹时保留永久删除警告。应用过多时可通过废纸篓左侧的 **…** 或鼠标滚轮翻页。
   - **右下角原位状态胶囊**：`^` 隐藏托盘代理 | `中`/`英` 真实输入法状态与切换 | `Wi-Fi · 音量 · 充电电池` | 两行右对齐时钟日期。
 - **三大真折射玻璃浮层**：
   - **`Win+X` / 右键开始按钮**：双列紧凑系统工具与电源菜单（锁定/睡眠/3 秒二次确认重启关机）。单按 `Win` 与左键开始按钮保持 100% Windows 11 原生开始菜单。
@@ -38,7 +38,7 @@
 ## 构建、热更新与交付
 
 ```powershell
-# 一键全量测试、构建 4 二进制、打包便携 ZIP + 完整 4 二进制安装程序（输出到 dist/）
+# 先构建四个运行程序，使用真实载荷运行全工作区测试，再打包到 dist/
 .\scripts\build-release.ps1
 
 # 独立解耦热更新单个组件（不干扰其他运行中应用，不覆盖便携版 data/）
@@ -47,9 +47,11 @@
 .\scripts\hot-update.ps1 -Target taskmgr     # IFEO 开启时自动提权同步 Program Files 副本，可加 -SkipIfeoSync 跳过
 .\scripts\hot-update.ps1 -Target all
 
-# 运行全 Workspace 单元测试
-cargo test --workspace
+# 全新检出也可直接运行，安装器单测默认使用测试载荷
+cargo test --workspace --locked
 ```
+
+热更新会请求目标目录中的组件正常退出。若组件仍在运行，请先完成手头的文件操作，关闭对应窗口后重试。手工构建安装器时，先执行 `cargo build --release --locked -p winbar-a -p macexplorer -p mactaskmgr -p macdock-ifeo-shim`，再执行 `cargo build --release --locked -p macdock-setup`。
 
 ### 常用 CLI 参数（`MacDock.exe`）
 
