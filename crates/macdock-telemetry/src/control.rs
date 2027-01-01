@@ -507,8 +507,11 @@ pub fn query_process_path(pid: u32) -> Option<String> {
 
 /// Reject paths containing quotes or control characters before interpolating into `explorer.exe /select,"<path>"`.
 pub(crate) fn sanitize_explorer_select_path(path: &str) -> Option<&str> {
+    if path.chars().any(|c| c == '"' || c.is_control()) {
+        return None;
+    }
     let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c == '"' || c.is_control()) {
+    if trimmed.is_empty() {
         return None;
     }
     Some(trimmed)
