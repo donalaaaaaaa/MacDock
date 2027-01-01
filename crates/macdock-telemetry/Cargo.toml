@@ -5,16 +5,12 @@ edition = "2021"
 description = "Low-overhead native Windows telemetry (NtQuerySystemInformation, DXGI, SCM, Startup, Process Control) for MacTaskMgr"
 license = "MIT"
 
-[dependencies]
-windows-core = "0.58"
-
 [dependencies.windows]
 version = "0.58"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",

@@ -77,6 +77,111 @@ struct SystemProcessInfo64 {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct ParsedSystemProcess {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub name: String,
+    pub create_time: i64,
+    pub cpu_100ns: u64,
+    pub io_bytes: u64,
+    pub working_set_private_size: i64,
+    pub working_set_size: usize,
+    pub private_page_count: usize,
+    pub number_of_threads: u32,
+    pub handle_count: u32,
+    pub session_id: u32,
+    pub base_priority: i32,
+}
+
+/// Safely decode an in-buffer `UNICODE_STRING` without alignment assumptions or out-of-bounds reads.
+fn decode_unicode_string_in_buf(buf: &[u8], us: UnicodeString) -> Option<String> {
+    if us.buffer.is_null() || us.length < 2 {
+        return None;
+    }
+    let byte_len = (us.length as usize) & !1;
+    if byte_len == 0 {
+        return None;
+    }
+    let buf_start = buf.as_ptr() as usize;
+    let buf_end = buf_start.checked_add(buf.len())?;
+    let str_start = us.buffer as usize;
+    let str_end = str_start.checked_add(byte_len)?;
+    if str_start < buf_start || str_end > buf_end {
+        return None;
+    }
+    let rel = str_start - buf_start;
+    let slice = buf.get(rel..rel + byte_len)?;
+    let units: Vec<u16> = slice
+        .chunks_exact(2)
+        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// Parse a raw `NtQuerySystemInformation(SystemProcessInformation)` byte buffer safely using
+/// `ptr::read_unaligned`, `checked_add`, and strict buffer bounds checks.
+pub(crate) fn parse_system_process_buffer(buf: &[u8]) -> Vec<ParsedSystemProcess> {
+    let mut out = Vec::new();
+    let entry_size = std::mem::size_of::<SystemProcessInfo64>();
+    if buf.len() < entry_size {
+        return out;
+    }
+    let mut offset = 0usize;
+    loop {
+        let Some(entry_end) = offset.checked_add(entry_size) else {
+            break;
+        };
+        if entry_end > buf.len() {
+            break;
+        }
+        let info = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<SystemProcessInfo64>()) };
+        let pid = info.unique_process_id as u32;
+        let parent_pid = info.inherited_from_unique_process_id as u32;
+        let name = if pid == 0 {
+            "System Idle Process".to_string()
+        } else if let Some(decoded) = decode_unicode_string_in_buf(buf, info.image_name) {
+            decoded
+        } else if pid == 4 {
+            "System".to_string()
+        } else {
+            format!("PID {pid}")
+        };
+
+        let cpu_100ns = (info.kernel_time.max(0) as u64).saturating_add(info.user_time.max(0) as u64);
+        let io_bytes = (info.read_transfer_count.max(0) as u64)
+            .saturating_add(info.write_transfer_count.max(0) as u64);
+
+        out.push(ParsedSystemProcess {
+            pid,
+            parent_pid,
+            name,
+            create_time: info.create_time,
+            cpu_100ns,
+            io_bytes,
+            working_set_private_size: info.working_set_private_size,
+            working_set_size: info.working_set_size,
+            private_page_count: info.private_page_count,
+            number_of_threads: info.number_of_threads,
+            handle_count: info.handle_count,
+            session_id: info.session_id,
+            base_priority: info.base_priority,
+        });
+
+        if info.next_entry_offset == 0 {
+            break;
+        }
+        let Some(next_off) = offset.checked_add(info.next_entry_offset as usize) else {
+            break;
+        };
+        if next_off <= offset || next_off >= buf.len() {
+            break;
+        }
+        offset = next_off;
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
 pub struct ProcessEntry {
     pub pid: u32,
     pub parent_pid: u32,
@@ -242,34 +347,17 @@ impl SystemSampler {
             }
 
             if status >= 0 && self.buf.len() >= std::mem::size_of::<SystemProcessInfo64>() {
-                let mut offset = 0usize;
-                loop {
-                    if offset + std::mem::size_of::<SystemProcessInfo64>() > self.buf.len() {
-                        break;
-                    }
-                    let info = unsafe { &*(self.buf.as_ptr().add(offset) as *const SystemProcessInfo64) };
-                    let pid = info.unique_process_id as u32;
-                    let parent_pid = info.inherited_from_unique_process_id as u32;
-                    let name = if pid == 0 {
-                        "System Idle Process".to_string()
-                    } else if !info.image_name.buffer.is_null() && info.image_name.length > 0 {
-                        let chars = (info.image_name.length / 2) as usize;
-                        let slice = unsafe { std::slice::from_raw_parts(info.image_name.buffer, chars) };
-                        String::from_utf16_lossy(slice)
-                    } else if pid == 4 {
-                        "System".to_string()
-                    } else {
-                        format!("PID {pid}")
-                    };
-
-                    let cpu_100ns = (info.kernel_time.max(0) as u64).saturating_add(info.user_time.max(0) as u64);
-                    let io_bytes = (info.read_transfer_count.max(0) as u64)
-                        .saturating_add(info.write_transfer_count.max(0) as u64);
-
+                let valid_len = if needed > 0 {
+                    (needed as usize).min(self.buf.len())
+                } else {
+                    self.buf.len()
+                };
+                for info in parse_system_process_buffer(&self.buf[..valid_len]) {
+                    let pid = info.pid;
                     let (p_cpu, p_io_bps) = if let Some(prev) = self.prev_procs.get(&pid) {
                         if prev.create_time == info.create_time {
-                            let d_cpu = cpu_100ns.saturating_sub(prev.cpu_100ns);
-                            let d_io = io_bytes.saturating_sub(prev.io_bytes);
+                            let d_cpu = info.cpu_100ns.saturating_sub(prev.cpu_100ns);
+                            let d_io = info.io_bytes.saturating_sub(prev.io_bytes);
                             let pct = if pid == 0 || dt_100ns_total <= 0.0 {
                                 0.0
                             } else {
@@ -287,8 +375,8 @@ impl SystemSampler {
                         pid,
                         PrevProcSample {
                             create_time: info.create_time,
-                            cpu_100ns,
-                            io_bytes,
+                            cpu_100ns: info.cpu_100ns,
+                            io_bytes: info.io_bytes,
                         },
                     );
 
@@ -303,8 +391,8 @@ impl SystemSampler {
                         };
                         processes.push(ProcessEntry {
                             pid,
-                            parent_pid,
-                            name,
+                            parent_pid: info.parent_pid,
+                            name: info.name,
                             cpu_pct: p_cpu,
                             working_set_bytes: priv_ws,
                             private_bytes: info.private_page_count as u64,
@@ -315,15 +403,6 @@ impl SystemSampler {
                             base_priority: info.base_priority,
                         });
                     }
-
-                    if info.next_entry_offset == 0 {
-                        break;
-                    }
-                    let next_off = offset.saturating_add(info.next_entry_offset as usize);
-                    if next_off <= offset {
-                        break;
-                    }
-                    offset = next_off;
                 }
             }
         }
@@ -546,5 +625,61 @@ mod tests {
         let groups = group_processes(&procs, &vis);
         assert!(!groups.is_empty());
         assert!(groups.iter().any(|g| g.category == ProcessCategory::Windows));
+    }
+
+    #[test]
+    fn parse_system_process_buffer_handles_unaligned_truncated_and_oob_strings() {
+        let entry_size = std::mem::size_of::<SystemProcessInfo64>();
+        // Truncated buffer returns empty safely.
+        assert!(parse_system_process_buffer(&vec![0u8; entry_size - 1]).is_empty());
+
+        // Construct an intentionally unaligned slice starting at +1 byte offset.
+        let name_utf16: Vec<u16> = "demo.exe".encode_utf16().collect();
+        let name_bytes_len = name_utf16.len() * 2;
+        let mut backing = vec![0u8; 1 + entry_size + name_bytes_len + 16];
+        let unaligned = &mut backing[1..];
+
+        // Place UTF-16 name right after the struct inside the unaligned buffer.
+        let str_offset = entry_size;
+        for (i, &u) in name_utf16.iter().enumerate() {
+            unaligned[str_offset + i * 2..str_offset + i * 2 + 2].copy_from_slice(&u.to_ne_bytes());
+        }
+        let str_ptr = unsafe { unaligned.as_ptr().add(str_offset).cast::<u16>() };
+
+        let mut info: SystemProcessInfo64 = unsafe { std::mem::zeroed() };
+        info.next_entry_offset = 0;
+        info.unique_process_id = 4242;
+        info.inherited_from_unique_process_id = 100;
+        info.number_of_threads = 7;
+        info.image_name = UnicodeString {
+            length: name_bytes_len as u16,
+            maximum_length: name_bytes_len as u16,
+            buffer: str_ptr,
+        };
+        unsafe {
+            std::ptr::write_unaligned(unaligned.as_mut_ptr().cast::<SystemProcessInfo64>(), info);
+        }
+
+        let parsed = parse_system_process_buffer(unaligned);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].pid, 4242);
+        assert_eq!(parsed[0].parent_pid, 100);
+        assert_eq!(parsed[0].number_of_threads, 7);
+        assert_eq!(parsed[0].name, "demo.exe");
+
+        // Out-of-bounds length falls back cleanly to "PID 4242" instead of reading past buffer.
+        let mut bad_info: SystemProcessInfo64 = unsafe { std::mem::zeroed() };
+        bad_info.unique_process_id = 4242;
+        bad_info.image_name = UnicodeString {
+            length: 4096,
+            maximum_length: 4096,
+            buffer: str_ptr,
+        };
+        unsafe {
+            std::ptr::write_unaligned(unaligned.as_mut_ptr().cast::<SystemProcessInfo64>(), bad_info);
+        }
+        let parsed_bad = parse_system_process_buffer(unaligned);
+        assert_eq!(parsed_bad.len(), 1);
+        assert_eq!(parsed_bad[0].name, "PID 4242");
     }
 }

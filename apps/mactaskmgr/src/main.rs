@@ -17,11 +17,12 @@ use macdock_glass::virtual_list::VirtualViewport;
 use macdock_glass::wallpaper;
 use macdock_ipc::pipe::{pipe_path, try_send, IpcCommand, PipeServer};
 use macdock_telemetry::control::{
-    extract_exe_icon_bgra, is_elevated, launch_stock_taskmgr, open_process_location, query_process_path,
-    relaunch_elevated, set_efficiency_mode, terminate_process, trim_group_memory, trim_process_memory,
-    trim_system_memory, ActionResult,
+    extract_exe_icon_bgra, is_elevated, kill_process_tree, launch_stock_taskmgr, open_process_location,
+    query_process_path, relaunch_elevated, set_efficiency_mode, terminate_process, trim_group_memory,
+    trim_process_memory, trim_system_memory, ActionResult,
 };
 use macdock_telemetry::gpu::{GpuSampler, GpuTelemetry};
+use macdock_telemetry::network::{NetworkSampler, NetworkTelemetry};
 use macdock_telemetry::process::{
     group_processes, visible_window_pids, ProcessCategory, ProcessEntry, ProcessGroup, SystemSampler, SystemSummary,
 };
@@ -41,19 +42,21 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect,
     IsIconic, IsZoomed, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow,
-    SetTimer, ShowWindow, TranslateMessage, CS_DBLCLKS, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, MSG, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, CS_DBLCLKS, HMENU, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SIZE_RESTORED,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SIZE,
+    WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const TIMER_TELEMETRY: usize = 1;
@@ -116,6 +119,7 @@ enum CtxCmd {
     EcoMode,
     OpenLocation,
     KillTask,
+    KillTree,
     ToggleStartup,
     StartService,
     StopService,
@@ -171,8 +175,10 @@ struct TaskMgrApp {
 
     sampler: SystemSampler,
     gpu_sampler: GpuSampler,
+    net_sampler: NetworkSampler,
     summary: SystemSummary,
     gpu_info: GpuTelemetry,
+    net_info: NetworkTelemetry,
     mem_lists: Option<MemoryListSnapshot>,
     processes: Vec<ProcessEntry>,
     groups: Vec<ProcessGroup>,
@@ -333,6 +339,22 @@ fn compute_next_selectable_row(rows: &[ProcRow], cur: usize, delta: isize) -> Op
     (!matches!(rows[next], ProcRow::Section { .. })).then_some(next)
 }
 
+/// Inset a maximized borderless window's `WM_NCCALCSIZE` client rectangle by the DPI-scaled
+/// window frame thickness (`SM_CXFRAME + SM_CXPADDEDBORDER`, `SM_CYFRAME + SM_CXPADDEDBORDER`)
+/// so edges never clip off-screen or overhang MacDock/taskbar.
+fn inset_maximized_client_rect(rect: &mut RECT, frame_x: i32, frame_y: i32) {
+    let ix = frame_x.max(0);
+    let iy = frame_y.max(0);
+    if rect.right.saturating_sub(rect.left) > ix.saturating_mul(2) {
+        rect.left = rect.left.saturating_add(ix);
+        rect.right = rect.right.saturating_sub(ix);
+    }
+    if rect.bottom.saturating_sub(rect.top) > iy.saturating_mul(2) {
+        rect.top = rect.top.saturating_add(iy);
+        rect.bottom = rect.bottom.saturating_sub(iy);
+    }
+}
+
 fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
@@ -395,8 +417,10 @@ impl TaskMgrApp {
             search_focused: false,
             sampler: SystemSampler::new(),
             gpu_sampler: GpuSampler::new(),
+            net_sampler: NetworkSampler::new(),
             summary: SystemSummary::default(),
             gpu_info: GpuTelemetry::default(),
+            net_info: NetworkTelemetry::default(),
             mem_lists: None,
             processes: Vec::new(),
             groups: Vec::new(),
@@ -477,6 +501,7 @@ impl TaskMgrApp {
         self.summary = sum;
         self.processes = procs;
         self.gpu_info = self.gpu_sampler.sample();
+        self.net_info = self.net_sampler.sample();
         self.mem_lists = query_memory_lists();
 
         self.cpu_hist.push(self.summary.cpu_pct);
@@ -760,7 +785,7 @@ impl TaskMgrApp {
         // Oversize plate slightly past window edges so glass.hlsl's outer specular rim NEVER paints a bright white frame;
         // Windows 11 DWM DWMWCP_ROUND + DWMWA_COLOR_NONE provides crisp borderless rounded corners and native drop shadow.
         let bleed = (28.0 * dpi).round();
-        let plate = PlateParams {
+        let mut plate = PlateParams {
             win_size: [w, h],
             plate_pos: [-bleed, -bleed],
             plate_size: [w + bleed * 2.0, h + bleed * 2.0],
@@ -1209,7 +1234,20 @@ impl TaskMgrApp {
         // ---- 5. Floating Liquid Glass Context Menu (rendered above all layers)
         self.render_context_menu(w, h);
 
-        let _ = self.surface.present(&[plate], self.backdrop.as_ref());
+        if self.surface.present(&[plate], self.backdrop.as_ref()).is_err() {
+            // If `GlassSurface::present` recovered from a D3D11 device reset, the old SharedBackdrop
+            // SRV belonged to the lost device — re-upload backdrop on the fresh device and retry once.
+            self.backdrop = None;
+            self.refresh_wallpaper_backdrop(true);
+            let (rwx, rwy) = self.surface.origin();
+            let (rbd_xform, rhas_bd) = match self.backdrop.as_ref() {
+                Some(b) => (b.xform_for_window(rwx, rwy), 1.0),
+                None => ([0.0, 0.0, 1.0, 1.0], 0.0),
+            };
+            plate.bd_xform = rbd_xform;
+            plate.has_backdrop = rhas_bd;
+            let _ = self.surface.present(&[plate], self.backdrop.as_ref());
+        }
     }
 
     fn render_context_menu(&mut self, win_w: f32, win_h: f32) {
@@ -1747,10 +1785,12 @@ impl TaskMgrApp {
             ),
             (
                 "\u{EDA2}",
-                "磁盘 / I/O 吞吐",
+                "磁盘与网络 I/O",
                 format_rate(self.summary.total_io_bytes_per_sec),
                 format!(
-                    "60s 峰值 {:.1} MB/s · 已运行 {}",
+                    "网络 ↓{} ↑{} · 60s 峰值 {:.1} MB/s · {}",
+                    format_rate(self.net_info.rx_bytes_per_sec),
+                    format_rate(self.net_info.tx_bytes_per_sec),
                     self.io_hist.max_val(0.0),
                     format_uptime(self.summary.uptime_secs)
                 ),
@@ -2141,6 +2181,30 @@ impl TaskMgrApp {
         }
     }
 
+    fn trigger_kill_tree_selected(&mut self) {
+        let pids = self.selected_target_pids();
+        if pids.is_empty() {
+            self.set_status("请先选中一个应用或进程", true);
+            return;
+        }
+        let mut total_killed = 0usize;
+        let mut last_err: Option<String> = None;
+        for pid in pids {
+            match kill_process_tree(pid) {
+                Ok(n) => total_killed = total_killed.saturating_add(n),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if total_killed > 0 {
+            self.sample_telemetry();
+            self.set_status(format!("已结束进程树（共 {total_killed} 个进程）"), false);
+        } else if last_err.is_some() {
+            self.set_status("结束进程树失败（系统保护进程或权限不足，可点击「管理员提权」）", true);
+        } else {
+            self.set_status("结束进程树失败", true);
+        }
+    }
+
     fn step_selection(&mut self, delta: isize) {
         if self.tab != Tab::Processes || self.rows.is_empty() {
             return;
@@ -2236,6 +2300,7 @@ impl TaskMgrApp {
                 }
             }
             CtxCmd::KillTask => self.trigger_kill_selected(),
+            CtxCmd::KillTree => self.trigger_kill_tree_selected(),
             CtxCmd::ToggleStartup => {
                 if let Some(ref name) = self.selected_startup.clone() {
                     if let Some(item) = self.startup_items.iter().find(|i| &i.name == name).cloned() {
@@ -2368,6 +2433,13 @@ impl TaskMgrApp {
                     danger: true,
                     separator_before: true,
                 });
+                items.push(CtxMenuItem {
+                    cmd: CtxCmd::KillTree,
+                    icon: "\u{E894}",
+                    label: "结束进程树",
+                    danger: true,
+                    separator_before: false,
+                });
             }
             Tab::Startup => {
                 if let Some(&idx) = self.filtered_startup.get(row) {
@@ -2485,16 +2557,18 @@ impl TaskMgrApp {
                     self.rebuild_rows();
                 }
                 HitId::WinMin => unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                    // Defer via PostMessageW so re-entrant WM_SIZE runs outside APP.borrow_mut().
+                    let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
                 },
                 HitId::WinMax => unsafe {
+                    // Defer via PostMessageW(WM_SYSCOMMAND) so synchronous WM_SIZE is never dropped
+                    // by APP.try_borrow_mut() re-entrancy.
                     let cmd = if IsZoomed(self.hwnd).as_bool() {
-                        SW_RESTORE
+                        SC_RESTORE as usize
                     } else {
-                        SW_MAXIMIZE
+                        SC_MAXIMIZE as usize
                     };
-                    let _ = ShowWindow(self.hwnd, cmd);
-                    self.refresh_wallpaper_backdrop(false);
+                    let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(cmd), LPARAM(0));
                 },
                 HitId::WinClose => unsafe {
                     let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -2644,19 +2718,21 @@ impl TaskMgrApp {
         let h = self.height as f32;
         let b = (6.0 * self.dpi).round();
 
-        let left = x < b;
-        let right = x >= w - b;
-        let top = y < b;
-        let bottom = y >= h - b;
+        if !unsafe { IsZoomed(self.hwnd).as_bool() } {
+            let left = x < b;
+            let right = x >= w - b;
+            let top = y < b;
+            let bottom = y >= h - b;
 
-        if top && left { return HTTOPLEFT as isize; }
-        if top && right { return HTTOPRIGHT as isize; }
-        if bottom && left { return HTBOTTOMLEFT as isize; }
-        if bottom && right { return HTBOTTOMRIGHT as isize; }
-        if left { return HTLEFT as isize; }
-        if right { return HTRIGHT as isize; }
-        if top { return HTTOP as isize; }
-        if bottom { return HTBOTTOM as isize; }
+            if top && left { return HTTOPLEFT as isize; }
+            if top && right { return HTTOPRIGHT as isize; }
+            if bottom && left { return HTBOTTOMLEFT as isize; }
+            if bottom && right { return HTBOTTOMRIGHT as isize; }
+            if left { return HTLEFT as isize; }
+            if right { return HTRIGHT as isize; }
+            if top { return HTTOP as isize; }
+            if bottom { return HTBOTTOM as isize; }
+        }
 
         let title_h = (48.0 * self.dpi).round();
         if y < title_h && !self.hit_spots.iter().any(|(_, r)| r.contains(x, y)) {
@@ -2682,6 +2758,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return LRESULT(0);
     }
     if msg == WM_NCCALCSIZE && wp.0 != 0 {
+        if IsZoomed(hwnd).as_bool() {
+            let params = lp.0 as *mut NCCALCSIZE_PARAMS;
+            if !params.is_null() {
+                let dpi = GetDpiForWindow(hwnd);
+                let dpi = if dpi == 0 { 96 } else { dpi };
+                let padded = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                let frame_x = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + padded;
+                let frame_y = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + padded;
+                inset_maximized_client_rect(&mut (*params).rgrc[0], frame_x, frame_y);
+            }
+        }
         return LRESULT(0);
     }
     if msg == WM_NCHITTEST {
@@ -2727,6 +2814,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.height = h;
                     app.sync_window_origin();
                     let _ = app.surface.resize(w, h);
+                    if wp.0 == SIZE_MAXIMIZED as usize || wp.0 == SIZE_RESTORED as usize {
+                        app.refresh_wallpaper_backdrop(false);
+                    }
                     app.render();
                 }
             }
@@ -3046,5 +3136,34 @@ mod tests {
         assert_eq!(compute_next_selectable_row(&rows, 3, -1), Some(1));
         // Empty rows returns None safely
         assert_eq!(compute_next_selectable_row(&[], 0, 1), None);
+    }
+
+    #[test]
+    fn maximized_nccalcsize_inset_trims_frame_without_inverting_rect() {
+        // Simulated 1920x1080 maximized window overhanging by 8px on each side (100% DPI).
+        let mut r = RECT {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 1048,
+        };
+        inset_maximized_client_rect(&mut r, 8, 8);
+        assert_eq!(r.left, 0);
+        assert_eq!(r.top, 0);
+        assert_eq!(r.right, 1920);
+        assert_eq!(r.bottom, 1040);
+
+        // Negative insets are ignored safely; tiny rects are never inverted.
+        let mut tiny = RECT {
+            left: 10,
+            top: 10,
+            right: 20,
+            bottom: 20,
+        };
+        inset_maximized_client_rect(&mut tiny, -4, 12);
+        assert_eq!(tiny.left, 10);
+        assert_eq!(tiny.right, 20);
+        assert_eq!(tiny.top, 10);
+        assert_eq!(tiny.bottom, 20);
     }
 }

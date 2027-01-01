@@ -1,11 +1,11 @@
 //! Process control & on-demand UAC elevation helpers (asInvoker-safe with clean AccessDenied feedback).
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use windows::core::{w, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
@@ -15,12 +15,14 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemInformation::{
+    GetSystemWindowsDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, ProcessPowerThrottling, QueryFullProcessImageNameW,
-    SetPriorityClass, SetProcessAffinityMask, SetProcessInformation, TerminateProcess, ABOVE_NORMAL_PRIORITY_CLASS,
-    BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
-    PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, ProcessPowerThrottling,
+    QueryFullProcessImageNameW, SetPriorityClass, SetProcessAffinityMask, SetProcessInformation, TerminateProcess,
+    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
+    NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
 };
@@ -87,13 +89,35 @@ pub fn relaunch_elevated(extra_args: &str) -> bool {
     r.0 as isize > 32
 }
 
-/// Launch stock Windows Task Manager (`taskmgr.exe`) directly.
+/// Resolve `%SystemRoot%` via `GetSystemWindowsDirectoryW` with safe fallback.
+fn resolve_system_root() -> PathBuf {
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if len > 0 && len < buf.len() {
+        return PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    }
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        if !root.is_empty() {
+            return PathBuf::from(root);
+        }
+    }
+    PathBuf::from(r"C:\Windows")
+}
+
+/// Join a system-relative executable path under `system_root` (e.g. `System32\taskmgr.exe`).
+pub(crate) fn resolve_windows_exe(system_root: &Path, rel: &str) -> PathBuf {
+    system_root.join(rel)
+}
+
+/// Launch stock Windows Task Manager (`%SystemRoot%\System32\taskmgr.exe`) via full trusted path.
 pub fn launch_stock_taskmgr() {
+    let exe_path = resolve_windows_exe(&resolve_system_root(), r"System32\taskmgr.exe");
+    let wexe = wide_z(&exe_path.to_string_lossy());
     unsafe {
         let _ = ShellExecuteW(
             None,
             w!("open"),
-            w!("taskmgr.exe"),
+            PCWSTR(wexe.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
@@ -121,13 +145,15 @@ pub fn open_process_location(pid: u32) -> ActionResult {
     let Some(path) = query_process_path(pid) else {
         return ActionResult::AccessDenied;
     };
+    let explorer_path = resolve_windows_exe(&resolve_system_root(), "explorer.exe");
+    let wexplorer = wide_z(&explorer_path.to_string_lossy());
     let arg = format!("/select,\"{path}\"");
     let warg = wide_z(&arg);
     let r = unsafe {
         ShellExecuteW(
             None,
             w!("open"),
-            w!("explorer.exe"),
+            PCWSTR(wexplorer.as_ptr()),
             PCWSTR(warg.as_ptr()),
             PCWSTR::null(),
             SW_SHOWNORMAL,
@@ -270,6 +296,18 @@ pub fn trim_system_memory(procs: &[ProcessEntry]) -> (usize, u64) {
     (trimmed, phys_delta.max(ws_freed))
 }
 
+/// Validate icon bitmap dimensions (`1..=256`) and compute checked `w * h * 4` BGRA byte length.
+pub(crate) fn checked_icon_buffer_len(width: i32, height: i32) -> Option<(u32, u32, usize)> {
+    const MAX_ICON_DIM: i32 = 256;
+    if width <= 0 || height <= 0 || width > MAX_ICON_DIM || height > MAX_ICON_DIM {
+        return None;
+    }
+    let w = width as u32;
+    let h = height as u32;
+    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    Some((w, h, byte_len))
+}
+
 /// Extract a crisp premultiplied BGRA small app icon `(w, h, bgra_bytes)` for a process executable path.
 pub fn extract_exe_icon_bgra(exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
     if exe_path.is_empty() {
@@ -295,46 +333,56 @@ pub fn extract_exe_icon_bgra(exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
             return None;
         }
         let hbm = if !ii.hbmColor.0.is_null() { ii.hbmColor } else { ii.hbmMask };
-        let mut bm = BITMAP::default();
-        let got_bm = windows::Win32::Graphics::Gdi::GetObjectW(
-            hbm,
-            std::mem::size_of::<BITMAP>() as i32,
-            Some(&mut bm as *mut _ as *mut _),
-        ) > 0;
-        let out = if got_bm && bm.bmWidth > 0 && bm.bmHeight > 0 {
-            let w = bm.bmWidth as u32;
-            let h = bm.bmHeight as u32;
-            let mut bi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w as i32,
-                    biHeight: -(h as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bgra = vec![0u8; (w * h * 4) as usize];
-            let hdc = CreateCompatibleDC(None);
-            let lines = GetDIBits(hdc, hbm, 0, h, Some(bgra.as_mut_ptr().cast()), &mut bi, DIB_RGB_COLORS);
-            let _ = DeleteDC(hdc);
-            if lines > 0 {
-                let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
-                if !has_alpha {
-                    for p in bgra.chunks_exact_mut(4) {
-                        p[3] = 255;
+        let out = if !hbm.0.is_null() {
+            let mut bm = BITMAP::default();
+            let got_bm = windows::Win32::Graphics::Gdi::GetObjectW(
+                hbm,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut _),
+            ) > 0;
+            if let Some((w, h, byte_len)) = if got_bm {
+                checked_icon_buffer_len(bm.bmWidth, bm.bmHeight)
+            } else {
+                None
+            } {
+                let hdc = CreateCompatibleDC(None);
+                if !hdc.0.is_null() {
+                    let mut bi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: w as i32,
+                            biHeight: -(h as i32),
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let mut bgra = vec![0u8; byte_len];
+                    let lines = GetDIBits(hdc, hbm, 0, h, Some(bgra.as_mut_ptr().cast()), &mut bi, DIB_RGB_COLORS);
+                    let _ = DeleteDC(hdc);
+                    if lines > 0 && lines as u32 == h {
+                        let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
+                        if !has_alpha {
+                            for p in bgra.chunks_exact_mut(4) {
+                                p[3] = 255;
+                            }
+                        } else {
+                            for p in bgra.chunks_exact_mut(4) {
+                                let a = p[3] as u32;
+                                p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
+                                p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
+                                p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
+                            }
+                        }
+                        Some((w, h, bgra))
+                    } else {
+                        None
                     }
                 } else {
-                    for p in bgra.chunks_exact_mut(4) {
-                        let a = p[3] as u32;
-                        p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
-                        p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
-                        p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
-                    }
+                    None
                 }
-                Some((w, h, bgra))
             } else {
                 None
             }
@@ -448,7 +496,72 @@ fn snapshot_process_parent_edges() -> Result<Vec<(u32, u32)>, String> {
     }
 }
 
-/// Enumerate the descendant process tree of `root_pid` via `CreateToolhelp32Snapshot` and terminate
+/// Build a post-order termination list (deepest descendants first, `root_pid` last) from `(pid, parent_pid)` pairs,
+/// verifying `parent_ctime <= child_ctime` via `create_times` so orphaned processes whose original parent PID
+/// was recycled by an unrelated process are never falsely killed.
+pub(crate) fn collect_descendants_post_order_verified(
+    root_pid: u32,
+    edges: &[(u32, u32)],
+    create_times: &HashMap<u32, u64>,
+) -> Vec<u32> {
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, parent_pid) in edges {
+        if pid != 0 && pid != parent_pid {
+            children_by_parent.entry(parent_pid).or_default().push(pid);
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut order = Vec::new();
+    fn dfs(
+        pid: u32,
+        children_by_parent: &HashMap<u32, Vec<u32>>,
+        create_times: &HashMap<u32, u64>,
+        visited: &mut HashSet<u32>,
+        order: &mut Vec<u32>,
+    ) {
+        if !visited.insert(pid) {
+            return;
+        }
+        let parent_ctime = create_times.get(&pid).copied();
+        if let Some(children) = children_by_parent.get(&pid) {
+            for &child in children {
+                let verified = match (parent_ctime, create_times.get(&child).copied()) {
+                    (Some(p_ct), Some(c_ct)) => p_ct <= c_ct,
+                    _ => false,
+                };
+                if verified {
+                    dfs(child, children_by_parent, create_times, visited, order);
+                }
+            }
+        }
+        order.push(pid);
+    }
+
+    dfs(root_pid, &children_by_parent, create_times, &mut visited, &mut order);
+    order
+}
+
+/// Query a process's creation timestamp (`FILETIME` as `u64` 100ns ticks) via `GetProcessTimes`.
+fn query_process_create_time(pid: u32) -> Option<u64> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(h);
+        if ok {
+            Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+        } else {
+            None
+        }
+    }
+}
+
+/// Enumerate the descendant process tree of `root_pid` via `CreateToolhelp32Snapshot`, verify parent-child
+/// creation timestamps (`parent_ctime <= child_ctime`) to prevent PID-reuse false kills, and terminate
 /// children bottom-up before `root_pid`. Never touches protected PIDs (`0`, `4`, or self).
 ///
 /// Returns the number of processes successfully terminated.
@@ -458,7 +571,14 @@ pub fn kill_process_tree(root_pid: u32) -> Result<usize, String> {
     }
 
     let edges = snapshot_process_parent_edges()?;
-    let targets = collect_descendants_post_order(root_pid, &edges);
+    let candidates = collect_descendants_post_order(root_pid, &edges);
+    let mut create_times = HashMap::with_capacity(candidates.len());
+    for pid in candidates {
+        if let Some(ct) = query_process_create_time(pid) {
+            create_times.insert(pid, ct);
+        }
+    }
+    let targets = collect_descendants_post_order_verified(root_pid, &edges, &create_times);
 
     let mut terminated = 0usize;
     let mut last_err: Option<String> = None;
@@ -648,5 +768,50 @@ mod tests {
         let cyclic = vec![(10, 20), (20, 10)];
         let cyclic_order = collect_descendants_post_order(10, &cyclic);
         assert_eq!(cyclic_order, vec![20, 10]);
+    }
+
+    #[test]
+    fn process_tree_timestamp_guard_blocks_pid_reuse_false_kills() {
+        // Root 100 was created at t=5000 (reused PID).
+        // Orphan 200 has parent_pid=100, but was created earlier at t=1000 (with child 300 at t=1500) -> MUST NOT be killed!
+        // Genuine child 201 was created at t=5000 (same tick) and grandchild 301 at t=6000 -> MUST be killed before 100.
+        // Unverifiable child 202 has no timestamp -> MUST NOT be killed.
+        let edges = vec![(200, 100), (300, 200), (201, 100), (301, 201), (202, 100)];
+        let mut ctimes = HashMap::new();
+        ctimes.insert(100, 5000);
+        ctimes.insert(200, 1000);
+        ctimes.insert(300, 1500);
+        ctimes.insert(201, 5000);
+        ctimes.insert(301, 6000);
+
+        let order = collect_descendants_post_order_verified(100, &edges, &ctimes);
+        assert_eq!(order, vec![301, 201, 100]);
+        assert!(!order.contains(&200));
+        assert!(!order.contains(&300));
+        assert!(!order.contains(&202));
+    }
+
+    #[test]
+    fn checked_icon_buffer_len_validates_bounds() {
+        assert_eq!(checked_icon_buffer_len(16, 16), Some((16, 16, 16 * 16 * 4)));
+        assert_eq!(checked_icon_buffer_len(256, 256), Some((256, 256, 256 * 256 * 4)));
+        assert_eq!(checked_icon_buffer_len(0, 16), None);
+        assert_eq!(checked_icon_buffer_len(16, 0), None);
+        assert_eq!(checked_icon_buffer_len(-16, 16), None);
+        assert_eq!(checked_icon_buffer_len(257, 16), None);
+        assert_eq!(checked_icon_buffer_len(16, 512), None);
+    }
+
+    #[test]
+    fn resolve_windows_exe_joins_system_root_cleanly() {
+        let root = Path::new(r"C:\Windows");
+        assert_eq!(
+            resolve_windows_exe(root, r"System32\taskmgr.exe"),
+            PathBuf::from(r"C:\Windows").join(r"System32\taskmgr.exe")
+        );
+        assert_eq!(
+            resolve_windows_exe(root, "explorer.exe"),
+            PathBuf::from(r"C:\Windows").join("explorer.exe")
+        );
     }
 }

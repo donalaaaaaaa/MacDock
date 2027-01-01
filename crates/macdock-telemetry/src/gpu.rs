@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, PCSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
@@ -25,6 +25,67 @@ const MAX_D3DKMT_NODES: u32 = 64;
 
 /// Byte size of `D3DKMT_QUERYSTATISTICS_RESULT` union on Windows WDDM ABI (0x308 = 776 bytes = 97 * u64).
 const D3DKMT_QUERY_RESULT_U64S: usize = 97;
+
+/// Byte offset of `D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION::Aperture` (ULONG) on x64 WDDM ABI.
+/// Layout: CommitLimit(8 @ 0), BytesCommitted(8 @ 8), BytesResident(8 @ 16),
+/// Memory { TotalBytesEvicted(8 @ 24), AllocsCommitted(4 @ 32), AllocsResident(4 @ 36) },
+/// Aperture(4 @ 40).
+const D3DKMT_SEGMENT_APERTURE_OFFSET: usize = 40;
+
+/// Bounded exponential retry backoff for transient D3DKMT metadata query failures.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct D3dkmtRetryBackoff {
+    consecutive_failures: u32,
+    next_retry_at: Option<Instant>,
+}
+
+impl D3dkmtRetryBackoff {
+    const BASE_SECS: u64 = 2;
+    const MAX_SECS: u64 = 60;
+
+    pub(crate) fn backoff_duration(consecutive_failures: u32) -> Duration {
+        if consecutive_failures == 0 {
+            return Duration::ZERO;
+        }
+        let shift = consecutive_failures.saturating_sub(1).min(5);
+        let secs = Self::BASE_SECS
+            .checked_shl(shift)
+            .unwrap_or(Self::MAX_SECS)
+            .min(Self::MAX_SECS);
+        Duration::from_secs(secs)
+    }
+
+    pub(crate) fn can_retry(&self, now: Instant) -> bool {
+        self.next_retry_at.map_or(true, |next| now >= next)
+    }
+
+    pub(crate) fn record_failure(&mut self, now: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.next_retry_at = Some(now + Self::backoff_duration(self.consecutive_failures));
+    }
+
+    pub(crate) fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+    }
+}
+
+/// Parse `D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION::Aperture` (ULONG) at byte offset 40.
+pub(crate) fn parse_d3dkmt_segment_is_aperture(result_bytes: &[u8]) -> bool {
+    let Some(end) = D3DKMT_SEGMENT_APERTURE_OFFSET.checked_add(4) else {
+        return false;
+    };
+    if end > result_bytes.len() {
+        return false;
+    }
+    let val = u32::from_ne_bytes([
+        result_bytes[D3DKMT_SEGMENT_APERTURE_OFFSET],
+        result_bytes[D3DKMT_SEGMENT_APERTURE_OFFSET + 1],
+        result_bytes[D3DKMT_SEGMENT_APERTURE_OFFSET + 2],
+        result_bytes[D3DKMT_SEGMENT_APERTURE_OFFSET + 3],
+    ]);
+    val != 0
+}
 
 type D3dkmtQueryStatisticsFn = unsafe extern "system" fn(*mut D3dkmtQueryStatistics) -> i32;
 
@@ -132,7 +193,7 @@ pub struct GpuSampler {
     adapter: Option<(IDXGIAdapter3, String, u64, u64)>,
     adapter_luid: Option<LUID>,
     d3dkmt_meta: Option<D3dkmtAdapterMeta>,
-    d3dkmt_unavailable: bool,
+    d3dkmt_backoff: D3dkmtRetryBackoff,
     prev_proc_running_100ns: HashMap<u32, u64>,
     last_proc_sample: Option<Instant>,
 }
@@ -190,7 +251,7 @@ impl GpuSampler {
             adapter,
             adapter_luid,
             d3dkmt_meta: None,
-            d3dkmt_unavailable: false,
+            d3dkmt_backoff: D3dkmtRetryBackoff::default(),
             prev_proc_running_100ns: HashMap::new(),
             last_proc_sample: None,
         }
@@ -228,22 +289,28 @@ impl GpuSampler {
     /// Gracefully falls back to an empty map (no panic) on HAGS, software-only, or restricted hosts.
     pub fn sample_process_gpu(&mut self, pids: &[u32]) -> HashMap<u32, ProcessGpuStats> {
         let mut result = HashMap::new();
-        if pids.is_empty() || self.d3dkmt_unavailable {
+        if pids.is_empty() {
             return result;
         }
         let Some(luid) = self.adapter_luid else {
             return result;
         };
         let Some(query_fn) = *D3DKMT_QUERY_STATISTICS else {
-            self.d3dkmt_unavailable = true;
             return result;
         };
 
+        let now = Instant::now();
         if self.d3dkmt_meta.is_none() {
+            if !self.d3dkmt_backoff.can_retry(now) {
+                return result;
+            }
             match query_d3dkmt_adapter_meta(query_fn, luid) {
-                Some(meta) => self.d3dkmt_meta = Some(meta),
+                Some(meta) => {
+                    self.d3dkmt_backoff.record_success();
+                    self.d3dkmt_meta = Some(meta);
+                }
                 None => {
-                    self.d3dkmt_unavailable = true;
+                    self.d3dkmt_backoff.record_failure(now);
                     return result;
                 }
             }
@@ -252,7 +319,6 @@ impl GpuSampler {
             return result;
         };
 
-        let now = Instant::now();
         let elapsed_secs = self
             .last_proc_sample
             .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
@@ -352,8 +418,8 @@ fn query_d3dkmt_adapter_meta(query_fn: D3dkmtQueryStatisticsFn, luid: LUID) -> O
         let mut seg_qs = D3dkmtQueryStatistics::new(D3DKMT_QUERYSTATISTICS_SEGMENT, luid, HANDLE::default(), seg_id);
         let seg_status = unsafe { query_fn(&mut seg_qs) };
         if seg_status >= 0 {
-            // `D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION::Aperture` (ULONG) at byte offset 48.
-            let is_aperture = seg_qs.read_u32(48) != 0;
+            // `D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION::Aperture` (ULONG) at byte offset 40.
+            let is_aperture = parse_d3dkmt_segment_is_aperture(seg_qs.result_bytes());
             segment_is_aperture.push(is_aperture);
         } else {
             segment_is_aperture.push(false);
@@ -396,7 +462,7 @@ mod tests {
             adapter: None,
             adapter_luid: None,
             d3dkmt_meta: None,
-            d3dkmt_unavailable: false,
+            d3dkmt_backoff: D3dkmtRetryBackoff::default(),
             prev_proc_running_100ns: HashMap::new(),
             last_proc_sample: None,
         };
@@ -423,5 +489,43 @@ mod tests {
         assert_eq!(compute_gpu_util_pct(5_000, 1_000, 1.0), 0.0);
         assert_eq!(compute_gpu_util_pct(0, 5_000_000, 0.0), 0.0);
         assert_eq!(compute_gpu_util_pct(0, 5_000_000, f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn d3dkmt_segment_aperture_reads_offset_40_not_48() {
+        let mut buf = [0u8; 64];
+        // Non-zero eviction counter at offset 48 must NOT classify dedicated VRAM as aperture.
+        buf[48..52].copy_from_slice(&1u32.to_ne_bytes());
+        assert!(!parse_d3dkmt_segment_is_aperture(&buf));
+
+        // Setting Aperture flag at offset 40 classifies segment as shared aperture memory.
+        buf[40..44].copy_from_slice(&1u32.to_ne_bytes());
+        assert!(parse_d3dkmt_segment_is_aperture(&buf));
+
+        // Short buffer returns false safely without panicking.
+        assert!(!parse_d3dkmt_segment_is_aperture(&buf[..43]));
+    }
+
+    #[test]
+    fn d3dkmt_retry_backoff_is_bounded_and_resets_on_success() {
+        let t0 = Instant::now();
+        let mut backoff = D3dkmtRetryBackoff::default();
+        assert!(backoff.can_retry(t0));
+
+        // First failure schedules retry after 2s.
+        backoff.record_failure(t0);
+        assert!(!backoff.can_retry(t0 + Duration::from_secs(1)));
+        assert!(backoff.can_retry(t0 + Duration::from_secs(2)));
+
+        // Exponential growth is bounded at 60s.
+        assert_eq!(D3dkmtRetryBackoff::backoff_duration(1), Duration::from_secs(2));
+        assert_eq!(D3dkmtRetryBackoff::backoff_duration(2), Duration::from_secs(4));
+        assert_eq!(D3dkmtRetryBackoff::backoff_duration(5), Duration::from_secs(32));
+        assert_eq!(D3dkmtRetryBackoff::backoff_duration(6), Duration::from_secs(60));
+        assert_eq!(D3dkmtRetryBackoff::backoff_duration(100), Duration::from_secs(60));
+
+        // Success clears backoff so immediate queries resume.
+        backoff.record_success();
+        assert!(backoff.can_retry(t0));
     }
 }
