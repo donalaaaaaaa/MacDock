@@ -892,6 +892,7 @@ impl App {
     fn start_live(&mut self) {
         taskbar::hide();
         let _ = taskbar::reserve_bottom(self.ctrl_hwnd, self.display.rect, self.geom.reserve_px, CB_APPBAR);
+        taskbar::clamp_overhanging_maximized_windows(self.display.rect, self.own_pid);
         hotkeys::set_taskmgr_intercept(find_mactaskmgr_exe().is_some());
         hotkeys::set_explorer_intercept(find_macexplorer_exe().is_some());
         hotkeys::start(self.ctrl_hwnd);
@@ -1836,6 +1837,7 @@ impl App {
         taskbar::keep_hidden();
         if !self.fullscreen_hidden {
             taskbar::ensure_bottom_reserved(self.ctrl_hwnd, self.display.rect, self.geom.reserve_px, CB_APPBAR);
+            let _ = taskbar::clamp_foreground_if_overhanging(self.display.rect, self.own_pid);
         }
         self.enforce_cursor_leave_guard();
 
@@ -1858,6 +1860,7 @@ impl App {
                 taskbar::unreserve_bottom();
             } else {
                 let _ = taskbar::reserve_bottom(self.ctrl_hwnd, self.display.rect, self.geom.reserve_px, CB_APPBAR);
+                taskbar::clamp_overhanging_maximized_windows(self.display.rect, self.own_pid);
             }
             self.relayout(true);
         }
@@ -6207,6 +6210,7 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
         taskbar::reset_appbar_registration();
         if !app.fullscreen_hidden {
             let _ = taskbar::reserve_bottom(app.ctrl_hwnd, app.display.rect, app.geom.reserve_px, CB_APPBAR);
+            taskbar::clamp_overhanging_maximized_windows(app.display.rect, app.own_pid);
         }
         return;
     }

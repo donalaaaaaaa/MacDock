@@ -4,9 +4,11 @@ use std::cell::Cell;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -16,9 +18,10 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, SW_HIDE,
-    SW_SHOW, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_THICKFRAME,
+    EnumWindows, FindWindowExW, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, ShowWindow, ShowWindowAsync,
+    GWL_EXSTYLE, GWL_STYLE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 const ABS_AUTOHIDE: isize = 1;
@@ -380,6 +383,176 @@ fn is_fullscreen_candidate(
     false
 }
 
+static LAST_CLAMP_GUARD: Mutex<Option<(isize, i32, Instant)>> = Mutex::new(None);
+
+/// Pure geometry/style classifier detecting maximized desktop windows (especially frameless
+/// Electron/Chromium apps like Codex with `WS_MAXIMIZE | WS_THICKFRAME` and `WS_CAPTION == 0`)
+/// whose bottom edge overhung behind MacDock's reserved AppBar strip (for example after an
+/// AppBar re-registration, fullscreen exit, or Electron's `ABS_AUTOHIDE` maximize quirk).
+/// Strictly rejects borderless fullscreen games (`WS_THICKFRAME == 0`), UWP fullscreen
+/// (`ApplicationFrameWindow`), desktop/shell windows, and properly clamped maximized windows.
+fn is_maximized_overhang_candidate(
+    wr: RECT,
+    mon: RECT,
+    work: RECT,
+    style: u32,
+    ex_style: u32,
+    cls_name: &str,
+) -> bool {
+    if mon.right <= mon.left || mon.bottom <= mon.top {
+        return false;
+    }
+    // Only act when the monitor actually has a bottom reserved strip.
+    if work.bottom >= mon.bottom - 16 || work.bottom <= work.top {
+        return false;
+    }
+    if matches!(
+        cls_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "ApplicationFrameWindow"
+    ) {
+        return false;
+    }
+    if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+    // Must be a maximized resizable window (excludes borderless fullscreen games).
+    if (style & WS_MAXIMIZE.0) == 0 || (style & WS_THICKFRAME.0) == 0 {
+        return false;
+    }
+    // Must span this monitor and actually overhang past `work.bottom` beyond normal DWM border (<=16px).
+    let spans_mon = wr.left <= mon.left + 16 && wr.right >= mon.right - 16 && wr.top <= mon.top + 16;
+    spans_mon && wr.bottom > work.bottom + 16
+}
+
+fn compute_clamped_maximized_rect(wr: RECT, work: RECT, style: u32) -> RECT {
+    if (style & WS_CAPTION.0) == 0 {
+        // Frameless Electron/Chromium window (e.g. Codex `0x15070000`): align directly to rcWork.
+        work
+    } else {
+        // Standard titled maximized window: preserve its invisible DWM frame overhang on each side.
+        let bx = (work.left - wr.left).clamp(0, 16);
+        let by = (work.top - wr.top).clamp(0, 16);
+        RECT {
+            left: work.left - bx,
+            top: work.top - by,
+            right: work.right + bx,
+            bottom: work.bottom + by,
+        }
+    }
+}
+
+unsafe fn maybe_clamp_window(h: HWND, primary_mon: RECT, work: RECT, own_pid: u32, check_cooldown: bool) -> bool {
+    if h.0.is_null()
+        || !IsWindowVisible(h).as_bool()
+        || IsIconic(h).as_bool()
+        || !IsZoomed(h).as_bool()
+    {
+        return false;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(h, Some(&mut pid));
+    if pid == 0 || pid == own_pid {
+        return false;
+    }
+    let mut cloaked: u32 = 0;
+    if DwmGetWindowAttribute(
+        h,
+        DWMWA_CLOAKED,
+        &mut cloaked as *mut u32 as *mut _,
+        std::mem::size_of::<u32>() as u32,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(h, &mut cls) as usize;
+    let cls_name = String::from_utf16_lossy(&cls[..n]);
+    let mut wr = RECT::default();
+    if GetWindowRect(h, &mut wr).is_err() {
+        return false;
+    }
+    let style = GetWindowLongW(h, GWL_STYLE) as u32;
+    let ex_style = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+    if !is_maximized_overhang_candidate(wr, primary_mon, work, style, ex_style, &cls_name) {
+        return false;
+    }
+    if check_cooldown {
+        let now = Instant::now();
+        if let Ok(mut guard) = LAST_CLAMP_GUARD.lock() {
+            if let Some((prev_h, prev_b, prev_t)) = *guard {
+                if prev_h == h.0 as isize && prev_b == wr.bottom && now.duration_since(prev_t) < Duration::from_secs(3) {
+                    return false;
+                }
+            }
+            *guard = Some((h.0 as isize, wr.bottom, now));
+        }
+    }
+    let target = compute_clamped_maximized_rect(wr, work, style);
+    let _ = SetWindowPos(
+        h,
+        HWND::default(),
+        target.left,
+        target.top,
+        (target.right - target.left).max(1),
+        (target.bottom - target.top).max(1),
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
+    );
+    true
+}
+
+/// Re-clamp any already-maximized desktop windows on `primary_mon` that are stuck overhanging
+/// behind MacDock's bottom AppBar strip (e.g. after startup, restart, or fullscreen exit).
+pub fn clamp_overhanging_maximized_windows(primary_mon: RECT, own_pid: u32) {
+    let Some(work) = primary_work_area(primary_mon) else {
+        return;
+    };
+    if work.bottom >= primary_mon.bottom - 16 {
+        return;
+    }
+    struct Ctx {
+        mon: RECT,
+        work: RECT,
+        own_pid: u32,
+    }
+    unsafe extern "system" fn enum_proc(h: HWND, lp: LPARAM) -> BOOL {
+        let ctx = &*(lp.0 as *const Ctx);
+        let _ = maybe_clamp_window(h, ctx.mon, ctx.work, ctx.own_pid, false);
+        BOOL(1)
+    }
+    let ctx = Ctx {
+        mon: primary_mon,
+        work,
+        own_pid,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&ctx as *const Ctx as isize));
+    }
+}
+
+/// Lightweight per-tick guard for the active foreground window: if a frameless Electron/Chromium
+/// window (like Codex) maximizes past MacDock's reserved bottom strip under `ABS_AUTOHIDE`,
+/// automatically clamp it back to `rcWork` without stealing focus or requiring two Restore clicks.
+pub fn clamp_foreground_if_overhanging(primary_mon: RECT, own_pid: u32) -> bool {
+    let Some(work) = primary_work_area(primary_mon) else {
+        return false;
+    };
+    if work.bottom >= primary_mon.bottom - 16 {
+        return false;
+    }
+    unsafe {
+        let fg = GetForegroundWindow();
+        maybe_clamp_window(fg, primary_mon, work, own_pid, true)
+    }
+}
+
 /// Detect whether the foreground app is running fullscreen on the primary monitor (video / game / UWP).
 pub fn is_foreground_fullscreen(primary_mon: RECT, own_pid: u32) -> bool {
     unsafe {
@@ -469,5 +642,66 @@ mod tests {
         let max_rect = RECT { left: -8, top: -8, right: 1928, bottom: 1088 };
         let max_style = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MAXIMIZE.0;
         assert!(!is_fullscreen_candidate(max_rect, mon, Some(mon), max_style, 0, "Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn maximized_overhang_classifier_catches_stuck_codex_and_ignores_valid_or_fullscreen() {
+        let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1600 };
+        let work = RECT { left: 0, top: 0, right: 2560, bottom: 1501 };
+        let codex_style = WS_MAXIMIZE.0 | WS_THICKFRAME.0; // frameless Electron (WS_CAPTION == 0)
+
+        // Stuck maximized Codex extending to 1600 behind MacDock -> must clamp!
+        assert!(is_maximized_overhang_candidate(
+            mon,
+            mon,
+            work,
+            codex_style,
+            0,
+            "Chrome_WidgetWin_1",
+        ));
+        assert_eq!(compute_clamped_maximized_rect(mon, work, codex_style), work);
+
+        // Properly clamped Codex (1499) -> must NOT touch!
+        let ok_codex = RECT { left: 0, top: 0, right: 2560, bottom: 1499 };
+        assert!(!is_maximized_overhang_candidate(
+            ok_codex,
+            mon,
+            work,
+            codex_style,
+            0,
+            "Chrome_WidgetWin_1",
+        ));
+
+        // Properly clamped titled window (8px DWM frame overhang -> 1509 <= 1501 + 16) -> must NOT touch!
+        let titled_style = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MAXIMIZE.0;
+        let ok_titled = RECT { left: -8, top: -8, right: 2568, bottom: 1509 };
+        assert!(!is_maximized_overhang_candidate(
+            ok_titled,
+            mon,
+            work,
+            titled_style,
+            0,
+            "Chrome_WidgetWin_1",
+        ));
+
+        // Borderless fullscreen game (WS_THICKFRAME == 0) -> must NOT touch!
+        assert!(!is_maximized_overhang_candidate(
+            mon,
+            mon,
+            work,
+            0,
+            0,
+            "GameWindow",
+        ));
+
+        // UWP ApplicationFrameWindow fullscreen -> must NOT touch!
+        assert!(!is_maximized_overhang_candidate(
+            mon,
+            mon,
+            work,
+            titled_style,
+            0,
+            "ApplicationFrameWindow",
+        ));
     }
 }
