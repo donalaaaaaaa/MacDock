@@ -6608,15 +6608,58 @@ fn run_smoke_test() -> i32 {
     }
 }
 
-fn find_mactaskmgr_exe() -> Option<std::path::PathBuf> {
-    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    for name in ["MacTaskMgr.exe", "mactaskmgr.exe"] {
-        let p = dir.join(name);
+fn find_companion_exe_in(
+    dock_dir: &std::path::Path,
+    env_override: Option<&str>,
+    standalone_folder: &str,
+    exe_names: &[&str],
+) -> Option<std::path::PathBuf> {
+    // 1. Optional explicit override (must be an existing non-UNC local file)
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if !config::is_unc_or_device_path(raw) {
+            let p = std::path::PathBuf::from(raw);
+            if p.is_absolute() && p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    // 2. Decoupled standalone sibling directory (e.g. `dist\MacExplorer\MacExplorer.exe`)
+    if let Some(parent) = dock_dir.parent() {
+        let sibling_dir = parent.join(standalone_folder);
+        for name in exe_names {
+            let p = sibling_dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    // 3. Isolated per-app subfolder under dock dir (`<dock_dir>\apps\MacExplorer\MacExplorer.exe`)
+    let app_subdir = dock_dir.join("apps").join(standalone_folder);
+    for name in exe_names {
+        let p = app_subdir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    // 4. Legacy co-located fallback (`<dock_dir>\MacExplorer.exe`)
+    for name in exe_names {
+        let p = dock_dir.join(name);
         if p.is_file() {
             return Some(p);
         }
     }
     None
+}
+
+fn find_mactaskmgr_exe() -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let env_ov = std::env::var("MACDOCK_TASKMGR_EXE").ok();
+    find_companion_exe_in(
+        &dir,
+        env_ov.as_deref(),
+        "MacTaskMgr",
+        &["MacTaskMgr.exe", "mactaskmgr.exe"],
+    )
 }
 
 fn launch_mactaskmgr_or_stock() {
@@ -6633,13 +6676,13 @@ fn launch_mactaskmgr_or_stock() {
 
 fn find_macexplorer_exe() -> Option<std::path::PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    for name in ["MacExplorer.exe", "macexplorer.exe"] {
-        let p = dir.join(name);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+    let env_ov = std::env::var("MACDOCK_EXPLORER_EXE").ok();
+    find_companion_exe_in(
+        &dir,
+        env_ov.as_deref(),
+        "MacExplorer",
+        &["MacExplorer.exe", "macexplorer.exe"],
+    )
 }
 
 fn launch_macexplorer_or_stock(path: Option<&str>) {
@@ -6876,6 +6919,44 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_exe_prefers_standalone_sibling_and_rejects_unc_override() {
+        let root = std::env::temp_dir().join(format!("macdock_companion_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dock_dir = root.join("MacDock-v0.1.0-portable");
+        let sibling_dir = root.join("MacExplorer");
+        std::fs::create_dir_all(&dock_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+
+        let colocated = dock_dir.join("MacExplorer.exe");
+        let standalone = sibling_dir.join("MacExplorer.exe");
+        std::fs::write(&colocated, b"old").unwrap();
+        assert_eq!(
+            find_companion_exe_in(&dock_dir, None, "MacExplorer", &["MacExplorer.exe"]),
+            Some(colocated.clone())
+        );
+
+        // Standalone sibling dir takes precedence so Explorer can update independently of MacDock.
+        std::fs::write(&standalone, b"new").unwrap();
+        assert_eq!(
+            find_companion_exe_in(&dock_dir, None, "MacExplorer", &["MacExplorer.exe"]),
+            Some(standalone.clone())
+        );
+
+        // UNC env override is strictly rejected.
+        assert_eq!(
+            find_companion_exe_in(
+                &dock_dir,
+                Some(r"\\evil\share\MacExplorer.exe"),
+                "MacExplorer",
+                &["MacExplorer.exe"],
+            ),
+            Some(standalone)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn compact_overflow_flyout_dimensions_stay_trim() {

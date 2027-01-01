@@ -41,32 +41,51 @@ try {
     $DistDir = Join-Path $Root "dist"
     $PortableName = "MacDock-v$Version-portable"
     $PortableDir = Join-Path $DistDir $PortableName
+    $ExplorerDir = Join-Path $DistDir "MacExplorer"
+    $TaskMgrDir = Join-Path $DistDir "MacTaskMgr"
     $PortableZip = Join-Path $DistDir "$PortableName.zip"
     $SetupOut = Join-Path $DistDir "MacDock-Setup-v$Version.exe"
 
-    Write-Host "[3/5] Staging Portable Edition ($PortableName)..." -ForegroundColor Yellow
-    if (Test-Path $PortableDir) { Remove-Item $PortableDir -Recurse -Force }
-    New-Item -ItemType Directory -Path (Join-Path $PortableDir "nilesoft") -Force | Out-Null
+    Write-Host "[3/5] Staging Portable Edition ($PortableName) & standalone companion folders..." -ForegroundColor Yellow
+    # Stage into a clean temporary directory for the .zip archive so live user data\ in $PortableDir is NEVER wiped.
+    $ZipStageRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("MacDock_ZipStage_" + [guid]::NewGuid().ToString("N"))
+    $ZipStageDir = Join-Path $ZipStageRoot $PortableName
+    try {
+        New-Item -ItemType Directory -Path (Join-Path $ZipStageDir "nilesoft") -Force | Out-Null
+        Copy-Item $RawExe (Join-Path $ZipStageDir "MacDock.exe") -Force
+        Copy-Item $TaskMgrExe (Join-Path $ZipStageDir "MacTaskMgr.exe") -Force
+        Copy-Item $ExplorerExe (Join-Path $ZipStageDir "MacExplorer.exe") -Force
+        Copy-Item $IfeoShimExe (Join-Path $ZipStageDir "macdock-ifeo-shim.exe") -Force
+        Set-Content -Path (Join-Path $ZipStageDir "portable.flag") -Value "portable=1" -Encoding Ascii
+        foreach ($nss in @("shell.nss", "theme.nss", "modify.nss", "archive.nss")) {
+            Copy-Item (Join-Path $Root "nilesoft\$nss") (Join-Path $ZipStageDir "nilesoft\$nss") -Force
+        }
+        Copy-Item (Join-Path $Root "docs\使用说明.md") (Join-Path $ZipStageDir "使用说明.md") -Force
+        Copy-Item (Join-Path $Root "LICENSE") (Join-Path $ZipStageDir "LICENSE") -Force
 
-    Copy-Item $RawExe (Join-Path $PortableDir "MacDock.exe") -Force
-    Copy-Item $TaskMgrExe (Join-Path $PortableDir "MacTaskMgr.exe") -Force
-    Copy-Item $ExplorerExe (Join-Path $PortableDir "MacExplorer.exe") -Force
-    Copy-Item $IfeoShimExe (Join-Path $PortableDir "macdock-ifeo-shim.exe") -Force
-    Set-Content -Path (Join-Path $PortableDir "portable.flag") -Value "portable=1" -Encoding Ascii
-    foreach ($nss in @("shell.nss", "theme.nss", "modify.nss", "archive.nss")) {
-        Copy-Item (Join-Path $Root "nilesoft\$nss") (Join-Path $PortableDir "nilesoft\$nss") -Force
+        $RestoreCmd = "@echo off`r`nchcp 65001 >nul`r`n`"%~dp0MacDock.exe`" --restore`r`necho Windows 11 原生任务栏已恢复。`r`ntimeout /t 2 >nul`r`n"
+        [System.IO.File]::WriteAllText((Join-Path $ZipStageDir "恢复原生任务栏.cmd"), $RestoreCmd, [System.Text.UTF8Encoding]::new($false))
+        $IfeoRegOut = Join-Path $ZipStageDir "恢复原生任务管理器_IFEO.reg"
+        $regProc = Start-Process -FilePath (Join-Path $ZipStageDir "MacDock.exe") -ArgumentList @("--generate-ifeo-recovery", "`"$IfeoRegOut`"") -Wait -PassThru
+        if ($regProc.ExitCode -ne 0 -or -not (Test-Path $IfeoRegOut)) { throw "Failed to generate offline IFEO recovery .reg" }
+
+        if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
+        Compress-Archive -Path $ZipStageDir -DestinationPath $PortableZip -CompressionLevel Optimal -Force
+
+        # Update decoupled standalone companion folders (dist\MacExplorer & dist\MacTaskMgr)
+        New-Item -ItemType Directory -Path $ExplorerDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $TaskMgrDir -Force | Out-Null
+        Copy-Item $ExplorerExe (Join-Path $ExplorerDir "MacExplorer.exe") -Force
+        Copy-Item $TaskMgrExe (Join-Path $TaskMgrDir "MacTaskMgr.exe") -Force
+
+        # Non-destructively sync into $PortableDir (preserving data\ intact!)
+        New-Item -ItemType Directory -Path (Join-Path $PortableDir "nilesoft") -Force | Out-Null
+        Get-ChildItem -Path $ZipStageDir -Force | ForEach-Object {
+            Copy-Item $_.FullName -Destination $PortableDir -Recurse -Force
+        }
+    } finally {
+        if (Test-Path $ZipStageRoot) { Remove-Item $ZipStageRoot -Recurse -Force -ErrorAction SilentlyContinue }
     }
-    Copy-Item (Join-Path $Root "docs\使用说明.md") (Join-Path $PortableDir "使用说明.md") -Force
-    Copy-Item (Join-Path $Root "LICENSE") (Join-Path $PortableDir "LICENSE") -Force
-
-    $RestoreCmd = "@echo off`r`nchcp 65001 >nul`r`n`"%~dp0MacDock.exe`" --restore`r`necho Windows 11 原生任务栏已恢复。`r`ntimeout /t 2 >nul`r`n"
-    [System.IO.File]::WriteAllText((Join-Path $PortableDir "恢复原生任务栏.cmd"), $RestoreCmd, [System.Text.UTF8Encoding]::new($false))
-    $IfeoRegOut = Join-Path $PortableDir "恢复原生任务管理器_IFEO.reg"
-    $regProc = Start-Process -FilePath (Join-Path $PortableDir "MacDock.exe") -ArgumentList @("--generate-ifeo-recovery", "`"$IfeoRegOut`"") -Wait -PassThru
-    if ($regProc.ExitCode -ne 0 -or -not (Test-Path $IfeoRegOut)) { throw "Failed to generate offline IFEO recovery .reg" }
-
-    if (Test-Path $PortableZip) { Remove-Item $PortableZip -Force }
-    Compress-Archive -Path $PortableDir -DestinationPath $PortableZip -CompressionLevel Optimal -Force
 
     Write-Host "[4/5] Building Native Windows Installer ($SetupOut)..." -ForegroundColor Yellow
     $env:MACDOCK_PAYLOAD_EXE = $RawExe
