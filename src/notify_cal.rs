@@ -35,6 +35,7 @@ pub struct NoticeItem {
 }
 
 const SEVEN_DAYS_FT: i64 = 7 * 86_400 * 10_000_000;
+const MAX_DISMISS_STORE_BYTES: u64 = 1024 * 1024; // 1 MiB cap against huge-file OOM
 
 #[derive(Default)]
 struct DismissStore {
@@ -49,7 +50,9 @@ fn store_path() -> Option<PathBuf> {
 impl DismissStore {
     fn load() -> Self {
         let Some(p) = store_path() else { return Self::default() };
-        let Ok(raw) = std::fs::read_to_string(p) else { return Self::default() };
+        let Ok(raw) = crate::config::read_file_to_string_capped(&p, MAX_DISMISS_STORE_BYTES) else {
+            return Self::default();
+        };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) else {
             return Self::default();
         };
@@ -126,14 +129,17 @@ pub fn clear_all_notices(latest_ft: i64) {
 // 2. Zero-Dependency `winsqlite3.dll` Reader for Windows `wpndatabase.db`
 // ============================================================================
 
-type SqlOpen = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
-type SqlClose = unsafe extern "C" fn(*mut c_void) -> c_int;
-type SqlBusy = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-type SqlPrepare = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
-type SqlStep = unsafe extern "C" fn(*mut c_void) -> c_int;
-type SqlFinalize = unsafe extern "C" fn(*mut c_void) -> c_int;
-type SqlColText = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
-type SqlColI64 = unsafe extern "C" fn(*mut c_void, c_int) -> i64;
+// `winsqlite3.dll` exports `SQLITE_API` (`__stdcall` on x86, standard ABI on x64/ARM64);
+// `extern "system"` matches both architectures cleanly and aligns with `GetProcAddress`.
+type SqlOpen = unsafe extern "system" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
+type SqlClose = unsafe extern "system" fn(*mut c_void) -> c_int;
+type SqlBusy = unsafe extern "system" fn(*mut c_void, c_int) -> c_int;
+type SqlPrepare =
+    unsafe extern "system" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
+type SqlStep = unsafe extern "system" fn(*mut c_void) -> c_int;
+type SqlFinalize = unsafe extern "system" fn(*mut c_void) -> c_int;
+type SqlColText = unsafe extern "system" fn(*mut c_void, c_int) -> *const c_char;
+type SqlColI64 = unsafe extern "system" fn(*mut c_void, c_int) -> i64;
 
 struct SqliteApi {
     open: SqlOpen,

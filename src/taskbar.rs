@@ -11,9 +11,11 @@ use windows::core::w;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABM_GETSTATE, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABM_SETSTATE, APPBARDATA,
 };
@@ -48,9 +50,11 @@ fn is_bar(h: HWND) -> bool {
 }
 
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, _: i32, _: u32, _: u32) {
-    if obj == 0 && !h.0.is_null() && HIDDEN.load(Ordering::Acquire) && is_bar(h) {
-        let _ = ShowWindowAsync(h, SW_HIDE);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if obj == 0 && !h.0.is_null() && HIDDEN.load(Ordering::Acquire) && is_bar(h) {
+            let _ = ShowWindowAsync(h, SW_HIDE);
+        }
+    }));
 }
 
 fn watch(main: HWND) {
@@ -140,7 +144,11 @@ fn state_backup_path() -> Option<std::path::PathBuf> {
 }
 
 fn read_backup_from(path: &Path) -> Option<isize> {
-    std::fs::read_to_string(path).ok()?.trim().parse::<isize>().ok()
+    crate::config::read_file_to_string_capped(path, 4096)
+        .ok()?
+        .trim()
+        .parse::<isize>()
+        .ok()
 }
 
 fn save_backup_once_at(path: &Path, state: isize) {
@@ -216,7 +224,7 @@ pub fn reset_appbar_registration() {
     APPBAR_HWND.store(0, Ordering::Release);
 }
 
-pub fn primary_work_area(mon: RECT) -> Option<RECT> {
+fn primary_monitor_info(mon: RECT) -> Option<(HMONITOR, RECT)> {
     if mon.right <= mon.left || mon.bottom <= mon.top {
         return None;
     }
@@ -226,12 +234,19 @@ pub fn primary_work_area(mon: RECT) -> Option<RECT> {
     };
     unsafe {
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return None;
+        }
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        GetMonitorInfoW(hmon, &mut mi).as_bool().then_some(mi.rcWork)
+        GetMonitorInfoW(hmon, &mut mi).as_bool().then_some((hmon, mi.rcWork))
     }
+}
+
+pub fn primary_work_area(mon: RECT) -> Option<RECT> {
+    primary_monitor_info(mon).map(|(_, work)| work)
 }
 
 /// Self-healing guard: if Explorer restarted or silently dropped our bottom AppBar strip,
@@ -385,12 +400,24 @@ fn is_fullscreen_candidate(
 
 static LAST_CLAMP_GUARD: Mutex<Option<(isize, i32, Instant)>> = Mutex::new(None);
 
+/// Scale the allowed invisible DWM maximized frame overhang dynamically with monitor DPI
+/// so titled windows at 200%–300% DPI (16px–24px invisible borders) never clip or loop-resize.
+fn maximized_border_tolerance(dpi_scale: f32) -> i32 {
+    let scale = if dpi_scale.is_finite() {
+        dpi_scale.clamp(1.0, 6.0)
+    } else {
+        1.0
+    };
+    ((10.0 * scale).ceil() as i32) + 6
+}
+
 /// Pure geometry/style classifier detecting maximized desktop windows (especially frameless
 /// Electron/Chromium apps like Codex with `WS_MAXIMIZE | WS_THICKFRAME` and `WS_CAPTION == 0`)
 /// whose bottom edge overhung behind MacDock's reserved AppBar strip (for example after an
 /// AppBar re-registration, fullscreen exit, or Electron's `ABS_AUTOHIDE` maximize quirk).
 /// Strictly rejects borderless fullscreen games (`WS_THICKFRAME == 0`), UWP fullscreen
-/// (`ApplicationFrameWindow`), desktop/shell windows, and properly clamped maximized windows.
+/// (`ApplicationFrameWindow`), desktop/shell windows, secondary-monitor / multi-monitor
+/// spanning windows, and properly clamped maximized windows (including at >200% HiDPI).
 fn is_maximized_overhang_candidate(
     wr: RECT,
     mon: RECT,
@@ -398,6 +425,7 @@ fn is_maximized_overhang_candidate(
     style: u32,
     ex_style: u32,
     cls_name: &str,
+    dpi_scale: f32,
 ) -> bool {
     if mon.right <= mon.left || mon.bottom <= mon.top {
         return false;
@@ -425,19 +453,24 @@ fn is_maximized_overhang_candidate(
     if (style & WS_MAXIMIZE.0) == 0 || (style & WS_THICKFRAME.0) == 0 {
         return false;
     }
-    // Must span this monitor and actually overhang past `work.bottom` beyond normal DWM border (<=16px).
-    let spans_mon = wr.left <= mon.left + 16 && wr.right >= mon.right - 16 && wr.top <= mon.top + 16;
-    spans_mon && wr.bottom > work.bottom + 16
+    let tol = maximized_border_tolerance(dpi_scale);
+    // Must align to this monitor's work/monitor bounds (never a secondary monitor or multi-monitor span)
+    // while cleanly handling top/side-docked work areas (where work.top > mon.top or work.left > mon.left).
+    let left_ok = wr.left >= mon.left.saturating_sub(tol) && wr.left <= work.left.saturating_add(tol);
+    let right_ok = wr.right >= work.right.saturating_sub(tol) && wr.right <= mon.right.saturating_add(tol);
+    let top_ok = wr.top >= mon.top.saturating_sub(tol) && wr.top <= work.top.saturating_add(tol);
+    left_ok && right_ok && top_ok && wr.bottom > work.bottom.saturating_add(tol)
 }
 
-fn compute_clamped_maximized_rect(wr: RECT, work: RECT, style: u32) -> RECT {
+fn compute_clamped_maximized_rect(wr: RECT, work: RECT, style: u32, dpi_scale: f32) -> RECT {
     if (style & WS_CAPTION.0) == 0 {
         // Frameless Electron/Chromium window (e.g. Codex `0x15070000`): align directly to rcWork.
         work
     } else {
-        // Standard titled maximized window: preserve its invisible DWM frame overhang on each side.
-        let bx = (work.left - wr.left).clamp(0, 16);
-        let by = (work.top - wr.top).clamp(0, 16);
+        // Standard titled maximized window: preserve its DPI-scaled invisible DWM frame overhang.
+        let max_border = maximized_border_tolerance(dpi_scale);
+        let bx = (work.left - wr.left).clamp(0, max_border);
+        let by = (work.top - wr.top).clamp(0, max_border);
         RECT {
             left: work.left - bx,
             top: work.top - by,
@@ -447,12 +480,23 @@ fn compute_clamped_maximized_rect(wr: RECT, work: RECT, style: u32) -> RECT {
     }
 }
 
-unsafe fn maybe_clamp_window(h: HWND, primary_mon: RECT, work: RECT, own_pid: u32, check_cooldown: bool) -> bool {
+unsafe fn maybe_clamp_window(
+    h: HWND,
+    primary_hmon: HMONITOR,
+    primary_mon: RECT,
+    work: RECT,
+    own_pid: u32,
+    check_cooldown: bool,
+) -> bool {
     if h.0.is_null()
         || !IsWindowVisible(h).as_bool()
         || IsIconic(h).as_bool()
         || !IsZoomed(h).as_bool()
     {
+        return false;
+    }
+    let win_hmon = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
+    if win_hmon.is_invalid() || win_hmon != primary_hmon {
         return false;
     }
     let mut pid = 0u32;
@@ -481,7 +525,13 @@ unsafe fn maybe_clamp_window(h: HWND, primary_mon: RECT, work: RECT, own_pid: u3
     }
     let style = GetWindowLongW(h, GWL_STYLE) as u32;
     let ex_style = GetWindowLongW(h, GWL_EXSTYLE) as u32;
-    if !is_maximized_overhang_candidate(wr, primary_mon, work, style, ex_style, &cls_name) {
+    let raw_dpi = GetDpiForWindow(h);
+    let dpi_scale = if raw_dpi > 0 {
+        (raw_dpi as f32 / 96.0).clamp(1.0, 6.0)
+    } else {
+        1.0
+    };
+    if !is_maximized_overhang_candidate(wr, primary_mon, work, style, ex_style, &cls_name, dpi_scale) {
         return false;
     }
     if check_cooldown {
@@ -495,7 +545,7 @@ unsafe fn maybe_clamp_window(h: HWND, primary_mon: RECT, work: RECT, own_pid: u3
             *guard = Some((h.0 as isize, wr.bottom, now));
         }
     }
-    let target = compute_clamped_maximized_rect(wr, work, style);
+    let target = compute_clamped_maximized_rect(wr, work, style, dpi_scale);
     let _ = SetWindowPos(
         h,
         HWND::default(),
@@ -511,23 +561,30 @@ unsafe fn maybe_clamp_window(h: HWND, primary_mon: RECT, work: RECT, own_pid: u3
 /// Re-clamp any already-maximized desktop windows on `primary_mon` that are stuck overhanging
 /// behind MacDock's bottom AppBar strip (e.g. after startup, restart, or fullscreen exit).
 pub fn clamp_overhanging_maximized_windows(primary_mon: RECT, own_pid: u32) {
-    let Some(work) = primary_work_area(primary_mon) else {
+    let Some((primary_hmon, work)) = primary_monitor_info(primary_mon) else {
         return;
     };
     if work.bottom >= primary_mon.bottom - 16 {
         return;
     }
     struct Ctx {
+        hmon: HMONITOR,
         mon: RECT,
         work: RECT,
         own_pid: u32,
     }
     unsafe extern "system" fn enum_proc(h: HWND, lp: LPARAM) -> BOOL {
-        let ctx = &*(lp.0 as *const Ctx);
-        let _ = maybe_clamp_window(h, ctx.mon, ctx.work, ctx.own_pid, false);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if lp.0 == 0 {
+                return;
+            }
+            let ctx = &*(lp.0 as *const Ctx);
+            let _ = maybe_clamp_window(h, ctx.hmon, ctx.mon, ctx.work, ctx.own_pid, false);
+        }));
         BOOL(1)
     }
     let ctx = Ctx {
+        hmon: primary_hmon,
         mon: primary_mon,
         work,
         own_pid,
@@ -541,7 +598,7 @@ pub fn clamp_overhanging_maximized_windows(primary_mon: RECT, own_pid: u32) {
 /// window (like Codex) maximizes past MacDock's reserved bottom strip under `ABS_AUTOHIDE`,
 /// automatically clamp it back to `rcWork` without stealing focus or requiring two Restore clicks.
 pub fn clamp_foreground_if_overhanging(primary_mon: RECT, own_pid: u32) -> bool {
-    let Some(work) = primary_work_area(primary_mon) else {
+    let Some((primary_hmon, work)) = primary_monitor_info(primary_mon) else {
         return false;
     };
     if work.bottom >= primary_mon.bottom - 16 {
@@ -549,7 +606,7 @@ pub fn clamp_foreground_if_overhanging(primary_mon: RECT, own_pid: u32) -> bool 
     }
     unsafe {
         let fg = GetForegroundWindow();
-        maybe_clamp_window(fg, primary_mon, work, own_pid, true)
+        maybe_clamp_window(fg, primary_hmon, primary_mon, work, own_pid, true)
     }
 }
 
@@ -658,8 +715,9 @@ mod tests {
             codex_style,
             0,
             "Chrome_WidgetWin_1",
+            1.5,
         ));
-        assert_eq!(compute_clamped_maximized_rect(mon, work, codex_style), work);
+        assert_eq!(compute_clamped_maximized_rect(mon, work, codex_style, 1.5), work);
 
         // Properly clamped Codex (1499) -> must NOT touch!
         let ok_codex = RECT { left: 0, top: 0, right: 2560, bottom: 1499 };
@@ -670,9 +728,10 @@ mod tests {
             codex_style,
             0,
             "Chrome_WidgetWin_1",
+            1.5,
         ));
 
-        // Properly clamped titled window (8px DWM frame overhang -> 1509 <= 1501 + 16) -> must NOT touch!
+        // Properly clamped titled window (8px DWM frame overhang -> 1509 <= 1501 + tol) -> must NOT touch!
         let titled_style = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MAXIMIZE.0;
         let ok_titled = RECT { left: -8, top: -8, right: 2568, bottom: 1509 };
         assert!(!is_maximized_overhang_candidate(
@@ -682,6 +741,7 @@ mod tests {
             titled_style,
             0,
             "Chrome_WidgetWin_1",
+            1.0,
         ));
 
         // Borderless fullscreen game (WS_THICKFRAME == 0) -> must NOT touch!
@@ -692,6 +752,7 @@ mod tests {
             0,
             0,
             "GameWindow",
+            1.0,
         ));
 
         // UWP ApplicationFrameWindow fullscreen -> must NOT touch!
@@ -702,6 +763,93 @@ mod tests {
             titled_style,
             0,
             "ApplicationFrameWindow",
+            1.0,
+        ));
+    }
+
+    #[test]
+    fn maximized_overhang_handles_hidpi_above_200_top_docked_and_multimonitor() {
+        let mon = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+        let work = RECT { left: 0, top: 0, right: 3840, bottom: 2000 };
+        let titled_style = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MAXIMIZE.0;
+
+        // 250% DPI (2.5x): titled window has ~20px invisible DWM border (work.bottom + 20 = 2020)
+        // Old hardcoded 16px tolerance falsely clamped & loop-resized this; dynamic tolerance allows it.
+        let ok_titled_250 = RECT { left: -20, top: -20, right: 3860, bottom: 2020 };
+        assert!(!is_maximized_overhang_candidate(
+            ok_titled_250,
+            mon,
+            work,
+            titled_style,
+            0,
+            "Chrome_WidgetWin_1",
+            2.5,
+        ));
+
+        // 300% DPI (3.0x): titled window with 24px invisible DWM border must NOT be mis-clamped.
+        let ok_titled_300 = RECT { left: -24, top: -24, right: 3864, bottom: 2024 };
+        assert!(!is_maximized_overhang_candidate(
+            ok_titled_300,
+            mon,
+            work,
+            titled_style,
+            0,
+            "Chrome_WidgetWin_1",
+            3.0,
+        ));
+
+        // 250% DPI overhanging titled window (extends to mon.bottom + 20 = 2180) -> MUST clamp, preserving 20px border.
+        let stuck_titled_250 = RECT { left: -20, top: -20, right: 3860, bottom: 2180 };
+        assert!(is_maximized_overhang_candidate(
+            stuck_titled_250,
+            mon,
+            work,
+            titled_style,
+            0,
+            "Chrome_WidgetWin_1",
+            2.5,
+        ));
+        assert_eq!(
+            compute_clamped_maximized_rect(stuck_titled_250, work, titled_style, 2.5),
+            RECT { left: -20, top: -20, right: 3860, bottom: 2020 }
+        );
+
+        // Secondary monitor window (to the right of primary) -> must NEVER be clamped!
+        let secondary_win = RECT { left: 3840, top: 0, right: 7680, bottom: 2160 };
+        assert!(!is_maximized_overhang_candidate(
+            secondary_win,
+            mon,
+            work,
+            titled_style,
+            0,
+            "Chrome_WidgetWin_1",
+            2.0,
+        ));
+
+        // Multi-monitor spanning window covering primary + left secondary -> must NEVER be clamped!
+        let spanning_win = RECT { left: -1920, top: 0, right: 3840, bottom: 2160 };
+        assert!(!is_maximized_overhang_candidate(
+            spanning_win,
+            mon,
+            work,
+            titled_style,
+            0,
+            "Chrome_WidgetWin_1",
+            2.0,
+        ));
+
+        // Top-docked work area (e.g. 48px top bar): maximized window starting at work.top is still recognized.
+        let top_docked_work = RECT { left: 0, top: 48, right: 3840, bottom: 2000 };
+        let frameless_style = WS_MAXIMIZE.0 | WS_THICKFRAME.0;
+        let stuck_top_docked = RECT { left: 0, top: 48, right: 3840, bottom: 2160 };
+        assert!(is_maximized_overhang_candidate(
+            stuck_top_docked,
+            mon,
+            top_docked_work,
+            frameless_style,
+            0,
+            "Chrome_WidgetWin_1",
+            2.0,
         ));
     }
 }

@@ -44,7 +44,6 @@ struct KeyState {
     rshift: bool,
     lalt: bool,
     ralt: bool,
-    other_used: bool,
     swallowed_combo_vk: Option<u16>,
 }
 
@@ -107,9 +106,6 @@ impl KeyState {
         if self.ralt && !is_down_fn(VK_RMENU) {
             self.ralt = false;
         }
-        if !self.win_down() {
-            self.other_used = false;
-        }
     }
 
     fn is_modifier_vk(vk: u16) -> bool {
@@ -161,9 +157,6 @@ impl KeyState {
         }
         if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
             if is_down {
-                if !self.win_down() {
-                    self.other_used = false;
-                }
                 if vk == VK_LWIN.0 {
                     self.lwin = true;
                 } else {
@@ -177,7 +170,6 @@ impl KeyState {
                     self.rwin = false;
                 }
                 if !self.win_down() {
-                    self.other_used = false;
                     self.swallowed_combo_vk = None;
                 }
                 // Always pass standalone Win release through so native Windows 11 Start Menu stays untouched.
@@ -211,7 +203,6 @@ impl KeyState {
 
         if self.win_down() && !self.ctrl_down() && !self.shift_down() && !self.alt_down() {
             if is_down {
-                self.other_used = true;
                 let action = match VIRTUAL_KEY(vk) {
                     VK_X => Some(HOTKEY_WIN_X),
                     VK_A => Some(HOTKEY_WIN_A),
@@ -248,7 +239,6 @@ static STATE: Mutex<KeyState> = Mutex::new(KeyState {
     rshift: false,
     lalt: false,
     ralt: false,
-    other_used: false,
     swallowed_combo_vk: None,
 });
 
@@ -284,44 +274,50 @@ fn send_mask_key() {
 }
 
 unsafe extern "system" fn ll_kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code >= 0 && HOOK_ENABLED.load(Ordering::Relaxed) {
-        let kb = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-        // Ignore our own injected mask keys so we never recurse or interfere with programmatic shortcuts.
-        if (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
-            let msg = wp.0 as u32;
-            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-            if is_down || is_up {
-                let vk = kb.vkCode as u16;
-                let decision = {
-                    let mut s = lock_state();
-                    if is_down && !KeyState::is_modifier_vk(vk) && s.any_modifier_down() {
-                        s.reconcile_modifiers(|m| (GetAsyncKeyState(m.0 as i32) as u16 & 0x8000) != 0);
-                    }
-                    s.process(vk, is_down)
-                };
-                match decision {
-                    Decision::Pass => {}
-                    Decision::SwallowOnly => return LRESULT(1),
-                    Decision::Trigger { action, mask_win } => {
-                        if mask_win {
-                            // Dispatch SendInput asynchronously on the hook thread's message loop
-                            // after ll_kbd_proc returns, avoiding synchronous hook re-entrancy
-                            // and LowLevelHooksTimeout risk.
-                            let tid = HOOK_TID.load(Ordering::Acquire);
-                            if tid != 0 && tid != HOOK_TID_STARTING {
-                                let _ = PostThreadMessageW(tid, WM_MASK_WIN, WPARAM(0), LPARAM(0));
+    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if code >= 0 && lp.0 != 0 && HOOK_ENABLED.load(Ordering::Relaxed) {
+            let kb = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+            // Ignore our own injected mask keys so we never recurse or interfere with programmatic shortcuts.
+            if (kb.flags.0 & LLKHF_INJECTED.0) == 0 {
+                let msg = wp.0 as u32;
+                let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+                if is_down || is_up {
+                    let vk = kb.vkCode as u16;
+                    let decision = {
+                        let mut s = lock_state();
+                        if is_down && !KeyState::is_modifier_vk(vk) && s.any_modifier_down() {
+                            s.reconcile_modifiers(|m| (GetAsyncKeyState(m.0 as i32) as u16 & 0x8000) != 0);
+                        }
+                        s.process(vk, is_down)
+                    };
+                    match decision {
+                        Decision::Pass => {}
+                        Decision::SwallowOnly => return Some(LRESULT(1)),
+                        Decision::Trigger { action, mask_win } => {
+                            if mask_win {
+                                // Dispatch SendInput asynchronously on the hook thread's message loop
+                                // after ll_kbd_proc returns, avoiding synchronous hook re-entrancy
+                                // and LowLevelHooksTimeout risk.
+                                let tid = HOOK_TID.load(Ordering::Acquire);
+                                if tid != 0 && tid != HOOK_TID_STARTING {
+                                    let _ = PostThreadMessageW(tid, WM_MASK_WIN, WPARAM(0), LPARAM(0));
+                                }
                             }
+                            let target = HWND(TARGET_HWND.load(Ordering::Relaxed) as *mut _);
+                            if !target.0.is_null() {
+                                let _ = PostMessageW(target, WM_GLOBAL_HOTKEY, WPARAM(action), LPARAM(0));
+                            }
+                            return Some(LRESULT(1));
                         }
-                        let target = HWND(TARGET_HWND.load(Ordering::Relaxed) as *mut _);
-                        if !target.0.is_null() {
-                            let _ = PostMessageW(target, WM_GLOBAL_HOTKEY, WPARAM(action), LPARAM(0));
-                        }
-                        return LRESULT(1);
                     }
                 }
             }
         }
+        None
+    }));
+    if let Ok(Some(res)) = handled {
+        return res;
     }
     CallNextHookEx(HHOOK::default(), code, wp, lp)
 }

@@ -1051,8 +1051,8 @@ fn set_brightness_wmi_on_svc(svc: &IWbemServices, pct: u8) -> bool {
 }
 
 /// Synchronously apply display brightness (ensures COM is initialized for WMI on any thread).
-#[allow(dead_code)]
-pub fn set_brightness(pct: u8) -> bool {
+#[cfg(test)]
+fn set_brightness(pct: u8) -> bool {
     if set_brightness_ioctl(pct) {
         return true;
     }
@@ -1315,6 +1315,7 @@ mod tests {
         let wait_ms = t1.elapsed().as_millis();
         let bt = list_bluetooth_devices();
         if com {
+            clear_audio_cache();
             unsafe { CoUninitialize() };
         }
         println!("orig={orig} probe={probe} ok1={ok1} after={after:?} ok2={ok2} restored={restored:?}");

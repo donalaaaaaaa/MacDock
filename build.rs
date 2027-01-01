@@ -1,8 +1,12 @@
 use embed_manifest::manifest::{DpiAwareness, HeapType};
 use embed_manifest::{embed_manifest, new_manifest};
+use std::env;
+#[cfg(windows)]
+use std::fs;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
-use std::{env, fs};
 
 #[cfg(windows)]
 fn find_rc_exe(target: &str) -> Option<PathBuf> {

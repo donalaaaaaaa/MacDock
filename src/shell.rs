@@ -87,15 +87,21 @@ fn store_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
 }
 
 pub fn link_target(parsing: &str) -> Option<String> {
+    if crate::config::is_unc_or_device_path(parsing) {
+        return None;
+    }
     unsafe {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
         let store: IPropertyStore = item.BindToHandler(None, &BHID_PropertyStore).ok()?;
-        store_string(&store, &PKEY_LINK_TARGET)
+        store_string(&store, &PKEY_LINK_TARGET).filter(|t| !crate::config::is_unc_or_device_path(t))
     }
 }
 
 pub fn link_arguments(parsing: &str) -> Option<String> {
+    if crate::config::is_unc_or_device_path(parsing) {
+        return None;
+    }
     unsafe {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
@@ -111,18 +117,23 @@ pub fn link_arguments(parsing: &str) -> Option<String> {
 ///    so the pin survives even if the desktop shortcut is moved or deleted.
 /// 3) Otherwise keep the original `.lnk` path so custom CLI arguments or custom `.ico` stay intact.
 pub fn normalize_shortcut_target(path: &str) -> String {
-    if !path.to_ascii_lowercase().ends_with(".lnk") {
+    if crate::config::is_unc_or_device_path(path) || !path.to_ascii_lowercase().ends_with(".lnk") {
         return path.to_string();
     }
     if let Some(aumid) = item_aumid(path) {
         let apps = format!(r"shell:AppsFolder\{aumid}");
-        if display_name(&apps).is_some() && extract_icon(&apps, 32).is_some() {
+        if crate::config::is_safe_pinned_target(&apps)
+            && display_name(&apps).is_some()
+            && extract_icon(&apps, 32).is_some()
+        {
             return apps;
         }
     }
     let has_args = link_arguments(path).is_some_and(|a| !a.trim().is_empty());
     if !has_args {
-        if let Some(exe) = link_target(path).filter(|e| std::path::Path::new(e).is_file()) {
+        if let Some(exe) = link_target(path)
+            .filter(|e| !crate::config::is_unc_or_device_path(e) && std::path::Path::new(e).is_file())
+        {
             return exe;
         }
     }
@@ -194,6 +205,9 @@ pub fn heal_broken_pinned_targets(pinned: &mut [String]) -> bool {
 }
 
 pub fn item_aumid(parsing: &str) -> Option<String> {
+    if crate::config::is_unc_or_device_path(parsing) {
+        return None;
+    }
     unsafe {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
@@ -203,6 +217,9 @@ pub fn item_aumid(parsing: &str) -> Option<String> {
 }
 
 pub fn display_name(parsing: &str) -> Option<String> {
+    if crate::config::is_unc_or_device_path(parsing) {
+        return None;
+    }
     unsafe {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
@@ -297,7 +314,11 @@ fn resolve_pidl_to_target(pidl_bytes: &[u8]) -> Option<String> {
         if let Ok(p) = item.GetDisplayName(SIGDN_FILESYSPATH) {
             let s = p.to_string().ok();
             CoTaskMemFree(Some(p.0 as *const c_void));
-            if let Some(path) = s.filter(|s| !s.is_empty() && std::path::Path::new(s).exists()) {
+            if let Some(path) = s.filter(|s| {
+                !s.is_empty()
+                    && !crate::config::is_unc_or_device_path(s)
+                    && std::path::Path::new(s).exists()
+            }) {
                 if let Some(aumid) = item_aumid(&path) {
                     return Some(format!(r"shell:AppsFolder\{aumid}"));
                 }
@@ -314,7 +335,7 @@ fn resolve_pidl_to_target(pidl_bytes: &[u8]) -> Option<String> {
         if let Ok(p) = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) {
             let s = p.to_string().ok();
             CoTaskMemFree(Some(p.0 as *const c_void));
-            if let Some(spec) = s.filter(|s| !s.is_empty()) {
+            if let Some(spec) = s.filter(|s| !s.is_empty() && !crate::config::is_unc_or_device_path(s)) {
                 let lower = spec.to_ascii_lowercase();
                 if let Some(rest) = lower
                     .strip_prefix(r"::{4234d49b-0245-4df3-b780-3893943456e1}\")
@@ -440,9 +461,11 @@ impl ShellTracker {
         let fg = unsafe { GetForegroundWindow() };
         let mut all = Vec::<HWND>::new();
         unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> BOOL {
-            if l.0 != 0 {
-                (*(l.0 as *mut Vec<HWND>)).push(h);
-            }
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if l.0 != 0 {
+                    (*(l.0 as *mut Vec<HWND>)).push(h);
+                }
+            }));
             true.into()
         }
         unsafe {
@@ -498,16 +521,19 @@ impl ShellTracker {
                 if class == "ApplicationFrameWindow" {
                     let mut inner = (pid, 0u32);
                     unsafe extern "system" fn each_child(c: HWND, l: LPARAM) -> BOOL {
-                        if l.0 == 0 {
-                            return false.into();
-                        }
-                        let st = &mut *(l.0 as *mut (u32, u32));
-                        let cp = window_pid(c);
-                        if cp != 0 && cp != st.0 {
-                            st.1 = cp;
-                            return false.into();
-                        }
-                        true.into()
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if l.0 == 0 {
+                                return false.into();
+                            }
+                            let st = &mut *(l.0 as *mut (u32, u32));
+                            let cp = window_pid(c);
+                            if cp != 0 && cp != st.0 {
+                                st.1 = cp;
+                                return false.into();
+                            }
+                            true.into()
+                        }))
+                        .unwrap_or_else(|_| false.into())
                     }
                     let _ = EnumChildWindows(h, Some(each_child), LPARAM(&mut inner as *mut _ as isize));
                     if inner.1 != 0 {
@@ -658,6 +684,9 @@ fn system32_exe(name: &str) -> String {
 }
 
 pub fn launch(target: &str) {
+    if crate::config::is_unc_or_device_path(target) {
+        return;
+    }
     unsafe {
         let open = wide("open");
         if target.to_ascii_lowercase().starts_with("shell:") {
@@ -686,6 +715,9 @@ pub fn launch(target: &str) {
 }
 
 pub fn launch_elevated(target: &str) {
+    if crate::config::is_unc_or_device_path(target) {
+        return;
+    }
     unsafe {
         let verb = wide("runas");
         let t = wide(target);
@@ -848,8 +880,22 @@ fn kbd(vk: VIRTUAL_KEY, up: bool) -> INPUT {
 
 // ---- Icon Extraction (Premultiplied BGRA Pixmap)
 
+/// Validate icon/bitmap dimensions and compute `(row_stride_u32, total_bgra_bytes)` with
+/// overflow-checked arithmetic so untrusted/malformed bitmaps never overflow or OOM.
+fn checked_icon_rgba_len(w: u32, h: u32, max_dim: u32) -> Option<(u32, usize)> {
+    if w == 0 || h == 0 || w > max_dim || h > max_dim {
+        return None;
+    }
+    let row_bytes = w.checked_mul(4)?;
+    let total = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    Some((row_bytes, total))
+}
+
 /// Extract crisp premultiplied BGRA app icon at exact physical size `target_px` via single-pass Lanczos-3 resampling.
 pub fn extract_icon(parsing: &str, target_px: u32) -> Option<Pixmap> {
+    if crate::config::is_unc_or_device_path(parsing) || target_px == 0 {
+        return None;
+    }
     // Request native 256px frame so .exe/.ico files yield their original PNG layer instead of GDI-upscaled 48px
     let raw = extract_icon_hi_res(parsing, target_px.max(256))?;
     if raw.width() == target_px && raw.height() == target_px {
@@ -859,6 +905,9 @@ pub fn extract_icon(parsing: &str, target_px: u32) -> Option<Pixmap> {
 }
 
 fn extract_icon_hi_res(parsing: &str, ask_px: u32) -> Option<Pixmap> {
+    if crate::config::is_unc_or_device_path(parsing) {
+        return None;
+    }
     unsafe {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
@@ -866,7 +915,9 @@ fn extract_icon_hi_res(parsing: &str, ask_px: u32) -> Option<Pixmap> {
             return Some(pm);
         }
         if parsing.to_ascii_lowercase().ends_with(".lnk") {
-            if let Some(exe) = link_target(parsing).filter(|e| std::path::Path::new(e).is_file()) {
+            if let Some(exe) = link_target(parsing)
+                .filter(|e| !crate::config::is_unc_or_device_path(e) && std::path::Path::new(e).is_file())
+            {
                 if let Some(pm) = extract_icon_hi_res(&exe, ask_px) {
                     return Some(pm);
                 }
@@ -889,6 +940,9 @@ unsafe fn resource_icon(item: &IShellItem, parsing: &str, max_px: u32) -> Option
     let (mut idx, mut flags) = (0i32, 0u32);
     x.GetIconLocation(0, &mut buf, &mut idx, &mut flags).ok()?;
     let loc = from_wide(&buf);
+    if crate::config::is_unc_or_device_path(&loc) {
+        return None;
+    }
     let lower = loc.to_ascii_lowercase();
     if let Some(cut) = lower.rfind(".png") {
         let base = &loc[..cut + 4];
@@ -987,8 +1041,9 @@ fn decode_image_file(path: &str, max_px: u32) -> Option<Pixmap> {
             WICBitmapPaletteTypeCustom,
         )
         .ok()?;
-        let mut v = vec![0u8; (dw * dh * 4) as usize];
-        cv.CopyPixels(std::ptr::null(), dw * 4, &mut v).ok()?;
+        let (row_bytes, total_bytes) = checked_icon_rgba_len(dw, dh, 4096)?;
+        let mut v = vec![0u8; total_bytes];
+        cv.CopyPixels(std::ptr::null(), row_bytes, &mut v).ok()?;
         Pixmap::from_vec(v, IntSize::from_wh(dw, dh)?)
     }
 }
@@ -1010,7 +1065,7 @@ fn hicon_direct_32bpp_pixmap(h: HICON) -> Option<Pixmap> {
             {
                 let w = bm.bmWidth as u32;
                 let ht = bm.bmHeight.unsigned_abs();
-                if w <= 256 && ht <= 256 {
+                if let Some((_, byte_len)) = checked_icon_rgba_len(w, ht, 256) {
                     let dc = CreateCompatibleDC(HDC::default());
                     if !dc.0.is_null() {
                         let mut bmi = BITMAPINFO {
@@ -1025,7 +1080,7 @@ fn hicon_direct_32bpp_pixmap(h: HICON) -> Option<Pixmap> {
                             },
                             ..Default::default()
                         };
-                        let mut raw = vec![0u8; (w * ht * 4) as usize];
+                        let mut raw = vec![0u8; byte_len];
                         let lines = GetDIBits(
                             dc,
                             color,
@@ -1103,9 +1158,10 @@ pub fn hicon_native_pixmap(h: HICON, fallback: u32) -> Option<Pixmap> {
 }
 
 pub fn hicon_to_pixmap(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {
-    if h.0.is_null() || w == 0 || ht == 0 {
+    if h.0.is_null() {
         return None;
     }
+    let (_, byte_len) = checked_icon_rgba_len(w, ht, 512)?;
     let draw = |bg: u8| -> Option<Vec<u8>> {
         unsafe {
             let dc = CreateCompatibleDC(HDC::default());
@@ -1129,11 +1185,16 @@ pub fn hicon_to_pixmap(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {
                 let _ = DeleteDC(dc);
                 return None;
             };
+            if bits.is_null() {
+                let _ = DeleteObject(bmp);
+                let _ = DeleteDC(dc);
+                return None;
+            }
             let old = SelectObject(dc, bmp);
-            std::ptr::write_bytes(bits as *mut u8, bg, (w * ht * 4) as usize);
+            std::ptr::write_bytes(bits as *mut u8, bg, byte_len);
             let ok = DrawIconEx(dc, 0, 0, h, w as i32, ht as i32, 0, HBRUSH::default(), DI_NORMAL).is_ok();
             let _ = GdiFlush();
-            let v = std::slice::from_raw_parts(bits as *const u8, (w * ht * 4) as usize).to_vec();
+            let v = std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec();
             SelectObject(dc, old);
             let _ = DeleteObject(bmp);
             let _ = DeleteDC(dc);
@@ -1154,19 +1215,34 @@ pub fn hicon_to_pixmap(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {
 }
 
 unsafe fn hbitmap_pixels(hbm: HBITMAP) -> Option<Pixmap> {
+    if hbm.is_invalid() {
+        return None;
+    }
     let mut bm = BITMAP::default();
     if GetObjectW(hbm, size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0
         || bm.bmBits.is_null()
         || bm.bmBitsPixel != 32
+        || bm.bmWidth <= 0
+        || bm.bmHeight == 0
+        || bm.bmWidthBytes <= 0
     {
         return None;
     }
-    let (w, h, stride) = (bm.bmWidth as usize, bm.bmHeight.unsigned_abs() as usize, bm.bmWidthBytes as usize);
-    let mut v = vec![0u8; w * h * 4];
+    let w = bm.bmWidth as u32;
+    let h = bm.bmHeight.unsigned_abs();
+    let (row_bytes_u32, total_bytes) = checked_icon_rgba_len(w, h, 4096)?;
+    let row_bytes = row_bytes_u32 as usize;
+    let stride = bm.bmWidthBytes as usize;
+    if stride < row_bytes {
+        return None;
+    }
+    let h_usize = h as usize;
+    let _ = h_usize.checked_mul(stride)?;
+    let mut v = vec![0u8; total_bytes];
     let src = bm.bmBits as *const u8;
-    for y in 0..h {
-        let sy = if bm.bmHeight > 0 { h - 1 - y } else { y };
-        std::ptr::copy_nonoverlapping(src.add(sy * stride), v.as_mut_ptr().add(y * w * 4), w * 4);
+    for y in 0..h_usize {
+        let sy = if bm.bmHeight > 0 { h_usize - 1 - y } else { y };
+        std::ptr::copy_nonoverlapping(src.add(sy * stride), v.as_mut_ptr().add(y * row_bytes), row_bytes);
     }
     for p in v.chunks_exact_mut(4) {
         let a = p[3];
@@ -1174,7 +1250,7 @@ unsafe fn hbitmap_pixels(hbm: HBITMAP) -> Option<Pixmap> {
         p[1] = p[1].min(a);
         p[2] = p[2].min(a);
     }
-    Pixmap::from_vec(v, IntSize::from_wh(w as u32, h as u32)?)
+    Pixmap::from_vec(v, IntSize::from_wh(w, h)?)
 }
 
 #[cfg(test)]
@@ -1198,5 +1274,14 @@ mod tests {
         assert_eq!(blobs.len(), 2);
         assert_eq!(blobs[0], &[0x11, 0x22, 0x00, 0x00]);
         assert_eq!(blobs[1], &[0xAA, 0xBB, 0xCC, 0xDD, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn checked_icon_rgba_len_rejects_zero_and_oversized_dimensions() {
+        assert_eq!(checked_icon_rgba_len(0, 32, 256), None);
+        assert_eq!(checked_icon_rgba_len(32, 0, 256), None);
+        assert_eq!(checked_icon_rgba_len(257, 32, 256), None);
+        assert_eq!(checked_icon_rgba_len(u32::MAX, u32::MAX, u32::MAX), None);
+        assert_eq!(checked_icon_rgba_len(64, 64, 256), Some((256, 64 * 64 * 4)));
     }
 }

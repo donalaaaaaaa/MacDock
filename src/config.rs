@@ -5,7 +5,7 @@
 //!   next to the executable): `<exe_dir>\data\`
 //! - Standard / installed mode: `%APPDATA%\WinBarA\`
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -18,6 +18,7 @@ use windows::Win32::System::Registry::{
 };
 
 const CONFIG_VERSION: u64 = 2;
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024; // 1 MiB cap against huge-file OOM
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: PCWSTR = w!("MacDock");
 
@@ -74,19 +75,47 @@ pub fn atomic_write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Returns true if `s` starts with a UNC or Windows device namespace prefix that could trigger
-/// outbound SMB/NTLM authentication or device access.
+/// Read a UTF-8 text file up to `max_bytes` (checked both via metadata and `Read::take` to prevent
+/// huge-file OOM or TOCTOU growth).
+pub(crate) fn read_file_to_string_capped(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::with_capacity((meta.len().min(max_bytes)) as usize);
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Returns true if `s` starts with a UNC, Windows device namespace, or `file:` URI prefix
+/// (including backslash `file:\` variants) that could trigger outbound SMB/NTLM authentication
+/// or device access.
 pub fn is_unc_or_device_path(s: &str) -> bool {
     let trimmed = s.trim();
-    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+    if trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(r"\/")
+        || trimmed.starts_with(r"/\")
+    {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with(r"\??\") || lower.starts_with("file://")
+    lower.starts_with(r"\??\") || lower.starts_with("/??/") || lower.starts_with("file:")
 }
 
 /// Validate a pinned dock target (`.exe`, `.lnk`, or `shell:AppsFolder\<AUMID>`) against
-/// UNC/NTLM leaks, control-character injection, quote breakout, and shell switch injection.
+/// UNC/NTLM leaks, disallowed URI schemes, control-character injection, quote breakout,
+/// and shell switch injection.
 pub fn is_safe_pinned_target(target: &str) -> bool {
     let t = target.trim();
     if t.is_empty() || t.len() > 2048 {
@@ -117,6 +146,18 @@ pub fn is_safe_pinned_target(target: &str) -> bool {
             return false;
         }
         return true;
+    }
+    // Reject any URI scheme (http:, https:, ms-msdt:, search-ms:, file:\, etc.) or NTFS ADS;
+    // only allow `:` as a standard Windows local drive prefix (`C:\...` or `C:/...`).
+    if t.contains(':') {
+        let b = t.as_bytes();
+        let is_drive = b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/');
+        if !is_drive || t[2..].contains(':') {
+            return false;
+        }
     }
     true
 }
@@ -230,6 +271,9 @@ pub struct Config {
 }
 
 fn backup_corrupt_config(path: &Path) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_CONFIG_BYTES) {
+        return;
+    }
     let bak = path.with_extension("json.corrupt");
     if bak.exists() {
         let ts = std::time::SystemTime::now()
@@ -263,7 +307,7 @@ impl Config {
 
     pub fn load_from_path(path: &Path, default_pinned: impl FnOnce() -> Vec<String>) -> Self {
         let mut corrupt_existing = false;
-        if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(raw) = read_file_to_string_capped(path, MAX_CONFIG_BYTES) {
             let cleaned = raw.trim_start_matches('\u{feff}');
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(cleaned) {
                 let ver = val.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
@@ -353,6 +397,15 @@ mod tests {
         assert!(!is_safe_pinned_target("//attacker/share/evil.exe"));
         assert!(!is_safe_pinned_target(r"\\?\UNC\attacker\share\evil.exe"));
         assert!(!is_safe_pinned_target("file://attacker/share/evil.exe"));
+        assert!(!is_safe_pinned_target(r"file:\attacker\share\evil.exe"));
+        assert!(!is_safe_pinned_target(r"file:\\attacker\share\evil.exe"));
+        assert!(!is_safe_pinned_target("FILE:/attacker/share/evil.exe"));
+        assert!(!is_safe_pinned_target("http://example.com/evil.exe"));
+        assert!(!is_safe_pinned_target("https://example.com/evil.exe"));
+        assert!(!is_safe_pinned_target("ms-msdt:/id PCWDiagnostic"));
+        assert!(!is_safe_pinned_target("search-ms:query=test"));
+        assert!(!is_safe_pinned_target(r"C:\Windows\notepad.exe:hidden_ads"));
+        assert!(!is_safe_pinned_target("C:relative.exe"));
         assert!(!is_safe_pinned_target("C:\\app.exe\" /c calc"));
         assert!(!is_safe_pinned_target("C:\\app.exe\ncalc.exe"));
         assert!(!is_safe_pinned_target("shell:RecycleBinFolder"));

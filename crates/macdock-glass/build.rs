@@ -1,4 +1,6 @@
+#[cfg(windows)]
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::{env, fs};
 
 #[cfg(windows)]

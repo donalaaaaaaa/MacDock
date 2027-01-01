@@ -75,6 +75,24 @@ where
         .map(|(k, _)| k)
 }
 
+/// Evict oldest stale textures (strictly older than `current_frame`) until `map.len() < max_cap`,
+/// cleanly enforcing the VRAM cap after high-watermark frames without ever evicting same-frame entries.
+fn evict_stale_for_insert<T>(
+    map: &mut HashMap<u64, T>,
+    max_cap: usize,
+    current_frame: u64,
+    last_frame_of: impl Fn(&T) -> u64,
+) {
+    while map.len() >= max_cap {
+        let Some(oldest) =
+            select_eviction_victim(map.iter().map(|(&k, v)| (k, last_frame_of(v))), current_frame)
+        else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
 #[derive(Clone)]
 struct GpuCore {
     dev: ID3D11Device,
@@ -493,11 +511,12 @@ impl SharedBackdrop {
 }
 
 unsafe extern "system" fn vis_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    match msg {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match msg {
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         _ => DefWindowProcW(h, msg, w, l),
-    }
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(h, msg, w, l))
 }
 
 fn create_visual_window() -> windows::core::Result<HWND> {
@@ -663,6 +682,9 @@ impl GlassSurface {
     }
 
     fn ensure_swapchain(&mut self, w: u32, h: u32) -> windows::core::Result<()> {
+        if unsafe { self.core.dev.GetDeviceRemovedReason() }.is_err() {
+            self.recover_device_lost()?;
+        }
         match self.ensure_swapchain_inner(w, h) {
             Ok(()) => Ok(()),
             Err(e) if is_device_lost_err(&e) => {
@@ -714,6 +736,8 @@ impl GlassSurface {
                     swap.ResizeBuffers(2, w, h, FMT, DXGI_SWAP_CHAIN_FLAG(0))?;
                 }
                 self.size = (w, h);
+                self.recreate_rtv()?;
+            } else if self.rtv.is_none() {
                 self.recreate_rtv()?;
             }
         }
@@ -1033,14 +1057,9 @@ impl GlassSurface {
         let Some(pitch) = validate_bgra_upload(w, h, data.len()) else {
             return;
         };
-        if self.textures.len() >= self.max_tex_cache {
-            // Never evict a texture referenced in the current frame (would drop draw calls before present!).
-            if let Some(oldest) =
-                select_eviction_victim(self.textures.iter().map(|(&k, v)| (k, v.last_frame)), self.frame_id)
-            {
-                self.textures.remove(&oldest);
-            }
-        }
+        evict_stale_for_insert(&mut self.textures, self.max_tex_cache, self.frame_id, |v| {
+            v.last_frame
+        });
         unsafe {
             let (tex, srv) = if mipmap {
                 let desc = D3D11_TEXTURE2D_DESC {
@@ -1181,6 +1200,13 @@ impl GlassSurface {
     }
 
     pub fn present(&mut self, plates: &[PlateParams], backdrop: Option<&SharedBackdrop>) -> windows::core::Result<()> {
+        if let Err(e) = unsafe { self.core.dev.GetDeviceRemovedReason() } {
+            let _ = self.recover_device_lost();
+            return Err(e);
+        }
+        if (self.rtv.is_none() || self.swap.is_none()) && self.size.0 > 0 && self.size.1 > 0 {
+            self.ensure_swapchain(self.size.0, self.size.1)?;
+        }
         let (Some(rtv), Some(swap)) = (self.rtv.clone(), self.swap.clone()) else {
             return Ok(());
         };
@@ -1224,14 +1250,18 @@ impl GlassSurface {
 
             for plate in plates {
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                if ctx
-                    .Map(&self.core.plate_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                    .is_ok()
-                {
-                    if !mapped.pData.is_null() {
-                        *(mapped.pData as *mut PlateParams) = *plate;
+                match ctx.Map(&self.core.plate_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)) {
+                    Ok(()) => {
+                        if !mapped.pData.is_null() {
+                            *(mapped.pData as *mut PlateParams) = *plate;
+                        }
+                        ctx.Unmap(&self.core.plate_cb, 0);
                     }
-                    ctx.Unmap(&self.core.plate_cb, 0);
+                    Err(e) if is_device_lost_err(&e) => {
+                        let _ = self.recover_device_lost();
+                        return Err(e);
+                    }
+                    Err(_) => {}
                 }
                 let cb = [Some(self.core.plate_cb.clone())];
                 ctx.VSSetConstantBuffers(0, Some(&cb));
@@ -1249,7 +1279,7 @@ impl GlassSurface {
                         .and_then(|n| u32::try_from(n).ok())
                         .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
                     let mut nb = None;
-                    self.core.dev.CreateBuffer(
+                    if let Err(e) = self.core.dev.CreateBuffer(
                         &D3D11_BUFFER_DESC {
                             ByteWidth: byte_width,
                             Usage: D3D11_USAGE_DYNAMIC,
@@ -1259,39 +1289,56 @@ impl GlassSurface {
                         },
                         None,
                         Some(&mut nb),
-                    )?;
+                    ) {
+                        drop(vb_guard);
+                        if is_device_lost_err(&e) {
+                            let _ = self.recover_device_lost();
+                        }
+                        return Err(e);
+                    }
                     vb_guard.0 = nb.unwrap();
                     vb_guard.1 = next_cap;
                 }
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 let mut vb_uploaded = false;
-                if ctx
-                    .Map(&vb_guard.0, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                    .is_ok()
-                {
-                    if !mapped.pData.is_null() && self.verts.len() <= vb_guard.1 {
-                        std::ptr::copy_nonoverlapping(
-                            self.verts.as_ptr(),
-                            mapped.pData as *mut SpriteVertex,
-                            self.verts.len(),
-                        );
-                        vb_uploaded = true;
+                match ctx.Map(&vb_guard.0, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)) {
+                    Ok(()) => {
+                        if !mapped.pData.is_null() && self.verts.len() <= vb_guard.1 {
+                            std::ptr::copy_nonoverlapping(
+                                self.verts.as_ptr(),
+                                mapped.pData as *mut SpriteVertex,
+                                self.verts.len(),
+                            );
+                            vb_uploaded = true;
+                        }
+                        ctx.Unmap(&vb_guard.0, 0);
                     }
-                    ctx.Unmap(&vb_guard.0, 0);
+                    Err(e) if is_device_lost_err(&e) => {
+                        drop(vb_guard);
+                        let _ = self.recover_device_lost();
+                        return Err(e);
+                    }
+                    Err(_) => {}
                 }
                 let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
-                if vb_uploaded
-                    && ctx
-                        .Map(&self.core.sprite_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped_cb))
-                        .is_ok()
-                {
-                    if !mapped_cb.pData.is_null() {
-                        *(mapped_cb.pData as *mut SpriteCB) = SpriteCB {
-                            win_size: [w as f32, h as f32],
-                            pad: [0.0, 0.0],
-                        };
+                if vb_uploaded {
+                    match ctx.Map(&self.core.sprite_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped_cb)) {
+                        Ok(()) => {
+                            if !mapped_cb.pData.is_null() {
+                                *(mapped_cb.pData as *mut SpriteCB) = SpriteCB {
+                                    win_size: [w as f32, h as f32],
+                                    pad: [0.0, 0.0],
+                                };
+                            }
+                            ctx.Unmap(&self.core.sprite_cb, 0);
+                        }
+                        Err(e) if is_device_lost_err(&e) => {
+                            drop(vb_guard);
+                            let _ = self.recover_device_lost();
+                            return Err(e);
+                        }
+                        Err(_) => {}
                     }
-                    ctx.Unmap(&self.core.sprite_cb, 0);
                 }
 
                 let stride = size_of::<SpriteVertex>() as u32;
@@ -1387,6 +1434,22 @@ mod tests {
 
         let mixed = [(1u64, 10u64), (2, 7), (3, 9), (4, 10)];
         assert_eq!(select_eviction_victim(mixed, 10), Some(2));
+
+        // After a high-watermark frame exceeds max_cap, the next frame drains stale entries
+        // cleanly back below max_cap while never evicting current-frame textures.
+        let mut cache: HashMap<u64, u64> = HashMap::new();
+        for k in 1..=6u64 {
+            cache.insert(k, 10);
+        }
+        // Same frame (10) with cap=3: zero evictions so queued batches keep their SRVs.
+        evict_stale_for_insert(&mut cache, 3, 10, |&f| f);
+        assert_eq!(cache.len(), 6);
+
+        // Next frame (11) with cap=3: drains stale frame-10 entries down to 2 (leaving room for insert).
+        cache.insert(7, 11);
+        evict_stale_for_insert(&mut cache, 3, 11, |&f| f);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key(&7));
     }
 
     #[test]

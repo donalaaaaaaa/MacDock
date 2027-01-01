@@ -330,13 +330,18 @@ pub fn wallpaper_fingerprint() -> u64 {
 
 fn desktop_host() -> Option<(HWND, RECT)> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
-        let v = &mut *(l.0 as *mut Vec<HWND>);
-        let mut c = [0u16; 16];
-        let n = GetClassNameW(h, &mut c) as usize;
-        let name = String::from_utf16_lossy(&c[..n]);
-        if (name == "Progman" || name == "WorkerW") && IsWindowVisible(h).as_bool() {
-            v.push(h);
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if l.0 == 0 {
+                return;
+            }
+            let v = &mut *(l.0 as *mut Vec<HWND>);
+            let mut c = [0u16; 16];
+            let n = GetClassNameW(h, &mut c) as usize;
+            let name = String::from_utf16_lossy(&c[..n]);
+            if (name == "Progman" || name == "WorkerW") && IsWindowVisible(h).as_bool() {
+                v.push(h);
+            }
+        }));
         true.into()
     }
     let mut v = Vec::new();
