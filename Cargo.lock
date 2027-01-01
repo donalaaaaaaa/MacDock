@@ -63,7 +63,6 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "windows",
- "windows-core",
 ]
 
 [[package]]
@@ -81,7 +80,6 @@ name = "macdock-telemetry"
 version = "0.1.0"
 dependencies = [
  "windows",
- "windows-core",
 ]
 
 [[package]]
@@ -106,7 +104,6 @@ dependencies = [
  "macdock-telemetry",
  "tiny-skia",
  "windows",
- "windows-core",
 ]
 
 [[package]]
