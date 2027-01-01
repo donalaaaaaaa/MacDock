@@ -33,7 +33,9 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::IO::DeviceIoControl;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE,
@@ -222,21 +224,75 @@ pub fn read_battery() -> (Option<u8>, bool) {
 
 // ---- Network (Pure Win32 Native WLAN API — zero WinRT runtime load at idle)
 
-pub fn read_wifi_connection() -> (bool, String) {
-    unsafe {
-        let mut negotiated = 0u32;
-        let mut client = HANDLE::default();
-        if WlanOpenHandle(2, None, &mut negotiated, &mut client) != 0 {
-            return (false, "未连接".to_string());
+struct WlanHandleGuard(HANDLE);
+
+impl WlanHandleGuard {
+    fn open() -> Option<Self> {
+        unsafe {
+            let mut negotiated = 0u32;
+            let mut client = HANDLE::default();
+            if WlanOpenHandle(2, None, &mut negotiated, &mut client) == 0 && !client.is_invalid() {
+                Some(Self(client))
+            } else {
+                None
+            }
         }
-        let result = if let Some((guid, connected)) = first_wlan_interface(client) {
+    }
+
+    #[inline]
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for WlanHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = WlanCloseHandle(self.0, None);
+            }
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
+struct WlanNotifGuard {
+    client: HANDLE,
+    registered: bool,
+}
+
+impl Drop for WlanNotifGuard {
+    fn drop(&mut self) {
+        if self.registered && !self.client.is_invalid() {
+            unsafe {
+                let _ = WlanRegisterNotification(
+                    self.client,
+                    WLAN_NOTIFICATION_SOURCE_NONE,
+                    true,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            self.registered = false;
+        }
+    }
+}
+
+pub fn read_wifi_connection() -> (bool, String) {
+    let Some(client) = WlanHandleGuard::open() else {
+        return (false, "未连接".to_string());
+    };
+    unsafe {
+        if let Some((guid, connected)) = first_wlan_interface(client.raw()) {
             if !connected {
                 (false, "未连接".to_string())
             } else {
                 let mut data_size = 0u32;
                 let mut data_ptr: *mut c_void = std::ptr::null_mut();
                 let rc = WlanQueryInterface(
-                    client,
+                    client.raw(),
                     &guid,
                     wlan_intf_opcode_current_connection,
                     None,
@@ -258,9 +314,7 @@ pub fn read_wifi_connection() -> (bool, String) {
             }
         } else {
             (false, "未连接".to_string())
-        };
-        let _ = WlanCloseHandle(client, None);
-        result
+        }
     }
 }
 
@@ -338,22 +392,17 @@ unsafe fn read_wlan_networks_on_handle(client: HANDLE, iface_guid: &GUID) -> Vec
 
 /// Enumerate real available Wi-Fi networks via native `wlanapi.dll` (zero subprocess flash).
 pub fn scan_wifi_networks(trigger_scan: bool) -> Vec<WifiNetwork> {
+    let Some(client) = WlanHandleGuard::open() else {
+        return Vec::new();
+    };
+    let Some((iface_guid, _)) = first_wlan_interface(client.raw()) else {
+        return Vec::new();
+    };
     unsafe {
-        let mut neg_ver = 0u32;
-        let mut client = HANDLE::default();
-        if WlanOpenHandle(2, None, &mut neg_ver, &mut client) != 0 {
-            return Vec::new();
-        }
-        let Some((iface_guid, _)) = first_wlan_interface(client) else {
-            let _ = WlanCloseHandle(client, None);
-            return Vec::new();
-        };
         if trigger_scan {
-            let _ = WlanScan(client, &iface_guid, None, None, None);
+            let _ = WlanScan(client.raw(), &iface_guid, None, None, None);
         }
-        let list = read_wlan_networks_on_handle(client, &iface_guid);
-        let _ = WlanCloseHandle(client, None);
-        list
+        read_wlan_networks_on_handle(client.raw(), &iface_guid)
     }
 }
 
@@ -370,43 +419,44 @@ pub fn scan_wifi_networks_progressive<F: FnMut(Vec<WifiNetwork>)>(
     const WLAN_ACM_SCAN_LIST_REFRESH: i32 = 26;
 
     unsafe extern "system" fn on_wlan_notif(data: *mut L2_NOTIFICATION_DATA, ctx: *mut c_void) {
-        if data.is_null() || ctx.is_null() {
-            return;
-        }
-        let code = (*data).NotificationCode as i32;
-        if code == wlan_notification_acm_scan_complete.0
-            || code == wlan_notification_acm_scan_fail.0
-            || code == WLAN_ACM_SCAN_LIST_REFRESH
-        {
-            let pair = &*(ctx as *const (Mutex<bool>, Condvar));
-            if let Ok(mut done) = pair.0.lock() {
-                *done = true;
-                pair.1.notify_all();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if data.is_null() || ctx.is_null() {
+                return;
             }
-        }
+            let code = (*data).NotificationCode as i32;
+            if code == wlan_notification_acm_scan_complete.0
+                || code == wlan_notification_acm_scan_fail.0
+                || code == WLAN_ACM_SCAN_LIST_REFRESH
+            {
+                let pair = &*(ctx as *const (Mutex<bool>, Condvar));
+                if let Ok(mut done) = pair.0.lock() {
+                    *done = true;
+                    pair.1.notify_all();
+                }
+            }
+        }));
     }
 
-    unsafe {
-        let mut neg_ver = 0u32;
-        let mut client = HANDLE::default();
-        if WlanOpenHandle(2, None, &mut neg_ver, &mut client) != 0 {
-            return Vec::new();
-        }
-        let Some((iface_guid, _)) = first_wlan_interface(client) else {
-            let _ = WlanCloseHandle(client, None);
-            return Vec::new();
-        };
+    let Some(client) = WlanHandleGuard::open() else {
+        return Vec::new();
+    };
+    let Some((iface_guid, _)) = first_wlan_interface(client.raw()) else {
+        return Vec::new();
+    };
 
-        let mut best = read_wlan_networks_on_handle(client, &iface_guid);
+    unsafe {
+        let mut best = read_wlan_networks_on_handle(client.raw(), &iface_guid);
         let initial_len = best.len();
         if !best.is_empty() {
             on_update(best.clone());
         }
 
+        // Strict LIFO drop order: `notif_guard` unregisters synchronously BEFORE `waiter` is freed
+        // and BEFORE `client` (`WlanHandleGuard`) closes the handle — even if `on_update` panics.
         let waiter = Box::new((Mutex::new(false), Condvar::new()));
         let ctx_ptr = &*waiter as *const (Mutex<bool>, Condvar) as *const c_void;
         let reg_ok = WlanRegisterNotification(
-            client,
+            client.raw(),
             WLAN_NOTIFICATION_SOURCE_ACM,
             true,
             Some(on_wlan_notif),
@@ -414,8 +464,12 @@ pub fn scan_wifi_networks_progressive<F: FnMut(Vec<WifiNetwork>)>(
             None,
             None,
         ) == 0;
+        let notif_guard = WlanNotifGuard {
+            client: client.raw(),
+            registered: reg_ok,
+        };
 
-        let scan_ok = WlanScan(client, &iface_guid, None, None, None) == 0;
+        let scan_ok = WlanScan(client.raw(), &iface_guid, None, None, None) == 0;
         if scan_ok {
             let started = std::time::Instant::now();
             let deadline = started + std::time::Duration::from_millis(timeout_ms);
@@ -439,7 +493,7 @@ pub fn scan_wifi_networks_progressive<F: FnMut(Vec<WifiNetwork>)>(
                     std::thread::sleep(step);
                 }
 
-                let cur = read_wlan_networks_on_handle(client, &iface_guid);
+                let cur = read_wlan_networks_on_handle(client.raw(), &iface_guid);
                 let changed = cur.len() != best.len()
                     || cur.iter().zip(best.iter()).any(|(a, b)| a.ssid != b.ssid || a.connected != b.connected);
                 if changed && !cur.is_empty() {
@@ -461,22 +515,10 @@ pub fn scan_wifi_networks_progressive<F: FnMut(Vec<WifiNetwork>)>(
             }
         }
 
-        if reg_ok {
-            // Unregister synchronously before dropping `waiter` so callback can never fire after return
-            let _ = WlanRegisterNotification(
-                client,
-                WLAN_NOTIFICATION_SOURCE_NONE,
-                true,
-                None,
-                None,
-                None,
-                None,
-            );
-        }
+        drop(notif_guard);
         drop(waiter);
 
-        let final_list = read_wlan_networks_on_handle(client, &iface_guid);
-        let _ = WlanCloseHandle(client, None);
+        let final_list = read_wlan_networks_on_handle(client.raw(), &iface_guid);
         if !final_list.is_empty() {
             final_list
         } else {
@@ -494,46 +536,34 @@ pub fn connect_wifi_profile(profile_name: &str) -> bool {
     if profile_name.is_empty() {
         return false;
     }
+    let Some(client) = WlanHandleGuard::open() else {
+        return false;
+    };
+    let Some((iface_guid, _)) = first_wlan_interface(client.raw()) else {
+        return false;
+    };
     unsafe {
-        let mut neg_ver = 0u32;
-        let mut client = HANDLE::default();
-        if WlanOpenHandle(2, None, &mut neg_ver, &mut client) != 0 {
-            return false;
-        }
-        let ok = if let Some((iface_guid, _)) = first_wlan_interface(client) {
-            let wide: Vec<u16> = profile_name.encode_utf16().chain(Some(0)).collect();
-            let params = WLAN_CONNECTION_PARAMETERS {
-                wlanConnectionMode: wlan_connection_mode_profile,
-                strProfile: PCWSTR(wide.as_ptr()),
-                pDot11Ssid: std::ptr::null_mut(),
-                pDesiredBssidList: std::ptr::null_mut(),
-                dot11BssType: DOT11_BSS_TYPE(3), // dot11_BSS_type_any
-                dwFlags: 0,
-            };
-            WlanConnect(client, &iface_guid, &params, None) == 0
-        } else {
-            false
+        let wide: Vec<u16> = profile_name.encode_utf16().chain(Some(0)).collect();
+        let params = WLAN_CONNECTION_PARAMETERS {
+            wlanConnectionMode: wlan_connection_mode_profile,
+            strProfile: PCWSTR(wide.as_ptr()),
+            pDot11Ssid: std::ptr::null_mut(),
+            pDesiredBssidList: std::ptr::null_mut(),
+            dot11BssType: DOT11_BSS_TYPE(3), // dot11_BSS_type_any
+            dwFlags: 0,
         };
-        let _ = WlanCloseHandle(client, None);
-        ok
+        WlanConnect(client.raw(), &iface_guid, &params, None) == 0
     }
 }
 
 pub fn disconnect_wifi() -> bool {
-    unsafe {
-        let mut neg_ver = 0u32;
-        let mut client = HANDLE::default();
-        if WlanOpenHandle(2, None, &mut neg_ver, &mut client) != 0 {
-            return false;
-        }
-        let ok = if let Some((iface_guid, _)) = first_wlan_interface(client) {
-            WlanDisconnect(client, &iface_guid, None) == 0
-        } else {
-            false
-        };
-        let _ = WlanCloseHandle(client, None);
-        ok
-    }
+    let Some(client) = WlanHandleGuard::open() else {
+        return false;
+    };
+    let Some((iface_guid, _)) = first_wlan_interface(client.raw()) else {
+        return false;
+    };
+    unsafe { WlanDisconnect(client.raw(), &iface_guid, None) == 0 }
 }
 
 // ---- Radios (Wi-Fi / Bluetooth) & Paired Bluetooth Device Enumeration (Classic + BLE)
@@ -1070,7 +1100,7 @@ type GetOverlayFn = unsafe extern "system" fn(*mut GUID) -> u32;
 type SetOverlayFn = unsafe extern "system" fn(*const GUID) -> u32;
 
 static POWRPROF_FNS: LazyLock<(Option<GetOverlayFn>, Option<SetOverlayFn>)> = LazyLock::new(|| unsafe {
-    let Ok(lib) = LoadLibraryW(w!("powrprof.dll")) else {
+    let Ok(lib) = LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
         return (None, None);
     };
     let get_fn = GetProcAddress(lib, PCSTR(b"PowerGetEffectiveOverlayScheme\0".as_ptr()))
