@@ -348,7 +348,10 @@ pub fn is_allowed_restore_target(root: RegRoot, subkey: &str, value_name: &str) 
         RegRoot::Hkcu => {
             let is_explorer_l2_subkey = subkey
                 .eq_ignore_ascii_case(r"Software\Classes\Directory\shell\open\command")
-                || subkey.eq_ignore_ascii_case(r"Software\Classes\Drive\shell\open\command");
+                || subkey.eq_ignore_ascii_case(r"Software\Classes\Drive\shell\open\command")
+                || subkey.eq_ignore_ascii_case(
+                    r"Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open\command",
+                );
             (is_explorer_l2_subkey
                 && (value_name.is_empty() || value_name.eq_ignore_ascii_case("DelegateExecute")))
                 || (subkey.eq_ignore_ascii_case(
@@ -574,6 +577,41 @@ mod tests {
             RegRoot::Hkcu,
             r"Software\Classes\Drive\shell\open\command",
             "delegateexecute",
+        ));
+        assert!(is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open\command",
+            "",
+        ));
+        assert!(is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"software\classes\clsid\{645ff040-5081-101b-9f08-00aa002f954e}\shell\open\command",
+            "DelegateExecute",
+        ));
+        assert!(!is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open\command",
+            "UnexpectedValue",
+        ));
+        assert!(!is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"Software\Classes\CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\shell\open\command",
+            "",
+        ));
+        assert!(!is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"Software\Classes\CLSID\{20D04FE0-3AEA-1069-A2D8-08002B30309D}\shell\open\command",
+            "DelegateExecute",
+        ));
+        assert!(!is_allowed_restore_target(
+            RegRoot::Hklm,
+            r"Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open\command",
+            "",
+        ));
+        assert!(!is_allowed_restore_target(
+            RegRoot::Hklm,
+            r"Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open\command",
+            "DelegateExecute",
         ));
         assert!(!is_allowed_restore_target(
             RegRoot::Hkcu,

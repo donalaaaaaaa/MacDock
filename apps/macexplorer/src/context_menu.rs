@@ -16,6 +16,11 @@ pub enum CtxCmd {
     Terminal,
     NativeExplorer,
     Properties,
+    Restore,
+    RestoreAll,
+    PermanentDelete,
+    EmptyRecycleBin,
+    NativeRecycleBin,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -211,6 +216,57 @@ pub fn build_explorer_menu_items(
         separator_before: false,
     });
     items
+}
+
+/// Build the floating Liquid Glass context menu items for `Location::RecycleBin`.
+pub fn build_recycle_bin_menu_items(has_sel: bool, has_any: bool) -> Vec<CtxMenuItem> {
+    vec![
+        CtxMenuItem {
+            cmd: CtxCmd::Restore,
+            icon: "\u{E777}",
+            label: "还原",
+            shortcut: "",
+            enabled: has_sel,
+            danger: false,
+            separator_before: false,
+        },
+        CtxMenuItem {
+            cmd: CtxCmd::RestoreAll,
+            icon: "\u{E72C}",
+            label: "全部还原",
+            shortcut: "",
+            enabled: has_any,
+            danger: false,
+            separator_before: false,
+        },
+        CtxMenuItem {
+            cmd: CtxCmd::PermanentDelete,
+            icon: "\u{E74D}",
+            label: "永久删除",
+            shortcut: "Del",
+            enabled: has_sel,
+            danger: true,
+            separator_before: true,
+        },
+        CtxMenuItem {
+            cmd: CtxCmd::EmptyRecycleBin,
+            icon: "\u{E74D}",
+            label: "清空回收站",
+            shortcut: "",
+            enabled: has_any,
+            danger: true,
+            separator_before: false,
+        },
+        CtxMenuItem {
+            cmd: CtxCmd::NativeRecycleBin,
+            icon: "\u{E8A7}",
+            label: "打开原生回收站",
+            shortcut: "",
+            enabled: true,
+            danger: false,
+            separator_before: true,
+        },
+    ]
 }
 
 /// Compute clamped floating menu geometry and row hit rects within `[margin, win_size - margin]`.
@@ -416,5 +472,31 @@ mod tests {
             resolve_ctx_properties_target(Some(file), Some(cur)),
             Some(file.to_path_buf())
         );
+    }
+
+    #[test]
+    fn recycle_bin_menu_items_reflect_selection_and_danger_flags() {
+        let empty = build_recycle_bin_menu_items(false, false);
+        let cmds: Vec<CtxCmd> = empty.iter().map(|i| i.cmd).collect();
+        assert_eq!(
+            cmds,
+            vec![
+                CtxCmd::Restore,
+                CtxCmd::RestoreAll,
+                CtxCmd::PermanentDelete,
+                CtxCmd::EmptyRecycleBin,
+                CtxCmd::NativeRecycleBin,
+            ]
+        );
+        assert!(!empty[0].enabled);
+        assert!(!empty[1].enabled);
+        assert!(!empty[2].enabled);
+        assert!(empty[2].danger);
+        assert!(!empty[3].enabled);
+        assert!(empty[3].danger);
+        assert!(empty[4].enabled);
+
+        let with_sel = build_recycle_bin_menu_items(true, true);
+        assert!(with_sel.iter().all(|i| i.enabled));
     }
 }

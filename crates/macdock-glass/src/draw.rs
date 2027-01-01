@@ -2,7 +2,10 @@
 
 use std::hash::{Hash, Hasher};
 
-use tiny_skia::{Color, FillRule, IntSize, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{
+    Color, FillRule, GradientStop, IntSize, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap, Point,
+    SpreadMode, Stroke, Transform,
+};
 
 fn rgba_to_bgra(pm: &mut Pixmap) {
     for p in pm.data_mut().chunks_exact_mut(4) {
@@ -370,6 +373,201 @@ pub fn bt_battery_icon(w: u32, h: u32, pct: u8, dark: bool) -> Pixmap {
     pm
 }
 
+/// Crisp macOS-inspired Liquid Glass Recycle Bin icon (empty vs full with folded paper).
+/// Outputs premultiplied BGRA ready for Direct3D 11 `B8G8R8A8_UNORM` upload.
+pub fn trash_icon(px: u32, full: bool) -> Pixmap {
+    let s = px.clamp(24, MAX_ICON_DIM);
+    let mut pm = Pixmap::new(s, s).unwrap();
+    let f = s as f32;
+
+    // 1. Soft floor shadow under bin base
+    fill_rrect(
+        &mut pm,
+        f * 0.24,
+        f * 0.85,
+        f * 0.52,
+        f * 0.08,
+        f * 0.04,
+        Color::from_rgba8(12, 16, 24, 72),
+    );
+
+    // 2. When full: crumpled paper sheets peeking out from the top of the bin (drawn behind front glass rim)
+    if full {
+        // Back tilted sheet (cool off-white)
+        let mut pb = PathBuilder::new();
+        pb.move_to(f * 0.24, f * 0.29);
+        pb.line_to(f * 0.34, f * 0.13);
+        pb.line_to(f * 0.56, f * 0.18);
+        pb.line_to(f * 0.52, f * 0.32);
+        pb.close();
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            paint.set_color(Color::from_rgba8(226, 234, 244, 242));
+            pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // Front crinkled sheet (bright crisp white with soft blue crease)
+        let mut pb2 = PathBuilder::new();
+        pb2.move_to(f * 0.42, f * 0.30);
+        pb2.line_to(f * 0.49, f * 0.11);
+        pb2.line_to(f * 0.72, f * 0.16);
+        pb2.line_to(f * 0.75, f * 0.29);
+        pb2.close();
+        if let Some(path) = pb2.finish() {
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            paint.set_color(Color::from_rgba8(248, 251, 255, 250));
+            pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // Subtle paper crease line
+        let mut pb3 = PathBuilder::new();
+        pb3.move_to(f * 0.50, f * 0.16);
+        pb3.line_to(f * 0.65, f * 0.21);
+        if let Some(path) = pb3.finish() {
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            paint.set_color(Color::from_rgba8(148, 163, 184, 130));
+            let stroke = Stroke {
+                width: (f * 0.028).max(1.0),
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            };
+            pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    // 3. Tapered frosted-glass bin body (trapezoid with rounded bottom corners)
+    let mut body = PathBuilder::new();
+    body.move_to(f * 0.19, f * 0.27);
+    body.line_to(f * 0.81, f * 0.27);
+    body.line_to(f * 0.74, f * 0.80);
+    body.quad_to(f * 0.73, f * 0.88, f * 0.64, f * 0.88);
+    body.line_to(f * 0.36, f * 0.88);
+    body.quad_to(f * 0.27, f * 0.88, f * 0.26, f * 0.80);
+    body.close();
+    if let Some(path) = body.finish() {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        if let Some(grad) = LinearGradient::new(
+            Point::from_xy(f * 0.20, f * 0.27),
+            Point::from_xy(f * 0.80, f * 0.88),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(236, 242, 250, 224)),
+                GradientStop::new(0.45, Color::from_rgba8(192, 204, 220, 214)),
+                GradientStop::new(1.0, Color::from_rgba8(136, 150, 170, 228)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            paint.shader = grad;
+        } else {
+            paint.set_color(Color::from_rgba8(192, 204, 220, 220));
+        }
+        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+
+        // Crisp outer rim stroke
+        let mut rim_paint = Paint::default();
+        rim_paint.anti_alias = true;
+        rim_paint.set_color(Color::from_rgba8(255, 255, 255, 175));
+        let stroke = Stroke {
+            width: (f * 0.032).max(1.0),
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&path, &rim_paint, &stroke, Transform::identity(), None);
+    }
+
+    // 4. Inside translucent paper glow when full (visible through frosted basket)
+    if full {
+        fill_rrect(
+            &mut pm,
+            f * 0.30,
+            f * 0.35,
+            f * 0.40,
+            f * 0.36,
+            f * 0.08,
+            Color::from_rgba8(250, 252, 255, 128),
+        );
+    }
+
+    // 5. Three vertical fluted mesh ribs (taper slightly toward bottom)
+    let rib_w = (f * 0.044).max(1.2);
+    let ribs: &[(f32, f32)] = &[(0.36, 0.39), (0.50, 0.50), (0.64, 0.61)];
+    for &(tx, bx) in ribs {
+        let mut rp = PathBuilder::new();
+        rp.move_to(f * tx, f * 0.38);
+        rp.line_to(f * bx, f * 0.77);
+        if let Some(path) = rp.finish() {
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            paint.set_color(Color::from_rgba8(78, 92, 114, if full { 145 } else { 170 }));
+            let stroke = Stroke {
+                width: rib_w,
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            };
+            pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    // 6. Left-edge glass specular highlight
+    let mut hi = PathBuilder::new();
+    hi.move_to(f * 0.24, f * 0.33);
+    hi.line_to(f * 0.29, f * 0.78);
+    if let Some(path) = hi.finish() {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color(Color::from_rgba8(255, 255, 255, 155));
+        let stroke = Stroke {
+            width: (f * 0.036).max(1.0),
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    // 7. Top metallic-glass rim bar + subtle lid handle (only when empty, so full papers emerge cleanly)
+    fill_rrect(
+        &mut pm,
+        f * 0.14,
+        f * 0.22,
+        f * 0.72,
+        f * 0.09,
+        f * 0.045,
+        Color::from_rgba8(242, 246, 252, 238),
+    );
+    fill_rrect(
+        &mut pm,
+        f * 0.16,
+        f * 0.29,
+        f * 0.68,
+        f * 0.025,
+        f * 0.012,
+        Color::from_rgba8(82, 96, 118, 120),
+    );
+    if !full {
+        let mut handle = PathBuilder::new();
+        handle.move_to(f * 0.38, f * 0.22);
+        handle.quad_to(f * 0.50, f * 0.10, f * 0.62, f * 0.22);
+        if let Some(path) = handle.finish() {
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            paint.set_color(Color::from_rgba8(232, 238, 248, 226));
+            let stroke = Stroke {
+                width: (f * 0.052).max(1.4),
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            };
+            pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    rgba_to_bgra(&mut pm);
+    pm
+}
+
 /// Simple fallback app tile if an app's icon fails to extract.
 pub fn fallback_app_icon(px: u32) -> Pixmap {
     let s = px.clamp(24, MAX_ICON_DIM);
@@ -384,6 +582,19 @@ pub fn fallback_app_icon(px: u32) -> Pixmap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trash_icons_render_distinct_empty_and_full_pixels() {
+        let empty = trash_icon(36, false);
+        let full = trash_icon(36, true);
+        let empty_opaque = empty.data().chunks_exact(4).filter(|px| px[3] > 180).count();
+        let full_opaque = full.data().chunks_exact(4).filter(|px| px[3] > 180).count();
+        assert!(empty_opaque > 200, "expected crisp empty trash icon, got {empty_opaque}");
+        assert!(full_opaque > 200, "expected crisp full trash icon, got {full_opaque}");
+        assert_ne!(empty.data(), full.data(), "empty and full trash icons must differ visually");
+        assert_eq!(trash_icon(0, false).width(), 24);
+        assert_eq!(trash_icon(9999, true).width(), MAX_ICON_DIM);
+    }
 
     #[test]
     fn battery_and_bt_battery_icons_render_vivid_pixels() {

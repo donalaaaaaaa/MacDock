@@ -550,7 +550,7 @@ pub fn print_takeover_status() {
         pf_tm.is_file()
     );
     println!(
-        "Explorer L2 (HKCU Dir/Drive): {}",
+        "Explorer L2 (HKCU Dir/Drive/RecycleBin): {}",
         if exp.is_fully_active() {
             "ENABLED (full)"
         } else if exp.is_macdock_active() {
@@ -559,10 +559,12 @@ pub fn print_takeover_status() {
             "disabled"
         }
     );
-    println!("  Directory command : {:?}", exp.directory_command);
-    println!("  Directory Delegate: {:?}", exp.directory_delegate_execute);
-    println!("  Drive     command : {:?}", exp.drive_command);
-    println!("  Drive     Delegate: {:?}", exp.drive_delegate_execute);
+    println!("  Directory  command : {:?}", exp.directory_command);
+    println!("  Directory  Delegate: {:?}", exp.directory_delegate_execute);
+    println!("  Drive      command : {:?}", exp.drive_command);
+    println!("  Drive      Delegate: {:?}", exp.drive_delegate_execute);
+    println!("  RecycleBin command : {:?}", exp.recycle_bin_command);
+    println!("  RecycleBin Delegate: {:?}", exp.recycle_bin_delegate_execute);
     println!(
         "  Detected MacExplorer.exe : {:?}",
         find_macexplorer_exe()
@@ -679,7 +681,7 @@ pub unsafe fn append_takeover_submenu(parent_menu: HMENU) {
         sub,
         exp_flags,
         CMD_TOGGLE_EXPLORER_L2 as usize,
-        w!("接管双击文件夹/盘符 (Explorer L2)"),
+        w!("接管双击文件夹/盘符/回收站 (Explorer L2)"),
     );
     let _ = AppendMenuW(sub, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(

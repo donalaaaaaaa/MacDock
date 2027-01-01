@@ -5,25 +5,26 @@
 
 mod context_menu;
 mod fs_engine;
+mod recycle_bin;
 mod shell_icons;
 
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use context_menu::{
-    build_explorer_menu_items, compute_layout, resolve_ctx_native_explorer_target, resolve_ctx_properties_target,
-    resolve_ctx_terminal_dir, ContextMenuState, CtxCmd,
+    build_explorer_menu_items, build_recycle_bin_menu_items, compute_layout, resolve_ctx_native_explorer_target,
+    resolve_ctx_properties_target, resolve_ctx_terminal_dir, ContextMenuState, CtxCmd,
 };
 use fs_engine::{
-    breadcrumbs, clear_system_clipboard_if_cut, clipboard_sequence_number, create_new_folder, delete_items,
-    enumerate_dir, enumerate_drives, enumerate_zip_entries, filter_and_sort, format_drive_gb, format_size,
-    has_system_clipboard_files, is_zip_path, open_in_native_explorer, open_recycle_bin, open_terminal_here,
-    open_with_shell, paste_items, quick_places, read_system_clipboard_files, rename_item, resolve_user_location,
-    show_properties, write_system_clipboard_files, ClipboardMode, DirWatcher, DriveInfo, FileClipboard, FsEntry,
-    Location, QuickPlace, QuickTarget, SortKey,
+    breadcrumbs, classify_file, clear_system_clipboard_if_cut, clipboard_sequence_number, create_new_folder,
+    delete_items, enumerate_dir, enumerate_drives, enumerate_zip_entries, filter_and_sort, format_drive_gb,
+    format_size, has_system_clipboard_files, is_zip_path, open_in_native_explorer, open_recycle_bin,
+    open_terminal_here, open_with_shell, paste_items, quick_places, read_system_clipboard_files, rename_item,
+    resolve_user_location, show_properties, write_system_clipboard_files, ClipboardMode, DirWatcher, DriveInfo,
+    FileClipboard, FsEntry, Location, QuickPlace, QuickTarget, SortKey,
 };
 use macdock_glass::display::Display;
 use macdock_glass::gpu::{GlassSurface, PlateParams, SharedBackdrop};
@@ -31,6 +32,10 @@ use macdock_glass::text::DirectWriteCache;
 use macdock_glass::virtual_list::VirtualViewport;
 use macdock_glass::wallpaper;
 use macdock_ipc::pipe::{pipe_path, try_send, IpcCommand, PipeServer};
+use recycle_bin::{
+    empty_recycle_bin, enumerate_recycle_bin, permanently_delete_entry, query_recycle_bin_summary, restore_all,
+    restore_entry, RecycleEntry,
+};
 use shell_icons::ShellIconCache;
 
 use windows::core::{w, PCWSTR};
@@ -49,21 +54,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect,
-    IsIconic, IsZoomed, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, ShowWindow, ShowWindowAsync, TranslateMessage, CS_DBLCLKS, HMENU, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXFRAME,
-    SM_CXPADDEDBORDER, SM_CYFRAME, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP,
-    WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    IsIconic, IsZoomed, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, ShowWindowAsync, TranslateMessage, CS_DBLCLKS, HMENU,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
+    WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const WM_IPC_CMD: u32 = WM_APP + 1;
 const WM_FS_CHANGED: u32 = WM_APP + 2;
 const WM_ICON_HYDRATE: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const TIMER_CONFIRM_RESET: usize = 1;
+const DANGER_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 /// Maximum uncached shell icons extracted synchronously during a single paint frame.
 const MAX_ICON_EXTRACTIONS_PER_FRAME: usize = 8;
 
@@ -96,6 +103,18 @@ enum InputFocus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DangerConfirmKind {
+    PermanentDelete,
+    EmptyRecycleBin,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DangerConfirmState {
+    kind: DangerConfirmKind,
+    armed_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HitId {
     Tab(usize),
     TabClose(usize),
@@ -122,6 +141,11 @@ enum HitId {
     ActToggleDensity,
     ActOpenExternal,
     ActNativeExplorer,
+    ActRestore,
+    ActRestoreAll,
+    ActPermanentDelete,
+    ActEmptyRecycleBin,
+    ActNativeRecycleBin,
     SidebarPlace(usize),
     SidebarDrive(usize),
     DriveCard(usize),
@@ -135,6 +159,8 @@ struct ExplorerTab {
     history: Vec<Location>,
     history_idx: usize,
     entries: Vec<FsEntry>,
+    recycle_entries: Vec<RecycleEntry>,
+    recycle_summary: (u64, u64),
     filtered: Vec<usize>,
     search: String,
     sort_key: SortKey,
@@ -148,15 +174,18 @@ struct ExplorerTab {
 
 impl ExplorerTab {
     fn new(loc: Location, show_hidden: bool) -> Self {
+        let is_recycle = matches!(loc, Location::RecycleBin);
         let mut tab = Self {
             location: loc.clone(),
             history: vec![loc],
             history_idx: 0,
             entries: Vec::new(),
+            recycle_entries: Vec::new(),
+            recycle_summary: (0, 0),
             filtered: Vec::new(),
             search: String::new(),
-            sort_key: SortKey::Name,
-            sort_desc: false,
+            sort_key: if is_recycle { SortKey::Modified } else { SortKey::Name },
+            sort_desc: is_recycle,
             scroll_y: 0.0,
             selected_names: HashSet::new(),
             anchor_row: None,
@@ -167,47 +196,106 @@ impl ExplorerTab {
         tab
     }
 
+    fn selection_key_for(&self, entry: &FsEntry) -> String {
+        if matches!(self.location, Location::RecycleBin) {
+            entry.path.to_string_lossy().to_string()
+        } else {
+            entry.name.clone()
+        }
+    }
+
     fn reload(&mut self, show_hidden: bool) {
         self.load_error = None;
         match &self.location {
             Location::ThisPc => {
                 self.entries.clear();
+                self.recycle_entries.clear();
+                self.recycle_summary = (0, 0);
                 self.filtered.clear();
             }
-            Location::Dir(dir) => match enumerate_dir(dir) {
-                Ok(list) => self.entries = list,
-                Err(e) => {
-                    self.entries.clear();
-                    self.load_error = Some(e);
+            Location::RecycleBin => {
+                self.recycle_summary = query_recycle_bin_summary();
+                match enumerate_recycle_bin() {
+                    Ok(list) => {
+                        self.entries = list
+                            .iter()
+                            .map(|re| {
+                                let ext_upper = if re.is_dir {
+                                    String::new()
+                                } else {
+                                    Path::new(&re.original_name)
+                                        .extension()
+                                        .and_then(|s| s.to_str())
+                                        .map(|s| s.to_ascii_uppercase())
+                                        .unwrap_or_default()
+                                };
+                                let (icon_glyph, icon_accent, _) = classify_file(re.is_dir, &ext_upper);
+                                FsEntry {
+                                    name: re.original_name.clone(),
+                                    path: re.r_path.clone(),
+                                    is_dir: re.is_dir,
+                                    is_hidden: false,
+                                    size: re.size,
+                                    modified_filetime: re.deleted_filetime,
+                                    modified_str: re.deleted_str.clone(),
+                                    type_label: re.original_dir.clone(),
+                                    icon_glyph,
+                                    icon_accent,
+                                }
+                            })
+                            .collect();
+                        self.recycle_entries = list;
+                    }
+                    Err(e) => {
+                        self.entries.clear();
+                        self.recycle_entries.clear();
+                        self.load_error = Some(e);
+                    }
                 }
-            },
-            Location::ZipArchive(zip) => match enumerate_zip_entries(zip) {
-                Ok(list) => self.entries = list,
-                Err(e) => {
-                    self.entries.clear();
-                    self.load_error = Some(e);
+            }
+            Location::Dir(dir) => {
+                self.recycle_entries.clear();
+                self.recycle_summary = (0, 0);
+                match enumerate_dir(dir) {
+                    Ok(list) => self.entries = list,
+                    Err(e) => {
+                        self.entries.clear();
+                        self.load_error = Some(e);
+                    }
                 }
-            },
+            }
+            Location::ZipArchive(zip) => {
+                self.recycle_entries.clear();
+                self.recycle_summary = (0, 0);
+                match enumerate_zip_entries(zip) {
+                    Ok(list) => self.entries = list,
+                    Err(e) => {
+                        self.entries.clear();
+                        self.load_error = Some(e);
+                    }
+                }
+            }
         }
         self.rebuild_filter(show_hidden);
     }
 
     fn rebuild_filter(&mut self, show_hidden: bool) {
+        let effective_hidden = show_hidden || matches!(self.location, Location::RecycleBin);
         self.filtered = filter_and_sort(
             &self.entries,
-            show_hidden,
+            effective_hidden,
             &self.search,
             self.sort_key,
             self.sort_desc,
         );
         // Prune vanished selections
         if !self.selected_names.is_empty() {
-            let valid: HashSet<&str> = self
+            let valid: HashSet<String> = self
                 .filtered
                 .iter()
-                .map(|&idx| self.entries[idx].name.as_str())
+                .map(|&idx| self.selection_key_for(&self.entries[idx]))
                 .collect();
-            self.selected_names.retain(|n| valid.contains(n.as_str()));
+            self.selected_names.retain(|n| valid.contains(n));
         }
         if let Some(cur) = self.cursor_row {
             if self.filtered.is_empty() {
@@ -219,12 +307,21 @@ impl ExplorerTab {
     }
 
     fn navigate(&mut self, loc: Location, show_hidden: bool, push_history: bool) {
+        let was_recycle = matches!(self.location, Location::RecycleBin);
+        let next_recycle = matches!(loc, Location::RecycleBin);
         if push_history && self.location != loc {
             self.history.truncate(self.history_idx + 1);
             self.history.push(loc.clone());
             self.history_idx = self.history.len() - 1;
         }
         self.location = loc;
+        if next_recycle && !was_recycle {
+            self.sort_key = SortKey::Modified;
+            self.sort_desc = true;
+        } else if was_recycle && !next_recycle {
+            self.sort_key = SortKey::Name;
+            self.sort_desc = false;
+        }
         self.search.clear();
         self.scroll_y = 0.0;
         self.selected_names.clear();
@@ -267,7 +364,24 @@ impl ExplorerTab {
         self.filtered
             .iter()
             .map(|&idx| &self.entries[idx])
-            .filter(|e| self.selected_names.contains(&e.name))
+            .filter(|e| self.selected_names.contains(&self.selection_key_for(e)))
+            .collect()
+    }
+
+    fn selected_recycle_entries(&self) -> Vec<RecycleEntry> {
+        if !matches!(self.location, Location::RecycleBin) {
+            return Vec::new();
+        }
+        self.filtered
+            .iter()
+            .filter_map(|&idx| {
+                let entry = self.entries.get(idx)?;
+                if self.selected_names.contains(&self.selection_key_for(entry)) {
+                    self.recycle_entries.get(idx).cloned()
+                } else {
+                    None
+                }
+            })
             .collect()
     }
 }
@@ -311,6 +425,7 @@ struct ExplorerApp {
     current_crumbs: Vec<(String, Location)>,
     ctx_menu: Option<ContextMenuState>,
     ctx_target_entry: Option<FsEntry>,
+    danger_confirm: Option<DangerConfirmState>,
     status_msg: Option<(String, Instant)>,
 
     ipc_queue: Arc<Mutex<VecDeque<IpcCommand>>>,
@@ -405,6 +520,7 @@ impl ExplorerApp {
             current_crumbs: Vec::new(),
             ctx_menu: None,
             ctx_target_entry: None,
+            danger_confirm: None,
             status_msg: None,
             ipc_queue,
             _ipc_server: ipc_server,
@@ -477,12 +593,46 @@ impl ExplorerApp {
         self.ctx_target_entry = None;
     }
 
+    fn is_confirm_armed(&self, kind: DangerConfirmKind) -> bool {
+        self.danger_confirm
+            .is_some_and(|c| c.kind == kind && c.armed_at.elapsed() < DANGER_CONFIRM_WINDOW)
+    }
+
+    fn disarm_confirm(&mut self) {
+        if self.danger_confirm.take().is_some() && !self.smoke_only {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_CONFIRM_RESET);
+            }
+        }
+    }
+
+    fn arm_confirm(&mut self, kind: DangerConfirmKind) {
+        self.danger_confirm = Some(DangerConfirmState {
+            kind,
+            armed_at: Instant::now(),
+        });
+        if !self.smoke_only {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_CONFIRM_RESET, 3050, None);
+            }
+        }
+        match kind {
+            DangerConfirmKind::PermanentDelete => {
+                self.set_status("请再次点击「永久删除」或按 Delete 确认（3秒内）");
+            }
+            DangerConfirmKind::EmptyRecycleBin => {
+                self.set_status("请再次点击「清空回收站」确认（3秒内）");
+            }
+        }
+    }
+
     fn open_new_tab(&mut self, loc: Location) {
         let show_hidden = self.show_hidden;
         self.tabs.push(ExplorerTab::new(loc, show_hidden));
         self.active_tab = self.tabs.len() - 1;
         self.focus = InputFocus::None;
         self.dismiss_ctx_menu();
+        self.disarm_confirm();
         self.sync_watcher();
     }
 
@@ -502,6 +652,7 @@ impl ExplorerApp {
             }
             self.focus = InputFocus::None;
             self.dismiss_ctx_menu();
+            self.disarm_confirm();
             self.sync_watcher();
         }
     }
@@ -514,6 +665,7 @@ impl ExplorerApp {
         self.tab_mut().navigate(loc, show_hidden, true);
         self.focus = InputFocus::None;
         self.dismiss_ctx_menu();
+        self.disarm_confirm();
         self.sync_watcher();
     }
 
@@ -521,6 +673,7 @@ impl ExplorerApp {
         let show_hidden = self.show_hidden;
         self.drives = enumerate_drives();
         self.tab_mut().reload(show_hidden);
+        self.disarm_confirm();
         self.sync_watcher();
     }
 
@@ -571,6 +724,30 @@ impl ExplorerApp {
                         self.open_new_tab(loc);
                     } else {
                         self.navigate_current(loc);
+                    }
+                    unsafe {
+                        if IsIconic(self.hwnd).as_bool() {
+                            let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                        } else {
+                            let _ = ShowWindowAsync(self.hwnd, SW_SHOW);
+                        }
+                        let _ = SetForegroundWindow(self.hwnd);
+                    }
+                }
+                IpcCommand::OpenRecycleBin { new_tab } => {
+                    if let Some(existing_idx) = self
+                        .tabs
+                        .iter()
+                        .position(|t| matches!(t.location, Location::RecycleBin))
+                    {
+                        self.active_tab = existing_idx;
+                        self.focus = InputFocus::None;
+                        self.dismiss_ctx_menu();
+                        self.refresh_current();
+                    } else if new_tab {
+                        self.open_new_tab(Location::RecycleBin);
+                    } else {
+                        self.navigate_current(Location::RecycleBin);
                     }
                     unsafe {
                         if IsIconic(self.hwnd).as_bool() {
@@ -673,6 +850,13 @@ impl ExplorerApp {
         let h = self.height as f32;
         if w < 32.0 || h < 32.0 {
             return;
+        }
+
+        if self
+            .danger_confirm
+            .is_some_and(|c| c.armed_at.elapsed() >= DANGER_CONFIRM_WINDOW)
+        {
+            self.disarm_confirm();
         }
 
         if self
@@ -786,6 +970,7 @@ impl ExplorerApp {
             .map(|t| {
                 let (ico, col) = match &t.location {
                     Location::ThisPc => ("\u{E7F4}", [96, 185, 255]),
+                    Location::RecycleBin => ("\u{E74D}", [148, 163, 184]),
                     Location::Dir(_) => ("\u{E8B7}", [246, 196, 83]),
                     Location::ZipArchive(_) => ("\u{F012}", [192, 148, 255]),
                 };
@@ -1095,8 +1280,12 @@ impl ExplorerApp {
         let act_by = act_y + ((act_h - act_bh) * 0.5).round();
         let in_dir = matches!(self.tab().location, Location::Dir(_));
         let in_zip = matches!(self.tab().location, Location::ZipArchive(_));
+        let in_recycle = matches!(self.tab().location, Location::RecycleBin);
         let has_sel = !self.tab().selected_names.is_empty();
+        let has_any_recycle = !self.tab().recycle_entries.is_empty() || self.tab().recycle_summary.0 > 0;
         let has_clip = self.has_any_clipboard_files();
+        let arm_perm_del = self.is_confirm_armed(DangerConfirmKind::PermanentDelete);
+        let arm_empty_rb = self.is_confirm_armed(DangerConfirmKind::EmptyRecycleBin);
 
         let mut ax = pad;
         let mut push_act = |this: &mut Self, id: HitId, icon: &str, label: &str, enabled: bool, active: bool, danger: bool| {
@@ -1108,7 +1297,15 @@ impl ExplorerApp {
             let bw = tw + (26.0 * dpi).round();
             let r = RectF { x: ax, y: act_by, w: bw, h: act_bh };
             let hov = enabled && this.hover_hit == Some(id);
-            if hov {
+            let armed_danger = enabled && danger && active;
+            if armed_danger {
+                let bg = if hov {
+                    [0.94, 0.20, 0.25, 0.96]
+                } else {
+                    [0.86, 0.22, 0.28, 0.88]
+                };
+                this.surface.push_rrect(r.x, r.y, r.w, r.h, 6.0 * dpi, bg, 0.0, 0.0);
+            } else if hov {
                 let bg = if danger {
                     [0.86, 0.24, 0.28, 0.82]
                 } else {
@@ -1118,7 +1315,7 @@ impl ExplorerApp {
             }
             let col = if !enabled {
                 muted
-            } else if danger && hov {
+            } else if armed_danger || (danger && hov) {
                 [255, 255, 255]
             } else if active {
                 [88, 198, 255]
@@ -1146,7 +1343,7 @@ impl ExplorerApp {
                     alpha,
                 );
             }
-            if active && enabled {
+            if active && enabled && !danger {
                 let ul_w = (r.w - (14.0 * dpi).round()).max(16.0 * dpi);
                 let ul_h = (2.0 * dpi).round().max(2.0);
                 this.surface.push_rrect(
@@ -1166,7 +1363,29 @@ impl ExplorerApp {
             ax += bw + (4.0 * dpi).round();
         };
 
-        if in_zip {
+        if in_recycle {
+            push_act(self, HitId::ActRestore, "\u{E777}", "还原选中", has_sel, false, false);
+            push_act(self, HitId::ActRestoreAll, "\u{E72C}", "全部还原", has_any_recycle, false, false);
+            push_act(
+                self,
+                HitId::ActPermanentDelete,
+                "\u{E74D}",
+                if arm_perm_del { "确认永久删除?" } else { "永久删除" },
+                has_sel,
+                arm_perm_del,
+                true,
+            );
+            push_act(
+                self,
+                HitId::ActEmptyRecycleBin,
+                "\u{E74D}",
+                if arm_empty_rb { "确认清空?" } else { "清空回收站" },
+                has_any_recycle,
+                arm_empty_rb,
+                true,
+            );
+            push_act(self, HitId::ActNativeRecycleBin, "\u{E8A7}", "原生回收站", true, false, false);
+        } else if in_zip {
             push_act(self, HitId::ActOpenExternal, "\u{E8A7}", "用默认程序打开/解压", true, true, false);
         } else {
             push_act(self, HitId::ActNewFolder, "\u{E8F4}", "新建文件夹", in_dir, false, false);
@@ -1177,15 +1396,17 @@ impl ExplorerApp {
             push_act(self, HitId::ActProperties, "\u{E946}", "属性", in_dir && has_sel, false, false);
             push_act(self, HitId::ActTerminal, "\u{E756}", "终端", in_dir, false, false);
         }
-        push_act(
-            self,
-            HitId::ActToggleHidden,
-            "\u{ED1A}",
-            if self.show_hidden { "隐藏项:开" } else { "隐藏项:关" },
-            true,
-            self.show_hidden,
-            false,
-        );
+        if !in_recycle {
+            push_act(
+                self,
+                HitId::ActToggleHidden,
+                "\u{ED1A}",
+                if self.show_hidden { "隐藏项:开" } else { "隐藏项:关" },
+                true,
+                self.show_hidden,
+                false,
+            );
+        }
         push_act(
             self,
             HitId::ActToggleDensity,
@@ -1277,7 +1498,7 @@ impl ExplorerApp {
 
         match self.tab().location {
             Location::ThisPc => self.render_this_pc(main_r),
-            Location::Dir(_) | Location::ZipArchive(_) => self.render_file_list(main_r),
+            Location::Dir(_) | Location::ZipArchive(_) | Location::RecycleBin => self.render_file_list(main_r),
         }
 
         // =========================================================================
@@ -1430,6 +1651,28 @@ impl ExplorerApp {
         let tab = self.tab();
         match &tab.location {
             Location::ThisPc => format!("共 {} 个驱动器 · {} 个快速访问", self.drives.len(), self.places.len()),
+            Location::RecycleBin => {
+                let count = tab.recycle_entries.len();
+                if count == 0 {
+                    "回收站为空".to_string()
+                } else {
+                    let sum_bytes: u64 = tab.recycle_entries.iter().map(|e| e.size).sum();
+                    let total_bytes = if sum_bytes == 0 && tab.recycle_summary.1 > 0 {
+                        tab.recycle_summary.1
+                    } else {
+                        sum_bytes
+                    };
+                    let sel_count = tab.selected_entries().len();
+                    if sel_count == 0 {
+                        format!("回收站 · 共 {count} 项 · 总计 {}", format_size(total_bytes))
+                    } else {
+                        format!(
+                            "回收站 · 共 {count} 项 · 总计 {} · 已选 {sel_count} 项",
+                            format_size(total_bytes)
+                        )
+                    }
+                }
+            }
             Location::Dir(_) => {
                 let total = tab.filtered.len();
                 let sel_entries = tab.selected_entries();
@@ -1842,12 +2085,22 @@ impl ExplorerApp {
             ViewDensity::Compact => (13.0 * dpi).round() as u32,
         };
 
-        let cols = [
-            (SortKey::Name, "名称", 0.48, false),
-            (SortKey::Modified, "修改日期", 0.21, false),
-            (SortKey::Type, "类型", 0.19, false),
-            (SortKey::Size, "大小", 0.12, true),
-        ];
+        let in_recycle = matches!(self.tab().location, Location::RecycleBin);
+        let cols = if in_recycle {
+            [
+                (SortKey::Name, "名称", 0.36, false),
+                (SortKey::Modified, "删除日期", 0.20, false),
+                (SortKey::Type, "原位置", 0.32, false),
+                (SortKey::Size, "大小", 0.12, true),
+            ]
+        } else {
+            [
+                (SortKey::Name, "名称", 0.48, false),
+                (SortKey::Modified, "修改日期", 0.21, false),
+                (SortKey::Type, "类型", 0.19, false),
+                (SortKey::Size, "大小", 0.12, true),
+            ]
+        };
 
         // Borderless column header strip + 1px bottom hairline
         let sort_key = self.tab().sort_key;
@@ -1917,7 +2170,11 @@ impl ExplorerApp {
         let total_rows = self.tab().filtered.len();
         if total_rows == 0 {
             let empty_txt = if self.tab().search.is_empty() {
-                "此文件夹为空"
+                if in_recycle {
+                    "回收站为空"
+                } else {
+                    "此文件夹为空"
+                }
             } else {
                 "没有匹配筛选条件的文件"
             };
@@ -1951,7 +2208,8 @@ impl ExplorerApp {
         for row_idx in vis.first..vis.end {
             let Some(&eidx) = self.tab().filtered.get(row_idx) else { continue };
             let entry = self.tab().entries[eidx].clone();
-            let selected = self.tab().selected_names.contains(&entry.name);
+            let sel_key = self.tab().selection_key_for(&entry);
+            let selected = self.tab().selected_names.contains(&sel_key);
             let hovered = self.hover_row == Some(row_idx);
             let ry = list_r.y + self.viewport.row_y(row_idx);
 
@@ -2126,6 +2384,10 @@ impl ExplorerApp {
     }
 
     fn activate_entry(&mut self, entry: &FsEntry) {
+        if matches!(self.tab().location, Location::RecycleBin) {
+            self.set_status("回收站项目需先还原后再打开");
+            return;
+        }
         if entry.is_dir {
             if matches!(self.tab().location, Location::Dir(_)) {
                 self.navigate_current(Location::Dir(entry.path.clone()));
@@ -2293,7 +2555,137 @@ impl ExplorerApp {
         }
     }
 
+    fn action_recycle_restore_selected(&mut self) {
+        self.disarm_confirm();
+        let selected = self.tab().selected_recycle_entries();
+        if selected.is_empty() {
+            self.set_status("请先选中要还原的项目");
+            return;
+        }
+        let mut ok = 0usize;
+        let mut fail = 0usize;
+        let mut last_dest: Option<PathBuf> = None;
+        let mut first_err: Option<String> = None;
+        for entry in &selected {
+            match restore_entry(entry) {
+                Ok(dest) => {
+                    ok += 1;
+                    last_dest = Some(dest);
+                }
+                Err(e) => {
+                    fail += 1;
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        self.refresh_current();
+        if fail == 0 && ok == 1 {
+            if let Some(dest) = last_dest {
+                self.set_status(format!("已还原至 {}", dest.display()));
+            } else {
+                self.set_status("已还原 1 项");
+            }
+        } else if fail == 0 {
+            self.set_status(format!("已还原 {ok} 项"));
+        } else if ok == 0 {
+            self.set_status(first_err.unwrap_or_else(|| "还原失败".to_string()));
+        } else {
+            self.set_status(format!(
+                "已还原 {ok} 项，失败 {fail} 项：{}",
+                first_err.unwrap_or_default()
+            ));
+        }
+    }
+
+    fn action_recycle_restore_all(&mut self) {
+        self.disarm_confirm();
+        let all = self.tab().recycle_entries.clone();
+        if all.is_empty() {
+            self.set_status("回收站为空");
+            return;
+        }
+        let (ok, fail, first_err) = restore_all(&all);
+        self.refresh_current();
+        if fail == 0 {
+            self.set_status(format!("已全部还原 {ok} 项"));
+        } else if ok == 0 {
+            self.set_status(first_err.unwrap_or_else(|| "全部还原失败".to_string()));
+        } else {
+            self.set_status(format!(
+                "已还原 {ok} 项，失败 {fail} 项：{}",
+                first_err.unwrap_or_default()
+            ));
+        }
+    }
+
+    fn action_recycle_permanent_delete(&mut self) {
+        let selected = self.tab().selected_recycle_entries();
+        if selected.is_empty() {
+            self.disarm_confirm();
+            self.set_status("请先选中要永久删除的项目");
+            return;
+        }
+        if !self.is_confirm_armed(DangerConfirmKind::PermanentDelete) {
+            self.arm_confirm(DangerConfirmKind::PermanentDelete);
+            return;
+        }
+        self.disarm_confirm();
+        let mut ok = 0usize;
+        let mut fail = 0usize;
+        let mut first_err: Option<String> = None;
+        for entry in &selected {
+            match permanently_delete_entry(entry) {
+                Ok(()) => ok += 1,
+                Err(e) => {
+                    fail += 1;
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        self.refresh_current();
+        if fail == 0 {
+            self.set_status(format!("已永久删除 {ok} 项"));
+        } else if ok == 0 {
+            self.set_status(first_err.unwrap_or_else(|| "永久删除失败".to_string()));
+        } else {
+            self.set_status(format!(
+                "已永久删除 {ok} 项，失败 {fail} 项：{}",
+                first_err.unwrap_or_default()
+            ));
+        }
+    }
+
+    fn action_recycle_empty(&mut self) {
+        if self.tab().recycle_entries.is_empty() && self.tab().recycle_summary.0 == 0 {
+            self.disarm_confirm();
+            self.set_status("回收站为空");
+            return;
+        }
+        if !self.is_confirm_armed(DangerConfirmKind::EmptyRecycleBin) {
+            self.arm_confirm(DangerConfirmKind::EmptyRecycleBin);
+            return;
+        }
+        self.disarm_confirm();
+        match empty_recycle_bin(self.hwnd) {
+            Ok(()) => {
+                self.refresh_current();
+                self.set_status("已清空回收站");
+            }
+            Err(e) => {
+                self.refresh_current();
+                self.set_status(e);
+            }
+        }
+    }
+
     fn action_properties(&mut self) {
+        if matches!(self.tab().location, Location::RecycleBin) {
+            return;
+        }
         let target = self
             .tab()
             .selected_entries()
@@ -2301,7 +2693,7 @@ impl ExplorerApp {
             .map(|e| e.path.clone())
             .or_else(|| match &self.tab().location {
                 Location::Dir(d) | Location::ZipArchive(d) => Some(d.clone()),
-                Location::ThisPc => None,
+                Location::ThisPc | Location::RecycleBin => None,
             });
         if let Some(p) = target {
             if !show_properties(self.hwnd, &p) {
@@ -2318,7 +2710,7 @@ impl ExplorerApp {
                     open_terminal_here(parent);
                 }
             }
-            Location::ThisPc => {
+            Location::ThisPc | Location::RecycleBin => {
                 if let Ok(home) = std::env::var("USERPROFILE") {
                     open_terminal_here(PathBuf::from(home).as_path());
                 }
@@ -2327,40 +2719,50 @@ impl ExplorerApp {
     }
 
     fn action_native_explorer(&mut self) {
+        if matches!(self.tab().location, Location::RecycleBin) {
+            open_recycle_bin();
+            return;
+        }
         let sel = self.tab().selected_entries().first().map(|e| e.path.clone());
         let cur = match &self.tab().location {
             Location::Dir(d) => Some(d.clone()),
             Location::ZipArchive(p) => Some(p.clone()),
-            Location::ThisPc => None,
+            Location::ThisPc | Location::RecycleBin => None,
         };
         open_in_native_explorer(sel.as_deref(), cur.as_deref());
     }
 
     fn select_row(&mut self, row: usize, ctrl: bool, shift: bool) {
         let Some(&eidx) = self.tab().filtered.get(row) else { return };
-        let name = self.tab().entries[eidx].name.clone();
+        let key = self.tab().selection_key_for(&self.tab().entries[eidx]);
+        self.disarm_confirm();
         if shift {
             let anchor = self.tab().anchor_row.unwrap_or(row);
             let (lo, hi) = if anchor <= row { (anchor, row) } else { (row, anchor) };
-            let names: Vec<String> = (lo..=hi)
-                .filter_map(|r| self.tab().filtered.get(r).map(|&i| self.tab().entries[i].name.clone()))
+            let keys: Vec<String> = (lo..=hi)
+                .filter_map(|r| {
+                    self.tab()
+                        .filtered
+                        .get(r)
+                        .map(|&i| self.tab().selection_key_for(&self.tab().entries[i]))
+                })
                 .collect();
             if !ctrl {
                 self.tab_mut().selected_names.clear();
             }
-            for n in names {
-                self.tab_mut().selected_names.insert(n);
+            for k in keys {
+                self.tab_mut().selected_names.insert(k);
             }
             self.tab_mut().cursor_row = Some(row);
         } else if ctrl {
-            if !self.tab_mut().selected_names.remove(&name) {
-                self.tab_mut().selected_names.insert(name);
+            if !self.tab_mut().selected_names.remove(&key) {
+                self.tab_mut().selected_names.insert(key);
             }
             self.tab_mut().anchor_row = Some(row);
             self.tab_mut().cursor_row = Some(row);
         } else {
             self.tab_mut().selected_names.clear();
-            self.tab_mut().selected_names.insert(name);
+            self.tab_mut().selected_names.insert(key);
             self.tab_mut().anchor_row = Some(row);
             self.tab_mut().cursor_row = Some(row);
         }
@@ -2372,7 +2774,7 @@ impl ExplorerApp {
         let current_dir = match &self.tab().location {
             Location::Dir(d) => Some(d.clone()),
             Location::ZipArchive(p) => p.parent().map(|pp| pp.to_path_buf()),
-            Location::ThisPc => None,
+            Location::ThisPc | Location::RecycleBin => None,
         };
         match cmd {
             CtxCmd::Open => {
@@ -2416,6 +2818,11 @@ impl ExplorerApp {
                     }
                 }
             }
+            CtxCmd::Restore => self.action_recycle_restore_selected(),
+            CtxCmd::RestoreAll => self.action_recycle_restore_all(),
+            CtxCmd::PermanentDelete => self.action_recycle_permanent_delete(),
+            CtxCmd::EmptyRecycleBin => self.action_recycle_empty(),
+            CtxCmd::NativeRecycleBin => open_recycle_bin(),
         }
         self.render();
     }
@@ -2477,6 +2884,9 @@ impl ExplorerApp {
             match id {
                 HitId::Tab(i) => {
                     if i < self.tabs.len() {
+                        if self.active_tab != i {
+                            self.disarm_confirm();
+                        }
                         self.active_tab = i;
                         self.focus = InputFocus::None;
                         self.sync_watcher();
@@ -2503,12 +2913,14 @@ impl ExplorerApp {
                 HitId::NavBack => {
                     let sh = self.show_hidden;
                     if self.tab_mut().go_back(sh) {
+                        self.disarm_confirm();
                         self.sync_watcher();
                     }
                 }
                 HitId::NavForward => {
                     let sh = self.show_hidden;
                     if self.tab_mut().go_forward(sh) {
+                        self.disarm_confirm();
                         self.sync_watcher();
                     }
                 }
@@ -2566,6 +2978,11 @@ impl ExplorerApp {
                     }
                 }
                 HitId::ActNativeExplorer => self.action_native_explorer(),
+                HitId::ActRestore => self.action_recycle_restore_selected(),
+                HitId::ActRestoreAll => self.action_recycle_restore_all(),
+                HitId::ActPermanentDelete => self.action_recycle_permanent_delete(),
+                HitId::ActEmptyRecycleBin => self.action_recycle_empty(),
+                HitId::ActNativeRecycleBin => open_recycle_bin(),
                 HitId::SidebarPlace(i) | HitId::QuickCard(i) => {
                     if let Some(p) = self.places.get(i).cloned() {
                         match p.target {
@@ -2610,6 +3027,7 @@ impl ExplorerApp {
                 self.select_row(row, key_down(VK_CONTROL.0), key_down(VK_SHIFT.0));
             } else {
                 self.tab_mut().selected_names.clear();
+                self.disarm_confirm();
             }
             self.render();
         } else if self.focus != InputFocus::None {
@@ -2663,22 +3081,29 @@ impl ExplorerApp {
 
     fn on_rbutton_up(&mut self, x: f32, y: f32) {
         self.dismiss_ctx_menu();
-        if !matches!(self.tab().location, Location::Dir(_)) || !self.list_rect.contains(x, y) {
+        let in_dir = matches!(self.tab().location, Location::Dir(_));
+        let in_recycle = matches!(self.tab().location, Location::RecycleBin);
+        if (!in_dir && !in_recycle) || !self.list_rect.contains(x, y) {
             self.render();
             return;
         }
         let clicked_entry = self.viewport.hit_test(y - self.list_rect.y).and_then(|row| {
             let &eidx = self.tab().filtered.get(row)?;
-            let name = self.tab().entries[eidx].name.clone();
-            if !self.tab().selected_names.contains(&name) {
+            let sel_key = self.tab().selection_key_for(&self.tab().entries[eidx]);
+            if !self.tab().selected_names.contains(&sel_key) {
                 self.select_row(row, false, false);
             }
             Some(self.tab().entries[eidx].clone())
         });
 
         let has_sel = !self.tab().selected_names.is_empty();
-        let has_clip = self.has_any_clipboard_files();
-        let items = build_explorer_menu_items(clicked_entry.as_ref().map(|e| e.is_dir), has_sel, has_clip);
+        let items = if in_recycle {
+            let has_any = !self.tab().recycle_entries.is_empty() || self.tab().recycle_summary.0 > 0;
+            build_recycle_bin_menu_items(has_sel, has_any)
+        } else {
+            let has_clip = self.has_any_clipboard_files();
+            build_explorer_menu_items(clicked_entry.as_ref().map(|e| e.is_dir), has_sel, has_clip)
+        };
         self.ctx_target_entry = clicked_entry;
         self.ctx_menu = Some(ContextMenuState {
             anchor_x: x,
@@ -2896,13 +3321,14 @@ impl ExplorerApp {
                         .tab()
                         .filtered
                         .iter()
-                        .map(|&i| self.tab().entries[i].name.clone())
+                        .map(|&i| self.tab().selection_key_for(&self.tab().entries[i]))
                         .collect();
                     let t = self.tab_mut();
                     t.selected_names.clear();
                     for n in all {
                         t.selected_names.insert(n);
                     }
+                    self.disarm_confirm();
                     self.render();
                     return;
                 }
@@ -2942,6 +3368,7 @@ impl ExplorerApp {
                         } else {
                             (self.active_tab + 1) % self.tabs.len()
                         };
+                        self.disarm_confirm();
                         self.sync_watcher();
                         self.render();
                     }
@@ -2955,6 +3382,7 @@ impl ExplorerApp {
             if vk == VK_LEFT.0 {
                 let sh = self.show_hidden;
                 if self.tab_mut().go_back(sh) {
+                    self.disarm_confirm();
                     self.sync_watcher();
                     self.render();
                 }
@@ -2963,6 +3391,7 @@ impl ExplorerApp {
             if vk == VK_RIGHT.0 {
                 let sh = self.show_hidden;
                 if self.tab_mut().go_forward(sh) {
+                    self.disarm_confirm();
                     self.sync_watcher();
                     self.render();
                 }
@@ -2994,7 +3423,11 @@ impl ExplorerApp {
                 self.render();
             }
             x if x == VK_DELETE.0 => {
-                self.action_delete(shift);
+                if matches!(self.tab().location, Location::RecycleBin) {
+                    self.action_recycle_permanent_delete();
+                } else {
+                    self.action_delete(shift);
+                }
                 self.render();
             }
             x if x == VK_BACK.0 => {
@@ -3009,7 +3442,10 @@ impl ExplorerApp {
                 }
             }
             x if x == VK_ESCAPE.0 => {
-                if !self.tab().search.is_empty() {
+                if self.danger_confirm.is_some() {
+                    self.disarm_confirm();
+                    self.set_status("已取消确认");
+                } else if !self.tab().search.is_empty() {
                     let sh = self.show_hidden;
                     self.tab_mut().search.clear();
                     self.tab_mut().rebuild_filter(sh);
@@ -3284,6 +3720,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.pending_icon_hydrate = false;
                 app.render();
             }
+            WM_TIMER => {
+                if wp.0 == TIMER_CONFIRM_RESET {
+                    app.disarm_confirm();
+                    app.render();
+                }
+            }
             _ => {}
         }
     });
@@ -3444,6 +3886,7 @@ fn main() {
         std::process::exit(run_smoke_test());
     }
 
+    let req_recycle_bin = args.iter().any(|a| a.eq_ignore_ascii_case("--recycle-bin"));
     let req_new_tab = args.iter().any(|a| a == "--new-tab");
     let raw_path = args
         .iter()
@@ -3451,8 +3894,10 @@ fn main() {
         .map(|a| sanitize_cli_path_arg(a))
         .filter(|p| !p.is_empty());
 
-    // Single-instance check: if MacExplorer is already open, send OpenPath / Activate and exit in <5ms.
-    let ipc_cmd = if let Some(ref p) = raw_path {
+    // Single-instance check: if MacExplorer is already open, send OpenRecycleBin / OpenPath / Activate and exit in <5ms.
+    let ipc_cmd = if req_recycle_bin {
+        IpcCommand::OpenRecycleBin { new_tab: true }
+    } else if let Some(ref p) = raw_path {
         IpcCommand::OpenPath {
             path: p.clone(),
             new_tab: true,
@@ -3469,10 +3914,14 @@ fn main() {
         return;
     }
 
-    let initial_loc = raw_path
-        .as_deref()
-        .and_then(resolve_user_location)
-        .unwrap_or(Location::ThisPc);
+    let initial_loc = if req_recycle_bin {
+        Location::RecycleBin
+    } else {
+        raw_path
+            .as_deref()
+            .and_then(resolve_user_location)
+            .unwrap_or(Location::ThisPc)
+    };
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

@@ -49,6 +49,7 @@ pub enum IpcCommand {
     Ping,
     Activate,
     OpenPath { path: String, new_tab: bool },
+    OpenRecycleBin { new_tab: bool },
     ThemeSync { dark_mode: bool },
     Shutdown,
 }
@@ -60,6 +61,9 @@ impl IpcCommand {
             Self::Activate => serde_json::json!({ "op": "activate" }),
             Self::OpenPath { path, new_tab } => {
                 serde_json::json!({ "op": "open_path", "path": path, "new_tab": new_tab })
+            }
+            Self::OpenRecycleBin { new_tab } => {
+                serde_json::json!({ "op": "open_recycle_bin", "new_tab": new_tab })
             }
             Self::ThemeSync { dark_mode } => {
                 serde_json::json!({ "op": "theme_sync", "dark_mode": dark_mode })
@@ -76,6 +80,9 @@ impl IpcCommand {
             "activate" => Some(Self::Activate),
             "open_path" => Some(Self::OpenPath {
                 path: v.get("path")?.as_str()?.to_string(),
+                new_tab: v.get("new_tab").and_then(|b| b.as_bool()).unwrap_or(true),
+            }),
+            "open_recycle_bin" => Some(Self::OpenRecycleBin {
                 new_tab: v.get("new_tab").and_then(|b| b.as_bool()).unwrap_or(true),
             }),
             "theme_sync" => Some(Self::ThemeSync {
@@ -126,6 +133,11 @@ fn current_user_sid_string() -> Option<String> {
         let _ = LocalFree(HLOCAL(sid_pwstr.0 as *mut c_void));
         sid_str.filter(|s| !s.is_empty())
     }
+}
+
+/// Return the current process token user SID string (e.g. `S-1-5-21-...`), if available.
+pub fn current_user_sid() -> Option<String> {
+    current_user_sid_string()
 }
 
 fn format_pipe_path(app_id: &str, user_scope: &str) -> String {
@@ -626,6 +638,8 @@ mod tests {
                 path: r"C:\Users\Demo\文档".into(),
                 new_tab: true,
             },
+            IpcCommand::OpenRecycleBin { new_tab: true },
+            IpcCommand::OpenRecycleBin { new_tab: false },
             IpcCommand::ThemeSync { dark_mode: true },
             IpcCommand::Shutdown,
         ];
@@ -633,6 +647,10 @@ mod tests {
             let line = c.to_json_line();
             assert_eq!(IpcCommand::from_json_line(&line), Some(c));
         }
+        assert_eq!(
+            IpcCommand::from_json_line(r#"{"op":"open_recycle_bin"}"#),
+            Some(IpcCommand::OpenRecycleBin { new_tab: true })
+        );
     }
 
     #[test]

@@ -59,6 +59,7 @@ const DRIVE_RAMDISK: u32 = 6;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Location {
     ThisPc,
+    RecycleBin,
     Dir(PathBuf),
     ZipArchive(PathBuf),
 }
@@ -67,6 +68,7 @@ impl Location {
     pub fn title(&self) -> String {
         match self {
             Self::ThisPc => "此电脑".to_string(),
+            Self::RecycleBin => "回收站".to_string(),
             Self::Dir(p) => {
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
                     if !name.is_empty() {
@@ -96,6 +98,7 @@ impl Location {
     pub fn display_path(&self) -> String {
         match self {
             Self::ThisPc => "此电脑".to_string(),
+            Self::RecycleBin => "回收站".to_string(),
             Self::Dir(p) => p.to_string_lossy().to_string(),
             Self::ZipArchive(p) => p.to_string_lossy().to_string(),
         }
@@ -104,6 +107,7 @@ impl Location {
     pub fn parent(&self) -> Option<Location> {
         match self {
             Self::ThisPc => None,
+            Self::RecycleBin => Some(Location::ThisPc),
             Self::ZipArchive(p) => Some(match p.parent() {
                 Some(parent) if !parent.as_os_str().is_empty() => Location::Dir(parent.to_path_buf()),
                 _ => Location::ThisPc,
@@ -186,6 +190,7 @@ pub struct QuickPlace {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuickTarget {
     Location(Location),
+    #[allow(dead_code)]
     RecycleBin,
 }
 
@@ -273,12 +278,18 @@ pub fn is_unc_or_device_path(path: &Path) -> bool {
     is_unc_or_device_str(&path.to_string_lossy())
 }
 
-/// Parse user-entered path text into a `Location` (supports `%USERPROFILE%`, `~`, `此电脑`, drive letters, dirs, `.zip`).
+/// Parse user-entered path text into a `Location` (supports `%USERPROFILE%`, `~`, `此电脑`, `回收站`, drive letters, dirs, `.zip`).
 /// Rejects remote UNC and device paths before probing the filesystem to prevent SMB/NTLM credential leaks.
 pub fn resolve_user_location(raw: &str) -> Option<Location> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("this pc") || trimmed == "此电脑" {
         return Some(Location::ThisPc);
+    }
+    if trimmed == "回收站"
+        || trimmed.eq_ignore_ascii_case("recycle")
+        || trimmed.eq_ignore_ascii_case("shell:RecycleBinFolder")
+    {
+        return Some(Location::RecycleBin);
     }
     if is_unc_or_device_str(trimmed) {
         return None;
@@ -495,7 +506,7 @@ pub fn quick_places() -> Vec<QuickPlace> {
         label: "回收站".to_string(),
         icon_glyph: "\u{E74D}",
         accent: [148, 163, 184],
-        target: QuickTarget::RecycleBin,
+        target: QuickTarget::Location(Location::RecycleBin),
     });
 
     places
@@ -826,6 +837,9 @@ pub fn breadcrumbs(loc: &Location) -> Vec<(String, Location)> {
     let mut crumbs = vec![("此电脑".to_string(), Location::ThisPc)];
     match loc {
         Location::ThisPc => {}
+        Location::RecycleBin => {
+            crumbs.push(("回收站".to_string(), Location::RecycleBin));
+        }
         Location::Dir(p) => {
             let clean = normalize_dir_path(p);
             let mut acc = PathBuf::new();
@@ -1697,6 +1711,22 @@ mod tests {
             Some(Location::ThisPc)
         );
         assert_eq!(Location::ThisPc.parent(), None);
+        assert_eq!(Location::RecycleBin.title(), "回收站");
+        assert_eq!(Location::RecycleBin.display_path(), "回收站");
+        assert_eq!(Location::RecycleBin.parent(), Some(Location::ThisPc));
+        let rb_crumbs = breadcrumbs(&Location::RecycleBin);
+        assert_eq!(rb_crumbs.len(), 2);
+        assert_eq!(rb_crumbs[1], ("回收站".to_string(), Location::RecycleBin));
+        assert_eq!(resolve_user_location("回收站"), Some(Location::RecycleBin));
+        assert_eq!(resolve_user_location("recycle"), Some(Location::RecycleBin));
+        assert_eq!(
+            resolve_user_location("shell:RecycleBinFolder"),
+            Some(Location::RecycleBin)
+        );
+        assert_eq!(
+            resolve_user_location("SHELL:RECYCLEBINFOLDER"),
+            Some(Location::RecycleBin)
+        );
     }
 
     #[test]

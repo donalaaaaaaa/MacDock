@@ -36,8 +36,11 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
     BHID_PropertyStore, BHID_SFUIObject, IExtractIconW, IShellItem, IShellItemImageFactory,
-    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHDefExtractIconW, ShellExecuteW, GIL_NOTFILENAME,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHDefExtractIconW, SHEmptyRecycleBinW,
+    SHFileOperationW, SHQueryRecycleBinW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_NOERRORUI, FO_DELETE, GIL_NOTFILENAME, SHFILEOPSTRUCTW, SHQUERYRBINFO,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, GetClassNameW,
@@ -1253,9 +1256,109 @@ unsafe fn hbitmap_pixels(hbm: HBITMAP) -> Option<Pixmap> {
     Pixmap::from_vec(v, IntSize::from_wh(w, h)?)
 }
 
+/// Query aggregate Windows Recycle Bin item count and byte size across all local drives (<0.2 ms).
+pub fn query_recycle_bin() -> (u64, u64) {
+    let mut info = SHQUERYRBINFO {
+        cbSize: size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    let ok = unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() };
+    if !ok {
+        return (0, 0);
+    }
+    (info.i64NumItems.max(0) as u64, info.i64Size.max(0) as u64)
+}
+
+/// Format a human-readable Dock hover tooltip for the Recycle Bin icon.
+pub fn format_recycle_tooltip(items: u64, bytes: u64) -> String {
+    if items == 0 {
+        return "回收站（空）".to_string();
+    }
+    let size_s = if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    };
+    format!("回收站（{items} 项 · {size_s}）")
+}
+
+/// Move local files/folders dragged onto the Dock Trash icon into the Windows Recycle Bin (`FOF_ALLOWUNDO`).
+pub fn move_paths_to_recycle_bin(hwnd: HWND, paths: &[String]) -> bool {
+    let mut zz: Vec<u16> = Vec::new();
+    let mut valid_count = 0usize;
+    for raw in paths {
+        let p = raw.trim();
+        if p.is_empty()
+            || p.chars().any(|c| c.is_control())
+            || crate::config::is_unc_or_device_path(p)
+        {
+            continue;
+        }
+        zz.extend(p.encode_utf16());
+        zz.push(0);
+        valid_count += 1;
+    }
+    if valid_count == 0 {
+        return false;
+    }
+    zz.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd,
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(zz.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    rc == 0 && !op.fAnyOperationsAborted.as_bool()
+}
+
+/// Empty the Windows Recycle Bin using Windows' standard confirmation dialog (zero accidental loss).
+pub fn empty_recycle_bin_with_confirm(hwnd: HWND) -> bool {
+    unsafe { SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0).is_ok() }
+}
+
+/// Escape hatch: open the native Windows Recycle Bin in stock `explorer.exe`.
+pub fn open_native_recycle_bin() {
+    let root = std::env::var("SystemRoot")
+        .ok()
+        .filter(|s| !s.is_empty() && !crate::config::is_unc_or_device_path(s))
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    let exe = format!("{}\\explorer.exe", root.trim_end_matches(['\\', '/']));
+    let w_open = wide("open");
+    let w_exe = wide(&exe);
+    let w_args = wide("shell:RecycleBinFolder");
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(w_open.as_ptr()),
+            PCWSTR(w_exe.as_ptr()),
+            PCWSTR(w_args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_recycle_tooltip_handles_empty_and_units() {
+        assert_eq!(format_recycle_tooltip(0, 0), "回收站（空）");
+        assert_eq!(format_recycle_tooltip(1, 512), "回收站（1 项 · 512 B）");
+        assert_eq!(format_recycle_tooltip(3, 2048), "回收站（3 项 · 2.0 KB）");
+        assert_eq!(format_recycle_tooltip(12, 5 * 1024 * 1024), "回收站（12 项 · 5.0 MB）");
+        assert_eq!(format_recycle_tooltip(2, 2 * 1024 * 1024 * 1024), "回收站（2 项 · 2.0 GB）");
+    }
 
     #[test]
     fn parses_taskband_favorites_framed_blobs_in_order() {

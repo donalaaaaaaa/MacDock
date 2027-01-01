@@ -35,12 +35,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
     FindWindowW, GetCursorPos, GetMessageW, IsWindow, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, HMENU, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    TranslateMessage, HMENU, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // ============================================================================
@@ -94,10 +94,17 @@ const ROLE_START_MENU: usize = 5;
 const ROLE_WINLIST: usize = 6;
 const ROLE_NOTIFY_CAL: usize = 7;
 
+// Special Dock slot sentinels (leftmost Start button & rightmost Recycle Bin icon, no divider line)
+const DOCK_IDX_START: isize = -1;
+const DOCK_IDX_TRASH: isize = -2;
+
 // Context menu IDs
 const CMD_LAUNCH_NEW: u32 = 101;
 const CMD_TOGGLE_PIN: u32 = 102;
 const CMD_CLOSE_WIN: u32 = 103;
+const CMD_TRASH_OPEN: u32 = 110;
+const CMD_TRASH_EMPTY: u32 = 111;
+const CMD_TRASH_NATIVE: u32 = 112;
 const CMD_SETTINGS: u32 = 201;
 const CMD_REFRESH: u32 = 202;
 const CMD_RESYNC_TASKBAR: u32 = 203;
@@ -389,7 +396,7 @@ fn compute_bar_geometry(mon: RECT, dpi: f32, dock_item_count: usize, tray_width_
     };
 
     let mon_w_dip = (mon.right - mon.left) as f32 / dpi;
-    let total_slots = (1 + dock_item_count).max(1);
+    let total_slots = (2 + dock_item_count).max(2); // Start + apps + rightmost Recycle Bin (no divider)
     let natural_slots_w =
         total_slots as f32 * ICON_SLOT_DIP + (total_slots.saturating_sub(1)) as f32 * DOCK_GAP_DIP;
     let natural_w_dip = DOCK_PAD_X_DIP * 2.0 + natural_slots_w;
@@ -488,6 +495,14 @@ struct App {
     start_logo: Pixmap,
     start_logo_hi: Pixmap,
     start_logo_px: u32,
+    trash_empty: Pixmap,
+    trash_empty_hi: Pixmap,
+    trash_full: Pixmap,
+    trash_full_hi: Pixmap,
+    trash_icon_px: u32,
+    trash_items: u64,
+    trash_bytes: u64,
+    last_trash_poll: Instant,
 
     backdrop: Option<gpu::SharedBackdrop>,
     flyout_backdrop: Option<gpu::SharedBackdrop>,
@@ -526,6 +541,7 @@ struct App {
     drag_target_idx: usize,
     drag_cursor_x: f32,
     dock_start_hover_t: f32,
+    dock_trash_hover_t: f32,
     dock_cursor: Option<(f32, f32)>,
     dock_lens_power: f32,
     dock_tracking: bool,
@@ -680,6 +696,12 @@ impl App {
         let start_logo_px = (ICON_SIZE_DIP * dpi * 0.78).round() as u32;
         let start_logo = draw::start_logo(start_logo_px);
         let start_logo_hi = draw::start_logo((start_logo_px * 2).max(48));
+        let trash_icon_px = (ICON_SIZE_DIP * dpi).round().clamp(24.0, 96.0) as u32;
+        let trash_empty = draw::trash_icon(trash_icon_px, false);
+        let trash_empty_hi = draw::trash_icon((trash_icon_px * 2).max(64), false);
+        let trash_full = draw::trash_icon(trash_icon_px, true);
+        let trash_full_hi = draw::trash_icon((trash_icon_px * 2).max(64), true);
+        let (trash_items, trash_bytes) = shell::query_recycle_bin();
         let geom = compute_bar_geometry(disp.rect, dpi, 1, 204.0);
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         TASKBAR_CREATED_MSG.store(taskbar_created_msg, std::sync::atomic::Ordering::Release);
@@ -696,6 +718,14 @@ impl App {
             start_logo,
             start_logo_hi,
             start_logo_px,
+            trash_empty,
+            trash_empty_hi,
+            trash_full,
+            trash_full_hi,
+            trash_icon_px,
+            trash_items,
+            trash_bytes,
+            last_trash_poll: now,
             backdrop,
             flyout_backdrop: None,
             flyout_dark: strip.is_dark(),
@@ -730,6 +760,7 @@ impl App {
             drag_target_idx: 0,
             drag_cursor_x: 0.0,
             dock_start_hover_t: 0.0,
+            dock_trash_hover_t: 0.0,
             dock_cursor: None,
             dock_lens_power: 0.0,
             dock_tracking: false,
@@ -961,6 +992,14 @@ impl App {
             self.start_logo_px = want;
             self.start_logo = draw::start_logo(want);
             self.start_logo_hi = draw::start_logo((want * 2).max(48));
+        }
+        let want_trash = (self.geom.icon_dip * self.display.scale).round().clamp(24.0, 96.0) as u32;
+        if want_trash != self.trash_icon_px {
+            self.trash_icon_px = want_trash;
+            self.trash_empty = draw::trash_icon(want_trash, false);
+            self.trash_empty_hi = draw::trash_icon((want_trash * 2).max(64), false);
+            self.trash_full = draw::trash_icon(want_trash, true);
+            self.trash_full_hi = draw::trash_icon((want_trash * 2).max(64), true);
         }
     }
 
@@ -1472,12 +1511,14 @@ impl App {
         let had_tip = self.tooltip_cache_key.is_some();
         let had_hover = self.dock_hover_idx.is_some()
             || self.dock_start_hover_t > 0.01
+            || self.dock_trash_hover_t > 0.01
             || self.items.iter().any(|it| it.hover_t > 0.01);
         self.dock_tooltip_suppressed = true;
         self.hide_dock_tooltip();
         if had_hover {
             self.dock_hover_idx = None;
             self.dock_start_hover_t = 0.0;
+            self.dock_trash_hover_t = 0.0;
             for it in &mut self.items {
                 it.hover_t = 0.0;
             }
@@ -1951,6 +1992,11 @@ impl App {
             }
         }
 
+        if self.last_trash_poll.elapsed() >= Duration::from_secs(2) {
+            self.last_trash_poll = now;
+            self.refresh_trash_state();
+        }
+
         self.refresh_dock_items();
         self.render_dirty(false);
 
@@ -1986,13 +2032,21 @@ impl App {
         let mut moving = false;
 
         // Smooth hover scale & cursor lens
-        let target_start = if !self.dock_dragging && self.dock_hover_idx == Some(-1) { 1.0 } else { 0.0 };
+        let target_start = if !self.dock_dragging && self.dock_hover_idx == Some(DOCK_IDX_START) { 1.0 } else { 0.0 };
         if (self.dock_start_hover_t - target_start).abs() > 0.003 {
             self.dock_start_hover_t += (target_start - self.dock_start_hover_t) * step;
             self.dock_dirty = true;
             moving = true;
         } else {
             self.dock_start_hover_t = target_start;
+        }
+        let target_trash = if !self.dock_dragging && self.dock_hover_idx == Some(DOCK_IDX_TRASH) { 1.0 } else { 0.0 };
+        if (self.dock_trash_hover_t - target_trash).abs() > 0.003 {
+            self.dock_trash_hover_t += (target_trash - self.dock_trash_hover_t) * step;
+            self.dock_dirty = true;
+            moving = true;
+        } else {
+            self.dock_trash_hover_t = target_trash;
         }
         for (i, item) in self.items.iter_mut().enumerate() {
             let target = if !self.dock_dragging && self.dock_hover_idx == Some(i as isize) { 1.0 } else { 0.0 };
@@ -2233,7 +2287,7 @@ impl App {
         for (idx, item) in self.items.iter().enumerate() {
             if self.dock_dragging && idx == self.drag_from_idx {
                 let lo = apps_x0 + slot_w * 0.5;
-                let hi = pad + pw - pad_x - slot_w * 0.5;
+                let hi = apps_x0 + (self.items.len().saturating_sub(1)) as f32 * stride + slot_w * 0.5;
                 let clamped_x = clamp_drag_center_x(pad + self.drag_cursor_x, lo, hi);
                 dragged_overlay = Some((idx, clamped_x));
                 continue;
@@ -2335,6 +2389,49 @@ impl App {
             if show_tip_ready && self.dock_hover_idx == Some(idx as isize) && item.windows.len() < 2 {
                 tooltip = Some((wx as f32 + ic_cx, item.name.clone()));
             }
+        }
+
+        // 2b. Rightmost Recycle Bin icon (no divider line; same slot stride & hover lift as apps)
+        let trash_cx = (apps_x0 + self.items.len() as f32 * stride + slot_w * 0.5).round();
+        let trash_full_now = self.trash_items > 0;
+        let trash_scale = 1.0 + (HOVER_MAX_SCALE - 1.0) * self.dock_trash_hover_t;
+        let trash_lift = HOVER_MAX_LIFT_DIP * dpi * self.dock_trash_hover_t;
+        if self.dock_trash_hover_t > 0.02 {
+            let gcol = if dark {
+                [1.0, 1.0, 1.0, 0.20 * self.dock_trash_hover_t]
+            } else {
+                [1.0, 1.0, 1.0, 0.36 * self.dock_trash_hover_t]
+            };
+            self.dock_gpu
+                .push_glow(trash_cx - 22.0 * dpi, center_y - 18.0 * dpi, 44.0 * dpi, 40.0 * dpi, gcol);
+        }
+        if self.dock_trash_hover_t < 0.01 {
+            let pm = if trash_full_now { &self.trash_full } else { &self.trash_empty };
+            let tkey = draw::hash_key("trash_1x", &[pm.width() as u64, trash_full_now as u64]);
+            let iw = pm.width() as f32;
+            let ih = pm.height() as f32;
+            self.dock_gpu
+                .push_crisp_pixmap(tkey, pm, trash_cx - iw * 0.5, center_y - ih * 0.5 - 1.0 * dpi, 1.0);
+        } else {
+            let pm = if trash_full_now { &self.trash_full_hi } else { &self.trash_empty_hi };
+            let tkey = draw::hash_key("trash_hi", &[pm.width() as u64, trash_full_now as u64]);
+            let sz = (icon_base * trash_scale).round();
+            self.dock_gpu.push_pixmap(
+                tkey,
+                pm,
+                trash_cx - sz * 0.5,
+                center_y - sz * 0.5 - trash_lift - 1.0 * dpi,
+                sz,
+                sz,
+                1.0,
+                0.0,
+            );
+        }
+        if show_tip_ready && self.dock_hover_idx == Some(DOCK_IDX_TRASH) {
+            tooltip = Some((
+                wx as f32 + trash_cx,
+                shell::format_recycle_tooltip(self.trash_items, self.trash_bytes),
+            ));
         }
 
         // Draw currently dragged icon floating above the Dock
@@ -4538,24 +4635,20 @@ impl App {
         let _ = self.notify_gpu.present(&[plate_top, plate_bot], bd);
     }
 
+    fn refresh_trash_state(&mut self) {
+        let (items, bytes) = shell::query_recycle_bin();
+        if items != self.trash_items || bytes != self.trash_bytes {
+            self.trash_items = items;
+            self.trash_bytes = bytes;
+            self.dock_dirty = true;
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Mouse, Drag-Reorder & Drop-Pin Handlers
     // ------------------------------------------------------------------------
     fn dock_hit_index(&self, lx: f32) -> Option<isize> {
-        let dpi = self.display.scale;
-        let pad_x = self.geom.pad_x_dip * dpi;
-        let stride = (self.geom.slot_dip + self.geom.gap_dip) * dpi;
-        let total = 1 + self.items.len();
-        if total == 0 {
-            return None;
-        }
-        let raw = ((lx - pad_x + self.geom.gap_dip * dpi * 0.5) / stride).floor() as isize;
-        let slot = raw.clamp(0, total as isize - 1);
-        if slot == 0 {
-            Some(-1)
-        } else {
-            Some(slot - 1)
-        }
+        dock_hit_index_for_geom(&self.geom, self.display.scale, self.items.len(), lx)
     }
 
     fn dock_app_insert_index(&self, lx: f32) -> usize {
@@ -4681,7 +4774,8 @@ impl App {
         self.close_winlist();
         let target_idx = pressed.or_else(|| self.dock_hit_index(x));
         match target_idx {
-            Some(-1) => shell::open_native_start_menu(),
+            Some(DOCK_IDX_START) => shell::open_native_start_menu(),
+            Some(DOCK_IDX_TRASH) => launch_macexplorer_recycle_bin(),
             Some(i) if i >= 0 && (i as usize) < self.items.len() => {
                 let it = &self.items[i as usize];
                 if it.windows.len() >= 2 {
@@ -4719,7 +4813,7 @@ impl App {
         let mut pt = POINT::default();
         let has_pt = unsafe { DragQueryPoint(hdrop, &mut pt).as_bool() };
         let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
-        let mut added = Vec::new();
+        let mut dropped_paths = Vec::with_capacity(count as usize);
         for i in 0..count {
             let len = unsafe { DragQueryFileW(hdrop, i, None) };
             if len == 0 {
@@ -4730,7 +4824,26 @@ impl App {
             if got == 0 {
                 continue;
             }
-            let path = String::from_utf16_lossy(&buf[..got as usize]);
+            dropped_paths.push(String::from_utf16_lossy(&buf[..got as usize]));
+        }
+        unsafe {
+            DragFinish(hdrop);
+        }
+        if dropped_paths.is_empty() {
+            return;
+        }
+
+        // Dropped directly onto the rightmost Recycle Bin icon -> move files/folders to Recycle Bin.
+        if has_pt && self.dock_hit_index(pt.x as f32) == Some(DOCK_IDX_TRASH) {
+            if shell::move_paths_to_recycle_bin(self.ctrl_hwnd, &dropped_paths) {
+                self.refresh_trash_state();
+                self.render_dirty(true);
+            }
+            return;
+        }
+
+        let mut added = Vec::new();
+        for path in dropped_paths {
             if !config::is_safe_pinned_target(&path) {
                 continue;
             }
@@ -4750,9 +4863,6 @@ impl App {
             if !self.cfg.pinned.iter().any(|p| shell::resolve_target_identity(p).key == id.key) {
                 added.push(target);
             }
-        }
-        unsafe {
-            DragFinish(hdrop);
         }
         if added.is_empty() {
             return;
@@ -4775,17 +4885,26 @@ impl App {
         self.close_winlist();
         let idx = self.dock_hit_index(x);
         // Right-click on Start button -> open matching Liquid Glass Start Menu!
-        if idx == Some(-1) {
+        if idx == Some(DOCK_IDX_START) {
             self.toggle_flyout(OpenFlyout::StartMenu);
             return;
         }
 
         self.close_flyout();
+        if idx == Some(DOCK_IDX_TRASH) {
+            self.refresh_trash_state();
+        }
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
             let Ok(menu) = CreatePopupMenu() else { return };
-            if let Some(i) = idx.filter(|&i| i >= 0 && (i as usize) < self.items.len()) {
+            if idx == Some(DOCK_IDX_TRASH) {
+                let _ = AppendMenuW(menu, MF_STRING, CMD_TRASH_OPEN as usize, w!("打开回收站"));
+                let empty_flags = MF_STRING | if self.trash_items > 0 { MF_UNCHECKED } else { MF_GRAYED };
+                let _ = AppendMenuW(menu, empty_flags, CMD_TRASH_EMPTY as usize, w!("清空回收站"));
+                let _ = AppendMenuW(menu, MF_STRING, CMD_TRASH_NATIVE as usize, w!("打开原生回收站"));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            } else if let Some(i) = idx.filter(|&i| i >= 0 && (i as usize) < self.items.len()) {
                 let it = &self.items[i as usize];
                 let _ = AppendMenuW(menu, MF_STRING, CMD_LAUNCH_NEW as usize, w!("打开新窗口"));
                 let pin_lbl = if it.pinned { w!("从 Dock 取消固定") } else { w!("固定到 Dock") };
@@ -4852,6 +4971,15 @@ impl App {
                         }
                     }
                 }
+                CMD_TRASH_OPEN => launch_macexplorer_recycle_bin(),
+                CMD_TRASH_EMPTY => {
+                    // Run Windows' native confirmation dialog off the UI thread so Dock stays responsive.
+                    std::thread::spawn(|| {
+                        let _ = shell::empty_recycle_bin_with_confirm(HWND::default());
+                    });
+                    self.last_trash_poll = Instant::now() - Duration::from_secs(2);
+                }
+                CMD_TRASH_NATIVE => shell::open_native_recycle_bin(),
                 CMD_RESYNC_TASKBAR => self.resync_pinned_from_windows(),
                 CMD_REFRESH => {
                     self.wallpaper_sig = 0;
@@ -5279,6 +5407,15 @@ impl App {
             match cmd {
                 CMD_NATIVE_WIN_N => shell::open_native_calendar_notifications(),
                 CMD_SETTINGS => shell::launch("ms-settings:"),
+                CMD_TRASH_OPEN => launch_macexplorer_recycle_bin(),
+                CMD_TRASH_EMPTY => {
+                    // Run Windows' native confirmation dialog off the UI thread so Dock stays responsive.
+                    std::thread::spawn(|| {
+                        let _ = shell::empty_recycle_bin_with_confirm(HWND::default());
+                    });
+                    self.last_trash_poll = Instant::now() - Duration::from_secs(2);
+                }
+                CMD_TRASH_NATIVE => shell::open_native_recycle_bin(),
                 CMD_RESYNC_TASKBAR => self.resync_pinned_from_windows(),
                 CMD_REFRESH => {
                     self.wallpaper_sig = 0;
@@ -6693,6 +6830,34 @@ fn find_macexplorer_exe() -> Option<std::path::PathBuf> {
     )
 }
 
+fn dock_hit_index_for_geom(geom: &BarGeometry, dpi: f32, item_count: usize, lx: f32) -> Option<isize> {
+    let pad_x = geom.pad_x_dip * dpi;
+    let stride = (geom.slot_dip + geom.gap_dip) * dpi;
+    let total = 2 + item_count;
+    let raw = ((lx - pad_x + geom.gap_dip * dpi * 0.5) / stride).floor() as isize;
+    let slot = raw.clamp(0, total as isize - 1);
+    if slot == 0 {
+        Some(DOCK_IDX_START)
+    } else if slot == total as isize - 1 {
+        Some(DOCK_IDX_TRASH)
+    } else {
+        Some(slot - 1)
+    }
+}
+
+fn launch_macexplorer_recycle_bin() {
+    let pipe = macdock_ipc::pipe::pipe_path("MacExplorer");
+    let cmd = macdock_ipc::pipe::IpcCommand::OpenRecycleBin { new_tab: true };
+    if macdock_ipc::pipe::try_send(&pipe, &cmd, 80).is_ok() {
+        return;
+    }
+    if let Some(exe) = find_macexplorer_exe() {
+        shell::launch_with_args(&exe.to_string_lossy(), "--recycle-bin");
+    } else {
+        shell::open_native_recycle_bin();
+    }
+}
+
 fn launch_macexplorer_or_stock(path: Option<&str>) {
     let safe_path = path.filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()) && !config::is_unc_or_device_path(s));
     let pipe = macdock_ipc::pipe::pipe_path("MacExplorer");
@@ -6997,6 +7162,20 @@ mod tests {
         let (w3, h3, cols3, rows3) = overflow_grid_metrics(3);
         assert_eq!((cols3, rows3), (3, 1));
         assert_eq!((w3, h3), (126.0, 50.0));
+    }
+
+    #[test]
+    fn dock_hit_index_maps_start_apps_and_rightmost_trash_without_divider() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let g = compute_bar_geometry(mon, 1.0, 4, 204.0);
+        let stride = g.slot_dip + g.gap_dip;
+        assert_eq!(dock_hit_index_for_geom(&g, 1.0, 4, g.pad_x_dip + g.slot_dip * 0.5), Some(DOCK_IDX_START));
+        for i in 0..4isize {
+            let cx = g.pad_x_dip + (i + 1) as f32 * stride + g.slot_dip * 0.5;
+            assert_eq!(dock_hit_index_for_geom(&g, 1.0, 4, cx), Some(i));
+        }
+        let trash_cx = g.pad_x_dip + 5.0 * stride + g.slot_dip * 0.5;
+        assert_eq!(dock_hit_index_for_geom(&g, 1.0, 4, trash_cx), Some(DOCK_IDX_TRASH));
     }
 
     #[test]
