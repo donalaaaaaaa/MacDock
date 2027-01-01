@@ -132,8 +132,16 @@ impl NetworkSampler {
             .map(|prev| now.saturating_duration_since(prev).as_secs_f64())
             .unwrap_or(0.0);
 
-        let (rx_bps, tx_bps, active_interfaces) = self.sample_interfaces(elapsed_secs);
-        self.last_sample = Some(now);
+        let (rx_bps, tx_bps, active_interfaces) = match self.sample_interfaces(elapsed_secs) {
+            Some(stats) => {
+                self.advance_sample_timestamp(now, true);
+                stats
+            }
+            None => {
+                self.advance_sample_timestamp(now, false);
+                (0, 0, 0)
+            }
+        };
 
         let mut per_pid: HashMap<u32, PidNetworkStats> = HashMap::new();
         collect_tcp_v4_pids(&mut per_pid);
@@ -149,11 +157,19 @@ impl NetworkSampler {
         }
     }
 
-    fn sample_interfaces(&mut self, elapsed_secs: f64) -> (u64, u64, usize) {
+    /// Only advance `last_sample` when `GetIfTable2` succeeded so a transient failure
+    /// never compresses the next delta window and produces false zero/spike throughput.
+    pub(crate) fn advance_sample_timestamp(&mut self, now: Instant, succeeded: bool) {
+        if succeeded {
+            self.last_sample = Some(now);
+        }
+    }
+
+    fn sample_interfaces(&mut self, elapsed_secs: f64) -> Option<(u64, u64, usize)> {
         let mut raw_table: *mut MIB_IF_TABLE2 = ptr::null_mut();
         let status = unsafe { GetIfTable2(&mut raw_table) };
         if status != NO_ERROR || raw_table.is_null() {
-            return (0, 0, 0);
+            return None;
         }
         // RAII guard ensures `FreeMibTable` is always called on drop.
         let _guard = MibTableGuard(raw_table);
@@ -161,7 +177,8 @@ impl NetworkSampler {
         let rows = unsafe {
             let num_entries = (*raw_table).NumEntries as usize;
             if num_entries == 0 {
-                return (0, 0, 0);
+                self.prev_octets.clear();
+                return Some((0, 0, 0));
             }
             let base = ptr::addr_of!((*raw_table).Table) as *const MIB_IF_ROW2;
             std::slice::from_raw_parts(base, num_entries)
@@ -197,7 +214,7 @@ impl NetworkSampler {
 
         let rx_bps = compute_rate_bytes_per_sec(total_rx_delta, elapsed_secs);
         let tx_bps = compute_rate_bytes_per_sec(total_tx_delta, elapsed_secs);
-        (rx_bps, tx_bps, active_interfaces)
+        Some((rx_bps, tx_bps, active_interfaces))
     }
 }
 
@@ -424,5 +441,23 @@ mod tests {
         assert_eq!(first.rx_bytes_per_sec, 0);
         assert_eq!(first.tx_bytes_per_sec, 0);
         let _second = sampler.sample();
+    }
+
+    #[test]
+    fn failed_interface_sample_does_not_advance_last_sample() {
+        let mut sampler = NetworkSampler::new();
+        let t0 = Instant::now();
+        let t1 = t0 + std::time::Duration::from_secs(2);
+        let t2 = t0 + std::time::Duration::from_secs(5);
+
+        sampler.advance_sample_timestamp(t0, false);
+        assert_eq!(sampler.last_sample, None);
+
+        sampler.advance_sample_timestamp(t1, true);
+        assert_eq!(sampler.last_sample, Some(t1));
+
+        // Subsequent failure must preserve t1 so next delta spans the true interval.
+        sampler.advance_sample_timestamp(t2, false);
+        assert_eq!(sampler.last_sample, Some(t1));
     }
 }

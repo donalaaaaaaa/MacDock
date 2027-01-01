@@ -1,8 +1,12 @@
 use embed_manifest::manifest::{DpiAwareness, HeapType};
 use embed_manifest::{embed_manifest, new_manifest};
+use std::env;
+#[cfg(windows)]
+use std::fs;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
-use std::{env, fs};
 
 #[cfg(windows)]
 fn find_rc_exe(target: &str) -> Option<PathBuf> {
@@ -51,12 +55,21 @@ fn embed_win32_resources(target: &str) {
     let res_path = out.join("mactaskmgr_app.res");
     let ico_escaped = ico.canonicalize().unwrap_or(ico).to_string_lossy().replace("\\\\?\\", "").replace('\\', "\\\\");
     let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let ver_parts: Vec<u16> = pkg_ver
+        .split(['.', '-', '+'])
+        .take(3)
+        .map(|s| s.parse::<u16>().unwrap_or(0))
+        .collect();
+    let v_major = ver_parts.first().copied().unwrap_or(0);
+    let v_minor = ver_parts.get(1).copied().unwrap_or(1);
+    let v_patch = ver_parts.get(2).copied().unwrap_or(0);
+    let ver_commas = format!("{v_major},{v_minor},{v_patch},0");
     let rc_src = format!(
         r#"1 ICON "{ico_escaped}"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {ver_commas}
+PRODUCTVERSION {ver_commas}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
