@@ -11,6 +11,7 @@ mod shell_icons;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,12 +22,11 @@ use context_menu::{
 use fs_engine::{
     breadcrumbs, classify_file, clear_system_clipboard_if_cut, clipboard_sequence_number, compress_paths_to_zip,
     create_new_folder, delete_items, enumerate_dir, enumerate_drives, enumerate_zip_entries, extract_zip_to_folder,
-    filter_and_sort, format_drive_gb, format_size, has_system_clipboard_files, is_already_in_dir,
-    is_unc_or_device_path, is_zip_path,
-    open_in_native_explorer, open_recycle_bin, open_terminal_here, open_with_shell, paste_items,
-    paths_on_same_drive, quick_places, read_system_clipboard_files, rename_item, resolve_user_location,
-    show_properties, transfer_items_to_dir, write_system_clipboard_files, ClipboardMode, DirWatcher, DriveInfo,
-    FileClipboard, FsEntry, Location, QuickPlace, QuickTarget, SortKey,
+    filter_and_sort, format_drive_gb, format_size, has_control_chars, has_system_clipboard_files, is_already_in_dir,
+    is_unc_or_device_path, is_zip_path, open_in_native_explorer, open_recycle_bin, open_terminal_here,
+    open_with_shell, paste_items, paths_on_same_drive, quick_places, read_system_clipboard_files, rename_item,
+    resolve_user_location, show_properties, transfer_items_to_dir, transfer_path_key, write_system_clipboard_files,
+    ClipboardMode, DirWatcher, DriveInfo, FileClipboard, FsEntry, Location, QuickPlace, QuickTarget, SortKey,
 };
 use macdock_glass::display::Display;
 use macdock_glass::gpu::{GlassSurface, PlateParams, SharedBackdrop};
@@ -80,6 +80,8 @@ const DANGER_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 const MAX_ICON_EXTRACTIONS_PER_FRAME: usize = 8;
 /// Maximum uncached WIC image thumbnails decoded synchronously during a single paint frame.
 const MAX_THUMB_DECODES_PER_FRAME: usize = 6;
+/// Maximum external dropped files accepted from a single `WM_DROPFILES` message.
+const MAX_DROP_FILES: usize = 10_000;
 
 #[derive(Clone, Copy, Default)]
 struct RectF {
@@ -577,6 +579,8 @@ impl ExplorerTab {
     }
 }
 
+type PendingBackdrop = Arc<Mutex<Option<(u64, isize, f32, wallpaper::WallpaperStrip)>>>;
+
 struct ExplorerApp {
     hwnd: HWND,
     surface: GlassSurface,
@@ -625,7 +629,19 @@ struct ExplorerApp {
 
     ipc_queue: Arc<Mutex<VecDeque<IpcCommand>>>,
     _ipc_server: Option<PipeServer>,
-    pending_backdrop: Arc<Mutex<Option<(isize, f32, wallpaper::WallpaperStrip)>>>,
+    window_alive: Arc<AtomicBool>,
+    backdrop_gen: Arc<AtomicU64>,
+    pending_backdrop: PendingBackdrop,
+}
+
+impl Drop for ExplorerApp {
+    fn drop(&mut self) {
+        self.window_alive.store(false, AtomicOrdering::Release);
+        self.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel);
+        if let Ok(mut g) = self.pending_backdrop.lock() {
+            *g = None;
+        }
+    }
 }
 
 thread_local! {
@@ -651,13 +667,63 @@ fn is_repeated_delete(vk: u16, key_data: isize) -> bool {
     vk == VK_DELETE.0 && key_data & (1 << 30) != 0
 }
 
+fn should_accept_backdrop(
+    standby: bool,
+    ready_gen: u64,
+    current_gen: u64,
+    ready_mon: isize,
+    current_mon: isize,
+    ready_dpi: f32,
+    current_dpi: f32,
+) -> bool {
+    !standby
+        && ready_gen == current_gen
+        && ready_mon == current_mon
+        && (ready_dpi - current_dpi).abs() < 0.01
+}
+
+fn is_valid_drop_dir_paths(
+    target_dir: &Path,
+    current_dir: Option<&Path>,
+    dragged_paths: &[PathBuf],
+    allow_current_dir: bool,
+) -> bool {
+    if is_unc_or_device_path(target_dir) || has_control_chars(target_dir) {
+        return false;
+    }
+    let target_key = transfer_path_key(target_dir);
+    if target_key.as_os_str().is_empty() {
+        return false;
+    }
+    if !allow_current_dir {
+        if let Some(cur) = current_dir {
+            if transfer_path_key(cur) == target_key {
+                return false;
+            }
+        }
+    }
+    for p in dragged_paths {
+        let p_key = transfer_path_key(p);
+        if target_key.starts_with(&p_key) {
+            return false;
+        }
+    }
+    true
+}
+
 impl ExplorerApp {
-    fn new(hwnd: HWND, initial_loc: Location, smoke_only: bool) -> windows::core::Result<Self> {
+    fn new(hwnd: HWND, initial_loc: Location, smoke_only: bool, start_standby: bool) -> windows::core::Result<Self> {
         // Load places, drives, and initial tab in parallel with D3D11 + DComp startup.
         let init_worker = std::thread::spawn(move || {
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             let places = quick_places();
             let drives = enumerate_drives();
             let first_tab = ExplorerTab::new(initial_loc, false);
+            if com_ok {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
             (places, drives, first_tab)
         });
 
@@ -673,18 +739,26 @@ impl ExplorerApp {
         let mut surface = GlassSurface::attach_hwnd(hwnd)?;
         surface.resize(w, h)?;
 
+        let window_alive = Arc::new(AtomicBool::new(true));
+        let backdrop_gen = Arc::new(AtomicU64::new(0));
         let ipc_queue = Arc::new(Mutex::new(VecDeque::new()));
         let ipc_server = if smoke_only {
             None
         } else {
             let raw_hwnd = hwnd.0 as isize;
             let q = ipc_queue.clone();
+            let alive = window_alive.clone();
             Some(PipeServer::start(pipe_path("MacExplorer"), move |cmd| {
+                if !alive.load(AtomicOrdering::Acquire) {
+                    return;
+                }
                 if let Ok(mut guard) = q.lock() {
                     guard.push_back(cmd);
                 }
-                unsafe {
-                    let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_IPC_CMD, WPARAM(0), LPARAM(0));
+                if alive.load(AtomicOrdering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_IPC_CMD, WPARAM(0), LPARAM(0));
+                    }
                 }
             }))
         };
@@ -708,7 +782,7 @@ impl ExplorerApp {
             width: w,
             height: h,
             smoke_only,
-            standby: false,
+            standby: start_standby,
             text: DirectWriteCache::with_capacity(512),
             shell_icons: ShellIconCache::new(),
             show_hidden: false,
@@ -741,16 +815,23 @@ impl ExplorerApp {
             status_msg: None,
             ipc_queue,
             _ipc_server: ipc_server,
+            window_alive,
+            backdrop_gen,
             pending_backdrop: Arc::new(Mutex::new(None)),
         };
-        app.ensure_backdrop(true);
-        app.sync_watcher();
+        if !start_standby {
+            app.ensure_backdrop(true);
+            app.sync_watcher();
+        }
         Ok(app)
     }
 
     /// Clean wallpaper-backed live refraction: loads a cached 1/4-res frosted monitor wallpaper in <1ms
     /// (or computes it asynchronously on a worker thread on first cache miss so frame 1 paints instantly).
     fn ensure_backdrop(&mut self, force: bool) {
+        if self.standby {
+            return;
+        }
         let mut wr = RECT::default();
         if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_err() {
             return;
@@ -771,6 +852,10 @@ impl ExplorerApp {
 
         let blur_r = (9.0 * self.dpi).round().max(6.0) as usize;
         if let Some(strip) = wallpaper::try_load_cached_frosted_monitor(disp.rect, blur_r, 0.0) {
+            self.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel);
+            if let Ok(mut g) = self.pending_backdrop.lock() {
+                *g = None;
+            }
             self.dark_mode = strip.is_dark();
             self.backdrop = SharedBackdrop::upload(&strip).ok();
             return;
@@ -781,31 +866,49 @@ impl ExplorerApp {
             self.backdrop = SharedBackdrop::upload(&strip).ok();
             return;
         }
+        let my_gen = self.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel) + 1;
         let rect = disp.rect;
         let dpi = self.dpi;
         let slot = self.pending_backdrop.clone();
+        let gen_arc = self.backdrop_gen.clone();
+        let alive = self.window_alive.clone();
         let raw_hwnd = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             let strip = wallpaper::capture_frosted_monitor(rect, blur_r, 0.0);
-            unsafe {
-                CoUninitialize();
+            if com_ok {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+            if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
+                return;
             }
             if let Ok(mut guard) = slot.lock() {
-                *guard = Some((mon_id, dpi, strip));
+                if gen_arc.load(AtomicOrdering::Acquire) == my_gen {
+                    *guard = Some((my_gen, mon_id, dpi, strip));
+                }
             }
-            unsafe {
-                let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_BACKDROP_READY, WPARAM(0), LPARAM(0));
+            if gen_arc.load(AtomicOrdering::Acquire) == my_gen && alive.load(AtomicOrdering::Acquire) {
+                unsafe {
+                    let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_BACKDROP_READY, WPARAM(0), LPARAM(0));
+                }
             }
         });
     }
 
     fn apply_ready_backdrop(&mut self) {
         let ready = self.pending_backdrop.lock().ok().and_then(|mut g| g.take());
-        let Some((mon_id, dpi, strip)) = ready else { return };
-        if mon_id == self.backdrop_mon && (dpi - self.backdrop_dpi).abs() < 0.01 {
+        let Some((ready_gen, mon_id, dpi, strip)) = ready else { return };
+        if should_accept_backdrop(
+            self.standby,
+            ready_gen,
+            self.backdrop_gen.load(AtomicOrdering::Acquire),
+            mon_id,
+            self.backdrop_mon,
+            dpi,
+            self.backdrop_dpi,
+        ) {
             self.dark_mode = strip.is_dark();
             self.backdrop = SharedBackdrop::upload(&strip).ok();
         }
@@ -902,15 +1005,28 @@ impl ExplorerApp {
 
     fn enter_standby(&mut self) {
         self.standby = true;
+        self.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel);
+        if let Ok(mut g) = self.pending_backdrop.lock() {
+            *g = None;
+        }
         self.cancel_drag();
+        self.dragging_scrollbar = None;
+        self.hover_hit = None;
+        self.hover_row = None;
+        self.tracking_mouse = false;
+        self.pending_icon_hydrate = false;
+        self.status_msg = None;
         self.focus = InputFocus::None;
         self.dismiss_ctx_menu();
         self.disarm_confirm();
         self.watcher = None;
+        self.viewport.set_scroll(0.0);
         self.tabs = vec![ExplorerTab::new(Location::ThisPc, self.show_hidden)];
         self.active_tab = 0;
         self.backdrop = None;
         self.backdrop_mon = 0;
+        self.shell_icons.clear_for_standby();
+        self.text.trim_to(0);
         self.surface.clear_texture_cache();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -921,6 +1037,25 @@ impl ExplorerApp {
 
     fn wake_for_location(&mut self, loc: Location) {
         self.standby = false;
+        self.dragging_scrollbar = None;
+        self.hover_hit = None;
+        self.hover_row = None;
+        self.tracking_mouse = false;
+        self.pending_icon_hydrate = false;
+        self.status_msg = None;
+        self.viewport.set_scroll(0.0);
+
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut rc) }.is_ok() {
+            let w = (rc.right - rc.left).max(1) as u32;
+            let h = (rc.bottom - rc.top).max(1) as u32;
+            if w != self.width || h != self.height {
+                self.width = w;
+                self.height = h;
+                let _ = self.surface.resize(w, h);
+            }
+        }
+
         self.drives = enumerate_drives();
         self.tabs = vec![ExplorerTab::new(loc, self.show_hidden)];
         self.active_tab = 0;
@@ -1189,28 +1324,11 @@ impl ExplorerApp {
     }
 
     fn is_valid_drop_dir(&self, target_dir: &Path, dragged_paths: &[PathBuf], allow_current_dir: bool) -> bool {
-        if is_unc_or_device_path(target_dir) {
-            return false;
-        }
-        let target_lc = target_dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
-        if target_lc.is_empty() {
-            return false;
-        }
-        if !allow_current_dir {
-            if let Location::Dir(ref cur) = self.tab().location {
-                let cur_lc = cur.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
-                if cur_lc == target_lc {
-                    return false;
-                }
-            }
-        }
-        for p in dragged_paths {
-            let p_lc = p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
-            if p_lc == target_lc || target_lc.starts_with(&format!("{p_lc}\\")) {
-                return false;
-            }
-        }
-        true
+        let current_dir = match &self.tab().location {
+            Location::Dir(cur) => Some(cur.as_path()),
+            _ => None,
+        };
+        is_valid_drop_dir_paths(target_dir, current_dir, dragged_paths, allow_current_dir)
     }
 
     fn resolve_drop_target(&self, x: f32, y: f32, dragged_paths: &[PathBuf]) -> Option<DropTarget> {
@@ -1256,6 +1374,9 @@ impl ExplorerApp {
     }
 
     fn render(&mut self) {
+        if self.standby {
+            return;
+        }
         let dpi = self.dpi;
         let w = self.width as f32;
         let h = self.height as f32;
@@ -3713,10 +3834,13 @@ impl ExplorerApp {
             }
         }
         let _guard = DropGuard(hdrop);
+        if self.standby {
+            return;
+        }
 
-        let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) };
-        let mut raw_paths = Vec::with_capacity(count as usize);
-        for i in 0..count {
+        let count = (unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) } as usize).min(MAX_DROP_FILES);
+        let mut raw_paths = Vec::with_capacity(count.min(256));
+        for i in 0..count as u32 {
             let len = unsafe { DragQueryFileW(hdrop, i, None) };
             if len == 0 {
                 continue;
@@ -3731,7 +3855,7 @@ impl ExplorerApp {
         let total_dropped = raw_paths.len();
         let paths: Vec<PathBuf> = raw_paths
             .into_iter()
-            .filter(|p| !is_unc_or_device_path(p))
+            .filter(|p| !is_unc_or_device_path(p) && !has_control_chars(p))
             .collect();
         if paths.is_empty() {
             if total_dropped > 0 {
@@ -4078,7 +4202,6 @@ impl ExplorerApp {
                     if let Some(p) = self.places.get(i).cloned() {
                         match p.target {
                             QuickTarget::Location(loc) => self.navigate_current(loc),
-                            QuickTarget::RecycleBin => open_recycle_bin(),
                         }
                     }
                 }
@@ -4732,6 +4855,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return LRESULT(0);
     }
     if msg == WM_DESTROY {
+        APP.with(|cell| {
+            if let Ok(guard) = cell.try_borrow() {
+                if let Some(app) = guard.as_ref() {
+                    app.window_alive.store(false, AtomicOrdering::Release);
+                    app.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel);
+                }
+            }
+        });
         let _ = windows::Win32::UI::WindowsAndMessaging::RemovePropW(hwnd, macdock_ipc::pipe::EXPLORER_RECYCLE_BIN);
         PostQuitMessage(0);
         return LRESULT(0);
@@ -4789,9 +4920,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.dismiss_ctx_menu();
                     app.width = w;
                     app.height = h;
-                    let _ = app.surface.resize(w, h);
-                    app.ensure_backdrop(false);
-                    app.render();
+                    if !app.standby {
+                        let _ = app.surface.resize(w, h);
+                        app.ensure_backdrop(false);
+                        app.render();
+                    }
                 }
             }
             WM_EXITSIZEMOVE => {
@@ -4879,16 +5012,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.process_ipc_queue();
             }
             WM_FS_CHANGED => {
-                app.refresh_current_on_fs_change();
-                app.render();
+                if !app.standby {
+                    app.refresh_current_on_fs_change();
+                    app.render();
+                }
             }
             WM_ICON_HYDRATE => {
                 app.pending_icon_hydrate = false;
-                app.render();
+                if !app.standby {
+                    app.render();
+                }
             }
             WM_BACKDROP_READY => {
                 app.apply_ready_backdrop();
-                app.render();
+                if !app.standby {
+                    app.render();
+                }
             }
             WM_TIMER => {
                 if wp.0 == TIMER_CONFIRM_RESET {
@@ -4974,7 +5113,7 @@ fn run_smoke_test() -> i32 {
     }
     let res = (|| -> Result<(), String> {
         let hwnd = create_main_window(false).map_err(|e| format!("create_main_window: {e}"))?;
-        let mut app = ExplorerApp::new(hwnd, Location::ThisPc, true)
+        let mut app = ExplorerApp::new(hwnd, Location::ThisPc, true, false)
             .map_err(|e| format!("ExplorerApp::new: {e}"))?;
 
         let drive_count = app.drives.len();
@@ -5118,7 +5257,7 @@ fn main() {
         unsafe { CoUninitialize() };
         return;
     };
-    let Ok(mut app) = ExplorerApp::new(hwnd, initial_loc, false) else {
+    let Ok(mut app) = ExplorerApp::new(hwnd, initial_loc, false, req_standby) else {
         unsafe {
             let _ = DestroyWindow(hwnd);
             CoUninitialize();
@@ -5315,5 +5454,59 @@ mod tests {
         let (l1, l2) = wrap_filename_two_lines("very_long_screenshot_2026_final.png", 12);
         assert_eq!(l1.chars().count(), 12);
         assert!(l2.is_some());
+    }
+
+    #[test]
+    fn backdrop_generation_and_standby_gate_rejects_stale_results() {
+        assert!(should_accept_backdrop(false, 2, 2, 100, 100, 1.5, 1.5));
+        // Reject when window entered standby before worker finished
+        assert!(!should_accept_backdrop(true, 2, 2, 100, 100, 1.5, 1.5));
+        // Reject stale generation from an older capture thread
+        assert!(!should_accept_backdrop(false, 1, 2, 100, 100, 1.5, 1.5));
+        // Reject monitor or DPI mismatch
+        assert!(!should_accept_backdrop(false, 2, 2, 101, 100, 1.5, 1.5));
+        assert!(!should_accept_backdrop(false, 2, 2, 100, 100, 1.25, 1.5));
+    }
+
+    #[test]
+    fn drop_dir_validation_uses_component_prefix_and_blocks_unc_or_self() {
+        let cur = Path::new(r"C:\Workspace");
+        let dragged = vec![PathBuf::from(r"C:\Workspace\Foo")];
+
+        // Sibling with shared string prefix ("FooBar") IS a valid drop target
+        assert!(is_valid_drop_dir_paths(
+            Path::new(r"C:\Workspace\FooBar"),
+            Some(cur),
+            &dragged,
+            true
+        ));
+        // Dropping into self or descendant (including mixed slashes) is blocked
+        assert!(!is_valid_drop_dir_paths(
+            Path::new(r"C:\Workspace\Foo"),
+            Some(cur),
+            &dragged,
+            true
+        ));
+        assert!(!is_valid_drop_dir_paths(
+            Path::new("c:/workspace/foo/sub"),
+            Some(cur),
+            &dragged,
+            true
+        ));
+        // Dropping into current directory is blocked when allow_current_dir == false
+        assert!(!is_valid_drop_dir_paths(cur, Some(cur), &dragged, false));
+        // UNC and control-char paths are always blocked
+        assert!(!is_valid_drop_dir_paths(
+            Path::new(r"\\evil\share"),
+            Some(cur),
+            &dragged,
+            true
+        ));
+        assert!(!is_valid_drop_dir_paths(
+            Path::new("C:\\Bad\nDir"),
+            Some(cur),
+            &dragged,
+            true
+        ));
     }
 }

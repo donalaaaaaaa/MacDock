@@ -42,7 +42,9 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
 };
-use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE};
+use windows::Win32::System::Threading::{
+    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+};
 use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures, FOLDERID_Profile,
@@ -193,8 +195,6 @@ pub struct QuickPlace {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuickTarget {
     Location(Location),
-    #[allow(dead_code)]
-    RecycleBin,
 }
 
 #[derive(Clone, Debug)]
@@ -670,8 +670,26 @@ pub fn enumerate_dir(dir: &Path) -> Result<Vec<FsEntry>, String> {
     Ok(entries)
 }
 
+/// Returns `true` if a ZIP central directory entry represents a Unix symlink or special file
+/// (FIFO, char/block device, socket) based on `version_made_by` OS byte and external attributes.
+pub fn is_zip_symlink_or_special(version_made_by_os: u8, external_attrs: u32) -> bool {
+    // 3 = Unix, 19 = macOS (OSX)
+    if matches!(version_made_by_os, 3 | 19) {
+        let mode = (external_attrs >> 16) & 0o170000;
+        // Reject symlinks (0o120000), FIFOs (0o010000), char/block devs (0o020000/0o060000), sockets (0o140000).
+        if matches!(mode, 0o120000 | 0o010000 | 0o020000 | 0o060000 | 0o140000) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pure-Rust zero-dependency ZIP central directory reader for instant archive preview.
 pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
+    scan_zip_central_directory(zip_path).map(|(entries, _)| entries)
+}
+
+fn scan_zip_central_directory(zip_path: &Path) -> Result<(Vec<FsEntry>, bool), String> {
     if is_unc_or_device_path(zip_path) {
         return Err("已阻止访问远程 UNC 或设备路径".to_string());
     }
@@ -720,11 +738,14 @@ pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
     file.read_exact(&mut cd).map_err(|e| e.to_string())?;
 
     let mut entries = Vec::with_capacity((total_entries as usize).min(MAX_ZIP_PREVIEW_ENTRIES).min(1024));
+    let mut has_symlink_or_special = false;
     let mut pos = 0usize;
     while pos + 46 <= cd.len() && entries.len() < MAX_ZIP_PREVIEW_ENTRIES {
         if cd[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
             break;
         }
+        let version_made_by_os = cd[pos + 5];
+        let gp_flags = u16::from_le_bytes([cd[pos + 8], cd[pos + 9]]);
         let mod_time = u16::from_le_bytes([cd[pos + 12], cd[pos + 13]]);
         let mod_date = u16::from_le_bytes([cd[pos + 14], cd[pos + 15]]);
         let comp_size = u32::from_le_bytes([cd[pos + 20], cd[pos + 21], cd[pos + 22], cd[pos + 23]]) as u64;
@@ -732,6 +753,10 @@ pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
         let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
         let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let external_attrs = u32::from_le_bytes([cd[pos + 38], cd[pos + 39], cd[pos + 40], cd[pos + 41]]);
+        if is_zip_symlink_or_special(version_made_by_os, external_attrs) {
+            has_symlink_or_special = true;
+        }
         let Some(name_start) = pos.checked_add(46) else { break };
         let Some(name_end) = name_start.checked_add(name_len) else { break };
         let Some(next_pos) = name_end.checked_add(extra_len).and_then(|v| v.checked_add(comment_len)) else {
@@ -741,7 +766,14 @@ pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
             break;
         }
         let raw_name = &cd[name_start..name_end];
-        let name = String::from_utf8_lossy(raw_name).to_string();
+        let is_utf8 = (gp_flags & 0x0800) != 0;
+        let name = if is_utf8 {
+            String::from_utf8_lossy(raw_name).into_owned()
+        } else if let Ok(s) = std::str::from_utf8(raw_name) {
+            s.to_string()
+        } else {
+            decode_ansi_dropfiles_bytes(raw_name)
+        };
         let is_dir = name.ends_with('/') || name.ends_with('\\');
         let clean_name = name.trim_end_matches(['/', '\\']).to_string();
 
@@ -783,7 +815,41 @@ pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
         pos = next_pos;
     }
 
-    Ok(entries)
+    Ok((entries, has_symlink_or_special))
+}
+
+/// Zero-allocation ASCII case-insensitive ordering (identical to `a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())`).
+#[inline]
+pub fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must already be ASCII-lowercased).
+#[inline]
+pub fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let last_start = hb.len() - nb.len();
+    for i in 0..=last_start {
+        if hb[i].to_ascii_lowercase() == first
+            && hb[i + 1..i + nb.len()]
+                .iter()
+                .zip(&nb[1..])
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Filter & sort indices into `entries` (always keeping folders first!).
@@ -805,7 +871,7 @@ pub fn filter_and_sort(
             if q.is_empty() {
                 return true;
             }
-            e.name.to_ascii_lowercase().contains(&q) || e.type_label.to_ascii_lowercase().contains(&q)
+            contains_ascii_ci(&e.name, &q) || contains_ascii_ci(&e.type_label, &q)
         })
         .map(|(i, _)| i)
         .collect();
@@ -820,16 +886,13 @@ pub fn filter_and_sort(
             _ => {}
         }
         let ord = match sort_key {
-            SortKey::Name => ea.name.to_ascii_lowercase().cmp(&eb.name.to_ascii_lowercase()),
+            SortKey::Name => cmp_ascii_ci(&ea.name, &eb.name),
             SortKey::Modified => ea.modified_filetime.cmp(&eb.modified_filetime),
-            SortKey::Type => ea
-                .type_label
-                .to_ascii_lowercase()
-                .cmp(&eb.type_label.to_ascii_lowercase()),
+            SortKey::Type => cmp_ascii_ci(&ea.type_label, &eb.type_label),
             SortKey::Size => ea.size.cmp(&eb.size),
         };
         let ord = if sort_desc { ord.reverse() } else { ord };
-        ord.then_with(|| ea.name.to_ascii_lowercase().cmp(&eb.name.to_ascii_lowercase()))
+        ord.then_with(|| cmp_ascii_ci(&ea.name, &eb.name))
     });
 
     indices
@@ -947,11 +1010,15 @@ impl DirWatcher {
                     );
                     if let Err(e) = res {
                         if e.code() == ERROR_NOTIFY_ENUM_DIR.to_hresult() {
-                            let target = HWND(hwnd_raw as *mut c_void);
-                            if !target.0.is_null() {
-                                let _ = PostMessageW(target, notify_msg, WPARAM(0), LPARAM(0));
+                            if !stop_flag_bg.load(AtomicOrdering::Acquire) {
+                                let target = HWND(hwnd_raw as *mut c_void);
+                                if !target.0.is_null() {
+                                    let _ = PostMessageW(target, notify_msg, WPARAM(0), LPARAM(0));
+                                }
                             }
-                            thread::sleep(std::time::Duration::from_millis(120));
+                            if WaitForSingleObject(stop_h, 120) == WAIT_OBJECT_0 {
+                                break;
+                            }
                             continue;
                         }
                         if e.code() != ERROR_IO_PENDING.to_hresult() {
@@ -961,7 +1028,7 @@ impl DirWatcher {
 
                     let handles = [stop_h, io_ev];
                     let wait = WaitForMultipleObjects(&handles, false, INFINITE);
-                    if wait == WAIT_OBJECT_0 || stop_flag_bg.load(AtomicOrdering::Acquire) {
+                    if wait.0 != WAIT_OBJECT_0.0 + 1 || stop_flag_bg.load(AtomicOrdering::Acquire) {
                         let _ = CancelIoEx(dir_h, Some(&ov));
                         // Wait until the kernel finishes cancelling the async IRP before
                         // dropping stack-allocated `ov` and `buf` (prevents stack UAF).
@@ -978,20 +1045,28 @@ impl DirWatcher {
                         Err(ref e) if e.code() == ERROR_NOTIFY_ENUM_DIR.to_hresult() => true,
                         Err(_) => false,
                     };
-                    if should_notify {
+                    if should_notify && !stop_flag_bg.load(AtomicOrdering::Acquire) {
                         let target = HWND(hwnd_raw as *mut c_void);
                         if !target.0.is_null() {
                             let _ = PostMessageW(target, notify_msg, WPARAM(0), LPARAM(0));
                         }
-                        // Coalesce burst writes briefly
-                        thread::sleep(std::time::Duration::from_millis(120));
+                        // Coalesce burst writes briefly while remaining instantly cancellable on drop.
+                        if WaitForSingleObject(stop_h, 120) == WAIT_OBJECT_0 {
+                            break;
+                        }
                     }
                 }
 
                 let _ = CloseHandle(io_ev);
                 let _ = CloseHandle(dir_h);
-            })
-            .ok()?;
+            });
+
+        let Ok(worker) = worker else {
+            unsafe {
+                let _ = CloseHandle(stop_event);
+            }
+            return None;
+        };
 
         Some(Self {
             stop_flag,
@@ -1226,6 +1301,9 @@ pub fn delete_items(hwnd: HWND, paths: &[PathBuf], allow_undo: bool) -> Result<(
     if paths.is_empty() {
         return Ok(());
     }
+    if paths.iter().any(|p| is_unc_or_device_path(p) || has_control_chars(p)) {
+        return Err("已阻止删除远程 UNC、设备或非法路径".to_string());
+    }
     let from = wide_zz_paths(paths);
     let flags = if allow_undo {
         (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING).0 as u16
@@ -1262,12 +1340,24 @@ pub fn is_reparse_point(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn has_control_chars(path: &Path) -> bool {
+pub(crate) fn has_control_chars(path: &Path) -> bool {
     path.to_string_lossy().chars().any(|c| c.is_control())
 }
 
+/// Format a relative member filename for Windows `tar.exe` (bsdtar):
+/// bsdtar interprets `@file` as an archive-inclusion directive even after `--`, so prefix
+/// names starting with `@` or `-` with `./` to force literal member path handling.
+pub fn format_tar_member_arg(name: &str) -> String {
+    if name.starts_with('@') || name.starts_with('-') {
+        format!("./{name}")
+    } else {
+        name.to_string()
+    }
+}
+
 /// Validate that all ZIP entry paths are strictly relative and free of zip-slip (`..`),
-/// rooted slashes, drive prefixes, UNC/device prefixes, and control characters.
+/// rooted slashes, drive prefixes, UNC/device prefixes, reserved Windows device names,
+/// and control characters.
 pub fn validate_zip_extract_safe(entry_names: &[&str]) -> Result<(), String> {
     for &raw in entry_names {
         if raw.is_empty() || raw.chars().any(|c| c.is_control()) {
@@ -1285,6 +1375,12 @@ pub fn validate_zip_extract_safe(entry_names: &[&str]) -> Result<(), String> {
         for comp in raw.split(['/', '\\']) {
             if comp == ".." {
                 return Err(format!("检测到目录穿越路径（Zip-Slip）「{raw}」，已中止解压"));
+            }
+            if !comp.is_empty() {
+                let stem = comp.split('.').next().unwrap_or(comp).trim_end();
+                if is_reserved_windows_device_name(stem) {
+                    return Err(format!("压缩包包含 Windows 保留设备名「{raw}」，已中止解压"));
+                }
             }
         }
     }
@@ -1383,8 +1479,11 @@ pub fn extract_zip_to_folder(zip_path: &Path) -> Result<PathBuf, String> {
         return Err("压缩包所在目录无效或为受限路径".to_string());
     }
 
-    // Pre-scan entries to reject zip-slip / absolute / UNC paths BEFORE invoking tar.exe
-    let entries = enumerate_zip_entries(zip_path)?;
+    // Pre-scan entries to reject zip-slip / symlinks / absolute / UNC paths BEFORE invoking tar.exe
+    let (entries, has_symlink_or_special) = scan_zip_central_directory(zip_path)?;
+    if has_symlink_or_special {
+        return Err("压缩包包含符号链接或特殊文件条目，已中止解压".to_string());
+    }
     if entries.len() >= MAX_ZIP_PREVIEW_ENTRIES {
         return Err("压缩包条目过多，无法完成安全预检，请使用外部程序解压".to_string());
     }
@@ -1485,7 +1584,7 @@ pub fn compress_paths_to_zip(paths: &[PathBuf], dest_dir: &Path) -> Result<PathB
         .arg(dest_dir)
         .arg("--");
     for name in &rel_names {
-        cmd.arg(name);
+        cmd.arg(format_tar_member_arg(name));
     }
 
     match cmd.output() {
@@ -1525,7 +1624,7 @@ pub fn paths_on_same_drive(paths: &[PathBuf], dest_dir: &Path) -> bool {
     !paths.is_empty() && paths.iter().all(|p| drive_letter_ascii(p) == Some(dest_drv))
 }
 
-fn transfer_path_key(path: &Path) -> PathBuf {
+pub(crate) fn transfer_path_key(path: &Path) -> PathBuf {
     PathBuf::from(normalize_dir_path(path).to_string_lossy().to_lowercase())
 }
 
@@ -1724,6 +1823,9 @@ pub fn rename_item(old_path: &Path, new_name: &str) -> Result<PathBuf, String> {
 const CF_HDROP_FMT: u32 = 15;
 /// Standard Win32 `DROPFILES` struct size (`pFiles: u32`, `pt: POINT`, `fNC: BOOL`, `fWide: BOOL`).
 const DROPFILES_HEADER_SIZE: usize = 20;
+/// Defensive caps on untrusted `CF_HDROP` clipboard payloads to prevent OOM.
+pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CLIPBOARD_PATHS: usize = 10_000;
 /// Shell `DROPEFFECT_COPY` (1) vs `DROPEFFECT_MOVE` (2) for `Preferred DropEffect`.
 pub const DROPEFFECT_COPY: u32 = 1;
 pub const DROPEFFECT_MOVE: u32 = 2;
@@ -1778,7 +1880,7 @@ fn decode_ansi_dropfiles_bytes(part: &[u8]) -> String {
 
 /// Deserialize a Win32 `DROPFILES` byte buffer (wide UTF-16LE or legacy ANSI) into paths.
 pub fn deserialize_dropfiles_wide(buf: &[u8]) -> Option<Vec<PathBuf>> {
-    if buf.len() < DROPFILES_HEADER_SIZE {
+    if buf.len() < DROPFILES_HEADER_SIZE || buf.len() > MAX_CLIPBOARD_BYTES {
         return None;
     }
     let p_files = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
@@ -1792,7 +1894,7 @@ pub fn deserialize_dropfiles_wide(buf: &[u8]) -> Option<Vec<PathBuf>> {
     if f_wide != 0 {
         let mut units = Vec::new();
         let mut idx = 0usize;
-        while idx + 1 < payload.len() {
+        while idx + 1 < payload.len() && paths.len() < MAX_CLIPBOARD_PATHS {
             let u = u16::from_le_bytes([payload[idx], payload[idx + 1]]);
             idx += 2;
             if u == 0 {
@@ -1808,7 +1910,7 @@ pub fn deserialize_dropfiles_wide(buf: &[u8]) -> Option<Vec<PathBuf>> {
                 units.push(u);
             }
         }
-        if !units.is_empty() {
+        if !units.is_empty() && paths.len() < MAX_CLIPBOARD_PATHS {
             let s = String::from_utf16_lossy(&units);
             if !s.is_empty() {
                 paths.push(PathBuf::from(s));
@@ -1816,7 +1918,7 @@ pub fn deserialize_dropfiles_wide(buf: &[u8]) -> Option<Vec<PathBuf>> {
         }
     } else {
         for part in payload.split(|&b| b == 0) {
-            if part.is_empty() {
+            if part.is_empty() || paths.len() >= MAX_CLIPBOARD_PATHS {
                 break;
             }
             let s = decode_ansi_dropfiles_bytes(part);
@@ -1921,7 +2023,7 @@ pub fn read_system_clipboard_files(hwnd: HWND) -> Option<FileClipboard> {
         }
         let hg = HGLOBAL(h_drop.0);
         let sz = GlobalSize(hg);
-        if sz < DROPFILES_HEADER_SIZE {
+        if !(DROPFILES_HEADER_SIZE..=MAX_CLIPBOARD_BYTES).contains(&sz) {
             return None;
         }
         let ptr = GlobalLock(hg);
@@ -2508,5 +2610,50 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_member_arg_guards_against_bsdtar_at_and_dash_injection() {
+        assert_eq!(format_tar_member_arg("normal.txt"), "normal.txt");
+        assert_eq!(format_tar_member_arg("中文 文件.docx"), "中文 文件.docx");
+        assert_eq!(format_tar_member_arg("@evil.zip"), "./@evil.zip");
+        assert_eq!(format_tar_member_arg("-rf"), "./-rf");
+        assert_eq!(format_tar_member_arg("--checkpoint-action=exec=calc"), "./--checkpoint-action=exec=calc");
+    }
+
+    #[test]
+    fn zip_symlink_and_reserved_device_name_guards_work() {
+        // Unix symlink (S_IFLNK = 0o120000) and FIFO (0o010000) must be rejected
+        assert!(is_zip_symlink_or_special(3, 0o120777 << 16));
+        assert!(is_zip_symlink_or_special(19, 0o120755 << 16));
+        assert!(is_zip_symlink_or_special(3, 0o010644 << 16));
+        // Regular Unix file (0o100644) and directory (0o040755) are allowed
+        assert!(!is_zip_symlink_or_special(3, 0o100644 << 16));
+        assert!(!is_zip_symlink_or_special(3, 0o040755 << 16));
+        // DOS/NTFS made_by (0 / 10) is not interpreted as Unix mode
+        assert!(!is_zip_symlink_or_special(0, 0o120777 << 16));
+
+        // Reserved Windows device names inside ZIP paths must be rejected
+        for bad in ["CON", "sub/NUL.txt", "a\\COM1.log", "PRN/file.txt", "aux"] {
+            assert!(
+                validate_zip_extract_safe(&[bad]).is_err(),
+                "expected reserved device name rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_ci_helpers_and_clipboard_caps_work() {
+        assert_eq!(cmp_ascii_ci("Alpha.TXT", "alpha.txt"), Ordering::Equal);
+        assert_eq!(cmp_ascii_ci("Beta", "alpha"), Ordering::Greater);
+        assert_eq!(cmp_ascii_ci("报告A.pdf", "报告a.pdf"), Ordering::Equal);
+        assert!(contains_ascii_ci("MacExplorer_Report.PDF", "report.pdf"));
+        assert!(contains_ascii_ci("项目文档_Alpha", "alpha"));
+        assert!(contains_ascii_ci("项目文档_Alpha", "文档"));
+        assert!(!contains_ascii_ci("short", "longer_needle"));
+
+        // Oversized DROPFILES buffer is rejected cleanly
+        let huge = vec![0u8; MAX_CLIPBOARD_BYTES + 1];
+        assert_eq!(deserialize_dropfiles_wide(&huge), None);
     }
 }
