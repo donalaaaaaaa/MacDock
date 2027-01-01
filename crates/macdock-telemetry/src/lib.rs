@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod gpu;
+pub mod network;
 pub mod process;
 pub mod services;
 pub mod startup;
