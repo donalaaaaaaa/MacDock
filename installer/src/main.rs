@@ -1,17 +1,26 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs;
+use std::io::ErrorKind;
+use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, COLORREF, HANDLE, HLOCAL, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetStockObject, InvalidateRect,
     SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
     FF_SWISS, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT, WHITE_BRUSH,
+};
+use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows::Win32::Security::{
+    GetTokenInformation, IsWellKnownSid, TokenElevation, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
@@ -22,7 +31,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, CREATE_NO_WINDOW};
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
 };
@@ -34,7 +43,7 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, FindWindowW,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, FindWindowExW,
     GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW,
     LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowLongPtrW,
     SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
@@ -43,6 +52,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 const APP_NAME: &str = "MacDock";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -252,28 +263,342 @@ fn build_self_delete_cmd_arg(uninst: &Path, install_dir: &Path) -> Result<String
     ))
 }
 
+#[inline]
+fn is_reparse_point_attrs(attrs: u32) -> bool {
+    (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_symlink() || is_reparse_point_attrs(meta.file_attributes()),
+        Err(_) => false,
+    }
+}
+
+fn ensure_not_reparse_point(path: &Path) -> Result<(), String> {
+    if is_reparse_point(path) {
+        return Err(format!(
+            "检测到符号链接或 NTFS 联接点，已拒绝操作: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Walks `path` and its existing ancestors (excluding drive roots) to ensure no NTFS junction
+/// or symlink exists along the target directory chain.
+fn ensure_path_chain_no_reparse(path: &Path) -> Result<(), String> {
+    for anc in path.ancestors() {
+        if anc.parent().is_none() {
+            break;
+        }
+        ensure_not_reparse_point(anc)?;
+    }
+    Ok(())
+}
+
+fn is_regular_non_reparse_file(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            meta.is_file()
+                && !meta.file_type().is_symlink()
+                && !is_reparse_point_attrs(meta.file_attributes())
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_process_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+fn verify_owner_trusted(path: &Path) -> Result<(), String> {
+    let wpath = to_wide(&path.to_string_lossy());
+    unsafe {
+        let mut owner_sid = PSID::default();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        let status = GetNamedSecurityInfoW(
+            PCWSTR(wpath.as_ptr()),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner_sid),
+            None,
+            None,
+            None,
+            &mut sd,
+        );
+        if status.is_err() {
+            if !sd.0.is_null() {
+                let _ = LocalFree(HLOCAL(sd.0));
+            }
+            return Err(format!("无法验证路径所有者安全描述符: {}", path.display()));
+        }
+        let trusted = !owner_sid.0.is_null()
+            && (IsWellKnownSid(owner_sid, WinBuiltinAdministratorsSid).as_bool()
+                || IsWellKnownSid(owner_sid, WinLocalSystemSid).as_bool());
+        if !sd.0.is_null() {
+            let _ = LocalFree(HLOCAL(sd.0));
+        }
+        if trusted {
+            Ok(())
+        } else {
+            Err(format!(
+                "提权模式下拒绝信任非管理员/SYSTEM 所有的路径: {}",
+                path.display()
+            ))
+        }
+    }
+}
+
+fn program_files_roots() -> Vec<String> {
+    let mut roots = Vec::new();
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.trim().is_empty() {
+                roots.push(v);
+            }
+        }
+    }
+    if roots.is_empty() {
+        roots.push(r"C:\Program Files".to_string());
+        roots.push(r"C:\Program Files (x86)".to_string());
+    }
+    roots
+}
+
+/// Returns `true` only when `path` is a strict subdirectory beneath an ACL-protected Program Files root.
+fn is_elevated_safe_install_location(path: &Path, pf_roots: &[String]) -> bool {
+    let Some((drive, segs)) = normalize_win_path_for_check(&path.to_string_lossy()) else {
+        return false;
+    };
+    if segs.len() < 2 {
+        return false;
+    }
+    let norm = format_normalized_win_path(drive, &segs);
+    for root in pf_roots {
+        if let Some((rd, rsegs)) = normalize_win_path_for_check(root) {
+            if !rsegs.is_empty() {
+                let root_norm = format_normalized_win_path(rd, &rsegs);
+                if norm.starts_with(&format!("{root_norm}\\")) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolves `MacDock.exe` strictly from the uninstaller's own directory (`self_exe.parent()`),
+/// never from untrusted HKCU registry entries, rejecting invalid dirs, reparse points, and non-regular files.
+fn resolve_trusted_restore_exe_with<FV, FR, FF>(
+    self_exe: &Path,
+    validate_dir: FV,
+    is_reparse: FR,
+    is_regular_file: FF,
+) -> Option<PathBuf>
+where
+    FV: Fn(&Path) -> Result<(), String>,
+    FR: Fn(&Path) -> bool,
+    FF: Fn(&Path) -> bool,
+{
+    let self_dir = self_exe.parent()?;
+    validate_dir(self_dir).ok()?;
+    if is_reparse(self_dir) {
+        return None;
+    }
+    let candidate = self_dir.join("MacDock.exe");
+    if is_reparse(&candidate) || !is_regular_file(&candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn resolve_trusted_restore_exe(self_exe: &Path) -> Option<PathBuf> {
+    let self_dir = self_exe.parent()?;
+    if ensure_path_chain_no_reparse(self_dir).is_err() {
+        return None;
+    }
+    let candidate = resolve_trusted_restore_exe_with(
+        self_exe,
+        validate_install_dir,
+        is_reparse_point,
+        is_regular_non_reparse_file,
+    )?;
+    if is_process_elevated()
+        && (verify_owner_trusted(self_dir).is_err() || verify_owner_trusted(&candidate).is_err())
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+fn check_ifeo_disable_result(
+    res: Result<macdock_ipc::ifeo::IfeoDisableReport, macdock_ipc::ifeo::IfeoError>,
+) -> Option<String> {
+    match res {
+        Ok(report) => {
+            if report.needs_elevation {
+                Some(
+                    "清理任务管理器 IFEO 接管需要管理员权限，请以管理员身份重新运行卸载程序，或双击「恢复原生任务管理器_IFEO.reg」恢复。"
+                        .to_string(),
+                )
+            } else if report.manifest_remaining > 0 {
+                Some(format!(
+                    "任务管理器 IFEO 恢复清单仍有 {} 项未能还原。",
+                    report.manifest_remaining
+                ))
+            } else {
+                None
+            }
+        }
+        Err(e) => Some(format!("清理任务管理器 IFEO 接管失败: {e}")),
+    }
+}
+
+fn check_explorer_l2_disable_result(
+    res: Result<macdock_ipc::explorer_l2::ExplorerL2DisableReport, macdock_ipc::explorer_l2::ExplorerL2Error>,
+) -> Option<String> {
+    match res {
+        Ok(report) => {
+            if report.manifest_remaining > 0 {
+                Some(format!(
+                    "文件资源管理器接管恢复清单仍有 {} 项未能还原。",
+                    report.manifest_remaining
+                ))
+            } else {
+                None
+            }
+        }
+        Err(e) => Some(format!("恢复文件资源管理器接管失败: {e}")),
+    }
+}
+
+fn remove_file_retry(path: &Path) -> Result<(), String> {
+    let mut last_err = None;
+    for _ in 0..8 {
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        }
+    }
+    Err(format!(
+        "无法删除文件 {}: {}",
+        path.display(),
+        last_err.map(|e| e.to_string()).unwrap_or_default()
+    ))
+}
+
+/// Safely removes an allowlisted subdirectory without EVER traversing NTFS junctions or symlinks.
+fn remove_dir_no_reparse(dir: &Path, failures: &mut Vec<String>) {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(e) => {
+            failures.push(format!("无法读取目录元数据 {}: {e}", dir.display()));
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() || is_reparse_point_attrs(meta.file_attributes()) {
+        if let Err(e) = fs::remove_dir(dir).or_else(|_| fs::remove_file(dir)) {
+            if e.kind() != ErrorKind::NotFound {
+                failures.push(format!("无法移除符号链接/联接点 {}: {e}", dir.display()));
+            }
+        }
+        return;
+    }
+    if !meta.is_dir() {
+        if let Err(e) = remove_file_retry(dir) {
+            failures.push(e);
+        }
+        return;
+    }
+
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                match fs::symlink_metadata(&p) {
+                    Ok(em) => {
+                        if em.file_type().is_symlink() || is_reparse_point_attrs(em.file_attributes()) {
+                            if let Err(e) = fs::remove_dir(&p).or_else(|_| fs::remove_file(&p)) {
+                                if e.kind() != ErrorKind::NotFound {
+                                    failures.push(format!("无法移除符号链接/联接点 {}: {e}", p.display()));
+                                }
+                            }
+                        } else if em.is_dir() {
+                            remove_dir_no_reparse(&p, failures);
+                        } else if let Err(e) = remove_file_retry(&p) {
+                            failures.push(e);
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => failures.push(format!("无法读取文件元数据 {}: {e}", p.display())),
+                }
+            }
+        }
+        Err(e) => {
+            failures.push(format!("无法遍历目录 {}: {e}", dir.display()));
+            return;
+        }
+    }
+
+    if let Err(e) = fs::remove_dir(dir) {
+        if e.kind() != ErrorKind::NotFound {
+            failures.push(format!("无法删除目录 {}: {e}", dir.display()));
+        }
+    }
+}
+
 fn remove_allowlisted_contents(install_dir: &Path, skip_uninstall_exe: bool) -> Result<bool, String> {
+    ensure_not_reparse_point(install_dir)?;
+    let mut failures = Vec::new();
+
     for &name in UNINSTALL_ALLOWLIST_FILES {
         if skip_uninstall_exe && name.eq_ignore_ascii_case("Uninstall.exe") {
             continue;
         }
         let target = install_dir.join(name);
-        if let Ok(meta) = fs::symlink_metadata(&target) {
-            if !meta.is_dir() {
-                let _ = fs::remove_file(&target);
+        match fs::symlink_metadata(&target) {
+            Ok(meta) => {
+                if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point_attrs(meta.file_attributes()) {
+                    if let Err(e) = remove_file_retry(&target) {
+                        failures.push(e);
+                    }
+                }
             }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => failures.push(format!("无法读取文件元数据 {}: {e}", target.display())),
         }
     }
 
     for &dir_name in UNINSTALL_ALLOWLIST_DIRS {
         let sub = install_dir.join(dir_name);
-        if let Ok(meta) = fs::symlink_metadata(&sub) {
-            if meta.file_type().is_symlink() {
-                let _ = fs::remove_dir(&sub).or_else(|_| fs::remove_file(&sub));
-            } else if meta.is_dir() {
-                let _ = fs::remove_dir_all(&sub);
-            }
-        }
+        remove_dir_no_reparse(&sub, &mut failures);
+    }
+
+    if !failures.is_empty() {
+        return Err(failures.join("\n"));
     }
 
     if !skip_uninstall_exe {
@@ -281,7 +606,11 @@ fn remove_allowlisted_contents(install_dir: &Path, skip_uninstall_exe: bool) -> 
             .map(|mut rd| rd.next().is_none())
             .unwrap_or(false);
         if is_empty {
-            let _ = fs::remove_dir(install_dir);
+            if let Err(e) = fs::remove_dir(install_dir) {
+                if e.kind() != ErrorKind::NotFound {
+                    return Err(format!("无法删除安装目录 {}: {e}", install_dir.display()));
+                }
+            }
             return Ok(true);
         }
     }
@@ -376,23 +705,51 @@ fn write_reg_dword(hkey: HKEY, name: PCWSTR, val: u32) -> Result<(), String> {
 fn read_existing_install_dir() -> Option<PathBuf> {
     let p = read_reg_sz(UNINSTALL_SUBKEY, w!("InstallLocation"))?;
     let pb = PathBuf::from(p);
-    (validate_install_dir(&pb).is_ok() && pb.join("MacDock.exe").is_file()).then_some(pb)
+    if validate_install_dir(&pb).is_err() || ensure_path_chain_no_reparse(&pb).is_err() {
+        return None;
+    }
+    if !is_regular_non_reparse_file(&pb.join("MacDock.exe")) {
+        return None;
+    }
+    // When running elevated, never blindly reuse an unprivileged HKCU InstallLocation
+    // unless it resides under an ACL-protected Program Files root and is owned by Admin/SYSTEM.
+    if is_process_elevated()
+        && (!is_elevated_safe_install_location(&pb, &program_files_roots())
+            || verify_owner_trusted(&pb).is_err())
+    {
+        return None;
+    }
+    Some(pb)
 }
 
-fn stop_running_macdock() {
+fn stop_running_apps() {
+    const WINDOW_CLASSES: [PCWSTR; 3] = [
+        w!("WinBarACtrl"),
+        w!("MacTaskMgrGlassWnd"),
+        w!("MacExplorerGlassWnd"),
+    ];
     unsafe {
-        if let Ok(hwnd) = FindWindowW(w!("WinBarACtrl"), None) {
-            if !hwnd.0.is_null() {
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                let deadline = Instant::now() + Duration::from_millis(3000);
-                while Instant::now() < deadline {
-                    if !IsWindow(hwnd).as_bool() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+        let mut hwnds = Vec::new();
+        for cls in WINDOW_CLASSES {
+            let mut prev = HWND::default();
+            while let Ok(hwnd) = FindWindowExW(HWND::default(), prev, cls, PCWSTR::null()) {
+                if hwnd.0.is_null() {
+                    break;
                 }
-                std::thread::sleep(Duration::from_millis(120));
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                hwnds.push(hwnd);
+                prev = hwnd;
             }
+        }
+        if !hwnds.is_empty() {
+            let deadline = Instant::now() + Duration::from_millis(3000);
+            while Instant::now() < deadline {
+                if hwnds.iter().all(|&h| !IsWindow(h).as_bool()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::thread::sleep(Duration::from_millis(120));
         }
     }
 }
@@ -432,6 +789,10 @@ fn create_shortcut(
 }
 
 fn write_file_retry(path: &Path, data: &[u8]) -> Result<(), String> {
+    ensure_not_reparse_point(path)?;
+    if let Some(parent) = path.parent() {
+        ensure_not_reparse_point(parent)?;
+    }
     let mut last_err = None;
     for _ in 0..12 {
         match fs::write(path, data) {
@@ -461,11 +822,15 @@ struct InstallOpts {
 
 fn perform_install(opts: &InstallOpts) -> Result<(), String> {
     validate_install_dir(&opts.dir)?;
-    stop_running_macdock();
+    ensure_path_chain_no_reparse(&opts.dir)?;
+    stop_running_apps();
 
     fs::create_dir_all(&opts.dir).map_err(|e| format!("创建安装目录失败: {e}"))?;
+    ensure_path_chain_no_reparse(&opts.dir)?;
     let nilesoft_dir = opts.dir.join("nilesoft");
+    ensure_not_reparse_point(&nilesoft_dir)?;
     fs::create_dir_all(&nilesoft_dir).map_err(|e| format!("创建 nilesoft 目录失败: {e}"))?;
+    ensure_not_reparse_point(&nilesoft_dir)?;
 
     let exe_dst = opts.dir.join("MacDock.exe");
     write_file_retry(&exe_dst, PAYLOAD_EXE)?;
@@ -605,6 +970,12 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
     }
 
     if opts.launch_after {
+        ensure_path_chain_no_reparse(&opts.dir)?;
+        ensure_not_reparse_point(&exe_dst)?;
+        if is_process_elevated() {
+            verify_owner_trusted(&opts.dir)?;
+            verify_owner_trusted(&exe_dst)?;
+        }
         unsafe {
             let op = to_wide("open");
             let file = to_wide(&exe_dst.to_string_lossy());
@@ -624,22 +995,29 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
 }
 
 fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Result<(), String> {
-    stop_running_macdock();
+    stop_running_apps();
 
     let install_dir = explicit_dir
         .or_else(read_existing_install_dir)
         .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
         .ok_or_else(|| "未找到已安装的 MacDock 目录".to_string())?;
     validate_install_dir(&install_dir)?;
+    ensure_path_chain_no_reparse(&install_dir)?;
 
-    // Guarantee native Win11 taskbar is restored
-    let exe_path = install_dir.join("MacDock.exe");
-    if exe_path.is_file() {
-        let _ = Command::new(&exe_path)
+    // SECURITY (P0): NEVER execute MacDock.exe from the unprivileged HKCU InstallLocation!
+    // Resolve MacDock.exe strictly from the uninstaller's own executable directory after
+    // verifying directory trust and non-reparse-point safety.
+    if let Some(trusted_restore_exe) = std::env::current_exe()
+        .ok()
+        .and_then(|cur| resolve_trusted_restore_exe(&cur))
+    {
+        let _ = Command::new(&trusted_restore_exe)
             .arg("--restore")
             .creation_flags(CREATE_NO_WINDOW.0)
             .status();
     }
+
+    let mut failures: Vec<String> = Vec::new();
 
     if touch_system {
         if let Some(desktop) = known_folder(&FOLDERID_Desktop) {
@@ -664,11 +1042,21 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
             let _ = RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL_SUBKEY);
         }
 
-        // Best-effort dual-view (64-bit + WOW6432Node) HKLM IFEO cleanup for taskmgr.exe
         let manifest_path = std::env::var_os("APPDATA")
             .map(|a| macdock_ipc::restore::RestoreManifest::manifest_path(&PathBuf::from(a).join("WinBarA")))
             .unwrap_or_else(|| install_dir.join("data").join("restore_manifest.json"));
-        let _ = macdock_ipc::ifeo::disable_taskmgr_ifeo(&manifest_path);
+
+        // Dual-view (64-bit + WOW6432Node) HKLM IFEO cleanup for taskmgr.exe
+        if let Some(err) = check_ifeo_disable_result(macdock_ipc::ifeo::disable_taskmgr_ifeo(&manifest_path)) {
+            failures.push(err);
+        }
+
+        // HKCU Directory & Drive L2 Explorer takeover rollback
+        if let Some(err) =
+            check_explorer_l2_disable_result(macdock_ipc::explorer_l2::disable_explorer_l2(&manifest_path))
+        {
+            failures.push(err);
+        }
     }
 
     // Delete only explicitly allowlisted MacDock files and directories; preserve unrelated user files.
@@ -679,9 +1067,11 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
         .zip(fs::canonicalize(&install_dir).ok())
         .is_some_and(|(cur, dir)| cur.starts_with(&dir));
 
-    remove_allowlisted_contents(&install_dir, running_from_inside)?;
+    if let Err(err) = remove_allowlisted_contents(&install_dir, running_from_inside) {
+        failures.push(err);
+    }
 
-    if running_from_inside {
+    if running_from_inside && ensure_not_reparse_point(&install_dir).is_ok() {
         if let Ok(raw) = build_self_delete_cmd_arg(&uninst, &install_dir) {
             let _ = Command::new(system_cmd_exe())
                 .current_dir(std::env::temp_dir())
@@ -689,6 +1079,10 @@ fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Resul
                 .creation_flags(CREATE_NO_WINDOW.0)
                 .spawn();
         }
+    }
+
+    if !failures.is_empty() {
+        return Err(failures.join("\n"));
     }
 
     Ok(())
@@ -1548,5 +1942,128 @@ mod tests {
         assert!(cmd.contains("\"C:\\Program Files\\MacDock\\Uninstall.exe\""));
         assert!(cmd.contains("rmdir \"C:\\Program Files\\MacDock\""));
         assert!(!cmd.contains("rmdir /S"), "self-delete must not use rmdir /S");
+    }
+
+    #[test]
+    fn uninstaller_restore_exe_trust_rejects_invalid_and_reparse_paths() {
+        let self_exe = Path::new(r"C:\Program Files\MacDock\Uninstall.exe");
+
+        // Valid trusted sibling MacDock.exe accepted
+        let trusted = resolve_trusted_restore_exe_with(
+            self_exe,
+            |p| test_env_validate(&p.to_string_lossy()),
+            |_| false,
+            |_| true,
+        );
+        assert_eq!(trusted, Some(PathBuf::from(r"C:\Program Files\MacDock\MacDock.exe")));
+
+        // Directory is a reparse point / junction -> rejected
+        let reparse_dir = resolve_trusted_restore_exe_with(
+            self_exe,
+            |p| test_env_validate(&p.to_string_lossy()),
+            |p| p == Path::new(r"C:\Program Files\MacDock"),
+            |_| true,
+        );
+        assert!(reparse_dir.is_none());
+
+        // MacDock.exe itself is a symlink / reparse point -> rejected
+        let reparse_exe = resolve_trusted_restore_exe_with(
+            self_exe,
+            |p| test_env_validate(&p.to_string_lossy()),
+            |p| p == Path::new(r"C:\Program Files\MacDock\MacDock.exe"),
+            |_| true,
+        );
+        assert!(reparse_exe.is_none());
+
+        // Dangerous parent directory (e.g. C:\Windows\Uninstall.exe) -> rejected
+        let bad_dir = resolve_trusted_restore_exe_with(
+            Path::new(r"C:\Windows\Uninstall.exe"),
+            |p| test_env_validate(&p.to_string_lossy()),
+            |_| false,
+            |_| true,
+        );
+        assert!(bad_dir.is_none());
+
+        // Missing or non-regular MacDock.exe -> rejected
+        let missing_exe = resolve_trusted_restore_exe_with(
+            self_exe,
+            |p| test_env_validate(&p.to_string_lossy()),
+            |_| false,
+            |_| false,
+        );
+        assert!(missing_exe.is_none());
+    }
+
+    #[test]
+    fn elevated_install_location_trust_rejects_user_writable_and_root_paths() {
+        let pf = vec![
+            r"C:\Program Files".to_string(),
+            r"C:\Program Files (x86)".to_string(),
+        ];
+        assert!(is_elevated_safe_install_location(
+            Path::new(r"C:\Program Files\MacDock"),
+            &pf
+        ));
+        assert!(is_elevated_safe_install_location(
+            Path::new(r"c:\program files (x86)\MacDock"),
+            &pf
+        ));
+        for untrusted in [
+            r"C:\Program Files",
+            r"C:\Users\Alice\AppData\Local\Programs\MacDock",
+            r"C:\Users\Public\MacDock",
+            r"\\attacker\share\MacDock",
+            r"C:\Program Files\..\Users\Alice\MacDock",
+        ] {
+            assert!(
+                !is_elevated_safe_install_location(Path::new(untrusted), &pf),
+                "expected elevated trust guard to reject {untrusted:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reparse_point_attribute_guard_detects_junctions_and_symlinks() {
+        assert!(is_reparse_point_attrs(FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(is_reparse_point_attrs(0x0010 | FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(!is_reparse_point_attrs(0x0010)); // normal directory
+        assert!(!is_reparse_point_attrs(0x0020)); // normal archive file
+    }
+
+    #[test]
+    fn uninstall_error_reporting_surfaces_ifeo_elevation_and_explorer_l2_failures() {
+        let elev_report = macdock_ipc::ifeo::IfeoDisableReport {
+            manifest_restored: 0,
+            manifest_remaining: 1,
+            cleared_native64: false,
+            cleared_wow6432: false,
+            needs_elevation: true,
+        };
+        assert!(check_ifeo_disable_result(Ok(elev_report)).is_some());
+
+        let ok_ifeo = macdock_ipc::ifeo::IfeoDisableReport {
+            manifest_restored: 2,
+            manifest_remaining: 0,
+            cleared_native64: true,
+            cleared_wow6432: true,
+            needs_elevation: false,
+        };
+        assert!(check_ifeo_disable_result(Ok(ok_ifeo)).is_none());
+
+        let partial_l2 = macdock_ipc::explorer_l2::ExplorerL2DisableReport {
+            manifest_restored: 1,
+            manifest_remaining: 1,
+            cleared_directory: true,
+            cleared_drive: false,
+        };
+        assert!(check_explorer_l2_disable_result(Ok(partial_l2)).is_some());
+
+        let ok_l2 = macdock_ipc::explorer_l2::ExplorerL2DisableReport {
+            manifest_restored: 2,
+            manifest_remaining: 0,
+            cleared_directory: true,
+            cleared_drive: true,
+        };
+        assert!(check_explorer_l2_disable_result(Ok(ok_l2)).is_none());
     }
 }
