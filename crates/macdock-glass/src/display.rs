@@ -66,8 +66,13 @@ impl Display {
 
     pub fn all() -> Vec<Self> {
         unsafe extern "system" fn cb(hm: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
-            let out = &mut *(lp.0 as *mut Vec<Display>);
-            out.push(Display::from_monitor(hm));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if lp.0 == 0 {
+                    return;
+                }
+                let out = &mut *(lp.0 as *mut Vec<Display>);
+                out.push(Display::from_monitor(hm));
+            }));
             BOOL(1)
         }
         let mut out = Vec::new();

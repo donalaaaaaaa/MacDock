@@ -2231,7 +2231,9 @@ impl App {
 
         for (idx, item) in self.items.iter().enumerate() {
             if self.dock_dragging && idx == self.drag_from_idx {
-                let clamped_x = (pad + self.drag_cursor_x).clamp(apps_x0 + slot_w * 0.5, pad + pw - pad_x - slot_w * 0.5);
+                let lo = apps_x0 + slot_w * 0.5;
+                let hi = pad + pw - pad_x - slot_w * 0.5;
+                let clamped_x = clamp_drag_center_x(pad + self.drag_cursor_x, lo, hi);
                 dragged_overlay = Some((idx, clamped_x));
                 continue;
             }
@@ -4573,9 +4575,9 @@ impl App {
         }
         self.dock_cursor = Some((x, y));
 
-        // Check if user is dragging an app icon to reorder
+        // Check if user is dragging an app icon to reorder (never drag when <= 1 item)
         if let Some(pidx) = self.dock_pressed_idx {
-            if pidx >= 0 && (pidx as usize) < self.items.len() {
+            if self.items.len() > 1 && pidx >= 0 && (pidx as usize) < self.items.len() {
                 if !self.dock_dragging && (x - self.dock_press_x).abs() >= DRAG_THRESHOLD_DIP * self.display.scale {
                     self.dock_dragging = true;
                     self.drag_from_idx = pidx as usize;
@@ -5422,6 +5424,7 @@ impl App {
             let com = unsafe { CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok() };
             let devs = sysctl::list_bluetooth_devices();
             if com {
+                sysctl::clear_audio_cache();
                 unsafe { CoUninitialize() };
             }
             if let Ok(mut g) = slot.lock() {
@@ -5694,6 +5697,7 @@ impl App {
                                 };
                                 let devs = sysctl::list_bluetooth_devices();
                                 if com {
+                                    sysctl::clear_audio_cache();
                                     unsafe { CoUninitialize() };
                                 }
                                 if let Ok(mut g) = bslot.lock() {
@@ -6083,9 +6087,23 @@ fn resolve_system_binary(name: &str, in_windows_dir: bool) -> String {
     name.to_string()
 }
 
-fn resolve_wt_exe() -> String {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let candidate = std::path::PathBuf::from(local)
+/// Safely clamp a dragged icon's center X coordinate without panicking if fractional DPI
+/// rounding makes `hi < lo` (e.g. custom 105%/115%/130% scales or single-item docks).
+fn clamp_drag_center_x(x: f32, lo: f32, hi: f32) -> f32 {
+    let hi = hi.max(lo);
+    if x.is_finite() {
+        x.clamp(lo, hi)
+    } else {
+        lo
+    }
+}
+
+fn resolve_wt_exe_with(
+    local_appdata: Option<&std::path::Path>,
+    system_root: Option<&std::path::Path>,
+) -> String {
+    if let Some(local) = local_appdata {
+        let candidate = local
             .join("Microsoft")
             .join("WindowsApps")
             .join("wt.exe");
@@ -6093,7 +6111,19 @@ fn resolve_wt_exe() -> String {
             return candidate.to_string_lossy().into_owned();
         }
     }
-    "wt.exe".to_string()
+    let root = system_root
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows".to_string());
+    format!("{}\\System32\\cmd.exe", root.trim_end_matches(['\\', '/']))
+}
+
+fn resolve_wt_exe() -> String {
+    let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    let sysroot = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(std::path::PathBuf::from);
+    resolve_wt_exe_with(local.as_deref(), sysroot.as_deref())
 }
 
 /// Safely validate a notification's `PrimaryId` / AUMID before launching or probing the filesystem.
@@ -6428,63 +6458,69 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 unsafe extern "system" fn hit_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_MOUSEACTIVATE {
-        return LRESULT(MA_NOACTIVATE as isize);
-    }
-    let role = ROLES.with(|r| {
-        r.try_borrow()
-            .ok()
-            .and_then(|map| map.get(&(h.0 as isize)).copied())
-            .unwrap_or(ROLE_CTRL)
-    });
+    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<LRESULT> {
+        if msg == WM_MOUSEACTIVATE {
+            return Some(LRESULT(MA_NOACTIVATE as isize));
+        }
+        let role = ROLES.with(|r| {
+            r.try_borrow()
+                .ok()
+                .and_then(|map| map.get(&(h.0 as isize)).copied())
+                .unwrap_or(ROLE_CTRL)
+        });
 
-    APP.with(|cell| {
-        let Ok(mut guard) = cell.try_borrow_mut() else {
-            // Emergency teardown if Windows is logging off/shutting down while a nested modal
-            // loop (e.g. TrackPopupMenu) currently holds APP borrowed.
-            if role == ROLE_CTRL && matches!(msg, WM_QUERYENDSESSION | WM_ENDSESSION | WM_DESTROY) {
-                hotkeys::stop();
-                notify_cal::restore_dnd_on_exit();
-                taskbar::restore(false);
-                return;
-            }
-            let tb_msg = TASKBAR_CREATED_MSG.load(std::sync::atomic::Ordering::Acquire);
-            if should_queue_during_reentrancy(msg, tb_msg) {
-                let queued = PENDING_INPUT.with(|q| {
-                    if let Ok(mut v) = q.try_borrow_mut() {
-                        if v.len() < 64 {
-                            v.push((role, msg, wp, lp));
-                            return true;
-                        }
-                    }
-                    false
-                });
-                if queued {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(h, WM_DRAIN_INPUT, WPARAM(0), LPARAM(0));
-                } else if msg == WM_DROPFILES {
-                    DragFinish(HDROP(wp.0 as *mut _));
+        APP.with(|cell| {
+            let Ok(mut guard) = cell.try_borrow_mut() else {
+                // Emergency teardown if Windows is logging off/shutting down while a nested modal
+                // loop (e.g. TrackPopupMenu) currently holds APP borrowed.
+                if role == ROLE_CTRL && matches!(msg, WM_QUERYENDSESSION | WM_ENDSESSION | WM_DESTROY) {
+                    hotkeys::stop();
+                    notify_cal::restore_dnd_on_exit();
+                    taskbar::restore(false);
+                    return;
                 }
+                let tb_msg = TASKBAR_CREATED_MSG.load(std::sync::atomic::Ordering::Acquire);
+                if should_queue_during_reentrancy(msg, tb_msg) {
+                    let queued = PENDING_INPUT.with(|q| {
+                        if let Ok(mut v) = q.try_borrow_mut() {
+                            if v.len() < 64 {
+                                v.push((role, msg, wp, lp));
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    if queued {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(h, WM_DRAIN_INPUT, WPARAM(0), LPARAM(0));
+                    } else if msg == WM_DROPFILES {
+                        DragFinish(HDROP(wp.0 as *mut _));
+                    }
+                }
+                return;
+            };
+            let Some(app) = guard.as_mut() else { return };
+
+            if msg != WM_DRAIN_INPUT {
+                dispatch_app_event(app, role, msg, wp, lp);
             }
-            return;
-        };
-        let Some(app) = guard.as_mut() else { return };
+            loop {
+                let next = PENDING_INPUT.with(|q| {
+                    q.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) })
+                });
+                let Some((pr, pm, pw, pl)) = next else { break };
+                dispatch_app_event(app, pr, pm, pw, pl);
+            }
+        });
 
-        if msg != WM_DRAIN_INPUT {
-            dispatch_app_event(app, role, msg, wp, lp);
+        if msg == WM_QUERYENDSESSION {
+            return Some(LRESULT(1));
         }
-        loop {
-            let next = PENDING_INPUT.with(|q| {
-                q.try_borrow_mut()
-                    .ok()
-                    .and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) })
-            });
-            let Some((pr, pm, pw, pl)) = next else { break };
-            dispatch_app_event(app, pr, pm, pw, pl);
-        }
-    });
-
-    if msg == WM_QUERYENDSESSION {
-        return LRESULT(1);
+        None
+    }));
+    if let Ok(Some(res)) = handled {
+        return res;
     }
     DefWindowProcW(h, msg, wp, lp)
 }
@@ -6559,6 +6595,7 @@ fn run_smoke_test() -> i32 {
         );
         Ok(())
     })();
+    sysctl::clear_audio_cache();
     unsafe {
         CoUninitialize();
     }
@@ -6702,6 +6739,19 @@ fn main() {
                 }
                 Err(e) => {
                     eprintln!("WinBarA: Task Manager IFEO cleanup warning: {e}");
+                }
+            }
+            match macdock_ipc::explorer_l2::disable_explorer_l2(&mpath) {
+                Ok(report) => {
+                    if report.manifest_restored > 0 || report.cleared_directory || report.cleared_drive {
+                        println!(
+                            "WinBarA: Explorer L2 takeover cleaned (manifest_restored={}, cleared_directory={}, cleared_drive={}).",
+                            report.manifest_restored, report.cleared_directory, report.cleared_drive
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("WinBarA: Explorer L2 cleanup warning: {e}");
                 }
             }
         }
@@ -6993,5 +7043,52 @@ mod tests {
         assert!(should_queue_during_reentrancy(hotkeys::WM_GLOBAL_HOTKEY, tb_msg));
         assert!(should_queue_during_reentrancy(tb_msg, tb_msg));
         assert!(!should_queue_during_reentrancy(WM_MOUSEMOVE, tb_msg));
+    }
+
+    #[test]
+    fn single_icon_drag_clamp_never_panics_on_fractional_dpi() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        for &dpi in &[1.0f32, 1.05, 1.15, 1.25, 1.30, 1.5, 2.0] {
+            let geom = compute_bar_geometry(mon, dpi, 1, 204.0);
+            let pad = (SHADOW_PAD_DIP * dpi).round();
+            let pw = (geom.dock_rect.right - geom.dock_rect.left) as f32;
+            let pad_x = geom.pad_x_dip * dpi;
+            let slot_w = geom.slot_dip * dpi;
+            let gap_w = geom.gap_dip * dpi;
+            let stride = slot_w + gap_w;
+            let apps_x0 = pad + pad_x + stride;
+            let lo = apps_x0 + slot_w * 0.5;
+            let hi = pad + pw - pad_x - slot_w * 0.5;
+            // Even when fractional rounding produces hi < lo, clamp_drag_center_x must never panic.
+            let c1 = clamp_drag_center_x(lo - 50.0, lo, hi);
+            let c2 = clamp_drag_center_x(hi + 50.0, lo, hi);
+            let c3 = clamp_drag_center_x(f32::NAN, lo, hi);
+            assert!(c1.is_finite() && c2.is_finite() && c3.is_finite());
+            assert!(c1 >= lo && c2 <= hi.max(lo));
+        }
+    }
+
+    #[test]
+    fn resolve_wt_exe_falls_back_to_system32_cmd_never_bare_wt() {
+        let missing_local = std::env::temp_dir().join(format!("macdock_no_wt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing_local);
+        let resolved = resolve_wt_exe_with(
+            Some(&missing_local),
+            Some(std::path::Path::new(r"C:\Windows")),
+        );
+        assert_eq!(resolved, r"C:\Windows\System32\cmd.exe");
+        assert_ne!(resolved.to_ascii_lowercase(), "wt.exe");
+
+        // When wt.exe actually exists in %LOCALAPPDATA%\Microsoft\WindowsApps, return its full path.
+        let wt_dir = missing_local.join("Microsoft").join("WindowsApps");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+        let wt_file = wt_dir.join("wt.exe");
+        std::fs::write(&wt_file, b"").unwrap();
+        let found = resolve_wt_exe_with(
+            Some(&missing_local),
+            Some(std::path::Path::new(r"C:\Windows")),
+        );
+        assert_eq!(found, wt_file.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&missing_local);
     }
 }

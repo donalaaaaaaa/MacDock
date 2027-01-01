@@ -42,9 +42,9 @@ pub(crate) fn pack_coords_lparam(x: i32, y: i32) -> isize {
 
 /// Extract signed 16-bit screen coordinates from a Windows `LPARAM`/`WPARAM`
 /// (supports negative multi-monitor coordinates cleanly).
+#[cfg(test)]
 #[inline]
-#[allow(dead_code)]
-pub(crate) fn unpack_coords_lparam(lp: isize) -> (i32, i32) {
+fn unpack_coords_lparam(lp: isize) -> (i32, i32) {
     let x = (lp & 0xFFFF) as i16 as i32;
     let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
     (x, y)
@@ -199,11 +199,16 @@ fn broadcast_taskbar_created() {
         msg: u32,
     }
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
-        let s = &mut *(lp.0 as *mut State);
-        let pid = crate::shell::window_pid(h);
-        if pid != 0 && should_tell(s.tracker.process_info(pid).0.as_deref()) {
-            let _ = SendNotifyMessageW(h, s.msg, WPARAM(0), LPARAM(0));
-        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if lp.0 == 0 {
+                return;
+            }
+            let s = &mut *(lp.0 as *mut State);
+            let pid = crate::shell::window_pid(h);
+            if pid != 0 && should_tell(s.tracker.process_info(pid).0.as_deref()) {
+                let _ = SendNotifyMessageW(h, s.msg, WPARAM(0), LPARAM(0));
+            }
+        }));
         true.into()
     }
     let mut s = State {
@@ -487,71 +492,77 @@ fn on_identify(host: &Host, b: &[u8]) -> isize {
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_COPYDATA => {
-            let Some((dw_data, bytes)) = extract_copydata_slice(lp) else {
-                return LRESULT(0);
-            };
-            let res = HOST.with(|host| {
-                let Ok(mut g) = host.try_borrow_mut() else { return None };
-                let host = g.as_mut()?;
-                match dw_data {
-                    1 => {
-                        let ok = on_notify(host, bytes);
-                        if ok && host.notify_hwnd != 0 {
-                            let _ = PostMessageW(HWND(host.notify_hwnd as *mut _), WM_TRAY_DATA, WPARAM(0), LPARAM(0));
+    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<LRESULT> {
+        match msg {
+            WM_COPYDATA => {
+                let Some((dw_data, bytes)) = extract_copydata_slice(lp) else {
+                    return Some(LRESULT(0));
+                };
+                let res = HOST.with(|host| {
+                    let Ok(mut g) = host.try_borrow_mut() else { return None };
+                    let host = g.as_mut()?;
+                    match dw_data {
+                        1 => {
+                            let ok = on_notify(host, bytes);
+                            if ok && host.notify_hwnd != 0 {
+                                let _ = PostMessageW(HWND(host.notify_hwnd as *mut _), WM_TRAY_DATA, WPARAM(0), LPARAM(0));
+                            }
+                            Some(LRESULT(ok as isize))
                         }
-                        Some(LRESULT(ok as isize))
-                    }
-                    3 => Some(LRESULT(on_identify(host, bytes))),
-                    _ => {
-                        drop(g);
-                        let Some((ex, _)) = crate::taskbar::explorer_taskbar() else {
-                            return Some(LRESULT(0));
-                        };
-                        let mut out = 0usize;
-                        if SendMessageTimeoutW(ex, WM_COPYDATA, wp, lp, SMTO_ABORTIFHUNG, 200, Some(&mut out)).0 == 0 {
-                            Some(LRESULT(0))
-                        } else {
-                            Some(LRESULT(out as isize))
-                        }
-                    }
-                }
-            });
-            return res.unwrap_or(LRESULT(0));
-        }
-        WM_TIMER => {
-            let now = Instant::now();
-            HOST.with(|h| {
-                if let Ok(mut g) = h.try_borrow_mut() {
-                    if let Some(host) = g.as_mut() {
-                        host.icons.retain(|ic| !ic.deleted || ic.visible(now));
-                    }
-                }
-            });
-            let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-        WM_CLOSE => {
-            let _ = KillTimer(h, TIMER_TOP);
-            let _ = DestroyWindow(h);
-            return LRESULT(0);
-        }
-        WM_DESTROY => {
-            let _ = KillTimer(h, TIMER_TOP);
-            if HOST_HWND.load(Ordering::Acquire) == h.0 as isize {
-                HOST_HWND.store(0, Ordering::Release);
-                HOST_ACTIVE.store(false, Ordering::Release);
-                HOST.with(|slot| {
-                    if let Ok(mut g) = slot.try_borrow_mut() {
-                        if g.as_ref().is_some_and(|host| host.hwnd == h) {
-                            *g = None;
+                        3 => Some(LRESULT(on_identify(host, bytes))),
+                        _ => {
+                            drop(g);
+                            let Some((ex, _)) = crate::taskbar::explorer_taskbar() else {
+                                return Some(LRESULT(0));
+                            };
+                            let mut out = 0usize;
+                            if SendMessageTimeoutW(ex, WM_COPYDATA, wp, lp, SMTO_ABORTIFHUNG, 200, Some(&mut out)).0 == 0 {
+                                Some(LRESULT(0))
+                            } else {
+                                Some(LRESULT(out as isize))
+                            }
                         }
                     }
                 });
+                return Some(res.unwrap_or(LRESULT(0)));
             }
-            return LRESULT(0);
+            WM_TIMER => {
+                let now = Instant::now();
+                HOST.with(|h| {
+                    if let Ok(mut g) = h.try_borrow_mut() {
+                        if let Some(host) = g.as_mut() {
+                            host.icons.retain(|ic| !ic.deleted || ic.visible(now));
+                        }
+                    }
+                });
+                let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            WM_CLOSE => {
+                let _ = KillTimer(h, TIMER_TOP);
+                let _ = DestroyWindow(h);
+                return Some(LRESULT(0));
+            }
+            WM_DESTROY => {
+                let _ = KillTimer(h, TIMER_TOP);
+                if HOST_HWND.load(Ordering::Acquire) == h.0 as isize {
+                    HOST_HWND.store(0, Ordering::Release);
+                    HOST_ACTIVE.store(false, Ordering::Release);
+                    HOST.with(|slot| {
+                        if let Ok(mut g) = slot.try_borrow_mut() {
+                            if g.as_ref().is_some_and(|host| host.hwnd == h) {
+                                *g = None;
+                            }
+                        }
+                    });
+                }
+                return Some(LRESULT(0));
+            }
+            _ => {}
         }
-        _ => {}
+        None
+    }));
+    if let Ok(Some(res)) = handled {
+        return res;
     }
     DefWindowProcW(h, msg, wp, lp)
 }
