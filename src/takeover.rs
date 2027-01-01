@@ -7,9 +7,10 @@
 //! - Right-click submenu (`系统接管`), CLI commands, and emergency full restore.
 
 use std::fs;
+use std::io::Read;
 use std::mem::size_of;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HWND, WAIT_OBJECT_0};
@@ -38,6 +39,23 @@ const TASKMGR_EXE_NAME: &str = "MacTaskMgr.exe";
 const EXPLORER_EXE_NAME: &str = "MacExplorer.exe";
 
 static DEPLOY_SEQ: AtomicU64 = AtomicU64::new(0);
+static TAKEOVER_OP_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+const MAX_NILESOFT_PRESET_BYTES: u64 = 1024 * 1024;
+
+struct TakeoverOpGuard;
+
+impl Drop for TakeoverOpGuard {
+    fn drop(&mut self) {
+        TAKEOVER_OP_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+fn try_begin_takeover_op() -> Option<TakeoverOpGuard> {
+    TAKEOVER_OP_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| TakeoverOpGuard)
+}
 
 #[link(name = "shell32")]
 extern "system" {
@@ -560,7 +578,7 @@ fn find_nilesoft_install_dir_in(roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-pub fn find_nilesoft_install_dir() -> Option<PathBuf> {
+fn program_files_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(v) = std::env::var_os(key).filter(|s| !s.is_empty()) {
@@ -570,7 +588,55 @@ pub fn find_nilesoft_install_dir() -> Option<PathBuf> {
     if roots.is_empty() {
         roots.push(PathBuf::from(r"C:\Program Files"));
     }
-    find_nilesoft_install_dir_in(&roots)
+    roots
+}
+
+fn normalized_path_components(path: &Path) -> Option<Vec<String>> {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if stripped.is_empty() || config::is_unc_or_device_path(stripped) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for comp in Path::new(stripped).components() {
+        match comp {
+            Component::Prefix(p) => parts.push(p.as_os_str().to_string_lossy().to_ascii_lowercase()),
+            Component::RootDir => {}
+            Component::Normal(s) => parts.push(s.to_string_lossy().to_ascii_lowercase()),
+            Component::CurDir => {}
+            Component::ParentDir => return None,
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn is_under_program_files_roots(path: &Path, roots: &[PathBuf]) -> bool {
+    let Some(target_parts) = normalized_path_components(path) else {
+        return false;
+    };
+    roots.iter().any(|root| {
+        let Some(root_parts) = normalized_path_components(root) else {
+            return false;
+        };
+        target_parts.len() > root_parts.len() && target_parts[..root_parts.len()] == root_parts[..]
+    })
+}
+
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("文件大小超过上限（{} 字节）", max_bytes),
+        ));
+    }
+    Ok(buf)
+}
+
+pub fn find_nilesoft_install_dir() -> Option<PathBuf> {
+    find_nilesoft_install_dir_in(&program_files_roots())
 }
 
 fn find_nilesoft_preset_dir_in(exe_dir: &Path) -> Option<PathBuf> {
@@ -626,7 +692,8 @@ fn sync_nilesoft_presets_direct(src_dir: &Path, dst_dir: &Path) -> Result<(), St
         if is_reparse_point(&src) {
             return Err(format!("拒绝读取符号链接：{}", src.display()));
         }
-        let data = fs::read(&src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+        let data = read_bounded_bytes(&src, MAX_NILESOFT_PRESET_BYTES)
+            .map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
         let parent = if name == "shell.nss" { &dst_dir } else { &imports_dst };
         files.push(NilesoftPreset {
             dst: parent.join(name),
@@ -650,7 +717,7 @@ fn sync_nilesoft_presets_direct(src_dir: &Path, dst_dir: &Path) -> Result<(), St
         if is_reparse_point(&file.dst) {
             return Err(format!("拒绝覆盖符号链接：{}", file.dst.display()));
         }
-        file.previous = match fs::read(&file.dst) {
+        file.previous = match read_bounded_bytes(&file.dst, MAX_NILESOFT_PRESET_BYTES) {
             Ok(data) => Some(data),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("读取原配置 {} 失败：{e}", file.dst.display())),
@@ -676,9 +743,13 @@ fn sync_nilesoft_presets_direct(src_dir: &Path, dst_dir: &Path) -> Result<(), St
             return Err(error);
         }
     }
-    // Reload Nilesoft Shell silently if shell.exe is present in dst_dir.
+    // Reload Nilesoft Shell silently only when dst_dir is under ACL-protected Program Files,
+    // preventing arbitrary elevated execution via a user-writable `--nilesoft-dst` override.
     let shell_exe = dst_dir.join("shell.exe");
-    if shell_exe.is_file() && !is_reparse_point(&shell_exe) {
+    if is_under_program_files_roots(&dst_dir, &program_files_roots())
+        && shell_exe.is_file()
+        && !is_reparse_point(&shell_exe)
+    {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new(&shell_exe)
@@ -934,9 +1005,13 @@ pub unsafe fn append_takeover_submenu(parent_menu: HMENU) {
 pub fn handle_menu_cmd(cmd: u32) -> bool {
     match cmd {
         CMD_TOGGLE_IFEO_L2 => {
+            let Some(guard) = try_begin_takeover_op() else {
+                return true;
+            };
             let currently_on = macdock_ipc::ifeo::is_taskmgr_ifeo_enabled();
             // Run on a worker thread so the Dock message loop never freezes while UAC is displayed.
             std::thread::spawn(move || {
+                let _guard = guard;
                 let res = if currently_on {
                     disable_ifeo_flow(None, true).map(|_| ())
                 } else {
@@ -949,7 +1024,11 @@ pub fn handle_menu_cmd(cmd: u32) -> bool {
             true
         }
         CMD_SYNC_IFEO_FILES => {
+            let Some(guard) = try_begin_takeover_op() else {
+                return true;
+            };
             std::thread::spawn(move || {
+                let _guard = guard;
                 if let Err(e) = enable_ifeo_flow(None, None, None, true) {
                     show_error_dialog("同步任务管理器 IFEO 副本", &e);
                 }
@@ -957,17 +1036,23 @@ pub fn handle_menu_cmd(cmd: u32) -> bool {
             true
         }
         CMD_SYNC_NILESOFT => {
-            std::thread::spawn(move || match sync_nilesoft_presets_flow(None, None, true) {
-                Ok(dir) => {
-                    show_info_dialog(
-                        "Nilesoft 右键暗玻璃预设",
-                        &format!(
-                            "已同步暗玻璃右键预设到：\n{}\n\n原配置已备份为 *.nss.macdock.bak；如菜单未立即刷新，请按 Ctrl + 右键重载。",
-                            dir.display()
-                        ),
-                    );
+            let Some(guard) = try_begin_takeover_op() else {
+                return true;
+            };
+            std::thread::spawn(move || {
+                let _guard = guard;
+                match sync_nilesoft_presets_flow(None, None, true) {
+                    Ok(dir) => {
+                        show_info_dialog(
+                            "Nilesoft 右键暗玻璃预设",
+                            &format!(
+                                "已同步暗玻璃右键预设到：\n{}\n\n原配置已备份为 *.nss.macdock.bak；如菜单未立即刷新，请按 Ctrl + 右键重载。",
+                                dir.display()
+                            ),
+                        );
+                    }
+                    Err(e) => show_error_dialog("同步 Nilesoft 右键预设", &e),
                 }
-                Err(e) => show_error_dialog("同步 Nilesoft 右键预设", &e),
             });
             true
         }
@@ -990,6 +1075,44 @@ pub fn handle_menu_cmd(cmd: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_files_guard_rejects_user_writable_and_traversal_dirs() {
+        let roots = vec![
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files (x86)"),
+        ];
+        assert!(is_under_program_files_roots(
+            Path::new(r"C:\Program Files\Nilesoft Shell"),
+            &roots
+        ));
+        assert!(is_under_program_files_roots(
+            Path::new(r"c:\program files (x86)\Nilesoft Shell"),
+            &roots
+        ));
+        assert!(!is_under_program_files_roots(Path::new(r"C:\Program Files"), &roots));
+        assert!(!is_under_program_files_roots(
+            Path::new(r"C:\Users\alice\Temp\Nilesoft Shell"),
+            &roots
+        ));
+        assert!(!is_under_program_files_roots(
+            Path::new(r"C:\Program Files\..\Temp\Nilesoft Shell"),
+            &roots
+        ));
+        assert!(!is_under_program_files_roots(
+            Path::new(r"\\attacker\share\Nilesoft Shell"),
+            &roots
+        ));
+    }
+
+    #[test]
+    fn takeover_op_guard_prevents_concurrent_uac_spawns() {
+        let g = try_begin_takeover_op().expect("first acquire should succeed");
+        assert!(try_begin_takeover_op().is_none(), "second concurrent acquire must be blocked");
+        drop(g);
+        let g2 = try_begin_takeover_op().expect("acquire after drop should succeed");
+        drop(g2);
+    }
 
     #[test]
     fn parse_flag_value_supports_equals_and_next_arg() {

@@ -467,6 +467,7 @@ struct CachedTex {
 }
 
 pub struct SharedBackdrop {
+    dev: ID3D11Device,
     pub srv: ID3D11ShaderResourceView,
     pub _tex: ID3D11Texture2D,
     pub origin_x: i32,
@@ -507,6 +508,7 @@ impl SharedBackdrop {
         let mut srv = None;
         unsafe { dev.CreateShaderResourceView(&tex, None, Some(&mut srv))? };
         Ok(Self {
+            dev,
             srv: srv.unwrap(),
             _tex: tex,
             origin_x: strip.origin_x,
@@ -519,14 +521,23 @@ impl SharedBackdrop {
         })
     }
 
-    pub fn xform_for_window(&self, win_x: i32, win_y: i32) -> [f32; 4] {
-        [
-            (win_x as i64 - self.origin_x as i64) as f32,
-            (win_y as i64 - self.origin_y as i64) as f32,
-            1.0 / self.screen_w.max(1) as f32,
-            1.0 / self.screen_h.max(1) as f32,
-        ]
+    pub fn matches_device(&self, dev: &ID3D11Device) -> bool {
+        self.dev == *dev
     }
+
+    pub fn xform_for_window(&self, win_x: i32, win_y: i32) -> [f32; 4] {
+        backdrop_xform(win_x, win_y, self.origin_x, self.origin_y, self.screen_w, self.screen_h)
+    }
+}
+
+#[inline]
+fn backdrop_xform(win_x: i32, win_y: i32, origin_x: i32, origin_y: i32, screen_w: u32, screen_h: u32) -> [f32; 4] {
+    [
+        (win_x as i64 - origin_x as i64) as f32,
+        (win_y as i64 - origin_y as i64) as f32,
+        1.0 / screen_w.max(1) as f32,
+        1.0 / screen_h.max(1) as f32,
+    ]
 }
 
 unsafe extern "system" fn vis_wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -1264,15 +1275,21 @@ impl GlassSurface {
             ctx.IASetInputLayout(None);
             ctx.VSSetShader(&self.core.vs_plate, None);
             ctx.PSSetShader(&self.core.ps_plate, None);
-            let bd_srv = [backdrop.map(|b| b.srv.clone())];
+            // Guard against binding a stale SharedBackdrop SRV created on an old removed ID3D11Device.
+            let valid_backdrop = backdrop.filter(|b| b.matches_device(&self.core.dev));
+            let bd_srv = [valid_backdrop.map(|b| b.srv.clone())];
             ctx.PSSetShaderResources(0, Some(&bd_srv));
 
             for plate in plates {
+                let mut plate_copy = *plate;
+                if valid_backdrop.is_none() {
+                    plate_copy.has_backdrop = 0.0;
+                }
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 match ctx.Map(&self.core.plate_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)) {
                     Ok(()) => {
                         if !mapped.pData.is_null() {
-                            *(mapped.pData as *mut PlateParams) = *plate;
+                            *(mapped.pData as *mut PlateParams) = plate_copy;
                         }
                         ctx.Unmap(&self.core.plate_cb, 0);
                     }
@@ -1499,5 +1516,20 @@ mod tests {
         assert!(is_device_lost_hr(DXGI_ERROR_DEVICE_REMOVED));
         assert!(is_device_lost_hr(DXGI_ERROR_DEVICE_RESET));
         assert!(!is_device_lost_hr(windows::Win32::Foundation::S_OK));
+    }
+
+    #[test]
+    fn backdrop_xform_handles_negative_multimonitor_and_zero_screen_dims() {
+        let xf = backdrop_xform(-1200, -400, -1920, -1080, 1920, 1080);
+        assert_eq!(xf[0], 720.0);
+        assert_eq!(xf[1], 680.0);
+        assert!((xf[2] - 1.0 / 1920.0).abs() < 1e-7);
+        assert!((xf[3] - 1.0 / 1080.0).abs() < 1e-7);
+
+        // Zero screen dimensions clamp safely to 1 without producing NaN/Inf
+        let zero = backdrop_xform(10, 20, 0, 0, 0, 0);
+        assert!(zero.iter().all(|v| v.is_finite()));
+        assert_eq!(zero[2], 1.0);
+        assert_eq!(zero[3], 1.0);
     }
 }

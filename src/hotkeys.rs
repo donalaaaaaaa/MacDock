@@ -13,9 +13,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, WH_KEYBOARD_LL, WM_APP,
-    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
+    PM_NOREMOVE, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
 };
 
 pub const WM_GLOBAL_HOTKEY: u32 = WM_APP + 52;
@@ -304,7 +304,7 @@ unsafe extern "system" fn ll_kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
                                     let _ = PostThreadMessageW(tid, WM_MASK_WIN, WPARAM(0), LPARAM(0));
                                 }
                             }
-                            let target = HWND(TARGET_HWND.load(Ordering::Relaxed) as *mut _);
+                            let target = HWND(TARGET_HWND.load(Ordering::Acquire) as *mut _);
                             if !target.0.is_null() {
                                 let _ = PostMessageW(target, WM_GLOBAL_HOTKEY, WPARAM(action), LPARAM(0));
                             }
@@ -338,7 +338,7 @@ pub fn set_explorer_intercept(enabled: bool) {
 }
 
 pub fn start(ctrl_hwnd: HWND) {
-    TARGET_HWND.store(ctrl_hwnd.0 as isize, Ordering::Relaxed);
+    TARGET_HWND.store(ctrl_hwnd.0 as isize, Ordering::Release);
     if HOOK_TID
         .compare_exchange(0, HOOK_TID_STARTING, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -353,6 +353,10 @@ pub fn start(ctrl_hwnd: HWND) {
                 HOOK_TID.store(0, Ordering::Release);
                 return;
             };
+            // Force Win32 message queue creation BEFORE publishing HOOK_TID so a concurrent
+            // stop() -> PostThreadMessageW(tid, WM_QUIT, ...) cannot fail with ERROR_INVALID_THREAD_ID.
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, HWND::default(), WM_USER, WM_USER, PM_NOREMOVE);
             // Only publish tid if stop() wasn't called while starting up.
             if HOOK_TID
                 .compare_exchange(HOOK_TID_STARTING, tid, Ordering::AcqRel, Ordering::Acquire)
@@ -361,7 +365,6 @@ pub fn start(ctrl_hwnd: HWND) {
                 let _ = UnhookWindowsHookEx(hook);
                 return;
             }
-            let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                 if msg.message == WM_MASK_WIN {
                     send_mask_key();
@@ -379,6 +382,7 @@ pub fn start(ctrl_hwnd: HWND) {
 }
 
 pub fn stop() {
+    TARGET_HWND.store(0, Ordering::Release);
     lock_state().reset();
     let tid = HOOK_TID.swap(0, Ordering::AcqRel);
     if tid != 0 && tid != HOOK_TID_STARTING {

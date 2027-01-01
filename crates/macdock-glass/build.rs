@@ -50,6 +50,23 @@ fn compile_shaders() {
     println!("cargo:rustc-cfg=glass_embedded");
 }
 
+#[cfg(not(windows))]
+fn emit_cross_check_placeholders() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    for name in [
+        "glass_plate.vs",
+        "glass_plate.ps",
+        "glass_sprite.vs",
+        "glass_sprite.ps",
+        "glass_text_ct.ps",
+    ] {
+        let p = out.join(name);
+        if !p.exists() {
+            let _ = std::fs::write(p, []);
+        }
+    }
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(glass_embedded)");
     println!("cargo:rerun-if-changed=src/glass.hlsl");
@@ -57,4 +74,7 @@ fn main() {
 
     #[cfg(windows)]
     compile_shaders();
+
+    #[cfg(not(windows))]
+    emit_cross_check_placeholders();
 }

@@ -136,6 +136,11 @@ pub fn capture_bottom_band(mon: RECT, band_px: u32) -> WallpaperStrip {
 const FROSTED_CACHE_MAGIC: &[u8; 8] = b"MDBD0001";
 const FROSTED_CACHE_HEADER_LEN: usize = 20;
 const FROSTED_CACHE_MAX_FILES: usize = 8;
+/// Max valid frosted cache file size: 640*480*4 (1,228,800) + 20-byte header, rounded to 2 MiB.
+const MAX_FROSTED_CACHE_BYTES: u64 = 2 * 1024 * 1024;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+static FROSTED_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Target downsampled texture dimensions for a full-monitor frosted-glass backdrop.
 /// Because frosted backdrops are heavily blurred (9..39dp), 1/4 linear scale (16x fewer pixels)
@@ -149,21 +154,111 @@ pub(crate) fn frosted_target_dims(mw: u32, mh: u32) -> (u32, u32) {
     (tw.max(1), th.max(1))
 }
 
-fn frosted_cache_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("MacDock-BackdropCache")
+/// Prefer per-user ACL-protected `%LOCALAPPDATA%\MacDock\BackdropCache` over shared `%TEMP%`
+/// to prevent cross-user symlink/TOCTOU/cache-poisoning attacks.
+fn frosted_cache_dir_from(local_appdata: Option<std::path::PathBuf>, temp_dir: std::path::PathBuf) -> std::path::PathBuf {
+    if let Some(base) = local_appdata.filter(|p| !p.as_os_str().is_empty()) {
+        return base.join("MacDock").join("BackdropCache");
+    }
+    temp_dir.join("MacDock-BackdropCache")
 }
 
-fn frosted_cache_key(mw: u32, mh: u32, tw: u32, th: u32, blur_radius_px: usize, desaturate: f32) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    wallpaper_fingerprint().hash(&mut h);
-    mw.hash(&mut h);
-    mh.hash(&mut h);
-    tw.hash(&mut h);
-    th.hash(&mut h);
-    blur_radius_px.hash(&mut h);
-    ((desaturate.clamp(0.0, 1.0) * 100.0).round() as u32).hash(&mut h);
-    h.finish()
+fn frosted_cache_dir() -> std::path::PathBuf {
+    let local = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    frosted_cache_dir_from(local, std::env::temp_dir())
+}
+
+fn is_symlink_or_reparse(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Deterministic FNV-1a 64-bit hash for frosted cache keys including monitor origin `(origin_x, origin_y)`.
+fn frosted_cache_key_with_fp(
+    fp: u64,
+    origin_x: i32,
+    origin_y: i32,
+    mw: u32,
+    mh: u32,
+    tw: u32,
+    th: u32,
+    blur_radius_px: usize,
+    desaturate: f32,
+) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x00000100000001B3);
+        }
+    };
+    mix(&mut h, &fp.to_le_bytes());
+    mix(&mut h, &origin_x.to_le_bytes());
+    mix(&mut h, &origin_y.to_le_bytes());
+    mix(&mut h, &mw.to_le_bytes());
+    mix(&mut h, &mh.to_le_bytes());
+    mix(&mut h, &tw.to_le_bytes());
+    mix(&mut h, &th.to_le_bytes());
+    mix(&mut h, &(blur_radius_px as u64).to_le_bytes());
+    mix(&mut h, &((desaturate.clamp(0.0, 1.0) * 100.0).round() as u32).to_le_bytes());
+    h
+}
+
+fn frosted_cache_key(
+    origin_x: i32,
+    origin_y: i32,
+    mw: u32,
+    mh: u32,
+    tw: u32,
+    th: u32,
+    blur_radius_px: usize,
+    desaturate: f32,
+) -> u64 {
+    frosted_cache_key_with_fp(
+        wallpaper_fingerprint(),
+        origin_x,
+        origin_y,
+        mw,
+        mh,
+        tw,
+        th,
+        blur_radius_px,
+        desaturate,
+    )
+}
+
+fn read_frosted_cache_bounded(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if let Some(dir) = path.parent() {
+        if is_symlink_or_reparse(dir) {
+            return None;
+        }
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || is_symlink_or_reparse(path) || meta.len() > MAX_FROSTED_CACHE_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_FROSTED_CACHE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_FROSTED_CACHE_BYTES {
+        return None;
+    }
+    Some(buf)
 }
 
 fn parse_frosted_cache_bytes(bytes: &[u8], expected_tw: u32, expected_th: u32) -> Option<(Pixmap, f32)> {
@@ -198,17 +293,50 @@ fn serialize_frosted_cache(pm: &Pixmap, avg_luma: f32) -> Vec<u8> {
     buf
 }
 
+fn replace_file_atomic(src: &std::path::Path, dst: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(lp_existing_file_name: *const u16, lp_new_file_name: *const u16, dw_flags: u32) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        let w_src = wide(&src.to_string_lossy());
+        let w_dst = wide(&dst.to_string_lossy());
+        if unsafe { MoveFileExW(w_src.as_ptr(), w_dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) } != 0 {
+            return true;
+        }
+    }
+    std::fs::rename(src, dst).is_ok()
+}
+
 fn save_frosted_cache(path: &std::path::Path, pm: &Pixmap, avg_luma: f32) {
+    use std::io::Write;
     let Some(dir) = path.parent() else { return };
-    if std::fs::create_dir_all(dir).is_err() {
+    if is_symlink_or_reparse(dir) {
         return;
     }
-    let tmp = dir.join(format!("tmp_{}.bin", std::process::id()));
+    if std::fs::create_dir_all(dir).is_err() || is_symlink_or_reparse(dir) {
+        return;
+    }
+    if is_symlink_or_reparse(path) {
+        return;
+    }
+    let seq = FROSTED_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("tmp_{}_{seq}.bin", std::process::id()));
     let bytes = serialize_frosted_cache(pm, avg_luma);
-    if std::fs::write(&tmp, &bytes).is_ok() {
-        if std::fs::rename(&tmp, path).is_err() {
+    let wrote = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&bytes))
+        .is_ok();
+    if wrote {
+        if !replace_file_atomic(&tmp, path) {
             let _ = std::fs::remove_file(&tmp);
         }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
     // Bound cache directory to at most FROSTED_CACHE_MAX_FILES entries.
     if let Ok(rd) = std::fs::read_dir(dir) {
@@ -216,8 +344,12 @@ fn save_frosted_cache(path: &std::path::Path, pm: &Pixmap, avg_luma: f32) {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with("bd_"))
             .filter_map(|e| {
+                let p = e.path();
+                if is_symlink_or_reparse(&p) {
+                    return None;
+                }
                 let mtime = e.metadata().ok()?.modified().ok()?;
-                Some((mtime, e.path()))
+                Some((mtime, p))
             })
             .collect();
         if files.len() > FROSTED_CACHE_MAX_FILES {
@@ -230,15 +362,15 @@ fn save_frosted_cache(path: &std::path::Path, pm: &Pixmap, avg_luma: f32) {
     }
 }
 
-/// Fast (<1 ms) lookup for a pre-blurred 1/4-res frosted monitor backdrop in `%TEMP%\MacDock-BackdropCache`.
-/// Returns `None` on first launch or after the desktop wallpaper / resolution changes.
+/// Fast (<1 ms) lookup for a pre-blurred 1/4-res frosted monitor backdrop in `%LOCALAPPDATA%\MacDock\BackdropCache`.
+/// Returns `None` on first launch or after the desktop wallpaper / resolution / monitor layout changes.
 pub fn try_load_cached_frosted_monitor(mon: RECT, blur_radius_px: usize, desaturate: f32) -> Option<WallpaperStrip> {
     let mw = (mon.right.saturating_sub(mon.left).max(1) as u32).min(MAX_WALLPAPER_DIM);
     let mh = (mon.bottom.saturating_sub(mon.top).max(1) as u32).min(MAX_WALLPAPER_DIM);
     let (tw, th) = frosted_target_dims(mw, mh);
-    let key = frosted_cache_key(mw, mh, tw, th, blur_radius_px, desaturate);
+    let key = frosted_cache_key(mon.left, mon.top, mw, mh, tw, th, blur_radius_px, desaturate);
     let path = frosted_cache_dir().join(format!("bd_{key:016x}.bin"));
-    let bytes = std::fs::read(&path).ok()?;
+    let bytes = read_frosted_cache_bounded(&path)?;
     let (pixmap, avg_luma) = parse_frosted_cache_bytes(&bytes, tw, th)?;
     Some(WallpaperStrip {
         pixmap,
@@ -257,10 +389,10 @@ pub fn capture_frosted_monitor(mon: RECT, blur_radius_px: usize, desaturate: f32
     let mw = (mon.right.saturating_sub(mon.left).max(1) as u32).min(MAX_WALLPAPER_DIM);
     let mh = (mon.bottom.saturating_sub(mon.top).max(1) as u32).min(MAX_WALLPAPER_DIM);
     let (tw, th) = frosted_target_dims(mw, mh);
-    let key = frosted_cache_key(mw, mh, tw, th, blur_radius_px, desaturate);
+    let key = frosted_cache_key(mon.left, mon.top, mw, mh, tw, th, blur_radius_px, desaturate);
     let cache_path = frosted_cache_dir().join(format!("bd_{key:016x}.bin"));
 
-    if let Ok(bytes) = std::fs::read(&cache_path) {
+    if let Some(bytes) = read_frosted_cache_bounded(&cache_path) {
         if let Some((pixmap, avg_luma)) = parse_frosted_cache_bytes(&bytes, tw, th) {
             return WallpaperStrip {
                 pixmap,
@@ -585,6 +717,48 @@ mod tests {
         let mut bad_luma = encoded;
         bad_luma[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(parse_frosted_cache_bytes(&bad_luma, 8, 6).is_none());
+    }
+
+    #[test]
+    fn frosted_cache_dir_prefers_local_appdata_and_keys_include_monitor_origin() {
+        let local = std::path::PathBuf::from(r"C:\Users\Demo\AppData\Local");
+        let temp = std::path::PathBuf::from(r"C:\Temp");
+        assert_eq!(
+            frosted_cache_dir_from(Some(local.clone()), temp.clone()),
+            local.join("MacDock").join("BackdropCache")
+        );
+        assert_eq!(
+            frosted_cache_dir_from(None, temp.clone()),
+            temp.join("MacDock-BackdropCache")
+        );
+
+        let k_primary = frosted_cache_key_with_fp(0x1234, 0, 0, 1920, 1080, 480, 270, 24, 0.5);
+        let k_left = frosted_cache_key_with_fp(0x1234, -1920, 0, 1920, 1080, 480, 270, 24, 0.5);
+        assert_ne!(k_primary, k_left, "identical-size monitors at different origins must not collide");
+    }
+
+    #[test]
+    fn frosted_cache_bounded_reader_rejects_oversized_files_and_supports_atomic_overwrite() {
+        let dir = std::env::temp_dir().join(format!("macdock_bd_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big = dir.join("bd_big.bin");
+        std::fs::write(&big, vec![0u8; (MAX_FROSTED_CACHE_BYTES + 16) as usize]).unwrap();
+        assert!(read_frosted_cache_bounded(&big).is_none());
+
+        let path = dir.join("bd_ok.bin");
+        let pm1 = Pixmap::new(4, 4).unwrap();
+        save_frosted_cache(&path, &pm1, 0.25);
+        let raw1 = read_frosted_cache_bounded(&path).expect("first write");
+        assert!((parse_frosted_cache_bytes(&raw1, 4, 4).unwrap().1 - 0.25).abs() < 1e-6);
+
+        // Overwrite existing cache entry atomically without failing
+        save_frosted_cache(&path, &pm1, 0.75);
+        let raw2 = read_frosted_cache_bounded(&path).expect("second overwrite");
+        assert!((parse_frosted_cache_bytes(&raw2, 4, 4).unwrap().1 - 0.75).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
