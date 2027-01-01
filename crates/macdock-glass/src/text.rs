@@ -266,8 +266,40 @@ impl IDWriteTextRenderer_Impl for ClearTypeRenderer_Impl {
 
 const DEFAULT_MAX_TEXT_CACHE: usize = 96;
 
+struct TextCacheEntry {
+    face: String,
+    text: String,
+    px: u32,
+    weight: i32,
+    grayscale_only: bool,
+    mask: GlyphMask,
+    last_tick: u64,
+}
+
+impl TextCacheEntry {
+    #[inline]
+    fn matches(&self, face: &str, text: &str, px: u32, weight: i32, grayscale_only: bool) -> bool {
+        self.px == px
+            && self.weight == weight
+            && self.grayscale_only == grayscale_only
+            && self.text == text
+            && self.face == face
+    }
+}
+
+fn text_cache_hash(face: &str, text: &str, px: u32, weight: i32, grayscale_only: bool) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    face.hash(&mut h);
+    text.hash(&mut h);
+    px.hash(&mut h);
+    weight.hash(&mut h);
+    grayscale_only.hash(&mut h);
+    h.finish()
+}
+
 pub struct DirectWriteCache {
-    map: HashMap<(String, String, u32, i32, bool), (GlyphMask, u64)>,
+    buckets: HashMap<u64, Vec<TextCacheEntry>>,
+    count: usize,
     tick: u64,
     max_entries: usize,
 }
@@ -281,7 +313,8 @@ impl Default for DirectWriteCache {
 impl DirectWriteCache {
     pub fn with_capacity(max_entries: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            buckets: HashMap::new(),
+            count: 0,
             tick: 0,
             max_entries: max_entries.max(32),
         }
@@ -302,19 +335,31 @@ impl DirectWriteCache {
 
     /// Evict cold entries (e.g. after closing a flyout) while keeping hot dock/tray glyphs warm.
     pub fn trim_to(&mut self, max_keep: usize) {
-        if self.map.len() <= max_keep {
+        if self.count <= max_keep {
             return;
         }
         if max_keep == 0 {
-            self.map.clear();
-            self.map.shrink_to_fit();
+            self.buckets.clear();
+            self.buckets.shrink_to_fit();
+            self.count = 0;
             return;
         }
-        let mut ages: Vec<u64> = self.map.values().map(|(_, t)| *t).collect();
+        let mut ages: Vec<u64> = Vec::with_capacity(self.count);
+        for bucket in self.buckets.values() {
+            for e in bucket {
+                ages.push(e.last_tick);
+            }
+        }
         ages.sort_unstable();
         let cutoff = ages[ages.len().saturating_sub(max_keep)];
-        self.map.retain(|_, (_, t)| *t >= cutoff);
-        self.map.shrink_to_fit();
+        let mut new_count = 0usize;
+        self.buckets.retain(|_, bucket| {
+            bucket.retain(|e| e.last_tick >= cutoff);
+            new_count += bucket.len();
+            !bucket.is_empty()
+        });
+        self.count = new_count;
+        self.buckets.shrink_to_fit();
     }
 
     fn get_with_face(
@@ -331,16 +376,30 @@ impl DirectWriteCache {
         let px = px.clamp(9, MAX_FONT_PX);
         self.tick = self.tick.wrapping_add(1);
         let now_tick = self.tick;
-        let key_t = (face.to_string(), text.to_string(), px, weight, grayscale_only);
-        if let Some((hit, last)) = self.map.get_mut(&key_t) {
-            *last = now_tick;
-            return Some(hit.clone());
+        let hash = text_cache_hash(face, text, px, weight, grayscale_only);
+        if let Some(bucket) = self.buckets.get_mut(&hash) {
+            if let Some(entry) = bucket
+                .iter_mut()
+                .find(|e| e.matches(face, text, px, weight, grayscale_only))
+            {
+                entry.last_tick = now_tick;
+                return Some(entry.mask.clone());
+            }
         }
-        if self.map.len() >= self.max_entries {
+        if self.count >= self.max_entries {
             self.trim_to(self.max_entries / 2);
         }
         let mask = rasterize_uncached(face, text, px, weight, grayscale_only)?;
-        self.map.insert(key_t, (mask.clone(), now_tick));
+        self.buckets.entry(hash).or_default().push(TextCacheEntry {
+            face: face.to_string(),
+            text: text.to_string(),
+            px,
+            weight,
+            grayscale_only,
+            mask: mask.clone(),
+            last_tick: now_tick,
+        });
+        self.count += 1;
         Some(mask)
     }
 }
@@ -445,10 +504,11 @@ mod tests {
         let _ = cache.get_or_rasterize("2026/12/31", 11, 400).expect("date glyph");
         let _ = cache.get_or_rasterize("Wi-Fi", 12, 500).expect("wifi glyph");
         cache.trim_to(2);
-        assert!(cache.map.len() <= 2);
+        assert!(cache.count <= 2);
         // Regression test: trim_to(0) must clear without panicking on ages[ages.len()]
         cache.trim_to(0);
-        assert!(cache.map.is_empty());
+        assert_eq!(cache.count, 0);
+        assert!(cache.buckets.is_empty());
     }
 
     #[test]

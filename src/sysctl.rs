@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1225,11 +1225,33 @@ pub fn read_fast_snapshot(prev: &SysState) -> SysState {
     }
 }
 
+static FULL_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct FullRefreshGuard;
+
+impl Drop for FullRefreshGuard {
+    fn drop(&mut self) {
+        FULL_REFRESH_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+fn try_begin_full_refresh() -> Option<FullRefreshGuard> {
+    FULL_REFRESH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| FullRefreshGuard)
+}
+
 /// Spawn an async worker refresh for slow WMI/Radio queries so the UI thread never stalls.
 /// Preserves any user-modified brightness changed while this refresh was in flight.
+/// Coalesces overlapping requests so slow WMI/WinRT queries cannot pile up unbounded threads.
 pub fn spawn_full_refresh(slot: Arc<Mutex<SysState>>) {
+    let Some(guard) = try_begin_full_refresh() else {
+        return;
+    };
     let start_b_gen = BRIGHTNESS_GEN.load(Ordering::Acquire);
     std::thread::spawn(move || {
+        let _guard = guard;
         let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
         let (volume, muted) = read_volume();
         let (battery_pct, charging) = read_battery();
@@ -1265,6 +1287,15 @@ pub fn spawn_full_refresh(slot: Arc<Mutex<SysState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_refresh_guard_coalesces_overlapping_workers() {
+        let g = try_begin_full_refresh().expect("first refresh should acquire");
+        assert!(try_begin_full_refresh().is_none(), "overlapping refresh must be skipped");
+        drop(g);
+        let g2 = try_begin_full_refresh().expect("refresh should acquire after previous completes");
+        drop(g2);
+    }
 
     #[test]
     fn variant_to_u8_handles_wmi_vt_ui1_and_i32() {

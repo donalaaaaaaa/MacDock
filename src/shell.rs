@@ -704,7 +704,9 @@ impl AppIdentity {
 fn system_root_dir() -> String {
     std::env::var("SystemRoot")
         .or_else(|_| std::env::var("WINDIR"))
-        .unwrap_or_else(|_| r"C:\Windows".to_string())
+        .ok()
+        .filter(|s| !s.trim().is_empty() && !crate::config::is_unc_or_device_path(s))
+        .unwrap_or_else(|| r"C:\Windows".to_string())
 }
 
 fn system_root_exe(name: &str) -> String {
@@ -717,8 +719,29 @@ fn system32_exe(name: &str) -> String {
     format!("{}\\System32\\{name}", root.trim_end_matches(['\\', '/']))
 }
 
+/// Validate a target passed to `ShellExecuteW` (`launch`) against UNC/NTLM leaks,
+/// dangerous URI schemes (`ms-msdt:`, `search-ms:`, `http:`, `javascript:`, etc.),
+/// arbitrary `shell:` namespaces, control characters, and embedded quotes.
+/// Permits safe local paths / `shell:AppsFolder\<AUMID>` plus Windows `ms-settings:` deep links.
+pub fn is_safe_launch_target(target: &str) -> bool {
+    let t = target.trim();
+    if crate::config::is_safe_pinned_target(t) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if let Some(rest) = t.get("ms-settings:".len()..).filter(|_| {
+        t.len() <= 256 && lower.starts_with("ms-settings:")
+    }) {
+        return rest.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'?' | b'=' | b'&' | b':')
+        });
+    }
+    false
+}
+
 pub fn launch(target: &str) {
-    if crate::config::is_unc_or_device_path(target) {
+    let target = target.trim();
+    if !is_safe_launch_target(target) {
         return;
     }
     unsafe {
@@ -749,7 +772,10 @@ pub fn launch(target: &str) {
 }
 
 pub fn launch_elevated(target: &str) {
-    if crate::config::is_unc_or_device_path(target) {
+    let target = target.trim();
+    if !crate::config::is_safe_pinned_target(target)
+        || target.to_ascii_lowercase().starts_with("shell:")
+    {
         return;
     }
     unsafe {
@@ -862,6 +888,13 @@ pub fn open_run_dialog() {
 }
 
 pub fn launch_with_args(exe: &str, args: &str) {
+    let exe = exe.trim();
+    if !crate::config::is_safe_pinned_target(exe)
+        || exe.to_ascii_lowercase().starts_with("shell:")
+        || args.chars().any(|c| c.is_control())
+    {
+        return;
+    }
     unsafe {
         let open = wide("open");
         let e = wide(exe);
@@ -881,7 +914,11 @@ pub fn launch_with_args(exe: &str, args: &str) {
 /// Shell/DDE/association latency). Falls back to `ShellExecuteW` only if direct spawn fails.
 pub fn spawn_exe_direct(exe: &str, raw_args: Option<&str>) {
     use std::os::windows::process::CommandExt;
-    if crate::config::is_unc_or_device_path(exe) {
+    let exe = exe.trim();
+    if !crate::config::is_safe_pinned_target(exe)
+        || exe.to_ascii_lowercase().starts_with("shell:")
+        || raw_args.is_some_and(|a| a.chars().any(|c| c.is_control()))
+    {
         return;
     }
     let mut cmd = std::process::Command::new(exe);
@@ -1392,11 +1429,7 @@ pub fn empty_recycle_bin_with_confirm(hwnd: HWND) -> bool {
 
 /// Escape hatch: open the native Windows Recycle Bin in stock `explorer.exe`.
 pub fn open_native_recycle_bin() {
-    let root = std::env::var("SystemRoot")
-        .ok()
-        .filter(|s| !s.is_empty() && !crate::config::is_unc_or_device_path(s))
-        .unwrap_or_else(|| r"C:\Windows".to_string());
-    let exe = format!("{}\\explorer.exe", root.trim_end_matches(['\\', '/']));
+    let exe = system_root_exe("explorer.exe");
     let w_open = wide("open");
     let w_exe = wide(&exe);
     let w_args = wide("shell:RecycleBinFolder");
@@ -1415,6 +1448,26 @@ pub fn open_native_recycle_bin() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_target_validation_blocks_dangerous_uris_and_allows_settings_and_apps() {
+        assert!(is_safe_launch_target(r"C:\Windows\notepad.exe"));
+        assert!(is_safe_launch_target("devmgmt.msc"));
+        assert!(is_safe_launch_target("ms-settings:"));
+        assert!(is_safe_launch_target("ms-settings:network-wifi"));
+        assert!(is_safe_launch_target("ms-settings:bluetooth"));
+        assert!(is_safe_launch_target(r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+
+        // Reject dangerous URI schemes, UNC paths, arbitrary shell: namespaces, quotes, and control chars
+        assert!(!is_safe_launch_target("ms-msdt:/id PCWDiagnostic"));
+        assert!(!is_safe_launch_target("search-ms:query=test"));
+        assert!(!is_safe_launch_target("https://evil.example/payload.exe"));
+        assert!(!is_safe_launch_target("javascript:alert(1)"));
+        assert!(!is_safe_launch_target(r"\\attacker\share\evil.exe"));
+        assert!(!is_safe_launch_target("shell:startup"));
+        assert!(!is_safe_launch_target("ms-settings:network-wifi\" /c calc"));
+        assert!(!is_safe_launch_target("ms-settings:network\r\n-wifi"));
+    }
 
     #[test]
     fn explorer_target_matches_only_the_system_path_or_exact_apps_folder_id() {

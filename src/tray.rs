@@ -260,11 +260,13 @@ pub fn start(notify_hwnd: HWND) -> bool {
             return false;
         };
         HOST.with(|h| {
-            *h.borrow_mut() = Some(Host {
-                hwnd,
-                icons: Vec::new(),
-                notify_hwnd: notify_hwnd.0 as isize,
-            });
+            if let Ok(mut g) = h.try_borrow_mut() {
+                *g = Some(Host {
+                    hwnd,
+                    icons: Vec::new(),
+                    notify_hwnd: notify_hwnd.0 as isize,
+                });
+            }
         });
         HOST_HWND.store(hwnd.0 as isize, Ordering::Release);
         HOST_ACTIVE.store(true, Ordering::Release);
@@ -280,7 +282,7 @@ pub fn stop() {
         return;
     }
     HOST_HWND.store(0, Ordering::Release);
-    let host = HOST.with(|h| h.borrow_mut().take());
+    let host = HOST.with(|h| h.try_borrow_mut().ok().and_then(|mut g| g.take()));
     if let Some(h) = host {
         unsafe {
             let _ = KillTimer(h.hwnd, TIMER_TOP);
@@ -371,6 +373,8 @@ fn guid_at(b: &[u8], o: usize) -> Option<GUID> {
     (g != GUID::zeroed()).then_some(g)
 }
 
+const MAX_TRAY_ICONS: usize = 256;
+
 fn on_notify(host: &mut Host, b: &[u8]) -> bool {
     if !validate_notify_payload(b) {
         return false;
@@ -389,6 +393,12 @@ fn on_notify(host: &mut Host, b: &[u8]) -> bool {
             let i = match pos {
                 Some(p) => p,
                 None => {
+                    if host.icons.len() >= MAX_TRAY_ICONS {
+                        host.icons.retain(|ic| !ic.deleted && ic.withdrawn_at.is_none());
+                        if host.icons.len() >= MAX_TRAY_ICONS {
+                            return false;
+                        }
+                    }
                     host.icons.push(TrayIcon {
                         hwnd,
                         uid,
@@ -669,5 +679,32 @@ mod tests {
             unpack_coords_lparam(clamped),
             (i16::MIN as i32, i16::MAX as i32)
         );
+    }
+
+    #[test]
+    fn on_notify_caps_tray_icons_and_prunes_deleted_entries_when_full() {
+        let mut host = Host {
+            hwnd: HWND::default(),
+            icons: Vec::new(),
+            notify_hwnd: 0,
+        };
+        for idx in 0..(MAX_TRAY_ICONS + 16) {
+            let mut payload = vec![0u8; SHELLTRAYDATA_MIN_BYTES];
+            payload[4..8].copy_from_slice(&0u32.to_le_bytes()); // NIM_ADD
+            payload[12..16].copy_from_slice(&(idx as u32 + 1).to_le_bytes()); // hwnd
+            payload[16..20].copy_from_slice(&(idx as u32 + 1).to_le_bytes()); // uid
+            let _ = on_notify(&mut host, &payload);
+        }
+        assert_eq!(host.icons.len(), MAX_TRAY_ICONS);
+
+        // Mark one icon deleted; inserting a new icon should prune deleted entries and succeed.
+        host.icons[0].deleted = true;
+        let mut extra = vec![0u8; SHELLTRAYDATA_MIN_BYTES];
+        extra[4..8].copy_from_slice(&0u32.to_le_bytes());
+        extra[12..16].copy_from_slice(&999_999u32.to_le_bytes());
+        extra[16..20].copy_from_slice(&999_999u32.to_le_bytes());
+        let _ = on_notify(&mut host, &extra);
+        assert_eq!(host.icons.len(), MAX_TRAY_ICONS);
+        assert!(host.icons.iter().any(|ic| ic.hwnd == 999_999));
     }
 }

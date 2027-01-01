@@ -15,6 +15,7 @@ pub(crate) use macdock_glass::{display, draw, gpu, text, wallpaper};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use tiny_skia::Pixmap;
 use windows::core::w;
 use windows::Devices::Radios::RadioKind;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -192,24 +193,10 @@ fn dock_items_visually_equal(a: &[DockItem], b: &[DockItem]) -> bool {
     })
 }
 
-fn trim_process_working_set() {
-    type SetWsExFn = unsafe extern "system" fn(windows::Win32::Foundation::HANDLE, usize, usize, u32) -> i32;
-    unsafe {
-        if let Ok(k32) = GetModuleHandleW(w!("kernel32.dll")) {
-            if let Some(fp) = windows::Win32::System::LibraryLoader::GetProcAddress(
-                k32,
-                windows::core::PCSTR(b"SetProcessWorkingSetSizeEx\0".as_ptr()),
-            ) {
-                let f: SetWsExFn = std::mem::transmute(fp);
-                let _ = f(
-                    windows::Win32::System::Threading::GetCurrentProcess(),
-                    usize::MAX,
-                    usize::MAX,
-                    0,
-                );
-            }
-        }
-    }
+/// Subtract `delta` from `now` without panicking on early-boot systems whose monotonic clock
+/// uptime is smaller than `delta`.
+fn past_instant_safe(now: Instant, delta: Duration, fallback: Instant) -> Instant {
+    now.checked_sub(delta).unwrap_or(fallback)
 }
 
 impl DockItem {
@@ -310,8 +297,13 @@ impl HitWindow {
             }
             if size_changed && radius > 0 {
                 let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
-                let _ = SetWindowRgn(self.hwnd, rgn, false);
-                self.radius = radius;
+                if !rgn.is_invalid() {
+                    if SetWindowRgn(self.hwnd, rgn, false) == 0 {
+                        let _ = DeleteObject(rgn);
+                    } else {
+                        self.radius = radius;
+                    }
+                }
             }
             if show != self.visible {
                 let _ = ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
@@ -512,6 +504,7 @@ struct App {
     wallpaper_sig: u64,
     text_cache: text::DirectWriteCache,
     glyph_cache: HashMap<u64, Pixmap>,
+    running_name_cache: HashMap<String, String>,
 
     ctrl_hwnd: HWND,
     dock_hit: HitWindow,
@@ -643,6 +636,7 @@ struct App {
 }
 
 static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -735,6 +729,7 @@ impl App {
             wallpaper_sig,
             text_cache: text::DirectWriteCache::default(),
             glyph_cache: HashMap::new(),
+            running_name_cache: HashMap::new(),
             ctrl_hwnd,
             dock_hit,
             dock_gpu,
@@ -952,6 +947,7 @@ impl App {
             return;
         }
         self.shutdown_done = true;
+        SHUTTING_DOWN.store(true, Ordering::Release);
         if let Some(ref mut g) = self.boot_guard {
             g.mark_healthy();
         }
@@ -1763,7 +1759,16 @@ impl App {
                 next[idx].windows.push(entry);
                 continue;
             }
-            let name = shell::friendly_name(w.exe.as_deref(), w.aumid.as_deref(), &w.title);
+            let name = if let Some(cached) = self.running_name_cache.get(&key) {
+                cached.clone()
+            } else {
+                let resolved = shell::friendly_name(w.exe.as_deref(), w.aumid.as_deref(), &w.title);
+                if self.running_name_cache.len() >= 64 {
+                    self.running_name_cache.clear();
+                }
+                self.running_name_cache.insert(key.clone(), resolved.clone());
+                resolved
+            };
             let icon_crisp = self.cached_icon(&target, base_px);
             let icon_hi = self.cached_icon(&target, hi_px);
             let icon_crisp_hash = draw::hash_key("dock_ic_1x", &[str_hash(&target), base_px as u64]);
@@ -2039,7 +2044,7 @@ impl App {
                 self.last_ws_trim_at = Some(now);
                 self.text_cache.trim_to(40);
                 gpu::trim_gpu();
-                trim_process_working_set();
+                gpu::trim_process_working_set();
             }
         }
     }
@@ -4871,7 +4876,7 @@ impl App {
         let mut pt = POINT::default();
         let has_pt = unsafe { DragQueryPoint(hdrop, &mut pt).as_bool() };
         let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
-        let mut dropped_paths = Vec::with_capacity(count as usize);
+        let mut dropped_paths = Vec::with_capacity((count as usize).min(4096));
         for i in 0..count {
             let len = unsafe { DragQueryFileW(hdrop, i, None) };
             if len == 0 {
@@ -5034,13 +5039,14 @@ impl App {
                     std::thread::spawn(|| {
                         let _ = shell::empty_recycle_bin_with_confirm(HWND::default());
                     });
-                    self.last_trash_poll = Instant::now() - Duration::from_secs(2);
+                    self.last_trash_poll = past_instant_safe(Instant::now(), Duration::from_secs(2), self.started_at);
                 }
                 CMD_TRASH_NATIVE => shell::open_native_recycle_bin(),
                 CMD_RESYNC_TASKBAR => self.resync_pinned_from_windows(),
                 CMD_REFRESH => {
                     self.wallpaper_sig = 0;
                     self.icon_cache.clear();
+                    self.running_name_cache.clear();
                     self.poll_tick();
                 }
                 CMD_TOGGLE_AUTOSTART => {
@@ -5471,12 +5477,13 @@ impl App {
                     std::thread::spawn(|| {
                         let _ = shell::empty_recycle_bin_with_confirm(HWND::default());
                     });
-                    self.last_trash_poll = Instant::now() - Duration::from_secs(2);
+                    self.last_trash_poll = past_instant_safe(Instant::now(), Duration::from_secs(2), self.started_at);
                 }
                 CMD_TRASH_NATIVE => shell::open_native_recycle_bin(),
                 CMD_RESYNC_TASKBAR => self.resync_pinned_from_windows(),
                 CMD_REFRESH => {
                     self.wallpaper_sig = 0;
+                    self.running_name_cache.clear();
                     sysctl::spawn_full_refresh(self.sys_slot.clone());
                     self.poll_tick();
                 }
@@ -6506,7 +6513,11 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(app.ctrl_hwnd, TIMER_PREWARM);
                 }
-                prewarm_companions_standby();
+                if !SHUTTING_DOWN.load(Ordering::Acquire) {
+                    let _ = std::thread::Builder::new()
+                        .name("winbar-prewarm".into())
+                        .spawn(prewarm_companions_standby);
+                }
             }
             _ => {}
         },
@@ -6535,7 +6546,7 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
         }
         (ROLE_CTRL, WM_POWERBROADCAST | WM_SETTINGCHANGE) => {
             app.sys_force_poll = true;
-            app.last_wallpaper_poll = Instant::now() - Duration::from_secs(10);
+            app.last_wallpaper_poll = past_instant_safe(Instant::now(), Duration::from_secs(10), app.started_at);
         }
         (ROLE_CTRL, WM_DEVICECHANGE) => {
             sysctl::invalidate_audio_cache();
@@ -6878,15 +6889,27 @@ fn find_mactaskmgr_exe() -> Option<std::path::PathBuf> {
 }
 
 fn prewarm_companions_standby() {
+    if SHUTTING_DOWN.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(exe) = find_macexplorer_exe() {
         let pipe = macdock_ipc::pipe::pipe_path("MacExplorer");
-        if macdock_ipc::pipe::try_send(&pipe, &macdock_ipc::pipe::IpcCommand::Ping, 10).is_err() {
+        if !SHUTTING_DOWN.load(Ordering::Acquire)
+            && macdock_ipc::pipe::try_send(&pipe, &macdock_ipc::pipe::IpcCommand::Ping, 10).is_err()
+            && !SHUTTING_DOWN.load(Ordering::Acquire)
+        {
             shell::spawn_exe_direct(&exe.to_string_lossy(), Some("--standby"));
         }
     }
+    if SHUTTING_DOWN.load(Ordering::Acquire) {
+        return;
+    }
     if let Some(exe) = find_mactaskmgr_exe() {
         let pipe = macdock_ipc::pipe::pipe_path("MacTaskMgr");
-        if macdock_ipc::pipe::try_send(&pipe, &macdock_ipc::pipe::IpcCommand::Ping, 10).is_err() {
+        if !SHUTTING_DOWN.load(Ordering::Acquire)
+            && macdock_ipc::pipe::try_send(&pipe, &macdock_ipc::pipe::IpcCommand::Ping, 10).is_err()
+            && !SHUTTING_DOWN.load(Ordering::Acquire)
+        {
             shell::spawn_exe_direct(&exe.to_string_lossy(), Some("--standby"));
         }
     }
@@ -6958,35 +6981,53 @@ fn explorer_image_supports_recycle_bin(exe: &std::path::Path) -> bool {
     }
 
     let path: Vec<_> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    let supported = unsafe {
+    let probe = unsafe {
         match LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE) {
             Ok(module) => {
                 let module = Owned::new(module);
-                !FindResourceW(*module, macdock_ipc::pipe::EXPLORER_RECYCLE_BIN, w!("MACDOCK_FEATURE")).is_invalid()
+                Some(!FindResourceW(*module, macdock_ipc::pipe::EXPLORER_RECYCLE_BIN, w!("MACDOCK_FEATURE")).is_invalid())
             }
-            Err(_) => false,
+            // Do not permanently cache transient LoadLibraryExW failures (e.g. AV scan / sharing violation).
+            Err(_) => None,
         }
     };
-    if let Some(key) = stamp {
+    if let (Some(key), Some(supported)) = (stamp, probe) {
         if let Ok(mut guard) = CACHE.lock() {
             *guard = Some((key, supported));
         }
     }
-    supported
+    probe.unwrap_or(false)
+}
+
+fn should_spawn_macexplorer_recycle_bin(running_probe: Option<bool>, ipc_sent: bool) -> bool {
+    if ipc_sent {
+        return false;
+    }
+    // Only suppress spawning when an older running MacExplorer explicitly reported no recycle-bin support.
+    // If no instance was running (None) OR a supported instance exited before IPC completed (Some(true)),
+    // fall through to launching MacExplorer.exe --recycle-bin.
+    running_probe != Some(false)
 }
 
 fn launch_macexplorer_recycle_bin() {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
-    if let Some(supported) = macdock_ipc::pipe::running_explorer_supports_recycle_bin() {
+    let running_probe = macdock_ipc::pipe::running_explorer_supports_recycle_bin();
+    let ipc_sent = if running_probe == Some(true) {
         let cmd = macdock_ipc::pipe::IpcCommand::OpenRecycleBin { new_tab: true };
-        if supported && macdock_ipc::pipe::try_send(&macdock_ipc::pipe::pipe_path("MacExplorer"), &cmd, 80).is_ok() {
+        macdock_ipc::pipe::try_send(&macdock_ipc::pipe::pipe_path("MacExplorer"), &cmd, 80).is_ok()
+    } else {
+        false
+    };
+    if ipc_sent {
+        return;
+    }
+    if should_spawn_macexplorer_recycle_bin(running_probe, ipc_sent) {
+        if let Some(exe) = find_macexplorer_exe().filter(|p| explorer_image_supports_recycle_bin(p)) {
+            shell::spawn_exe_direct(&exe.to_string_lossy(), Some("--recycle-bin"));
             return;
         }
-    } else if let Some(exe) = find_macexplorer_exe().filter(|p| explorer_image_supports_recycle_bin(p)) {
-        shell::spawn_exe_direct(&exe.to_string_lossy(), Some("--recycle-bin"));
-        return;
     }
     shell::open_native_recycle_bin();
 }
@@ -7525,5 +7566,22 @@ mod tests {
         );
         assert_eq!(found, wt_file.to_string_lossy());
         let _ = std::fs::remove_dir_all(&missing_local);
+    }
+
+    #[test]
+    fn past_instant_safe_never_panics_on_huge_delta() {
+        let now = Instant::now();
+        let fallback = now;
+        let huge = Duration::from_secs(u64::MAX / 2);
+        let res = past_instant_safe(now, huge, fallback);
+        assert!(res <= now);
+    }
+
+    #[test]
+    fn recycle_bin_launch_spawns_on_stale_ipc_but_not_on_legacy_running_explorer() {
+        assert!(!should_spawn_macexplorer_recycle_bin(Some(true), true));
+        assert!(should_spawn_macexplorer_recycle_bin(Some(true), false));
+        assert!(should_spawn_macexplorer_recycle_bin(None, false));
+        assert!(!should_spawn_macexplorer_recycle_bin(Some(false), false));
     }
 }
