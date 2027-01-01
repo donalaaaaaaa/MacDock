@@ -458,6 +458,8 @@ pub struct SharedBackdrop {
     pub origin_y: i32,
     pub width: u32,
     pub height: u32,
+    pub screen_w: u32,
+    pub screen_h: u32,
     pub is_dark: bool,
 }
 
@@ -496,6 +498,8 @@ impl SharedBackdrop {
             origin_y: strip.origin_y,
             width: w,
             height: h,
+            screen_w: strip.screen_w.max(1),
+            screen_h: strip.screen_h.max(1),
             is_dark: strip.is_dark(),
         })
     }
@@ -504,8 +508,8 @@ impl SharedBackdrop {
         [
             (win_x as i64 - self.origin_x as i64) as f32,
             (win_y as i64 - self.origin_y as i64) as f32,
-            1.0 / self.width.max(1) as f32,
-            1.0 / self.height.max(1) as f32,
+            1.0 / self.screen_w.max(1) as f32,
+            1.0 / self.screen_h.max(1) as f32,
         ]
     }
 }

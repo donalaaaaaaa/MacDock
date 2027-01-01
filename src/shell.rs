@@ -877,6 +877,27 @@ pub fn launch_with_args(exe: &str, args: &str) {
     }
 }
 
+/// Fast direct `CreateProcessW` launcher for local companion `.exe` binaries (avoids `ShellExecuteW`
+/// Shell/DDE/association latency). Falls back to `ShellExecuteW` only if direct spawn fails.
+pub fn spawn_exe_direct(exe: &str, raw_args: Option<&str>) {
+    use std::os::windows::process::CommandExt;
+    if crate::config::is_unc_or_device_path(exe) {
+        return;
+    }
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(a) = raw_args.filter(|s| !s.is_empty()) {
+        cmd.raw_arg(a);
+    }
+    if cmd.spawn().is_ok() {
+        return;
+    }
+    if let Some(a) = raw_args.filter(|s| !s.is_empty()) {
+        launch_with_args(exe, a);
+    } else {
+        launch(exe);
+    }
+}
+
 pub fn lock_workstation() {
     unsafe {
         let _ = LockWorkStation();

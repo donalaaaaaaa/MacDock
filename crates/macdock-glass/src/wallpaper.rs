@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnDemand, WICRect,
+    WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapInterpolationModeHighQualityCubic,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand, WICRect,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -66,6 +66,8 @@ pub struct WallpaperStrip {
     pub pixmap: Pixmap,
     pub origin_x: i32,
     pub origin_y: i32,
+    pub screen_w: u32,
+    pub screen_h: u32,
     pub avg_luma: f32,
 }
 
@@ -125,8 +127,216 @@ pub fn capture_bottom_band(mon: RECT, band_px: u32) -> WallpaperStrip {
         pixmap: pm,
         origin_x: strip_rect.left,
         origin_y: strip_rect.top,
+        screen_w: mw,
+        screen_h: sh,
         avg_luma,
     }
+}
+
+const FROSTED_CACHE_MAGIC: &[u8; 8] = b"MDBD0001";
+const FROSTED_CACHE_HEADER_LEN: usize = 20;
+const FROSTED_CACHE_MAX_FILES: usize = 8;
+
+/// Target downsampled texture dimensions for a full-monitor frosted-glass backdrop.
+/// Because frosted backdrops are heavily blurred (9..39dp), 1/4 linear scale (16x fewer pixels)
+/// sampled via D3D11 hardware bilinear filtering is visually identical while slashing startup
+/// capture, blur, and VRAM upload costs by >16x.
+pub(crate) fn frosted_target_dims(mw: u32, mh: u32) -> (u32, u32) {
+    let mw = mw.clamp(1, MAX_WALLPAPER_DIM);
+    let mh = mh.clamp(1, MAX_WALLPAPER_DIM);
+    let tw = (mw / 4).clamp(64, 640).min(mw);
+    let th = (mh / 4).clamp(64, 480).min(mh);
+    (tw.max(1), th.max(1))
+}
+
+fn frosted_cache_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("MacDock-BackdropCache")
+}
+
+fn frosted_cache_key(mw: u32, mh: u32, tw: u32, th: u32, blur_radius_px: usize, desaturate: f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    wallpaper_fingerprint().hash(&mut h);
+    mw.hash(&mut h);
+    mh.hash(&mut h);
+    tw.hash(&mut h);
+    th.hash(&mut h);
+    blur_radius_px.hash(&mut h);
+    ((desaturate.clamp(0.0, 1.0) * 100.0).round() as u32).hash(&mut h);
+    h.finish()
+}
+
+fn parse_frosted_cache_bytes(bytes: &[u8], expected_tw: u32, expected_th: u32) -> Option<(Pixmap, f32)> {
+    if bytes.len() < FROSTED_CACHE_HEADER_LEN || &bytes[0..8] != FROSTED_CACHE_MAGIC {
+        return None;
+    }
+    let tw = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let th = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+    if tw != expected_tw || th != expected_th {
+        return None;
+    }
+    let expected_pixels = checked_bgra_len(tw, th)?;
+    if bytes.len() != FROSTED_CACHE_HEADER_LEN.checked_add(expected_pixels)? {
+        return None;
+    }
+    let avg_luma = f32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    if !avg_luma.is_finite() || !(0.0..=1.0).contains(&avg_luma) {
+        return None;
+    }
+    let pm = Pixmap::from_vec(bytes[FROSTED_CACHE_HEADER_LEN..].to_vec(), IntSize::from_wh(tw, th)?)?;
+    Some((pm, avg_luma))
+}
+
+fn serialize_frosted_cache(pm: &Pixmap, avg_luma: f32) -> Vec<u8> {
+    let data = pm.data();
+    let mut buf = Vec::with_capacity(FROSTED_CACHE_HEADER_LEN + data.len());
+    buf.extend_from_slice(FROSTED_CACHE_MAGIC);
+    buf.extend_from_slice(&pm.width().to_le_bytes());
+    buf.extend_from_slice(&pm.height().to_le_bytes());
+    buf.extend_from_slice(&avg_luma.clamp(0.0, 1.0).to_le_bytes());
+    buf.extend_from_slice(data);
+    buf
+}
+
+fn save_frosted_cache(path: &std::path::Path, pm: &Pixmap, avg_luma: f32) {
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let tmp = dir.join(format!("tmp_{}.bin", std::process::id()));
+    let bytes = serialize_frosted_cache(pm, avg_luma);
+    if std::fs::write(&tmp, &bytes).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    // Bound cache directory to at most FROSTED_CACHE_MAX_FILES entries.
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        let mut files: Vec<_> = rd
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("bd_"))
+            .filter_map(|e| {
+                let mtime = e.metadata().ok()?.modified().ok()?;
+                Some((mtime, e.path()))
+            })
+            .collect();
+        if files.len() > FROSTED_CACHE_MAX_FILES {
+            files.sort_by_key(|(t, _)| *t);
+            let remove_n = files.len() - FROSTED_CACHE_MAX_FILES;
+            for (_, p) in files.into_iter().take(remove_n) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+/// Fast (<1 ms) lookup for a pre-blurred 1/4-res frosted monitor backdrop in `%TEMP%\MacDock-BackdropCache`.
+/// Returns `None` on first launch or after the desktop wallpaper / resolution changes.
+pub fn try_load_cached_frosted_monitor(mon: RECT, blur_radius_px: usize, desaturate: f32) -> Option<WallpaperStrip> {
+    let mw = (mon.right.saturating_sub(mon.left).max(1) as u32).min(MAX_WALLPAPER_DIM);
+    let mh = (mon.bottom.saturating_sub(mon.top).max(1) as u32).min(MAX_WALLPAPER_DIM);
+    let (tw, th) = frosted_target_dims(mw, mh);
+    let key = frosted_cache_key(mw, mh, tw, th, blur_radius_px, desaturate);
+    let path = frosted_cache_dir().join(format!("bd_{key:016x}.bin"));
+    let bytes = std::fs::read(&path).ok()?;
+    let (pixmap, avg_luma) = parse_frosted_cache_bytes(&bytes, tw, th)?;
+    Some(WallpaperStrip {
+        pixmap,
+        origin_x: mon.left,
+        origin_y: mon.top,
+        screen_w: mw,
+        screen_h: mh,
+        avg_luma,
+    })
+}
+
+/// Capture, blur, desaturate, and cache a 1/4-res frosted full-monitor wallpaper backdrop.
+/// Cache hits return in <1 ms; cache misses decode directly into ~640x400 via WIC Fant (~15-35 ms)
+/// instead of a 2560x1600 cross-process PrintWindow + 4.1M-pixel CPU blur (~270 ms).
+pub fn capture_frosted_monitor(mon: RECT, blur_radius_px: usize, desaturate: f32) -> WallpaperStrip {
+    let mw = (mon.right.saturating_sub(mon.left).max(1) as u32).min(MAX_WALLPAPER_DIM);
+    let mh = (mon.bottom.saturating_sub(mon.top).max(1) as u32).min(MAX_WALLPAPER_DIM);
+    let (tw, th) = frosted_target_dims(mw, mh);
+    let key = frosted_cache_key(mw, mh, tw, th, blur_radius_px, desaturate);
+    let cache_path = frosted_cache_dir().join(format!("bd_{key:016x}.bin"));
+
+    if let Ok(bytes) = std::fs::read(&cache_path) {
+        if let Some((pixmap, avg_luma)) = parse_frosted_cache_bytes(&bytes, tw, th) {
+            return WallpaperStrip {
+                pixmap,
+                origin_x: mon.left,
+                origin_y: mon.top,
+                screen_w: mw,
+                screen_h: mh,
+                avg_luma,
+            };
+        }
+    }
+
+    let mut pm = capture_via_file_scaled(tw, th)
+        .or_else(|| capture_via_progman(mon).and_then(|full| downsample_pixmap_box(&full, tw, th)))
+        .unwrap_or_else(|| solid_background(tw, th));
+
+    let avg_luma = average_luma(&pm);
+    if blur_radius_px > 0 {
+        let scaled_r = ((blur_radius_px as f32 * tw as f32 / mw.max(1) as f32).round() as usize).max(2);
+        blur_pixmap_separable(&mut pm, scaled_r);
+    }
+    if desaturate > 0.0 {
+        desaturate_pixmap(&mut pm, desaturate);
+    }
+    save_frosted_cache(&cache_path, &pm, avg_luma);
+
+    WallpaperStrip {
+        pixmap: pm,
+        origin_x: mon.left,
+        origin_y: mon.top,
+        screen_w: mw,
+        screen_h: mh,
+        avg_luma,
+    }
+}
+
+fn downsample_pixmap_box(src: &Pixmap, tw: u32, th: u32) -> Option<Pixmap> {
+    let sw = src.width() as usize;
+    let sh = src.height() as usize;
+    let dw = tw as usize;
+    let dh = th as usize;
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return None;
+    }
+    let out_len = checked_bgra_len(tw, th)?;
+    let sdata = src.data();
+    let mut dst = vec![0u8; out_len];
+    for y in 0..dh {
+        let y0 = y * sh / dh;
+        let y1 = ((y + 1) * sh / dh).max(y0 + 1).min(sh);
+        for x in 0..dw {
+            let x0 = x * sw / dw;
+            let x1 = ((x + 1) * sw / dw).max(x0 + 1).min(sw);
+            let mut sb = 0u32;
+            let mut sg = 0u32;
+            let mut sr = 0u32;
+            let mut cnt = 0u32;
+            for sy in y0..y1 {
+                let row = sy * sw * 4;
+                for sx in x0..x1 {
+                    let i = row + sx * 4;
+                    sb += sdata[i] as u32;
+                    sg += sdata[i + 1] as u32;
+                    sr += sdata[i + 2] as u32;
+                    cnt += 1;
+                }
+            }
+            let di = (y * dw + x) * 4;
+            let c = cnt.max(1);
+            dst[di] = (sb / c) as u8;
+            dst[di + 1] = (sg / c) as u8;
+            dst[di + 2] = (sr / c) as u8;
+            dst[di + 3] = 255;
+        }
+    }
+    Pixmap::from_vec(dst, IntSize::from_wh(tw, th)?)
 }
 
 /// Fast O(1)-per-pixel 3-pass separable box blur (approximates true Gaussian blur cleanly)
@@ -266,6 +476,8 @@ pub fn capture_live_rect(rect: RECT, blur_radius: usize) -> Option<WallpaperStri
                         pixmap: pm,
                         origin_x: rect.left,
                         origin_y: rect.top,
+                        screen_w: w,
+                        screen_h: h,
                         avg_luma,
                     }
                 })
@@ -349,12 +561,46 @@ mod tests {
         assert_eq!(g[0], g[1]);
         assert_eq!(g[1], g[2]);
     }
+    #[test]
+    fn frosted_cache_roundtrips_and_rejects_corrupt_buffers() {
+        assert_eq!(frosted_target_dims(2560, 1600), (640, 400));
+        assert_eq!(frosted_target_dims(3840, 2160), (640, 480));
+        assert_eq!(frosted_target_dims(100, 100), (64, 64));
+
+        let mut pm = Pixmap::new(8, 6).unwrap();
+        for (i, p) in pm.data_mut().chunks_exact_mut(4).enumerate() {
+            p.copy_from_slice(&[(i * 3) as u8, (i * 5) as u8, (i * 7) as u8, 255]);
+        }
+        let encoded = serialize_frosted_cache(&pm, 0.37);
+        let (decoded, luma) = parse_frosted_cache_bytes(&encoded, 8, 6).expect("valid cache");
+        assert_eq!(decoded.data(), pm.data());
+        assert!((luma - 0.37).abs() < 1e-6);
+
+        // Wrong dimensions, truncated payload, bad magic, or NaN luma are rejected cleanly
+        assert!(parse_frosted_cache_bytes(&encoded, 8, 7).is_none());
+        assert!(parse_frosted_cache_bytes(&encoded[..encoded.len() - 1], 8, 6).is_none());
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert!(parse_frosted_cache_bytes(&bad_magic, 8, 6).is_none());
+        let mut bad_luma = encoded;
+        bad_luma[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(parse_frosted_cache_bytes(&bad_luma, 8, 6).is_none());
+    }
 }
 
 pub fn wallpaper_fingerprint() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    spi_wallpaper().hash(&mut h);
+    let spi = spi_wallpaper();
+    spi.hash(&mut h);
+    if let Some(ref p) = spi {
+        if let Ok(meta) = std::fs::metadata(p) {
+            meta.len().hash(&mut h);
+            if let Ok(m) = meta.modified() {
+                m.hash(&mut h);
+            }
+        }
+    }
     unsafe { GetSysColor(COLOR_BACKGROUND) }.hash(&mut h);
     if let Some(dir) = std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join(r"Microsoft\Windows\Themes")) {
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -479,6 +725,62 @@ fn spi_wallpaper() -> Option<String> {
         .ok()?;
         let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
         Some(String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
+fn capture_via_file_scaled(tw: u32, th: u32) -> Option<Pixmap> {
+    let mut path = spi_wallpaper()?;
+    if path.is_empty() || !std::path::Path::new(&path).is_file() {
+        let fallback = format!(
+            r"{}\Microsoft\Windows\Themes\TranscodedWallpaper",
+            std::env::var("APPDATA").ok()?
+        );
+        if std::path::Path::new(&fallback).is_file() {
+            path = fallback;
+        } else {
+            return None;
+        }
+    }
+    unsafe {
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let wp = wide(&path);
+        let dec = f
+            .CreateDecoderFromFilename(
+                PCWSTR(wp.as_ptr()),
+                None,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?;
+        let frame: IWICBitmapSource = dec.GetFrame(0).ok()?.cast().ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        frame.GetSize(&mut w, &mut h).ok()?;
+        let (dw, dh) = compute_wallpaper_scale(w, h, tw, th)?;
+        let out_bytes = checked_bgra_len(tw, th)?;
+        let stride = tw.checked_mul(4)?;
+        let sc = f.CreateBitmapScaler().ok()?;
+        sc.Initialize(&frame, dw, dh, WICBitmapInterpolationModeFant).ok()?;
+        let cv = f.CreateFormatConverter().ok()?;
+        cv.Initialize(
+            &sc,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let rx = ((dw.saturating_sub(tw)) / 2) as i32;
+        let ry = ((dh.saturating_sub(th)) / 2) as i32;
+        let rc = WICRect {
+            X: rx,
+            Y: ry,
+            Width: tw as i32,
+            Height: th as i32,
+        };
+        let mut v = vec![0u8; out_bytes];
+        cv.CopyPixels(&rc, stride, &mut v).ok()?;
+        Pixmap::from_vec(v, IntSize::from_wh(tw, th)?)
     }
 }
 

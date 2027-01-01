@@ -6863,7 +6863,7 @@ fn launch_mactaskmgr_or_stock() {
         return;
     }
     if let Some(exe) = find_mactaskmgr_exe() {
-        shell::launch(&exe.to_string_lossy());
+        shell::spawn_exe_direct(&exe.to_string_lossy(), None);
     } else {
         shell::launch(&resolve_system_binary("taskmgr.exe", false));
     }
@@ -6900,17 +6900,41 @@ fn dock_hit_index_for_geom(geom: &BarGeometry, dpi: f32, item_count: usize, lx: 
 
 fn explorer_image_supports_recycle_bin(exe: &std::path::Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
+    use std::sync::LazyLock;
+    use std::time::SystemTime;
     use windows::core::{Owned, PCWSTR};
     use windows::Win32::System::LibraryLoader::{FindResourceW, LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE};
 
-    let path: Vec<_> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    unsafe {
-        let Ok(module) = LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE) else {
-            return false;
-        };
-        let module = Owned::new(module);
-        !FindResourceW(*module, macdock_ipc::pipe::EXPLORER_RECYCLE_BIN, w!("MACDOCK_FEATURE")).is_invalid()
+    type CacheKey = (std::path::PathBuf, u64, Option<SystemTime>);
+    static CACHE: LazyLock<Mutex<Option<(CacheKey, bool)>>> = LazyLock::new(|| Mutex::new(None));
+
+    let stamp = std::fs::metadata(exe).ok().map(|m| (exe.to_path_buf(), m.len(), m.modified().ok()));
+    if let Some(ref key) = stamp {
+        if let Ok(guard) = CACHE.lock() {
+            if let Some((ref cached_key, supported)) = *guard {
+                if cached_key == key {
+                    return supported;
+                }
+            }
+        }
     }
+
+    let path: Vec<_> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let supported = unsafe {
+        match LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE) {
+            Ok(module) => {
+                let module = Owned::new(module);
+                !FindResourceW(*module, macdock_ipc::pipe::EXPLORER_RECYCLE_BIN, w!("MACDOCK_FEATURE")).is_invalid()
+            }
+            Err(_) => false,
+        }
+    };
+    if let Some(key) = stamp {
+        if let Ok(mut guard) = CACHE.lock() {
+            *guard = Some((key, supported));
+        }
+    }
+    supported
 }
 
 fn launch_macexplorer_recycle_bin() {
@@ -6920,7 +6944,7 @@ fn launch_macexplorer_recycle_bin() {
             return;
         }
     } else if let Some(exe) = find_macexplorer_exe().filter(|p| explorer_image_supports_recycle_bin(p)) {
-        shell::launch_with_args(&exe.to_string_lossy(), "--recycle-bin");
+        shell::spawn_exe_direct(&exe.to_string_lossy(), Some("--recycle-bin"));
         return;
     }
     shell::open_native_recycle_bin();
@@ -6946,18 +6970,12 @@ fn launch_macexplorer_or_stock(path: Option<&str>) {
     }
     if let Some(exe) = find_macexplorer_exe() {
         let exe_s = exe.to_string_lossy();
-        if let Some(quoted) = safe_path.and_then(quote_windows_arg) {
-            shell::launch_with_args(&exe_s, &quoted);
-        } else {
-            shell::launch(&exe_s);
-        }
+        let quoted = safe_path.and_then(quote_windows_arg);
+        shell::spawn_exe_direct(&exe_s, quoted.as_deref());
     } else {
         let explorer = resolve_system_binary("explorer.exe", true);
-        if let Some(quoted) = safe_path.and_then(quote_windows_arg) {
-            shell::launch_with_args(&explorer, &quoted);
-        } else {
-            shell::launch(&explorer);
-        }
+        let quoted = safe_path.and_then(quote_windows_arg);
+        shell::spawn_exe_direct(&explorer, quoted.as_deref());
     }
 }
 

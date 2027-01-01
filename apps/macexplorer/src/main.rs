@@ -72,6 +72,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const WM_IPC_CMD: u32 = WM_APP + 1;
 const WM_FS_CHANGED: u32 = WM_APP + 2;
 const WM_ICON_HYDRATE: u32 = WM_APP + 3;
+const WM_BACKDROP_READY: u32 = WM_APP + 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_CONFIRM_RESET: usize = 1;
 const DANGER_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
@@ -623,6 +624,7 @@ struct ExplorerApp {
 
     ipc_queue: Arc<Mutex<VecDeque<IpcCommand>>>,
     _ipc_server: Option<PipeServer>,
+    pending_backdrop: Arc<Mutex<Option<(isize, f32, wallpaper::WallpaperStrip)>>>,
 }
 
 thread_local! {
@@ -650,6 +652,14 @@ fn is_repeated_delete(vk: u16, key_data: isize) -> bool {
 
 impl ExplorerApp {
     fn new(hwnd: HWND, initial_loc: Location, smoke_only: bool) -> windows::core::Result<Self> {
+        // Load places, drives, and initial tab in parallel with D3D11 + DComp startup.
+        let init_worker = std::thread::spawn(move || {
+            let places = quick_places();
+            let drives = enumerate_drives();
+            let first_tab = ExplorerTab::new(initial_loc, false);
+            (places, drives, first_tab)
+        });
+
         let disp = Display::from_hwnd(hwnd);
         let dpi = disp.scale;
         let mut rc = RECT::default();
@@ -678,9 +688,13 @@ impl ExplorerApp {
             }))
         };
 
-        let places = quick_places();
-        let drives = enumerate_drives();
-        let first_tab = ExplorerTab::new(initial_loc, false);
+        let (places, drives, first_tab) = init_worker.join().unwrap_or_else(|_| {
+            (
+                quick_places(),
+                enumerate_drives(),
+                ExplorerTab::new(Location::ThisPc, false),
+            )
+        });
 
         let mut app = Self {
             hwnd,
@@ -725,15 +739,15 @@ impl ExplorerApp {
             status_msg: None,
             ipc_queue,
             _ipc_server: ipc_server,
+            pending_backdrop: Arc::new(Mutex::new(None)),
         };
         app.ensure_backdrop(true);
         app.sync_watcher();
         Ok(app)
     }
 
-    /// Clean wallpaper-backed live refraction: captures the full monitor wallpaper once per monitor/DPI
-    /// (via Progman/wallpaper file — never self-captures our own glass window!), then updates window origin
-    /// on every `WM_MOVE` for smooth, mud-free live refraction during dragging.
+    /// Clean wallpaper-backed live refraction: loads a cached 1/4-res frosted monitor wallpaper in <1ms
+    /// (or computes it asynchronously on a worker thread on first cache miss so frame 1 paints instantly).
     fn ensure_backdrop(&mut self, force: bool) {
         let mut wr = RECT::default();
         if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_err() {
@@ -754,10 +768,45 @@ impl ExplorerApp {
         self.backdrop_dpi = disp.scale;
 
         let blur_r = (9.0 * self.dpi).round().max(6.0) as usize;
-        let mut strip = wallpaper::capture_bottom_band(disp.rect, disp.height_px() as u32);
-        wallpaper::blur_pixmap_separable(&mut strip.pixmap, blur_r);
-        self.dark_mode = strip.is_dark();
-        self.backdrop = SharedBackdrop::upload(&strip).ok();
+        if let Some(strip) = wallpaper::try_load_cached_frosted_monitor(disp.rect, blur_r, 0.0) {
+            self.dark_mode = strip.is_dark();
+            self.backdrop = SharedBackdrop::upload(&strip).ok();
+            return;
+        }
+        if self.smoke_only {
+            let strip = wallpaper::capture_frosted_monitor(disp.rect, blur_r, 0.0);
+            self.dark_mode = strip.is_dark();
+            self.backdrop = SharedBackdrop::upload(&strip).ok();
+            return;
+        }
+        let rect = disp.rect;
+        let dpi = self.dpi;
+        let slot = self.pending_backdrop.clone();
+        let raw_hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let strip = wallpaper::capture_frosted_monitor(rect, blur_r, 0.0);
+            unsafe {
+                CoUninitialize();
+            }
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((mon_id, dpi, strip));
+            }
+            unsafe {
+                let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_BACKDROP_READY, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn apply_ready_backdrop(&mut self) {
+        let ready = self.pending_backdrop.lock().ok().and_then(|mut g| g.take());
+        let Some((mon_id, dpi, strip)) = ready else { return };
+        if mon_id == self.backdrop_mon && (dpi - self.backdrop_dpi).abs() < 0.01 {
+            self.dark_mode = strip.is_dark();
+            self.backdrop = SharedBackdrop::upload(&strip).ok();
+        }
     }
 
     fn sync_watcher(&mut self) {
@@ -1307,14 +1356,14 @@ impl ExplorerApp {
                     0.0,
                 );
             }
-            if hov && !active {
+            if active || hov {
                 self.surface.push_rrect(
                     r.x + 2.0,
                     (7.0 * dpi).round(),
                     r.w - 4.0,
                     r.h - (14.0 * dpi).round(),
                     6.0 * dpi,
-                    self.surface_fill(0.08),
+                    self.surface_fill(if active { 0.10 } else { 0.06 }),
                     0.0,
                     0.0,
                 );
@@ -1336,20 +1385,6 @@ impl ExplorerApp {
                     ((tab_h - m.h as f32) * 0.5).round(),
                     if active { ink } else { muted },
                     1.0,
-                );
-            }
-            if active {
-                let ul_w = (r.w - (24.0 * dpi).round()).max(28.0 * dpi);
-                let ul_h = (2.5 * dpi).round().max(2.0);
-                self.surface.push_rrect(
-                    r.x + (r.w - ul_w) * 0.5,
-                    tab_h - ul_h,
-                    ul_w,
-                    ul_h,
-                    ul_h * 0.5,
-                    [0.24, 0.72, 1.0, 1.0],
-                    0.0,
-                    0.0,
                 );
             }
             self.hit_spots.push((HitId::Tab(i), r));
@@ -4792,6 +4827,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_ICON_HYDRATE => {
                 app.pending_icon_hydrate = false;
+                app.render();
+            }
+            WM_BACKDROP_READY => {
+                app.apply_ready_backdrop();
                 app.render();
             }
             WM_TIMER => {

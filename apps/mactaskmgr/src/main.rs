@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use macdock_glass::display::Display;
@@ -71,6 +71,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const TIMER_TELEMETRY: usize = 1;
 const WM_IPC_ACTIVATE: u32 = WM_APP + 1;
 const WM_IPC_THEME_SYNC: u32 = WM_APP + 2;
+const WM_BACKDROP_READY: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const DETAIL_META_TTL: Duration = Duration::from_secs(3);
 
@@ -367,6 +368,9 @@ struct TaskMgrApp {
     dpi: f32,
     width: u32,
     height: u32,
+    smoke_only: bool,
+    fast_first_tick_pending: bool,
+    pending_backdrop: Arc<Mutex<Option<(isize, wallpaper::WallpaperStrip)>>>,
 
     text: DirectWriteCache,
     icon_cache: IconCache,
@@ -888,6 +892,20 @@ impl Palette {
 
 impl TaskMgrApp {
     fn new(hwnd: HWND, smoke_only: bool) -> windows::core::Result<Self> {
+        // Collect fast process/network/memory snapshot in parallel with D3D11 + DComp startup.
+        // Heavy PDH GPU counter opening (~180ms) is deferred to the first post-paint timer tick.
+        let init_worker = std::thread::spawn(|| {
+            let mut sampler = SystemSampler::new();
+            let mut net_sampler = NetworkSampler::new();
+            let sample_time = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
+            let (summary, processes) = sampler.sample();
+            let vis_pids = visible_window_pids();
+            let groups = group_processes(&processes, &vis_pids);
+            let net_info = net_sampler.sample();
+            let mem_lists = query_memory_lists();
+            (sampler, net_sampler, sample_time, summary, processes, groups, net_info, mem_lists)
+        });
+
         let disp = Display::from_hwnd(hwnd);
         let dpi = disp.scale;
         let mut rc = RECT::default();
@@ -930,6 +948,19 @@ impl TaskMgrApp {
             }))
         };
 
+        let (sampler, net_sampler, process_sample_time, summary, processes, groups, net_info, mem_lists) =
+            init_worker.join().unwrap_or_else(|_| {
+                let mut s = SystemSampler::new();
+                let mut ns = NetworkSampler::new();
+                let ts = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
+                let (sum, procs) = s.sample();
+                let vis = visible_window_pids();
+                let grps = group_processes(&procs, &vis);
+                let ni = ns.sample();
+                let ml = query_memory_lists();
+                (s, ns, ts, sum, procs, grps, ni, ml)
+            });
+
         let mut app = Self {
             hwnd,
             surface,
@@ -939,6 +970,9 @@ impl TaskMgrApp {
             dpi,
             width: w,
             height: h,
+            smoke_only,
+            fast_first_tick_pending: !smoke_only,
+            pending_backdrop: Arc::new(Mutex::new(None)),
             text: DirectWriteCache::with_capacity(512),
             icon_cache: HashMap::with_capacity(128),
             elevated: is_elevated(),
@@ -947,16 +981,16 @@ impl TaskMgrApp {
             sort_desc: true,
             search: String::new(),
             search_focused: false,
-            sampler: SystemSampler::new(),
+            sampler,
             gpu_sampler: GpuSampler::new(),
-            net_sampler: NetworkSampler::new(),
-            summary: SystemSummary::default(),
+            net_sampler,
+            summary,
             gpu_info: GpuTelemetry::default(),
-            net_info: NetworkTelemetry::default(),
-            mem_lists: None,
-            processes: Vec::new(),
-            process_sample_time: 0,
-            groups: Vec::new(),
+            net_info,
+            mem_lists,
+            processes,
+            process_sample_time,
+            groups,
             rows: Vec::new(),
             expanded_groups: HashSet::new(),
             filtered_details: Vec::new(),
@@ -988,17 +1022,13 @@ impl TaskMgrApp {
             _ipc_server: ipc_server,
         };
         app.refresh_wallpaper_backdrop(true);
-        app.sample_telemetry();
+        app.cpu_hist.push(app.summary.cpu_pct);
         let ram_init = app.summary.ram_pct;
-        let gpu_init = gpu_percent(&app.gpu_info);
-        for _ in 0..59 {
+        for _ in 0..60 {
             app.ram_hist.push(ram_init);
-            if let Some(pct) = gpu_init {
-                app.gpu_hist.push(pct);
-            }
         }
-        app.startup_items = list_startup_items();
-        app.services = list_services();
+        let io_mb = (app.summary.total_io_bytes_per_sec as f64 / (1024.0 * 1024.0)) as f32;
+        app.io_hist.push(io_mb);
         app.rebuild_rows();
         Ok(app)
     }
@@ -1015,12 +1045,45 @@ impl TaskMgrApp {
             return;
         }
         self.backdrop_monitor = mon_id;
-        let mut strip = wallpaper::capture_bottom_band(disp.rect, disp.height_px() as u32);
         let blur_r = (26.0 * self.dpi).round().max(18.0) as usize;
-        wallpaper::blur_pixmap_separable(&mut strip.pixmap, blur_r);
-        wallpaper::desaturate_pixmap(&mut strip.pixmap, 0.68);
-        self.dark_mode = read_windows_dark_mode().unwrap_or_else(|| strip.is_dark());
-        self.backdrop = SharedBackdrop::upload(&strip).ok();
+        if let Some(strip) = wallpaper::try_load_cached_frosted_monitor(disp.rect, blur_r, 0.68) {
+            self.dark_mode = read_windows_dark_mode().unwrap_or_else(|| strip.is_dark());
+            self.backdrop = SharedBackdrop::upload(&strip).ok();
+            return;
+        }
+        if self.smoke_only {
+            let strip = wallpaper::capture_frosted_monitor(disp.rect, blur_r, 0.68);
+            self.dark_mode = read_windows_dark_mode().unwrap_or_else(|| strip.is_dark());
+            self.backdrop = SharedBackdrop::upload(&strip).ok();
+            return;
+        }
+        let rect = disp.rect;
+        let slot = self.pending_backdrop.clone();
+        let raw_hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let strip = wallpaper::capture_frosted_monitor(rect, blur_r, 0.68);
+            unsafe {
+                CoUninitialize();
+            }
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((mon_id, strip));
+            }
+            unsafe {
+                let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_BACKDROP_READY, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn apply_ready_backdrop(&mut self) {
+        let ready = self.pending_backdrop.lock().ok().and_then(|mut g| g.take());
+        let Some((mon_id, strip)) = ready else { return };
+        if mon_id == self.backdrop_monitor {
+            self.dark_mode = read_windows_dark_mode().unwrap_or_else(|| strip.is_dark());
+            self.backdrop = SharedBackdrop::upload(&strip).ok();
+        }
     }
 
     fn sync_window_origin(&mut self) {
@@ -3844,7 +3907,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let Some(app) = guard.as_mut() else { return };
         match msg {
             WM_TIMER if wp.0 == TIMER_TELEMETRY => {
+                if app.fast_first_tick_pending {
+                    app.fast_first_tick_pending = false;
+                    SetTimer(hwnd, TIMER_TELEMETRY, 1000, None);
+                }
                 app.sample_telemetry();
+                app.render();
+            }
+            WM_BACKDROP_READY => {
+                app.apply_ready_backdrop();
                 app.render();
             }
             WM_MOVE => {
@@ -4038,6 +4109,8 @@ fn run_smoke_test() -> i32 {
         let mut app = TaskMgrApp::new(hwnd, true).map_err(|e| format!("TaskMgrApp::new: {e}"))?;
         std::thread::sleep(Duration::from_millis(80));
         app.sample_telemetry();
+        app.startup_items = list_startup_items();
+        app.services = list_services();
         for tab in [Tab::Processes, Tab::Performance, Tab::Startup, Tab::Services, Tab::Details] {
             app.tab = tab;
             app.rebuild_rows();
@@ -4122,7 +4195,8 @@ fn main() {
         }
     });
     unsafe {
-        SetTimer(hwnd, TIMER_TELEMETRY, 1000, None);
+        // First fast tick fills in PDH GPU counters shortly after frame 1 is already visible.
+        SetTimer(hwnd, TIMER_TELEMETRY, 120, None);
     }
 
     let mut msg = MSG::default();
