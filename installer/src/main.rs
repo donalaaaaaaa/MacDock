@@ -1,11 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, PCWSTR};
@@ -31,7 +32,10 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, CREATE_NO_WINDOW};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForMultipleObjects, CREATE_NO_WINDOW,
+    PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
 };
@@ -44,16 +48,23 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, FindWindowExW,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW,
-    LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, DI_NORMAL, ES_AUTOHSCROLL, GWLP_USERDATA, HICON, HMENU, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK,
+    BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, DI_NORMAL, ES_AUTOHSCROLL, GWLP_USERDATA,
+    HICON, HMENU, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
+    MB_OK, MB_YESNO, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 0x0000_0004;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn MoveFileExW(lp_existing_file_name: *const u16, lp_new_file_name: *const u16, dw_flags: u32) -> i32;
+}
 
 const APP_NAME: &str = "MacDock";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -643,6 +654,21 @@ fn remove_dir_no_reparse(dir: &Path, failures: &mut Vec<String>) {
     }
 }
 
+fn is_allowlisted_hot_replace_backup(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    UNINSTALL_ALLOWLIST_FILES.iter().any(|&base| {
+        let prefix = format!("{}.old.", base.to_ascii_lowercase());
+        lower.starts_with(&prefix)
+    })
+}
+
+fn schedule_delete_on_reboot(path: &Path) {
+    let wpath = to_wide(&path.to_string_lossy());
+    unsafe {
+        let _ = MoveFileExW(wpath.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+}
+
 fn remove_allowlisted_contents(install_dir: &Path, skip_uninstall_exe: bool) -> Result<bool, String> {
     ensure_not_reparse_point(install_dir)?;
     let mut failures = Vec::new();
@@ -654,7 +680,15 @@ fn remove_allowlisted_contents(install_dir: &Path, skip_uninstall_exe: bool) -> 
         let target = install_dir.join(name);
         match fs::symlink_metadata(&target) {
             Ok(meta) => {
-                if !meta.is_dir() || meta.file_type().is_symlink() || is_reparse_point_attrs(meta.file_attributes()) {
+                let is_reparse =
+                    meta.file_type().is_symlink() || is_reparse_point_attrs(meta.file_attributes());
+                if meta.is_dir() && is_reparse {
+                    if let Err(e) = fs::remove_dir(&target).or_else(|_| fs::remove_file(&target)) {
+                        if e.kind() != ErrorKind::NotFound {
+                            failures.push(format!("无法移除符号链接/联接点 {}: {e}", target.display()));
+                        }
+                    }
+                } else if !meta.is_dir() || is_reparse {
                     if let Err(e) = remove_file_retry(&target) {
                         failures.push(e);
                     }
@@ -662,6 +696,23 @@ fn remove_allowlisted_contents(install_dir: &Path, skip_uninstall_exe: bool) -> 
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => failures.push(format!("无法读取文件元数据 {}: {e}", target.display())),
+        }
+    }
+
+    // Also remove any leftover `<allowlisted_file>.old.<pid>.<seq>` hot-replace backups
+    // without touching unrelated user files.
+    if let Ok(entries) = fs::read_dir(install_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let fname_str = fname.to_string_lossy();
+            if is_allowlisted_hot_replace_backup(&fname_str) {
+                let p = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if !meta.is_dir() && remove_file_retry(&p).is_err() {
+                        schedule_delete_on_reboot(&p);
+                    }
+                }
+            }
         }
     }
 
@@ -796,6 +847,14 @@ fn read_existing_install_dir() -> Option<PathBuf> {
 }
 
 fn stop_running_apps() {
+    // 1. Send IPC Shutdown to companion Named Pipes first so standby/hidden MacExplorer & MacTaskMgr
+    //    processes exit cleanly even if their window is hidden or not yet created.
+    for app_id in ["MacExplorer", "MacTaskMgr"] {
+        let pipe = macdock_ipc::pipe::pipe_path(app_id);
+        let _ = macdock_ipc::pipe::try_send(&pipe, &macdock_ipc::pipe::IpcCommand::Shutdown, 200);
+    }
+
+    // 2. Discover all suite windows, open their process handles (SYNCHRONIZE), and post WM_CLOSE.
     const WINDOW_CLASSES: [PCWSTR; 3] = [
         w!("WinBarACtrl"),
         w!("MacTaskMgrGlassWnd"),
@@ -803,18 +862,38 @@ fn stop_running_apps() {
     ];
     unsafe {
         let mut hwnds = Vec::new();
+        let mut seen_pids = Vec::new();
+        let mut proc_handles: Vec<HANDLE> = Vec::new();
         for cls in WINDOW_CLASSES {
             let mut prev = HWND::default();
             while let Ok(hwnd) = FindWindowExW(HWND::default(), prev, cls, PCWSTR::null()) {
                 if hwnd.0.is_null() {
                     break;
                 }
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != 0 && !seen_pids.contains(&pid) {
+                    seen_pids.push(pid);
+                    if let Ok(hproc) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                        if !hproc.0.is_null() {
+                            proc_handles.push(hproc);
+                        }
+                    }
+                }
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
                 hwnds.push(hwnd);
                 prev = hwnd;
             }
         }
-        if !hwnds.is_empty() {
+
+        // 3. Wait for actual process exit (not just window destruction) so binary image locks release.
+        if !proc_handles.is_empty() {
+            let wait_count = proc_handles.len().min(64);
+            let _ = WaitForMultipleObjects(&proc_handles[..wait_count], true, 3000);
+            for h in proc_handles {
+                let _ = CloseHandle(h);
+            }
+        } else if !hwnds.is_empty() {
             let deadline = Instant::now() + Duration::from_millis(3000);
             while Instant::now() < deadline {
                 if hwnds.iter().all(|&h| !IsWindow(h).as_bool()) {
@@ -836,8 +915,11 @@ fn create_shortcut(
     desc: &str,
 ) -> Result<(), String> {
     if let Some(parent) = lnk_path.parent() {
+        ensure_not_reparse_point(parent)?;
         fs::create_dir_all(parent).map_err(|e| format!("创建快捷方式目录失败: {e}"))?;
+        ensure_not_reparse_point(parent)?;
     }
+    ensure_not_reparse_point(lnk_path)?;
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| format!("创建 ShellLink 失败: {e}"))?;
@@ -862,20 +944,74 @@ fn create_shortcut(
 }
 
 fn write_file_retry(path: &Path, data: &[u8]) -> Result<(), String> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     ensure_not_reparse_point(path)?;
-    if let Some(parent) = path.parent() {
-        ensure_not_reparse_point(parent)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("无效的目标文件路径: {}", path.display()))?;
+    ensure_not_reparse_point(parent)?;
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("payload");
+    let pid = std::process::id();
+    let tmp_path = parent.join(format!(".{base_name}.{pid}.{seq}.tmp"));
+    ensure_not_reparse_point(&tmp_path)?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("写入临时文件失败 {}: {e}", tmp_path.display()));
     }
+
+    ensure_not_reparse_point(path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp_path);
+    })?;
+
+    // Fast path: atomic rename into place (with brief retries for transient locks).
     let mut last_err = None;
-    for _ in 0..12 {
-        match fs::write(path, data) {
+    for attempt in 0..8 {
+        match fs::rename(&tmp_path, path) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last_err = Some(e);
-                std::thread::sleep(Duration::from_millis(120));
+                if attempt < 7 {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
             }
         }
     }
+
+    // Locked-binary hot-replace fallback: Windows permits renaming a running .exe on the same
+    // volume, then moving the new binary into place and scheduling the old one for deletion.
+    if path.exists() && !is_reparse_point(path) {
+        let old_path = parent.join(format!("{base_name}.old.{pid}.{seq}"));
+        if !is_reparse_point(&old_path) && fs::rename(path, &old_path).is_ok() {
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => {
+                    if fs::remove_file(&old_path).is_err() {
+                        schedule_delete_on_reboot(&old_path);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    let _ = fs::rename(&old_path, path);
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!("热替换文件失败 {}: {e}", path.display()));
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&tmp_path);
     Err(format!(
         "写入文件失败 {}: {}",
         path.display(),
@@ -926,11 +1062,10 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
     if let Ok(cur_exe) = std::env::current_exe() {
         let same_file = fs::canonicalize(&cur_exe).ok() == fs::canonicalize(&uninst_dst).ok();
         if !same_file {
-            if let Ok(self_bytes) = fs::read(&cur_exe) {
-                if write_file_retry(&uninst_dst, &self_bytes).is_ok() {
-                    uninst_bytes = self_bytes.len();
-                }
-            }
+            let self_bytes = fs::read(&cur_exe)
+                .map_err(|e| format!("读取安装程序自身失败 {}: {e}", cur_exe.display()))?;
+            write_file_retry(&uninst_dst, &self_bytes)?;
+            uninst_bytes = self_bytes.len();
         } else if let Ok(meta) = fs::metadata(&uninst_dst) {
             uninst_bytes = meta.len() as usize;
         }
@@ -1124,15 +1259,23 @@ fn rollback_takeovers(install_dir: &Path) -> [Option<String>; 2] {
 
 fn unregister_windows() {
     if let Some(desktop) = known_folder(&FOLDERID_Desktop) {
-        let _ = fs::remove_file(desktop.join("MacDock.lnk"));
+        let lnk = desktop.join("MacDock.lnk");
+        if ensure_not_reparse_point(&lnk).is_ok() {
+            let _ = fs::remove_file(lnk);
+        }
     }
     if let Some(programs) = known_folder(&FOLDERID_Programs) {
         let sm_dir = programs.join(APP_NAME);
-        for &lnk in STARTMENU_ALLOWLIST_FILES {
-            let _ = fs::remove_file(sm_dir.join(lnk));
-        }
-        if fs::read_dir(&sm_dir).map(|mut rd| rd.next().is_none()).unwrap_or(false) {
-            let _ = fs::remove_dir(&sm_dir);
+        if ensure_not_reparse_point(&sm_dir).is_ok() {
+            for &lnk in STARTMENU_ALLOWLIST_FILES {
+                let p = sm_dir.join(lnk);
+                if ensure_not_reparse_point(&p).is_ok() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+            if fs::read_dir(&sm_dir).map(|mut rd| rd.next().is_none()).unwrap_or(false) {
+                let _ = fs::remove_dir(&sm_dir);
+            }
         }
     }
 
@@ -2277,5 +2420,38 @@ mod tests {
             estimated_install_size_kb(sample_uninst_bytes),
             (all_bins_bytes + extra_bytes + sample_uninst_bytes).div_ceil(1024) as u32
         );
+    }
+
+    #[test]
+    fn allowlisted_hot_replace_backup_matcher_only_matches_known_files() {
+        assert!(is_allowlisted_hot_replace_backup("MacDock.exe.old.1234.0"));
+        assert!(is_allowlisted_hot_replace_backup("mactaskmgr.exe.old.99.2"));
+        assert!(is_allowlisted_hot_replace_backup("Uninstall.exe.old.1.0"));
+        assert!(!is_allowlisted_hot_replace_backup("user_notes.txt.old.1.0"));
+        assert!(!is_allowlisted_hot_replace_backup("MacDock.exe"));
+        assert!(!is_allowlisted_hot_replace_backup("MacDock.exe.bak"));
+    }
+
+    #[test]
+    fn write_file_retry_atomically_replaces_and_leaves_no_tmp_files() {
+        let dir = std::env::temp_dir().join(format!("macdock_write_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("MacDock.exe");
+
+        write_file_retry(&target, b"version-1").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"version-1");
+
+        write_file_retry(&target, b"version-2-longer").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"version-2-longer");
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["MacDock.exe"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

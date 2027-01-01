@@ -23,8 +23,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::restore::{
-    is_allowed_restore_target, is_reparse_point, read_reg_value, write_reg_value, RegEntrySnapshot,
-    RegRoot, RegValue, RegView, RestoreManifest,
+    has_reparse_point_in_chain, is_allowed_restore_target, read_reg_value,
+    write_file_atomic_no_reparse, write_reg_value, FileLock, RegEntrySnapshot, RegRoot, RegValue,
+    RegView, RestoreManifest,
 };
 
 pub const EXPLORER_DIR_COMMAND_SUBKEY: &str = r"Software\Classes\Directory\shell\open\command";
@@ -327,19 +328,11 @@ fn validate_explorer_exe_path_inner(
     }
 
     if fs::symlink_metadata(&cleaned).is_ok() {
-        if is_reparse_point(&cleaned) {
+        if has_reparse_point_in_chain(&cleaned) {
             return Err(ExplorerL2Error::InvalidExePath(format!(
-                "MacExplorer.exe must not be a symlink or reparse point: {}",
+                "MacExplorer.exe or an ancestor directory must not be a symlink or junction: {}",
                 cleaned.display()
             )));
-        }
-        if let Some(parent) = cleaned.parent() {
-            if is_reparse_point(parent) {
-                return Err(ExplorerL2Error::InvalidExePath(format!(
-                    "MacExplorer.exe parent directory must not be a symlink or junction: {}",
-                    parent.display()
-                )));
-            }
         }
         let canon = fs::canonicalize(&cleaned).map_err(|e| {
             ExplorerL2Error::InvalidExePath(format!(
@@ -424,17 +417,41 @@ fn enable_with_backend<R: RegBackend>(
 
     // 3. Write-ahead transactional snapshot of Directory, Drive & Recycle Bin (default) and
     // DelegateExecute values BEFORE mutating HKCU.
+    let _lock = FileLock::acquire(manifest_path);
     let mut manifest = RestoreManifest::load(manifest_path);
     for subkey in TARGET_SUBKEYS {
-        for value_name in TARGET_VALUE_NAMES {
-            let prev = backend.read(RegRoot::Hkcu, RegView::Native64, subkey, value_name);
+        let prev_cmd = backend.read(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            subkey,
+            EXPLORER_DEFAULT_VALUE_NAME,
+        );
+        let prev_del = backend.read(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            subkey,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+        );
+        // Never snapshot MacExplorer's own command + empty DelegateExecute as the pre-MacDock
+        // baseline (e.g. re-enabling after restore_manifest.json was deleted).
+        let is_own = ExplorerL2Status::value_is_macexplorer(&prev_cmd);
+        let safe_cmd = if is_own { RegValue::Absent } else { prev_cmd };
+        let safe_del = if is_own && ExplorerL2Status::value_clears_delegate_execute(&prev_del) {
+            RegValue::Absent
+        } else {
+            prev_del
+        };
+        for (value_name, previous) in [
+            (EXPLORER_DEFAULT_VALUE_NAME, safe_cmd),
+            (EXPLORER_DELEGATE_EXECUTE_VALUE_NAME, safe_del),
+        ] {
             manifest.record_once(RegEntrySnapshot {
                 tag: EXPLORER_L2_MANIFEST_TAG.to_string(),
                 root: RegRoot::Hkcu,
                 view: RegView::Native64,
                 subkey: subkey.to_string(),
                 value_name: value_name.to_string(),
-                previous: prev,
+                previous,
             });
         }
     }
@@ -572,6 +589,7 @@ fn disable_with_backend<R: RegBackend>(
     backend: &mut R,
     manifest_path: &Path,
 ) -> Result<ExplorerL2DisableReport, ExplorerL2Error> {
+    let _lock = FileLock::acquire(manifest_path);
     let mut manifest = RestoreManifest::load(manifest_path);
     let original_len = manifest.entries.len();
     manifest.entries.retain(|entry| {
@@ -752,14 +770,9 @@ pub fn generate_offline_explorer_recovery_reg() -> String {
     lines.join("\r\n")
 }
 
-/// Writes the UTF-8 offline Explorer L2 recovery `.reg` script to `path`.
+/// Writes the UTF-8 offline Explorer L2 recovery `.reg` script atomically to `path`, rejecting reparse points.
 pub fn write_offline_explorer_recovery_reg(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(path, generate_offline_explorer_recovery_reg().as_bytes())
+    write_file_atomic_no_reparse(path, generate_offline_explorer_recovery_reg().as_bytes())
 }
 
 /// Generates a UTF-8 `.cmd` offline recovery script that cleanly deletes MacDock's HKCU
@@ -1977,6 +1990,30 @@ mod tests {
             RegValue::Absent
         );
         assert!(RestoreManifest::load(&manifest_path).entries.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn re_enable_after_lost_manifest_does_not_snapshot_own_macexplorer_entries() {
+        let dir = unique_temp_dir("re_enable_lost_manifest");
+        let manifest_path = RestoreManifest::manifest_path(&dir);
+        let exe = Path::new(r"C:\Program Files\MacDock\MacExplorer.exe");
+
+        let mut reg = MockReg::default();
+        enable_with_backend(&mut reg, exe, &manifest_path, false).expect("initial enable");
+        // Simulate lost manifest while Explorer L2 is already active
+        fs::remove_file(&manifest_path).expect("delete manifest");
+
+        // Re-enable must record Absent (not MacExplorer.exe / empty DelegateExecute)
+        enable_with_backend(&mut reg, exe, &manifest_path, false).expect("re-enable");
+        let loaded = RestoreManifest::load(&manifest_path);
+        assert_eq!(loaded.entries.len(), 6);
+        assert!(
+            loaded.entries.iter().all(|e| e.previous == RegValue::Absent),
+            "re-enabling after lost manifest must not snapshot MacExplorer's own values: {:?}",
+            loaded.entries
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

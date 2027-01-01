@@ -4,15 +4,15 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
-    ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE,
+    ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -111,43 +111,47 @@ impl IpcCommand {
 
 /// Query the current process token user SID string (e.g. `S-1-5-21-...`) via
 /// `GetTokenInformation(TokenUser)` + `ConvertSidToStringSidW`.
+/// Cached for the lifetime of the process since the process token user SID is immutable.
 fn current_user_sid_string() -> Option<String> {
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return None;
-        }
-        let mut needed = 0u32;
-        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-        if needed == 0 {
+    static CACHED_SID: OnceLock<Option<String>> = OnceLock::new();
+    CACHED_SID
+        .get_or_init(|| unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return None;
+            }
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+            if needed == 0 {
+                let _ = CloseHandle(token);
+                return None;
+            }
+            let words = (needed as usize).div_ceil(size_of::<usize>());
+            let mut buf = vec![0usize; words];
+            let ok = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                needed,
+                &mut needed,
+            )
+            .is_ok();
             let _ = CloseHandle(token);
-            return None;
-        }
-        let words = (needed as usize).div_ceil(size_of::<usize>());
-        let mut buf = vec![0usize; words];
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buf.as_mut_ptr() as *mut c_void),
-            needed,
-            &mut needed,
-        )
-        .is_ok();
-        let _ = CloseHandle(token);
-        if !ok {
-            return None;
-        }
-        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let mut sid_pwstr = PWSTR::null();
-        if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr).is_err()
-            || sid_pwstr.is_null()
-        {
-            return None;
-        }
-        let sid_str = sid_pwstr.to_string().ok();
-        let _ = LocalFree(HLOCAL(sid_pwstr.0 as *mut c_void));
-        sid_str.filter(|s| !s.is_empty())
-    }
+            if !ok {
+                return None;
+            }
+            let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut sid_pwstr = PWSTR::null();
+            if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr).is_err()
+                || sid_pwstr.is_null()
+            {
+                return None;
+            }
+            let sid_str = sid_pwstr.to_string().ok();
+            let _ = LocalFree(HLOCAL(sid_pwstr.0 as *mut c_void));
+            sid_str.filter(|s| !s.is_empty())
+        })
+        .clone()
 }
 
 /// Return the current process token user SID string (e.g. `S-1-5-21-...`), if available.
@@ -194,11 +198,25 @@ pub fn pipe_path(app_id: &str) -> String {
 }
 
 fn is_valid_sid_literal(sid: &str) -> bool {
-    sid.starts_with("S-1-")
-        && sid.len() >= 5
-        && sid
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+    let Some(rest) = sid.strip_prefix("S-1-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let Some(authority) = parts.next() else {
+        return false;
+    };
+    if authority.is_empty() || !authority.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut has_subauthority = false;
+    for sub in parts {
+        if sub.is_empty() || !sub.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        has_subauthority = true;
+    }
+    // Allow well-known S-1-<authority> (e.g. S-1-5-18) or standard S-1-5-21-...
+    has_subauthority || authority.len() == 1
 }
 
 /// Build a protected SDDL granting `GA` exclusively to SYSTEM (`SY`) and the current user SID
@@ -288,13 +306,18 @@ impl ChunkedLineAccumulator {
         self.buf.extend_from_slice(&chunk[..take]);
         self.total_bytes += take;
 
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
-            if let Ok(line) = std::str::from_utf8(&line_bytes) {
+        let mut start = 0usize;
+        while let Some(rel) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel;
+            if let Ok(line) = std::str::from_utf8(&self.buf[start..end]) {
                 if let Some(cmd) = IpcCommand::from_json_line(line) {
                     handler(cmd);
                 }
             }
+            start = end + 1;
+        }
+        if start > 0 {
+            self.buf.drain(..start);
         }
     }
 
@@ -407,7 +430,11 @@ unsafe fn create_named_pipe_with_dacl(
         }
     }
 
-    let h = try_create(sd_dacl_only);
+    // Fail closed: never create a Named Pipe with a default/null DACL if SDDL parsing failed.
+    let Some(sd) = sd_dacl_only else {
+        return (INVALID_HANDLE_VALUE, ERROR_ACCESS_DENIED);
+    };
+    let h = try_create(Some(sd));
     if h != INVALID_HANDLE_VALUE && !h.0.is_null() {
         return (h, windows::Win32::Foundation::ERROR_SUCCESS);
     }
@@ -455,23 +482,38 @@ unsafe fn create_hardened_pipe_with_retry(
 }
 
 /// Attempt to send one JSON command to an already-running instance via Named Pipe.
+/// Uses the fast-path `CreateFileW` first and retries `ERROR_PIPE_BUSY` with `WaitNamedPipeW`
+/// until `timeout_ms` elapses so concurrent clients do not race and fail spuriously.
 pub fn try_send(pipe_name: &str, cmd: &IpcCommand, timeout_ms: u32) -> io::Result<()> {
     let wname = wide_z(pipe_name);
     let payload = cmd.to_json_line();
     let bytes = payload.as_bytes();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
     unsafe {
-        let _ = WaitNamedPipeW(PCWSTR(wname.as_ptr()), timeout_ms);
-        let h = CreateFileW(
-            PCWSTR(wname.as_ptr()),
-            (GENERIC_READ | GENERIC_WRITE).0,
-            FILE_SHARE_NONE,
-            None,
-            OPEN_EXISTING,
-            // Prevent a rogue pipe server from impersonating an elevated client.
-            FILE_FLAGS_AND_ATTRIBUTES(SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0),
-            None,
-        )
-        .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e.to_string()))?;
+        let h = loop {
+            match CreateFileW(
+                PCWSTR(wname.as_ptr()),
+                (GENERIC_READ | GENERIC_WRITE).0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                // Prevent a rogue pipe server from impersonating an elevated client.
+                FILE_FLAGS_AND_ATTRIBUTES(SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0),
+                None,
+            ) {
+                Ok(handle) => break handle,
+                Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, e.to_string()));
+                    };
+                    let wait_ms = (rem.as_millis() as u32).max(1);
+                    let _ = WaitNamedPipeW(PCWSTR(wname.as_ptr()), wait_ms);
+                }
+                Err(e) => {
+                    return Err(io::Error::new(io::ErrorKind::NotConnected, e.to_string()));
+                }
+            }
+        };
 
         let mut offset = 0usize;
         let mut write_err = None;
@@ -559,7 +601,21 @@ impl PipeServer {
                             }
                         }
                     }
-                    Err(_) => false,
+                    Err(e) if e.code() == ERROR_INVALID_HANDLE.to_hresult() => {
+                        break 'server;
+                    }
+                    Err(e) => {
+                        if e.code() != ERROR_NO_DATA.to_hresult() {
+                            if !stop_h.0.is_null() {
+                                if WaitForSingleObject(stop_h, 25) == WAIT_OBJECT_0 {
+                                    break 'server;
+                                }
+                            } else {
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                        }
+                        false
+                    }
                 };
 
                 if connected && !stop_bg.load(Ordering::Acquire) {
@@ -705,6 +761,27 @@ mod tests {
             build_pipe_sddl(Some("not-a-sid"), false),
             "D:P(A;;GA;;;SY)(A;;GA;;;OW)"
         );
+        // Reject malformed SIDs with extra 'S' or empty dash segments
+        for bad_sid in ["S-1-SSSS", "S-1---", "S-1-5-", "S-1-5--18", "S-1-5-21-abc"] {
+            assert!(
+                !is_valid_sid_literal(bad_sid),
+                "expected malformed SID {bad_sid:?} to be rejected"
+            );
+            assert_eq!(
+                build_pipe_sddl(Some(bad_sid), false),
+                "D:P(A;;GA;;;SY)(A;;GA;;;OW)"
+            );
+        }
+        assert!(is_valid_sid_literal("S-1-5-18"));
+        assert!(is_valid_sid_literal(sid));
+    }
+
+    #[test]
+    fn create_named_pipe_with_dacl_fails_closed_without_security_descriptor() {
+        let wname = wide_z(r"\\.\pipe\MacDock.TestFailClosed");
+        let (h, err) = unsafe { create_named_pipe_with_dacl(&wname, None, None) };
+        assert_eq!(h, INVALID_HANDLE_VALUE);
+        assert_eq!(err, ERROR_ACCESS_DENIED);
     }
 
     #[test]

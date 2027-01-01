@@ -16,8 +16,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::restore::{
-    is_allowed_restore_target, is_reparse_point, read_reg_value, write_reg_value, RegEntrySnapshot,
-    RegRoot, RegValue, RegView, RestoreManifest,
+    has_reparse_point_in_chain, is_allowed_restore_target, read_reg_value,
+    write_file_atomic_no_reparse, write_reg_value, FileLock, RegEntrySnapshot, RegRoot, RegValue,
+    RegView, RestoreManifest,
 };
 
 pub const TASKMGR_IFEO_SUBKEY: &str =
@@ -210,6 +211,22 @@ fn validate_shim_path_with_roots(
             "path contains forbidden quotes or control characters".into(),
         ));
     }
+    let stripped_raw = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if stripped_raw
+        .chars()
+        .enumerate()
+        .any(|(idx, c)| matches!(c, '?' | '*' | '<' | '>' | '|') || (c == ':' && idx != 1))
+    {
+        return Err(IfeoError::UnsafeShimPath(
+            "path contains forbidden NTFS wildcard, stream, or redirection characters".into(),
+        ));
+    }
+    let lower_stripped = stripped_raw.to_ascii_lowercase();
+    if lower_stripped.contains(".exe ") || lower_stripped.contains(".exe\t") {
+        return Err(IfeoError::UnsafeShimPath(
+            "path must not contain command-line arguments after .exe".into(),
+        ));
+    }
     if raw.starts_with("//") {
         return Err(IfeoError::UnsafeShimPath(
             "UNC network paths are forbidden for HKLM IFEO".into(),
@@ -269,21 +286,14 @@ fn validate_shim_path_with_roots(
         )));
     }
 
-    // Where the path exists on disk, reject NTFS symlinks/junctions and re-validate the canonical target.
+    // Where the path exists on disk, reject NTFS symlinks/junctions anywhere in the ancestor chain
+    // and re-validate the canonical target.
     if fs::symlink_metadata(shim_path).is_ok() {
-        if is_reparse_point(shim_path) {
+        if has_reparse_point_in_chain(shim_path) {
             return Err(IfeoError::UnsafeShimPath(format!(
-                "IFEO shim binary must not be a symlink or reparse point: {}",
+                "IFEO shim binary or ancestor directory must not be a symlink or junction: {}",
                 shim_path.display()
             )));
-        }
-        if let Some(parent) = shim_path.parent() {
-            if is_reparse_point(parent) {
-                return Err(IfeoError::UnsafeShimPath(format!(
-                    "IFEO shim parent directory must not be a symlink or junction: {}",
-                    parent.display()
-                )));
-            }
         }
         let canon = fs::canonicalize(shim_path).map_err(|e| {
             IfeoError::UnsafeShimPath(format!(
@@ -355,6 +365,9 @@ fn sanitize_ifeo_previous_value_with_roots(
     match val {
         RegValue::Absent => RegValue::Absent,
         RegValue::Sz(raw) => {
+            if IfeoStatus::value_is_macdock(val) {
+                return RegValue::Absent;
+            }
             let candidate = if raw.starts_with('"') || raw.ends_with('"') {
                 if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
                     &raw[1..raw.len() - 1]
@@ -391,9 +404,16 @@ fn enable_with_backend<R: RegBackend>(
     }
 
     // 1. Write-ahead transactional snapshot of BOTH 64-bit and WOW6432Node views BEFORE mutating HKLM.
+    let _lock = FileLock::acquire(manifest_path);
     let mut manifest = RestoreManifest::load(manifest_path);
     for view in BOTH_VIEWS {
-        let prev = backend.read(RegRoot::Hklm, view, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE);
+        let prev_raw = backend.read(RegRoot::Hklm, view, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE);
+        // Never snapshot MacDock's own IFEO shim as the pre-MacDock baseline (e.g. after a lost manifest).
+        let prev = if IfeoStatus::value_is_macdock(&prev_raw) {
+            RegValue::Absent
+        } else {
+            prev_raw
+        };
         manifest.record_once(RegEntrySnapshot {
             tag: IFEO_MANIFEST_TAG.to_string(),
             root: RegRoot::Hklm,
@@ -462,6 +482,7 @@ fn disable_with_backend<R: RegBackend>(
     let mut manifest_remaining = 0usize;
     let mut needs_elevation = false;
 
+    let _lock = FileLock::acquire(manifest_path);
     if manifest_path.is_file() {
         let mut manifest = RestoreManifest::load(manifest_path);
         let mut remaining = Vec::new();
@@ -581,14 +602,9 @@ pub fn generate_offline_recovery_reg() -> String {
     lines.join("\r\n")
 }
 
-/// Writes the offline IFEO recovery `.reg` script to `path`.
+/// Writes the offline IFEO recovery `.reg` script atomically to `path`, rejecting reparse points.
 pub fn write_offline_recovery_reg(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(path, generate_offline_recovery_reg().as_bytes())
+    write_file_atomic_no_reparse(path, generate_offline_recovery_reg().as_bytes())
 }
 
 #[cfg(test)]
@@ -954,6 +970,9 @@ mod tests {
             RegValue::Sz(r"C:\Users\Alice\evil.exe".into()),
             RegValue::Sz(r#""C:\Users\Alice\evil.exe""#.into()),
             RegValue::Sz(r"C:\Program Files\Sysinternals\procexp.exe /c evil".into()),
+            RegValue::Sz(r"C:\Program Files\Sysinternals\procexp.exe /c evil.exe".into()),
+            RegValue::Sz(r"C:\Program Files\MacDock\readme.txt:evil.exe".into()),
+            RegValue::Sz(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe".into()),
             RegValue::Sz(r"\\attacker\share\evil.exe".into()),
             RegValue::Sz(r#""C:\Program Files\Sysinternals\procexp.exe"#.into()),
             RegValue::ExpandSz(r"%ProgramFiles%\Sysinternals\procexp.exe".into()),
@@ -966,5 +985,32 @@ mod tests {
                 "expected untrusted payload {payload:?} to be sanitized to Absent"
             );
         }
+    }
+
+    #[test]
+    fn re_enable_after_lost_manifest_does_not_snapshot_own_ifeo_shim() {
+        let tmp = std::env::temp_dir().join(format!(
+            "macdock_ifeo_reenable_lost_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let allowed = vec![PathBuf::from(r"C:\Program Files")];
+        let shim = Path::new(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe");
+        let mut reg = MockReg::default();
+
+        enable_with_backend(&mut reg, shim, &tmp, &allowed, &[], false).expect("initial enable");
+        fs::remove_file(&tmp).expect("delete manifest");
+
+        enable_with_backend(&mut reg, shim, &tmp, &allowed, &[], false).expect("re-enable");
+        let loaded = RestoreManifest::load(&tmp);
+        assert_eq!(loaded.entries.len(), 2);
+        assert!(
+            loaded.entries.iter().all(|e| e.previous == RegValue::Absent),
+            "re-enabling after lost manifest must not snapshot MacDock's own shim: {:?}",
+            loaded.entries
+        );
+
+        let _ = fs::remove_file(&tmp);
     }
 }

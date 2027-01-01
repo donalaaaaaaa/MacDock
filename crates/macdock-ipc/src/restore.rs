@@ -6,15 +6,18 @@ use std::io::Write;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
     REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
 };
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegRoot {
@@ -140,12 +143,13 @@ pub fn read_reg_value(root: RegRoot, view: RegView, subkey: &str, value_name: &s
         if !ok {
             return RegValue::Absent;
         }
+        let actual = &buf[..(len as usize).min(buf.len())];
         match typ {
-            REG_DWORD if buf.len() >= 4 => {
-                RegValue::Dword(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]))
+            REG_DWORD if actual.len() >= 4 => {
+                RegValue::Dword(u32::from_le_bytes([actual[0], actual[1], actual[2], actual[3]]))
             }
             REG_SZ | REG_EXPAND_SZ => {
-                let u16s: Vec<u16> = buf
+                let u16s: Vec<u16> = actual
                     .chunks_exact(2)
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
@@ -249,28 +253,92 @@ pub(crate) fn is_reparse_point(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns `true` if `path` or any of its existing non-root ancestor directories is an NTFS
+/// symlink or junction (`FILE_ATTRIBUTE_REPARSE_POINT`).
+pub(crate) fn has_reparse_point_in_chain(path: &Path) -> bool {
+    for anc in path.ancestors() {
+        if anc.parent().is_none() || anc.as_os_str().is_empty() {
+            break;
+        }
+        if is_reparse_point(anc) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Deterministic FNV-1a 64-bit hash used to map a normalized file path to a Win32 Named Mutex name.
+fn fnv1a_path_hash(path: &Path) -> u64 {
+    let norm = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in norm.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Crash-safe, zero-disk-artifact inter-process lock backed by a session-local Win32 Named Mutex.
+/// Automatically recovers from `WAIT_ABANDONED` if a prior owner was terminated via `TerminateProcess`.
+pub(crate) struct FileLock {
+    handle: HANDLE,
+    acquired: bool,
+}
+
+impl FileLock {
+    pub(crate) fn acquire(path: &Path) -> Self {
+        let name = format!("Local\\MacDock.FileLock.{:016x}", fnv1a_path_hash(path));
+        let wname = wide_z(&name);
+        unsafe {
+            let Ok(handle) = CreateMutexW(None, false, PCWSTR(wname.as_ptr())) else {
+                return Self {
+                    handle: HANDLE::default(),
+                    acquired: false,
+                };
+            };
+            if handle.0.is_null() {
+                return Self {
+                    handle: HANDLE::default(),
+                    acquired: false,
+                };
+            }
+            let wait = WaitForSingleObject(handle, 5_000);
+            let acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+            Self { handle, acquired }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.0.is_null() {
+                if self.acquired {
+                    let _ = ReleaseMutex(self.handle);
+                }
+                let _ = CloseHandle(self.handle);
+                self.handle = HANDLE::default();
+            }
+        }
+    }
+}
+
 /// Write `bytes` atomically to `path` using a unique `create_new` temp file in the same directory,
-/// rejecting reparse points (symlinks/junctions) on both parent and target before write and replace.
+/// rejecting reparse points (symlinks/junctions) on both ancestor chain and target before write and replace.
 pub(crate) fn write_file_atomic_no_reparse(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-    if is_reparse_point(path) {
+    if has_reparse_point_in_chain(path) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "refusing to overwrite symlink/reparse point file",
+            "refusing to overwrite symlink/reparse point file or directory",
         ));
     }
 
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(p) = parent {
-        if fs::symlink_metadata(p).is_ok() && is_reparse_point(p) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "refusing to write file into reparse point directory",
-            ));
-        }
         fs::create_dir_all(p)?;
-        if is_reparse_point(p) {
+        if has_reparse_point_in_chain(p) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "refusing to write file into reparse point directory",
@@ -311,28 +379,31 @@ pub(crate) fn write_file_atomic_no_reparse(path: &Path, bytes: &[u8]) -> std::io
         return Err(e);
     }
 
-    if let Some(p) = parent {
-        if is_reparse_point(p) {
-            let _ = fs::remove_file(&tmp);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "refusing to replace file inside reparse point directory",
-            ));
-        }
-    }
-    if is_reparse_point(path) {
+    if has_reparse_point_in_chain(path) {
         let _ = fs::remove_file(&tmp);
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "refusing to overwrite symlink/reparse point file",
+            "refusing to overwrite symlink/reparse point file or directory",
         ));
     }
 
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+    // Retry briefly on transient Windows sharing/AV-scanner locks during atomic replace.
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(25 * (attempt as u64 + 1)));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("atomic rename failed")))
 }
 
 /// Strict allowlist of registry targets that `RestoreManifest::replay_rollback` is allowed to mutate.
@@ -373,7 +444,9 @@ impl RestoreManifest {
         let Ok(raw) = fs::read_to_string(path) else {
             return Self::default();
         };
-        let raw = raw.trim_start_matches('\u{feff}');
+        let raw = raw
+            .trim_start_matches('\u{feff}')
+            .trim_matches(|c: char| c == '\0' || c.is_whitespace());
         let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
             return Self::default();
         };
@@ -402,9 +475,16 @@ impl RestoreManifest {
                     "expand_sz" => RegValue::ExpandSz(
                         item.get("prev_val").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
                     ),
-                    "dword" => RegValue::Dword(
-                        item.get("prev_val").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                    ),
+                    "dword" => {
+                        let Some(v) = item
+                            .get("prev_val")
+                            .and_then(|v| v.as_u64())
+                            .and_then(|n| u32::try_from(n).ok())
+                        else {
+                            continue;
+                        };
+                        RegValue::Dword(v)
+                    }
                     _ => RegValue::Absent,
                 };
                 entries.push(RegEntrySnapshot {
@@ -444,7 +524,8 @@ impl RestoreManifest {
             })
             .collect();
         let doc = serde_json::json!({ "version": 1, "entries": arr });
-        let body = serde_json::to_string_pretty(&doc).unwrap_or_default();
+        let body = serde_json::to_string_pretty(&doc)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         write_file_atomic_no_reparse(path, body.as_bytes())
     }
 
@@ -704,6 +785,58 @@ mod tests {
 
         let loaded = RestoreManifest::load(&manifest_path);
         assert_eq!(loaded, m);
+
+        // Also recover cleanly when trailing NUL bytes exist (e.g. abrupt power loss)
+        fs::write(&manifest_path, format!("\u{feff}{body}\0\0\0")).expect("write bom+nul manifest");
+        assert_eq!(RestoreManifest::load(&manifest_path), m);
+
+        // Corrupt JSON recovers safely to empty manifest without panicking
+        fs::write(&manifest_path, "{{corrupt").expect("write corrupt manifest");
+        assert!(RestoreManifest::load(&manifest_path).entries.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_lock_serializes_concurrent_manifest_updates_without_leaving_lock_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "macdock_restore_lock_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let manifest_path = RestoreManifest::manifest_path(&dir);
+
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let p = manifest_path.clone();
+                std::thread::spawn(move || {
+                    let _guard = FileLock::acquire(&p);
+                    let mut m = RestoreManifest::load(&p);
+                    m.record_once(RegEntrySnapshot {
+                        tag: format!("tag_{i}"),
+                        root: RegRoot::Hkcu,
+                        view: RegView::Native64,
+                        subkey: format!(r"Software\Classes\Test{i}\shell\open\command"),
+                        value_name: String::new(),
+                        previous: RegValue::Absent,
+                    });
+                    m.save_atomic(&p).expect("locked save");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join worker");
+        }
+
+        let loaded = RestoreManifest::load(&manifest_path);
+        assert_eq!(loaded.entries.len(), 4);
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["restore_manifest.json"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
