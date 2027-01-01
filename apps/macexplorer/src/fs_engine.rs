@@ -18,9 +18,10 @@ use std::thread::{self, JoinHandle};
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GlobalFree, ERROR_IO_PENDING, FILETIME, HANDLE, HGLOBAL, HWND, INVALID_HANDLE_VALUE, LPARAM,
-    SYSTEMTIME, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, GlobalFree, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, FILETIME, HANDLE, HGLOBAL, HWND,
+    INVALID_HANDLE_VALUE, LPARAM, SYSTEMTIME, WAIT_OBJECT_0, WPARAM,
 };
+use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileTimeToLocalFileTime, FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic,
     FindExSearchNameMatch, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
@@ -31,8 +32,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Memory::{
@@ -244,11 +245,43 @@ pub fn normalize_dir_path(p: &Path) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+/// Strict bounds for pure-Rust ZIP central directory preview to prevent OOM/hang on crafted archives.
+pub const MAX_ZIP_PREVIEW_ENTRIES: usize = 10_000;
+pub const MAX_ZIP_CENTRAL_DIR_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_ZIP_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Returns `true` for remote UNC paths (`\\server\share`, `//server/share`) and Win32/NT device paths
+/// (`\\?\...`, `\\.\...`, `\??\...`) that could trigger involuntary SMB/NTLM authentication or device probing.
+pub fn is_unc_or_device_str(raw: &str) -> bool {
+    let s = raw.trim().trim_matches('"');
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 {
+        let b0 = bytes[0];
+        let b1 = bytes[1];
+        if (b0 == b'\\' || b0 == b'/') && (b1 == b'\\' || b1 == b'/') {
+            return true;
+        }
+    }
+    if s.starts_with(r"\??\") || s.starts_with("/??/") {
+        return true;
+    }
+    false
+}
+
+/// Returns `true` if `path` is a remote UNC or Win32/NT device path.
+pub fn is_unc_or_device_path(path: &Path) -> bool {
+    is_unc_or_device_str(&path.to_string_lossy())
+}
+
 /// Parse user-entered path text into a `Location` (supports `%USERPROFILE%`, `~`, `此电脑`, drive letters, dirs, `.zip`).
+/// Rejects remote UNC and device paths before probing the filesystem to prevent SMB/NTLM credential leaks.
 pub fn resolve_user_location(raw: &str) -> Option<Location> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("this pc") || trimmed == "此电脑" {
         return Some(Location::ThisPc);
+    }
+    if is_unc_or_device_str(trimmed) {
+        return None;
     }
     let expanded = if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
         let home = std::env::var("USERPROFILE").ok()?;
@@ -270,7 +303,14 @@ pub fn resolve_user_location(raw: &str) -> Option<Location> {
         trimmed.to_string()
     };
 
+    if is_unc_or_device_str(&expanded) {
+        return None;
+    }
+
     let candidate = normalize_dir_path(Path::new(&expanded));
+    if is_unc_or_device_path(&candidate) {
+        return None;
+    }
     if candidate.is_dir() {
         return Some(Location::Dir(candidate));
     }
@@ -279,7 +319,7 @@ pub fn resolve_user_location(raw: &str) -> Option<Location> {
             return Some(Location::ZipArchive(candidate));
         }
         if let Some(parent) = candidate.parent() {
-            if parent.is_dir() {
+            if !is_unc_or_device_path(parent) && parent.is_dir() {
                 return Some(Location::Dir(parent.to_path_buf()));
             }
         }
@@ -618,10 +658,16 @@ pub fn enumerate_dir(dir: &Path) -> Result<Vec<FsEntry>, String> {
 
 /// Pure-Rust zero-dependency ZIP central directory reader for instant archive preview.
 pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
+    if is_unc_or_device_path(zip_path) {
+        return Err("已阻止访问远程 UNC 或设备路径".to_string());
+    }
     let mut file = File::open(zip_path).map_err(|e| format!("无法打开压缩包: {e}"))?;
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     if file_len < 22 {
         return Err("无效的 ZIP 文件".to_string());
+    }
+    if file_len > MAX_ZIP_FILE_BYTES {
+        return Err("ZIP 文件过大，请使用外部程序打开".to_string());
     }
 
     let tail_len = file_len.min(65_557) as usize;
@@ -642,12 +688,16 @@ pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
         }
     }
     let eocd = eocd_pos.ok_or_else(|| "未找到 ZIP 目录索引（可能为分卷或非标准格式）".to_string())?;
+    let total_entries = u16::from_le_bytes([tail[eocd + 10], tail[eocd + 11]]);
     let cd_size = u32::from_le_bytes([tail[eocd + 12], tail[eocd + 13], tail[eocd + 14], tail[eocd + 15]]) as usize;
     let cd_offset = u32::from_le_bytes([tail[eocd + 16], tail[eocd + 17], tail[eocd + 18], tail[eocd + 19]]) as u64;
-    if cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
+    if total_entries == 0xFFFF || cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
         return Err("ZIP64 压缩包暂请使用外部程序打开".to_string());
     }
-    if cd_offset.saturating_add(cd_size as u64) > file_len || cd_size > 32 * 1024 * 1024 {
+    if cd_size > MAX_ZIP_CENTRAL_DIR_BYTES {
+        return Err("ZIP 目录索引过大，请使用外部程序打开".to_string());
+    }
+    if cd_offset.saturating_add(cd_size as u64) > file_len {
         return Err("ZIP 目录索引越界".to_string());
     }
 
@@ -655,9 +705,9 @@ pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
     let mut cd = vec![0u8; cd_size];
     file.read_exact(&mut cd).map_err(|e| e.to_string())?;
 
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity((total_entries as usize).min(MAX_ZIP_PREVIEW_ENTRIES).min(1024));
     let mut pos = 0usize;
-    while pos + 46 <= cd.len() {
+    while pos + 46 <= cd.len() && entries.len() < MAX_ZIP_PREVIEW_ENTRIES {
         if cd[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
             break;
         }
@@ -668,10 +718,15 @@ pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
         let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
         let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
-        if pos + 46 + name_len > cd.len() {
+        let Some(name_start) = pos.checked_add(46) else { break };
+        let Some(name_end) = name_start.checked_add(name_len) else { break };
+        let Some(next_pos) = name_end.checked_add(extra_len).and_then(|v| v.checked_add(comment_len)) else {
+            break;
+        };
+        if name_end > cd.len() || next_pos > cd.len() {
             break;
         }
-        let raw_name = &cd[pos + 46..pos + 46 + name_len];
+        let raw_name = &cd[name_start..name_end];
         let name = String::from_utf8_lossy(raw_name).to_string();
         let is_dir = name.ends_with('/') || name.ends_with('\\');
         let clean_name = name.trim_end_matches(['/', '\\']).to_string();
@@ -711,7 +766,7 @@ pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
             icon_accent,
         });
 
-        pos += 46 + name_len + extra_len + comment_len;
+        pos = next_pos;
     }
 
     Ok(entries)
@@ -850,7 +905,7 @@ impl DirWatcher {
                     return;
                 };
 
-                let mut buf = [0u8; 4096];
+                let mut buf = [0u8; 16384];
                 let stop_h = HANDLE(stop_ev_raw as *mut c_void);
                 let filter = FILE_NOTIFY_CHANGE_FILE_NAME
                     | FILE_NOTIFY_CHANGE_DIR_NAME
@@ -874,6 +929,14 @@ impl DirWatcher {
                         None,
                     );
                     if let Err(e) = res {
+                        if e.code() == ERROR_NOTIFY_ENUM_DIR.to_hresult() {
+                            let target = HWND(hwnd_raw as *mut c_void);
+                            if !target.0.is_null() {
+                                let _ = PostMessageW(target, notify_msg, WPARAM(0), LPARAM(0));
+                            }
+                            thread::sleep(std::time::Duration::from_millis(120));
+                            continue;
+                        }
                         if e.code() != ERROR_IO_PENDING.to_hresult() {
                             break;
                         }
@@ -890,7 +953,15 @@ impl DirWatcher {
                         break;
                     }
                     let mut bytes = 0u32;
-                    if GetOverlappedResult(dir_h, &ov, &mut bytes, false).is_ok() && bytes > 0 {
+                    let ov_res = GetOverlappedResult(dir_h, &ov, &mut bytes, false);
+                    // On buffer overflow, Windows signals either `Ok(())` with `bytes == 0`
+                    // or `ERROR_NOTIFY_ENUM_DIR`; still post a refresh so updates are never dropped.
+                    let should_notify = match ov_res {
+                        Ok(()) => true,
+                        Err(ref e) if e.code() == ERROR_NOTIFY_ENUM_DIR.to_hresult() => true,
+                        Err(_) => false,
+                    };
+                    if should_notify {
                         let target = HWND(hwnd_raw as *mut c_void);
                         if !target.0.is_null() {
                             let _ = PostMessageW(target, notify_msg, WPARAM(0), LPARAM(0));
@@ -940,10 +1011,14 @@ impl Drop for DirWatcher {
 // =============================================================================
 
 pub fn open_with_shell(path: &Path) -> bool {
+    if is_unc_or_device_path(path) {
+        return false;
+    }
     let verb = wide_z("open");
     let target = wide_z(&path.to_string_lossy());
     let dir = path
         .parent()
+        .filter(|p| !is_unc_or_device_path(p))
         .map(|p| wide_z(&p.to_string_lossy()))
         .unwrap_or_else(|| vec![0]);
     unsafe {
@@ -962,9 +1037,54 @@ pub fn open_with_shell(path: &Path) -> bool {
 fn system_root_path(rel: &str) -> String {
     let root = std::env::var("SystemRoot")
         .ok()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_unc_or_device_str(s))
         .unwrap_or_else(|| r"C:\Windows".to_string());
     format!("{}\\{}", root.trim_end_matches(['\\', '/']), rel)
+}
+
+/// Strictly resolve Windows Terminal (`%LOCALAPPDATA%\Microsoft\WindowsApps\wt.exe`) as a verified
+/// existing regular local file, never relying on `PATH` or `lpDirectory` search order.
+pub fn resolve_windows_terminal_exe_from(local_app_data: Option<&str>) -> Option<PathBuf> {
+    let base = local_app_data?.trim();
+    if base.is_empty() || is_unc_or_device_str(base) {
+        return None;
+    }
+    let cand = PathBuf::from(base)
+        .join("Microsoft")
+        .join("WindowsApps")
+        .join("wt.exe");
+    if is_unc_or_device_path(&cand) {
+        return None;
+    }
+    if cand.is_file() {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
+pub fn resolve_windows_terminal_exe() -> Option<PathBuf> {
+    let local = std::env::var("LOCALAPPDATA").ok();
+    resolve_windows_terminal_exe_from(local.as_deref())
+}
+
+/// Format a local path argument for `explorer.exe` without letting drive roots (`C:\`) escape
+/// the closing quote (`"C:\"` -> broken in Win32 command-line parsing).
+pub fn format_explorer_path_arg(path: &Path) -> String {
+    let norm = normalize_dir_path(path);
+    let s = norm.to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.len() == 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed.as_bytes()[2] == b'\\'
+    {
+        return trimmed.to_string();
+    }
+    format!("\"{}\"", trimmed.trim_end_matches(['\\', '/']))
 }
 
 pub fn open_recycle_bin() {
@@ -984,26 +1104,30 @@ pub fn open_recycle_bin() {
 }
 
 pub fn open_terminal_here(dir: &Path) {
-    // Pass `dir` via ShellExecuteW's `lpDirectory` instead of interpolating it into a shell
-    // command string, completely eliminating quote/metacharacter command injection.
-    if !dir.is_dir() {
+    // Reject UNC/device paths and never pass bare `"wt.exe"` to ShellExecuteW with an untrusted
+    // browsed directory as `lpDirectory` (prevents planted `wt.exe` hijacking).
+    if is_unc_or_device_path(dir) || !dir.is_dir() {
         return;
     }
     let verb = wide_z("open");
     let wdir = wide_z(&dir.to_string_lossy());
-    let wt = wide_z("wt.exe");
-    let wt_args = wide_z("-d .");
-    let ok = unsafe {
-        ShellExecuteW(
-            HWND::default(),
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(wt.as_ptr()),
-            PCWSTR(wt_args.as_ptr()),
-            PCWSTR(wdir.as_ptr()),
-            SW_SHOWNORMAL,
-        )
-        .0 as isize
-            > 32
+    let ok = if let Some(wt_path) = resolve_windows_terminal_exe() {
+        let wt = wide_z(&wt_path.to_string_lossy());
+        let wt_args = wide_z("-d .");
+        unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(wt.as_ptr()),
+                PCWSTR(wt_args.as_ptr()),
+                PCWSTR(wdir.as_ptr()),
+                SW_SHOWNORMAL,
+            )
+            .0 as isize
+                > 32
+        }
+    } else {
+        false
     };
     if !ok {
         let cmd = wide_z(&system_root_path(r"System32\cmd.exe"));
@@ -1022,6 +1146,9 @@ pub fn open_terminal_here(dir: &Path) {
 
 /// Reveal a specific item in native Windows Explorer (`SHOpenFolderAndSelectItems`) or open a folder.
 pub fn open_in_native_explorer(target: Option<&Path>, fallback_dir: Option<&Path>) {
+    if target.is_some_and(is_unc_or_device_path) || fallback_dir.is_some_and(is_unc_or_device_path) {
+        return;
+    }
     if let Some(item) = target {
         let wpath = wide_z(&item.to_string_lossy());
         unsafe {
@@ -1039,7 +1166,7 @@ pub fn open_in_native_explorer(target: Option<&Path>, fallback_dir: Option<&Path
     let exe = wide_z(&system_root_path("explorer.exe"));
     let arg_str = fallback_dir
         .or(target)
-        .map(|p| format!("\"{}\"", p.to_string_lossy()))
+        .map(format_explorer_path_arg)
         .unwrap_or_default();
     let wargs = wide_z(&arg_str);
     unsafe {
@@ -1060,6 +1187,9 @@ pub fn open_in_native_explorer(target: Option<&Path>, fallback_dir: Option<&Path
 
 /// Open the native Windows Properties sheet for a file or folder.
 pub fn show_properties(hwnd: HWND, path: &Path) -> bool {
+    if is_unc_or_device_path(path) {
+        return false;
+    }
     let verb = wide_z("properties");
     let target = wide_z(&path.to_string_lossy());
     let mut sei = SHELLEXECUTEINFOW {
@@ -1132,41 +1262,116 @@ pub fn paste_items(hwnd: HWND, clip: &FileClipboard, dest_dir: &Path) -> Result<
     }
 }
 
+/// Returns `true` if `stem` (case-insensitively) matches a reserved Windows DOS device name.
+pub fn is_reserved_windows_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Validate a single Windows file or folder name (rejecting reserved device names, control chars,
+/// illegal path characters, `.` / `..`, and trailing dots or spaces).
+pub fn validate_windows_filename(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.trim().is_empty() {
+        return Err("文件名不能为空".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err("文件名无效".to_string());
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("文件名不能以空格或句点结尾".to_string());
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err("文件名包含非法字符或控制字符".to_string());
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    if is_reserved_windows_device_name(stem) {
+        return Err(format!("「{name}」是 Windows 保留设备名，无法使用"));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `old_path`'s filename and `new_name` differ only in letter case (NTFS case-only rename).
+pub fn is_case_only_rename(old_path: &Path, new_name: &str) -> bool {
+    old_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|old_name| old_name != new_name && old_name.to_lowercase() == new_name.to_lowercase())
+}
+
+/// Create a named folder inside `dir` after validating the directory and folder name.
+pub fn create_named_folder(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    if is_unc_or_device_path(dir) {
+        return Err("已阻止在远程 UNC 或设备路径下创建文件夹".to_string());
+    }
+    validate_windows_filename(name)?;
+    let cand = dir.join(name);
+    if cand.exists() {
+        return Err(format!("目标文件夹「{name}」已存在"));
+    }
+    std::fs::create_dir(&cand).map_err(|e| format!("创建文件夹失败: {e}"))?;
+    Ok(cand)
+}
+
 /// Create a uniquely named new folder inside `dir` and return its path.
 pub fn create_new_folder(dir: &Path) -> Result<PathBuf, String> {
+    if is_unc_or_device_path(dir) {
+        return Err("已阻止在远程 UNC 或设备路径下创建文件夹".to_string());
+    }
     let base = "新建文件夹";
-    let first = dir.join(base);
-    if !first.exists() {
-        std::fs::create_dir(&first).map_err(|e| format!("创建文件夹失败: {e}"))?;
-        return Ok(first);
+    if !dir.join(base).exists() {
+        return create_named_folder(dir, base);
     }
     for n in 2..=999 {
-        let cand = dir.join(format!("{base} ({n})"));
-        if !cand.exists() {
-            std::fs::create_dir(&cand).map_err(|e| format!("创建文件夹失败: {e}"))?;
-            return Ok(cand);
+        let cand_name = format!("{base} ({n})");
+        if !dir.join(&cand_name).exists() {
+            return create_named_folder(dir, &cand_name);
         }
     }
     Err("新建文件夹数量已达上限".to_string())
 }
 
-/// Rename a file or folder safely within its parent directory.
+/// Rename a file or folder safely within its parent directory (supporting NTFS case-only renames).
 pub fn rename_item(old_path: &Path, new_name: &str) -> Result<PathBuf, String> {
-    let trimmed = new_name.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
-        || trimmed == "."
-        || trimmed == ".."
-    {
-        return Err("文件名包含非法字符或为空".to_string());
+    if is_unc_or_device_path(old_path) {
+        return Err("已阻止重命名远程 UNC 或设备路径".to_string());
     }
+    validate_windows_filename(new_name)?;
     let parent = old_path.parent().ok_or_else(|| "无法重命名根目录".to_string())?;
-    let dest = parent.join(trimmed);
+    let dest = parent.join(new_name);
     if dest == old_path {
         return Ok(dest);
     }
-    if dest.exists() {
-        return Err(format!("目标名称「{trimmed}」已存在"));
+    // On case-insensitive NTFS, `foo.txt` -> `Foo.txt` reports `dest.exists() == true`
+    // because it refers to the same file; allow case-only renames to proceed directly.
+    if !is_case_only_rename(old_path, new_name) && dest.exists() {
+        return Err(format!("目标名称「{new_name}」已存在"));
     }
     std::fs::rename(old_path, &dest).map_err(|e| format!("重命名失败: {e}"))?;
     Ok(dest)
@@ -1212,6 +1417,26 @@ pub fn serialize_dropfiles_wide(paths: &[PathBuf]) -> Vec<u8> {
     out
 }
 
+fn decode_ansi_dropfiles_bytes(part: &[u8]) -> String {
+    if part.is_empty() {
+        return String::new();
+    }
+    if part.is_ascii() {
+        return String::from_utf8_lossy(part).into_owned();
+    }
+    unsafe {
+        let needed = MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), part, None);
+        if needed > 0 {
+            let mut wide = vec![0u16; needed as usize];
+            let written = MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), part, Some(&mut wide));
+            if written > 0 {
+                return String::from_utf16_lossy(&wide[..written as usize]);
+            }
+        }
+    }
+    String::from_utf8_lossy(part).into_owned()
+}
+
 /// Deserialize a Win32 `DROPFILES` byte buffer (wide UTF-16LE or legacy ANSI) into paths.
 pub fn deserialize_dropfiles_wide(buf: &[u8]) -> Option<Vec<PathBuf>> {
     if buf.len() < DROPFILES_HEADER_SIZE {
@@ -1255,7 +1480,7 @@ pub fn deserialize_dropfiles_wide(buf: &[u8]) -> Option<Vec<PathBuf>> {
             if part.is_empty() {
                 break;
             }
-            let s = String::from_utf8_lossy(part).to_string();
+            let s = decode_ansi_dropfiles_bytes(part);
             if !s.is_empty() {
                 paths.push(PathBuf::from(s));
             }
@@ -1296,6 +1521,11 @@ unsafe fn alloc_global_bytes(data: &[u8]) -> Option<HGLOBAL> {
 /// Fast O(1) check for whether the Windows clipboard currently holds `CF_HDROP` file paths.
 pub fn has_system_clipboard_files() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_HDROP_FMT).is_ok() }
+}
+
+/// Returns the monotonically increasing Win32 clipboard sequence number to detect external clipboard changes.
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 /// Publish file paths to the Windows clipboard (`CF_HDROP` + `Preferred DropEffect` for Copy=1 / Move=2).
@@ -1575,5 +1805,152 @@ mod tests {
             parsed,
             vec![PathBuf::from(r"C:\Temp\a.txt"), PathBuf::from(r"C:\Temp\b.txt")]
         );
+    }
+
+    #[test]
+    fn wt_exe_resolution_requires_verified_local_windowsapps_file() {
+        assert_eq!(resolve_windows_terminal_exe_from(None), None);
+        assert_eq!(resolve_windows_terminal_exe_from(Some("")), None);
+        assert_eq!(resolve_windows_terminal_exe_from(Some(r"\\evil-server\share")), None);
+        assert_eq!(resolve_windows_terminal_exe_from(Some(r"\\?\C:\LocalAppData")), None);
+
+        let root = std::env::temp_dir().join(format!("macexplorer_wt_test_{}", std::process::id()));
+        let apps_dir = root.join("Microsoft").join("WindowsApps");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&apps_dir).expect("create fake WindowsApps");
+
+        // Absent wt.exe returns None (never falls back to bare "wt.exe")
+        assert_eq!(resolve_windows_terminal_exe_from(root.to_str()), None);
+
+        // Directory named wt.exe is rejected (must be a regular file)
+        let wt_path = apps_dir.join("wt.exe");
+        std::fs::create_dir(&wt_path).expect("create wt.exe dir");
+        assert_eq!(resolve_windows_terminal_exe_from(root.to_str()), None);
+        std::fs::remove_dir(&wt_path).expect("remove wt.exe dir");
+
+        // Regular file wt.exe resolves to exact absolute path
+        std::fs::write(&wt_path, b"MZ").expect("create wt.exe file");
+        assert_eq!(resolve_windows_terminal_exe_from(root.to_str()), Some(wt_path));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unc_and_device_paths_are_rejected_before_fs_probe() {
+        for bad in [
+            r"\\server\share",
+            r"\\10.0.0.1\c$\secret",
+            "//server/share",
+            r"\/mixed\share",
+            r"\\?\C:\Windows",
+            r"\\.\PhysicalDrive0",
+            r"\??\C:\Windows",
+        ] {
+            assert!(is_unc_or_device_str(bad), "expected UNC/device rejection for {bad}");
+            assert!(is_unc_or_device_path(Path::new(bad)));
+            assert_eq!(resolve_user_location(bad), None);
+        }
+
+        assert!(!is_unc_or_device_str(r"C:\Users\Demo"));
+        assert!(!is_unc_or_device_str(r"D:\"));
+        assert_eq!(format_explorer_path_arg(Path::new(r"C:\")), r"C:\");
+        assert_eq!(format_explorer_path_arg(Path::new("C:")), r"C:\");
+        assert_eq!(
+            format_explorer_path_arg(Path::new(r"C:\Program Files\App\")),
+            r#""C:\Program Files\App""#
+        );
+    }
+
+    #[test]
+    fn windows_filename_validation_rejects_reserved_devices_controls_and_trailing_dots_spaces() {
+        for reserved in [
+            "CON", "con", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9", "con.txt", "nul.tar.gz", "LPT3.log",
+        ] {
+            assert!(
+                validate_windows_filename(reserved).is_err(),
+                "expected reserved device name rejection for {reserved}"
+            );
+        }
+        for invalid in ["", "   ", ".", "..", "foo.", "foo ", "a\x00b", "a\nb", "a\tb", "bad:name", "a/b", "a\\b"] {
+            assert!(
+                validate_windows_filename(invalid).is_err(),
+                "expected invalid filename rejection for {invalid:?}"
+            );
+        }
+        for valid in ["notes.txt", "COM0.txt", "CON1.txt", "LPT0", "新建文件夹 (2)", ".gitignore"] {
+            assert!(
+                validate_windows_filename(valid).is_ok(),
+                "expected valid filename acceptance for {valid}"
+            );
+        }
+    }
+
+    #[test]
+    fn ntfs_case_only_rename_detection_and_execution() {
+        assert!(is_case_only_rename(Path::new(r"C:\Docs\foo.txt"), "Foo.txt"));
+        assert!(is_case_only_rename(Path::new(r"C:\Docs\README.md"), "readme.MD"));
+        assert!(!is_case_only_rename(Path::new(r"C:\Docs\foo.txt"), "foo.txt"));
+        assert!(!is_case_only_rename(Path::new(r"C:\Docs\foo.txt"), "bar.txt"));
+
+        let dir = std::env::temp_dir().join(format!("macexplorer_rename_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create rename test dir");
+        let orig = dir.join("foo.txt");
+        std::fs::write(&orig, b"hello").expect("write orig");
+
+        let renamed = rename_item(&orig, "Foo.txt").expect("case-only rename should succeed");
+        assert_eq!(renamed, dir.join("Foo.txt"));
+        assert!(renamed.exists());
+
+        // Reserved device name in rename_item and create_named_folder must fail
+        assert!(rename_item(&renamed, "CON.txt").is_err());
+        assert!(create_named_folder(&dir, "NUL").is_err());
+        assert!(create_named_folder(&dir, "trailing.").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_preview_enforces_entry_cap_and_cd_size_bounds() {
+        // Build a synthetic ZIP central directory with MAX_ZIP_PREVIEW_ENTRIES + 25 entries
+        let total_crafted = MAX_ZIP_PREVIEW_ENTRIES + 25;
+        let mut zip = Vec::with_capacity(total_crafted * 50 + 64);
+        let cd_offset = 0u32;
+        let fname = b"a";
+        for _ in 0..total_crafted {
+            zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(fname);
+        }
+        let cd_size = (zip.len() as u32) - cd_offset;
+        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&(total_crafted as u16).to_le_bytes());
+        zip.extend_from_slice(&(total_crafted as u16).to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let tmp = std::env::temp_dir().join(format!("macexplorer_zip_cap_{}.zip", std::process::id()));
+        std::fs::write(&tmp, &zip).expect("write crafted zip");
+        let parsed = enumerate_zip_entries(&tmp).expect("capped zip preview should succeed");
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(parsed.len(), MAX_ZIP_PREVIEW_ENTRIES);
     }
 }

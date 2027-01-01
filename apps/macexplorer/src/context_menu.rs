@@ -1,6 +1,8 @@
 //! In-canvas floating Liquid Glass context menu geometry, clamping, and hit-testing.
 //! Pure Rust (zero Win32 dependencies) so layout & interaction invariants are unit-testable everywhere.
 
+use std::path::{Path, PathBuf};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CtxCmd {
     Open,
@@ -268,6 +270,44 @@ pub fn compute_layout(
     }
 }
 
+/// Resolve the target directory for "Open Terminal Here" from a context menu invocation.
+/// Right-clicking a folder opens the terminal inside that folder; right-clicking a file or empty space
+/// opens the terminal in the current directory.
+pub fn resolve_ctx_terminal_dir(
+    target_entry: Option<(&Path, bool)>,
+    current_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some((path, true)) = target_entry {
+        return Some(path.to_path_buf());
+    }
+    current_dir.map(Path::to_path_buf)
+}
+
+/// Resolve `(select_item, fallback_dir)` for "Open in Native Explorer" from a context menu invocation.
+/// Right-clicking an entry selects that entry; right-clicking empty space opens `current_dir` directly
+/// (ignoring any unrelated stale selection).
+pub fn resolve_ctx_native_explorer_target(
+    target_entry: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    match target_entry {
+        Some(p) => (Some(p.to_path_buf()), current_dir.map(Path::to_path_buf)),
+        None => (None, current_dir.map(Path::to_path_buf)),
+    }
+}
+
+/// Resolve the target path for "Properties" from a context menu invocation.
+/// Right-clicking an entry shows properties for that entry; right-clicking empty space shows properties
+/// for `current_dir` (ignoring any unrelated stale selection).
+pub fn resolve_ctx_properties_target(
+    target_entry: Option<&Path>,
+    current_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    target_entry
+        .map(Path::to_path_buf)
+        .or_else(|| current_dir.map(Path::to_path_buf))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +373,48 @@ mod tests {
             ]
         );
         assert!(items.iter().all(|i| i.enabled));
+    }
+
+    #[test]
+    fn context_target_resolution_distinguishes_empty_space_folder_and_file() {
+        let cur = Path::new(r"C:\Workspace");
+        let sub = Path::new(r"C:\Workspace\SubDir");
+        let file = Path::new(r"C:\Workspace\notes.txt");
+
+        // Empty space right-click targets current directory for all three actions
+        assert_eq!(resolve_ctx_terminal_dir(None, Some(cur)), Some(cur.to_path_buf()));
+        assert_eq!(
+            resolve_ctx_native_explorer_target(None, Some(cur)),
+            (None, Some(cur.to_path_buf()))
+        );
+        assert_eq!(resolve_ctx_properties_target(None, Some(cur)), Some(cur.to_path_buf()));
+
+        // Right-clicking a folder opens terminal inside that folder and targets it for explorer/properties
+        assert_eq!(
+            resolve_ctx_terminal_dir(Some((sub, true)), Some(cur)),
+            Some(sub.to_path_buf())
+        );
+        assert_eq!(
+            resolve_ctx_native_explorer_target(Some(sub), Some(cur)),
+            (Some(sub.to_path_buf()), Some(cur.to_path_buf()))
+        );
+        assert_eq!(
+            resolve_ctx_properties_target(Some(sub), Some(cur)),
+            Some(sub.to_path_buf())
+        );
+
+        // Right-clicking a file opens terminal in current dir, while explorer/properties target the file
+        assert_eq!(
+            resolve_ctx_terminal_dir(Some((file, false)), Some(cur)),
+            Some(cur.to_path_buf())
+        );
+        assert_eq!(
+            resolve_ctx_native_explorer_target(Some(file), Some(cur)),
+            (Some(file.to_path_buf()), Some(cur.to_path_buf()))
+        );
+        assert_eq!(
+            resolve_ctx_properties_target(Some(file), Some(cur)),
+            Some(file.to_path_buf())
+        );
     }
 }
