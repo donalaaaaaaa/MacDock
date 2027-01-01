@@ -4,7 +4,7 @@
 .DESCRIPTION
     Rebuilds, smoke-tests, swaps, and detached-relaunches ONLY the selected app(s) so updating
     MacExplorer or MacTaskMgr never closes MacDock, and updating MacDock never closes MacExplorer
-    or MacTaskMgr (and never wipes dist\MacDock-v0.1.0-portable\data\).
+    or MacTaskMgr (and never wipes dist\MacDock-v1.0.0-beta.1-portable\data\).
 .EXAMPLE
     .\scripts\hot-update.ps1 -Target explorer
     .\scripts\hot-update.ps1 -Target taskmgr
@@ -314,7 +314,7 @@ function Get-TaskMgrIfeoUpdate {
 Push-Location $Root
 try {
     $CargoToml = Get-Content (Join-Path $Root "Cargo.toml") -Raw
-    $Version = if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.1.0" }
+    $Version = if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "1.0.0-beta.1" }
     $DistDir = Join-Path $Root "dist"
     $PortableDir = Join-Path $DistDir "MacDock-v$Version-portable"
     $ExplorerDir = Join-Path $DistDir "MacExplorer"

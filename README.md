@@ -1,4 +1,4 @@
-# MacDock — Windows 11 Crystal Liquid Glass Desktop Suite
+# MacDock beta1.0 — Windows 11 Crystal Liquid Glass Desktop Suite
 
 纯 Rust + Win32 + Direct3D 11 + DirectComposition + HLSL 原生重写的 Windows 11 液态透明玻璃桌面套件（无 WebView / Electron 依赖），覆盖 **底部 Dock、右下角原位状态胶囊、三大系统浮层、原生文件资源管理器（含原生回收站）、原生任务管理器（含 RAMMap 内核清理）以及安全可回滚的 L1/L2 系统接管闭环**。
 
@@ -68,8 +68,8 @@ MacDock.exe --smoke-test           # 无侵入冒烟自检
 
 ### 交付物（`dist/`）
 
-- **`MacDock-v0.1.0-portable.zip`（便携免安装版）**：含全部 4 个二进制、`portable.flag`、离线恢复脚本与 `nilesoft/` 预设，数据写入同目录 `data\`。
-- **`MacDock-Setup-v0.1.0.exe`（原生安装/卸载包）**：单文件零依赖向导，完整内嵌 `MacDock.exe`、`MacTaskMgr.exe`、`MacExplorer.exe`、`macdock-ifeo-shim.exe` 与 `nilesoft/` 预设，默认安装至 `%LOCALAPPDATA%\Programs\MacDock`，支持「应用和功能」一键卸载与 L2 自动回滚。
+- **`MacDock-v1.0.0-beta.1-portable.zip`（便携免安装版）**：含全部 4 个二进制、`portable.flag`、离线恢复脚本与 `nilesoft/` 预设，数据写入同目录 `data\`。
+- **`MacDock-Setup-v1.0.0-beta.1.exe`（原生安装/卸载包）**：单文件零依赖向导，完整内嵌 `MacDock.exe`、`MacTaskMgr.exe`、`MacExplorer.exe`、`macdock-ifeo-shim.exe` 与 `nilesoft/` 预设，默认安装至 `%LOCALAPPDATA%\Programs\MacDock`，支持「应用和功能」一键卸载与 L2 自动回滚。
 - **`dist/MacExplorer/` & `dist/MacTaskMgr/`**：独立解耦伴生目录，支持按应用零干扰热更新与非便携 Explorer L2 指向。
 
 ## 许可证

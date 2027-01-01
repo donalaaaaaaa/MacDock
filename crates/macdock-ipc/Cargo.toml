@@ -1,6 +1,6 @@
 [package]
 name = "macdock-ipc"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 edition = "2021"
 description = "Shared single-instance Named Pipe IPC, Safe-Mode/crash-loop BootGuard, and atomic RestoreManifest for the MacDock suite"
 license = "MIT"

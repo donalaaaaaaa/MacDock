@@ -55,11 +55,15 @@ fn embed_win32_resources(target: &str) {
     let rc_path = out.join("macdock_app.rc");
     let res_path = out.join("macdock_app.res");
     let ico_escaped = ico.to_string_lossy().replace('\\', "\\\\");
-    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
-    let nums: Vec<u16> = pkg_ver.split('.').filter_map(|s| s.parse().ok()).collect();
+    let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0-beta.1".to_string());
+    let nums: Vec<u16> = pkg_ver
+        .split(['.', '-', '+'])
+        .take(3)
+        .filter_map(|s| s.parse().ok())
+        .collect();
     let (v1, v2, v3) = (
-        nums.first().copied().unwrap_or(0),
-        nums.get(1).copied().unwrap_or(1),
+        nums.first().copied().unwrap_or(1),
+        nums.get(1).copied().unwrap_or(0),
         nums.get(2).copied().unwrap_or(0),
     );
 

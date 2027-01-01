@@ -1,6 +1,6 @@
 [package]
 name = "macdock-glass"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 edition = "2021"
 description = "Shared Crystal Liquid Glass Win32 + Direct3D 11 + DirectComposition + DirectWrite rendering engine for MacDock suite"
 license = "MIT"

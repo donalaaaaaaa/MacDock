@@ -4,7 +4,7 @@ default-members = [".", "crates/macdock-glass", "crates/macdock-ipc", "crates/ma
 
 [package]
 name = "winbar-a"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 edition = "2021"
 description = "Crystal Liquid Glass Windows 11 bottom dock, right-corner status capsule, Win+X, Quick Control, and Notification/Lunar Calendar flyouts"
 license = "MIT"

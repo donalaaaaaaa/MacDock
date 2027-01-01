@@ -1,6 +1,6 @@
 [package]
 name = "macdock-ifeo-shim"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 edition = "2021"
 description = "Tiny fail-safe IFEO Debugger shim for Task Manager with Shift/Safe-Mode bypass, 300ms crash fallback, and anti-recursion stock launch"
 license = "MIT"

@@ -15,7 +15,7 @@ try {
     if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
     } else {
-        $Version = "0.1.0"
+        $Version = "1.0.0-beta.1"
     }
 
     Write-Host "=== MacDock v$Version Release Build ===" -ForegroundColor Cyan

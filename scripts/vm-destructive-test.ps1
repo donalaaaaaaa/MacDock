@@ -201,8 +201,10 @@ Write-Host "============================================================" -Foreg
 # Copy Dist payloads locally so portable mode & standalone tests can write data\
 $LocalDist = Join-Path $WorkDir "dist"
 Copy-Item -LiteralPath $DistDir -Destination $LocalDist -Recurse -Force
-$SetupExe       = Join-Path $LocalDist "MacDock-Setup-v0.1.0.exe"
-$PortableDir    = Join-Path $LocalDist "MacDock-v0.1.0-portable"
+$SetupItem      = Get-ChildItem -LiteralPath $LocalDist -Filter "MacDock-Setup-v*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$PortableItem   = Get-ChildItem -LiteralPath $LocalDist -Directory -Filter "MacDock-v*-portable" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$SetupExe       = if ($SetupItem) { $SetupItem.FullName } else { Join-Path $LocalDist "MacDock-Setup-v1.0.0-beta.1.exe" }
+$PortableDir    = if ($PortableItem) { $PortableItem.FullName } else { Join-Path $LocalDist "MacDock-v1.0.0-beta.1-portable" }
 $StandaloneExp  = Join-Path $LocalDist "MacExplorer\MacExplorer.exe"
 $StandaloneTm   = Join-Path $LocalDist "MacTaskMgr\MacTaskMgr.exe"
 $StandaloneShim = Join-Path $LocalDist "MacTaskMgr\macdock-ifeo-shim.exe"

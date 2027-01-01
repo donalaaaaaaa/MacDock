@@ -91,7 +91,9 @@ function Add-Sample([string]$Phase, [string]$Label, [string]$App, $M) {
 Write-Host "=== Preparing Clean Install for Stress Suite ==="
 Stop-SuiteProcesses
 $LocalSetup = Join-Path $env:TEMP "MacDock-Setup-Stress.exe"
-Copy-Item -LiteralPath (Join-Path $DistDir "MacDock-Setup-v0.1.0.exe") -Destination $LocalSetup -Force
+$SetupSrc = Get-ChildItem -LiteralPath $DistDir -Filter "MacDock-Setup-v*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$SetupSrcPath = if ($SetupSrc) { $SetupSrc.FullName } else { Join-Path $DistDir "MacDock-Setup-v1.0.0-beta.1.exe" }
+Copy-Item -LiteralPath $SetupSrcPath -Destination $LocalSetup -Force
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\MacDock"
 $instExe = Join-Path $InstallDir "MacDock.exe"
 $instExp = Join-Path $InstallDir "MacExplorer.exe"

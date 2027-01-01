@@ -46,7 +46,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "macdock-glass"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "tiny-skia",
  "windows",
@@ -55,11 +55,11 @@ dependencies = [
 
 [[package]]
 name = "macdock-ifeo-shim"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 
 [[package]]
 name = "macdock-ipc"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "serde_json",
  "windows",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "macdock-setup"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "embed-manifest",
  "macdock-ipc",
@@ -77,14 +77,14 @@ dependencies = [
 
 [[package]]
 name = "macdock-telemetry"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "macexplorer"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "embed-manifest",
  "macdock-glass",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "mactaskmgr"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "embed-manifest",
  "macdock-glass",
@@ -233,7 +233,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "winbar-a"
-version = "0.1.0"
+version = "1.0.0-beta.1"
 dependencies = [
  "embed-manifest",
  "macdock-glass",
