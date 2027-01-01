@@ -25,6 +25,7 @@ const SM_CLEANBOOT: i32 = 67;
 
 const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 const DEBUG_ONLY_THIS_PROCESS: u32 = 0x0000_0002;
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
@@ -452,12 +453,18 @@ unsafe fn wide_ptr_as_slice<'a>(ptr: *const u16, max_len: usize) -> &'a [u16] {
     core::slice::from_raw_parts(ptr, len)
 }
 
+#[inline]
+fn is_regular_file_attrs(attrs: u32) -> bool {
+    attrs != INVALID_FILE_ATTRIBUTES
+        && (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0
+}
+
 fn file_exists(path_z: &[u16]) -> bool {
     if path_z.last() != Some(&0) {
         return false;
     }
     let attrs = unsafe { GetFileAttributesW(path_z.as_ptr()) };
-    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+    is_regular_file_attrs(attrs)
 }
 
 fn resolve_self_exe(buf: &mut [u16; PATH_CAP]) -> Option<&[u16]> {
@@ -1042,5 +1049,15 @@ mod tests {
         let n_empty = build_bypass_stock_args(&[], &mut out).expect("bare bypass args");
         assert_eq!(from_u16(&out[..n_empty]), "--bypass-stock");
         assert_eq!(from_u16(strip_bypass_stock_flag(&out[..n_empty - 1]).unwrap()), "");
+    }
+
+    #[test]
+    fn regular_file_attrs_rejects_directories_reparse_points_and_invalid() {
+        assert!(!is_regular_file_attrs(INVALID_FILE_ATTRIBUTES));
+        assert!(!is_regular_file_attrs(FILE_ATTRIBUTE_DIRECTORY));
+        assert!(!is_regular_file_attrs(FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(!is_regular_file_attrs(0x0020 | FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(is_regular_file_attrs(0x0020)); // FILE_ATTRIBUTE_ARCHIVE
+        assert!(is_regular_file_attrs(0x0080)); // FILE_ATTRIBUTE_NORMAL
     }
 }

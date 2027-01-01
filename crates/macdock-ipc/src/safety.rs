@@ -54,7 +54,9 @@ impl BootGuard {
         let Ok(raw) = fs::read_to_string(&self.path) else {
             return Vec::new();
         };
-        let raw = raw.trim_start_matches('\u{feff}');
+        let raw = raw
+            .trim_start_matches('\u{feff}')
+            .trim_matches(|c: char| c == '\0' || c.is_whitespace());
         let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
             return Vec::new();
         };
@@ -81,6 +83,7 @@ impl BootGuard {
     }
 
     pub fn record_startup_at(&mut self, now_secs: u64) -> BootDecision {
+        let _lock = crate::restore::FileLock::acquire(&self.path);
         let cutoff = now_secs.saturating_sub(self.window_secs);
         let mut recent: Vec<u64> = self
             .load_timestamps()
@@ -102,6 +105,7 @@ impl BootGuard {
     /// to clear the unclean-startup counter.
     pub fn mark_healthy(&mut self) {
         if !self.marked_healthy {
+            let _lock = crate::restore::FileLock::acquire(&self.path);
             self.marked_healthy = true;
             self.save_timestamps(&[]);
         }
@@ -134,6 +138,25 @@ mod tests {
         assert_eq!(g4.record_startup_at(1040), BootDecision::Proceed);
         g4.mark_healthy();
         assert!(g4.load_timestamps().is_empty());
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn boot_guard_recovers_from_bom_trailing_nuls_and_corrupt_json() {
+        let tmp = std::env::temp_dir().join(format!("macdock_boot_guard_corrupt_{}.json", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+
+        fs::write(&tmp, "\u{feff}{\"version\":1,\"unclean_starts\":[1000,1010]}\0\0").unwrap();
+        let mut g = BootGuard::with_limits(tmp.clone(), 60, 3);
+        assert_eq!(
+            g.record_startup_at(1020),
+            BootDecision::CrashLoopRollback { recent_failures: 3 }
+        );
+
+        fs::write(&tmp, "{{{CORRUPT_BOOT_GUARD").unwrap();
+        let mut g2 = BootGuard::with_limits(tmp.clone(), 60, 3);
+        assert_eq!(g2.record_startup_at(2000), BootDecision::Proceed);
 
         let _ = fs::remove_file(&tmp);
     }

@@ -11,6 +11,7 @@ function New-MacDockStage {
 function Remove-MacDockStage {
     param([Parameter(Mandatory)]$Stage)
 
+    if ($null -eq $Stage -or [string]::IsNullOrWhiteSpace($Stage.Path)) { return }
     if (-not (Test-Path -LiteralPath $Stage.Path)) { return }
     $parent = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath()) -ErrorAction Stop).ProviderPath
     $resolved = (Resolve-Path -LiteralPath $Stage.Path -ErrorAction Stop).ProviderPath

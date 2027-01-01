@@ -37,12 +37,16 @@ private static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr 
 
 public static bool RequestClose(int processId, string windowClass) {
     IntPtr hwnd = IntPtr.Zero;
+    bool sent = false;
     while ((hwnd = FindWindowEx(IntPtr.Zero, hwnd, windowClass, null)) != IntPtr.Zero) {
         int owner;
-        if (GetWindowThreadProcessId(hwnd, out owner) != 0 && owner == processId)
-            return PostMessage(hwnd, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+        if (GetWindowThreadProcessId(hwnd, out owner) != 0 && owner == processId) {
+            if (PostMessage(hwnd, 0x0010, IntPtr.Zero, IntPtr.Zero)) { // WM_CLOSE
+                sent = true;
+            }
+        }
     }
-    return false;
+    return sent;
 }
 
 [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
@@ -160,8 +164,9 @@ function Update-SingleApp {
         }
         Write-Host "  [2/3] Requesting normal exit of $ProcName..." -ForegroundColor Yellow
         foreach ($instance in (Get-Process -Name $ProcName -ErrorAction SilentlyContinue)) {
-            $image = $instance.Path
-            if ($targetPaths -notcontains $image -or $instance.HasExited) { continue }
+            $image = $null
+            try { $image = $instance.Path } catch { continue }
+            if (-not $image -or $targetPaths -notcontains $image -or $instance.HasExited) { continue }
             if (-not [MacDock.HotUpdate]::RequestClose($instance.Id, $WindowClass) -and -not $instance.HasExited) {
                 throw "Cannot request normal exit of $image (PID=$($instance.Id)). Close it and retry."
             }
@@ -171,12 +176,23 @@ function Update-SingleApp {
             $stopped += $image
         }
         foreach ($file in $files) {
-            if ([IO.File]::Exists($file.Path)) {
-                [IO.File]::Replace($file.Staged, $file.Path, $file.Backup)
-            } else {
-                [IO.File]::Move($file.Staged, $file.Path)
-                $file.Created = $true
+            $replaced = $false
+            for ($attempt = 1; $attempt -le 5; $attempt++) {
+                try {
+                    if ([IO.File]::Exists($file.Path)) {
+                        [IO.File]::Replace($file.Staged, $file.Path, $file.Backup)
+                    } else {
+                        [IO.File]::Move($file.Staged, $file.Path)
+                        $file.Created = $true
+                    }
+                    $replaced = $true
+                    break
+                } catch [IO.IOException] {
+                    if ($attempt -eq 5) { throw }
+                    Start-Sleep -Milliseconds (100 * $attempt)
+                }
             }
+            if (-not $replaced) { throw "Failed to replace $($file.Path)" }
         }
         if ($sync) {
             $syncProc = Start-Process -FilePath $sync.DockExe -ArgumentList $sync.Arguments -WindowStyle Hidden -Wait -PassThru

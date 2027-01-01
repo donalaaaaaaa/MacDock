@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [switch]$SkipTests,
     [switch]$SkipSmokeTest
@@ -63,35 +63,35 @@ try {
     try {
         $ZipStageDir = Join-Path $ZipStage.Path $PortableName
         New-Item -ItemType Directory -Path (Join-Path $ZipStageDir "nilesoft") -Force | Out-Null
-        Copy-Item $RawExe (Join-Path $ZipStageDir "MacDock.exe") -Force
-        Copy-Item $TaskMgrExe (Join-Path $ZipStageDir "MacTaskMgr.exe") -Force
-        Copy-Item $ExplorerExe (Join-Path $ZipStageDir "MacExplorer.exe") -Force
-        Copy-Item $IfeoShimExe (Join-Path $ZipStageDir "macdock-ifeo-shim.exe") -Force
-        Set-Content -Path (Join-Path $ZipStageDir "portable.flag") -Value "portable=1" -Encoding Ascii
+        Copy-Item -LiteralPath $RawExe -Destination (Join-Path $ZipStageDir "MacDock.exe") -Force
+        Copy-Item -LiteralPath $TaskMgrExe -Destination (Join-Path $ZipStageDir "MacTaskMgr.exe") -Force
+        Copy-Item -LiteralPath $ExplorerExe -Destination (Join-Path $ZipStageDir "MacExplorer.exe") -Force
+        Copy-Item -LiteralPath $IfeoShimExe -Destination (Join-Path $ZipStageDir "macdock-ifeo-shim.exe") -Force
+        Set-Content -LiteralPath (Join-Path $ZipStageDir "portable.flag") -Value "portable=1" -Encoding Ascii
         foreach ($nss in @("shell.nss", "theme.nss", "modify.nss", "archive.nss")) {
-            Copy-Item (Join-Path $Root "nilesoft\$nss") (Join-Path $ZipStageDir "nilesoft\$nss") -Force
+            Copy-Item -LiteralPath (Join-Path $Root "nilesoft\$nss") -Destination (Join-Path $ZipStageDir "nilesoft\$nss") -Force
         }
-        Copy-Item (Join-Path $Root "docs\使用说明.md") (Join-Path $ZipStageDir "使用说明.md") -Force
-        Copy-Item (Join-Path $Root "LICENSE") (Join-Path $ZipStageDir "LICENSE") -Force
+        Copy-Item -LiteralPath (Join-Path $Root "docs\使用说明.md") -Destination (Join-Path $ZipStageDir "使用说明.md") -Force
+        Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination (Join-Path $ZipStageDir "LICENSE") -Force
 
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "restore-taskbar.cmd") -Destination (Join-Path $ZipStageDir "恢复原生任务栏.cmd") -Force
         $IfeoRegOut = Join-Path $ZipStageDir "恢复原生任务管理器_IFEO.reg"
         $regProc = Start-Process -FilePath (Join-Path $ZipStageDir "MacDock.exe") -ArgumentList @("--generate-ifeo-recovery", "`"$IfeoRegOut`"") -WindowStyle Hidden -Wait -PassThru
-        if ($regProc.ExitCode -ne 0 -or -not (Test-Path $IfeoRegOut)) { throw "Failed to generate offline IFEO recovery .reg" }
+        if ($regProc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $IfeoRegOut)) { throw "Failed to generate offline IFEO recovery .reg" }
 
         Compress-Archive -LiteralPath $ZipStageDir -DestinationPath $PortableZip -CompressionLevel Optimal -Force
 
         # Update decoupled standalone companion folders (dist\MacExplorer & dist\MacTaskMgr)
         New-Item -ItemType Directory -Path $ExplorerDir -Force | Out-Null
         New-Item -ItemType Directory -Path $TaskMgrDir -Force | Out-Null
-        Copy-Item $ExplorerExe (Join-Path $ExplorerDir "MacExplorer.exe") -Force
-        Copy-Item $TaskMgrExe (Join-Path $TaskMgrDir "MacTaskMgr.exe") -Force
-        Copy-Item $IfeoShimExe (Join-Path $TaskMgrDir "macdock-ifeo-shim.exe") -Force
+        Copy-Item -LiteralPath $ExplorerExe -Destination (Join-Path $ExplorerDir "MacExplorer.exe") -Force
+        Copy-Item -LiteralPath $TaskMgrExe -Destination (Join-Path $TaskMgrDir "MacTaskMgr.exe") -Force
+        Copy-Item -LiteralPath $IfeoShimExe -Destination (Join-Path $TaskMgrDir "macdock-ifeo-shim.exe") -Force
 
         # Non-destructively sync into $PortableDir (preserving data\ intact!)
         New-Item -ItemType Directory -Path (Join-Path $PortableDir "nilesoft") -Force | Out-Null
-        Get-ChildItem -Path $ZipStageDir -Force | ForEach-Object {
-            Copy-Item $_.FullName -Destination $PortableDir -Recurse -Force
+        Get-ChildItem -LiteralPath $ZipStageDir -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $PortableDir -Recurse -Force
         }
     } finally {
         Remove-MacDockStage -Stage $ZipStage
