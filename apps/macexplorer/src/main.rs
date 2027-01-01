@@ -13,13 +13,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use context_menu::{build_explorer_menu_items, compute_layout, ContextMenuState, CtxCmd};
+use context_menu::{
+    build_explorer_menu_items, compute_layout, resolve_ctx_native_explorer_target, resolve_ctx_properties_target,
+    resolve_ctx_terminal_dir, ContextMenuState, CtxCmd,
+};
 use fs_engine::{
-    breadcrumbs, clear_system_clipboard_if_cut, create_new_folder, delete_items, enumerate_dir, enumerate_drives,
-    enumerate_zip_entries, filter_and_sort, format_drive_gb, format_size, has_system_clipboard_files, is_zip_path,
-    open_in_native_explorer, open_recycle_bin, open_terminal_here, open_with_shell, paste_items, quick_places,
-    read_system_clipboard_files, rename_item, resolve_user_location, show_properties, write_system_clipboard_files,
-    ClipboardMode, DirWatcher, DriveInfo, FileClipboard, FsEntry, Location, QuickPlace, QuickTarget, SortKey,
+    breadcrumbs, clear_system_clipboard_if_cut, clipboard_sequence_number, create_new_folder, delete_items,
+    enumerate_dir, enumerate_drives, enumerate_zip_entries, filter_and_sort, format_drive_gb, format_size,
+    has_system_clipboard_files, is_zip_path, open_in_native_explorer, open_recycle_bin, open_terminal_here,
+    open_with_shell, paste_items, quick_places, read_system_clipboard_files, rename_item, resolve_user_location,
+    show_properties, write_system_clipboard_files, ClipboardMode, DirWatcher, DriveInfo, FileClipboard, FsEntry,
+    Location, QuickPlace, QuickTarget, SortKey,
 };
 use macdock_glass::display::Display;
 use macdock_glass::gpu::{GlassSurface, PlateParams, SharedBackdrop};
@@ -37,6 +41,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
@@ -45,18 +50,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect,
     IsIconic, IsZoomed, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, ShowWindow, TranslateMessage, CS_DBLCLKS, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
-    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL, IDC_ARROW, MINMAXINFO,
-    MSG, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SIZE,
-    WM_SYSKEYDOWN, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    SetForegroundWindow, ShowWindow, ShowWindowAsync, TranslateMessage, CS_DBLCLKS, HMENU, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SM_CXFRAME,
+    SM_CXPADDEDBORDER, SM_CYFRAME, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP,
+    WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const WM_IPC_CMD: u32 = WM_APP + 1;
 const WM_FS_CHANGED: u32 = WM_APP + 2;
+const WM_ICON_HYDRATE: u32 = WM_APP + 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Maximum uncached shell icons extracted synchronously during a single paint frame.
+const MAX_ICON_EXTRACTIONS_PER_FRAME: usize = 8;
 
 #[derive(Clone, Copy, Default)]
 struct RectF {
@@ -284,8 +293,10 @@ struct ExplorerApp {
     tabs: Vec<ExplorerTab>,
     active_tab: usize,
     clipboard: Option<FileClipboard>,
+    clipboard_seq: Option<u32>,
     focus: InputFocus,
     watcher: Option<DirWatcher>,
+    pending_icon_hydrate: bool,
 
     viewport: VirtualViewport,
     list_rect: RectF,
@@ -378,8 +389,10 @@ impl ExplorerApp {
             tabs: vec![first_tab],
             active_tab: 0,
             clipboard: None,
+            clipboard_seq: None,
             focus: InputFocus::None,
             watcher: None,
+            pending_icon_hydrate: false,
             viewport: VirtualViewport::new(0, 32.0 * dpi, 420.0),
             list_rect: RectF::default(),
             scrollbar_track: RectF::default(),
@@ -511,6 +524,31 @@ impl ExplorerApp {
         self.sync_watcher();
     }
 
+    fn refresh_current_on_fs_change(&mut self) {
+        let show_hidden = self.show_hidden;
+        if matches!(self.tab().location, Location::ThisPc) {
+            self.drives = enumerate_drives();
+        }
+        self.tab_mut().reload(show_hidden);
+    }
+
+    fn has_fresh_internal_clipboard(&self) -> bool {
+        let Some(ref clip) = self.clipboard else {
+            return false;
+        };
+        if clip.paths.is_empty() {
+            return false;
+        }
+        match self.clipboard_seq {
+            Some(seq) => clipboard_sequence_number() == seq,
+            None => true,
+        }
+    }
+
+    fn has_any_clipboard_files(&self) -> bool {
+        has_system_clipboard_files() || self.has_fresh_internal_clipboard()
+    }
+
     fn process_ipc_queue(&mut self) {
         let cmds: Vec<IpcCommand> = self
             .ipc_queue
@@ -534,12 +572,20 @@ impl ExplorerApp {
                         self.navigate_current(loc);
                     }
                     unsafe {
-                        let _ = ShowWindow(self.hwnd, if IsIconic(self.hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+                        if IsIconic(self.hwnd).as_bool() {
+                            let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                        } else {
+                            let _ = ShowWindowAsync(self.hwnd, SW_SHOW);
+                        }
                         let _ = SetForegroundWindow(self.hwnd);
                     }
                 }
                 IpcCommand::Activate | IpcCommand::Ping => unsafe {
-                    let _ = ShowWindow(self.hwnd, if IsIconic(self.hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
+                    if IsIconic(self.hwnd).as_bool() {
+                        let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                    } else {
+                        let _ = ShowWindowAsync(self.hwnd, SW_SHOW);
+                    }
                     let _ = SetForegroundWindow(self.hwnd);
                 },
                 IpcCommand::ThemeSync { dark_mode } => {
@@ -1049,8 +1095,7 @@ impl ExplorerApp {
         let in_dir = matches!(self.tab().location, Location::Dir(_));
         let in_zip = matches!(self.tab().location, Location::ZipArchive(_));
         let has_sel = !self.tab().selected_names.is_empty();
-        let has_clip =
-            self.clipboard.as_ref().is_some_and(|c| !c.paths.is_empty()) || has_system_clipboard_files();
+        let has_clip = self.has_any_clipboard_files();
 
         let mut ax = pad;
         let mut push_act = |this: &mut Self, id: HitId, icon: &str, label: &str, enabled: bool, active: bool, danger: bool| {
@@ -1900,6 +1945,8 @@ impl ExplorerApp {
         };
 
         self.surface.push_scissor(list_r.x, list_r.y, list_r.w, list_r.h);
+        let mut icon_budget = MAX_ICON_EXTRACTIONS_PER_FRAME;
+        let mut deferred_icons = false;
         for row_idx in vis.first..vis.end {
             let Some(&eidx) = self.tab().filtered.get(row_idx) else { continue };
             let entry = self.tab().entries[eidx].clone();
@@ -1936,9 +1983,15 @@ impl ExplorerApp {
             let iy = ry + ((row_h - ico_sz) * 0.5).round();
             let alpha = if entry.is_hidden { 0.62 } else { 1.0 };
 
-            // Col 0: Real Windows Shell Icon (with clean Fluent fallback) + Name
+            // Col 0: Real Windows Shell Icon (budgeted per frame with instant Fluent fallback) + Name
             let w0 = (inner_w * cols[0].2).floor();
-            if let Some((ikey, pm)) = self.shell_icons.get_for_entry(entry.is_dir, &entry.path) {
+            let (icon_opt, was_deferred) =
+                self.shell_icons
+                    .get_for_entry_budgeted(entry.is_dir, &entry.path, &mut icon_budget);
+            if was_deferred {
+                deferred_icons = true;
+            }
+            if let Some((ikey, pm)) = icon_opt {
                 self.surface
                     .push_pixmap(ikey, &pm, rx + (4.0 * dpi).round(), iy, ico_sz, ico_sz, alpha, 0.0);
             } else {
@@ -2031,6 +2084,13 @@ impl ExplorerApp {
             );
         }
         self.surface.pop_scissor();
+
+        if deferred_icons && !self.pending_icon_hydrate && !self.smoke_only {
+            self.pending_icon_hydrate = true;
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_ICON_HYDRATE, WPARAM(0), LPARAM(0));
+            }
+        }
 
         // Interactive scrollbar
         let track_pad = (4.0 * dpi).round();
@@ -2155,6 +2215,11 @@ impl ExplorerApp {
         let n = paths.len();
         let sys_ok = write_system_clipboard_files(self.hwnd, mode, &paths);
         self.clipboard = Some(FileClipboard { mode, paths });
+        self.clipboard_seq = if sys_ok {
+            Some(clipboard_sequence_number())
+        } else {
+            None
+        };
         let verb = match mode {
             ClipboardMode::Copy => "已复制",
             ClipboardMode::Cut => "已剪切",
@@ -2170,9 +2235,20 @@ impl ExplorerApp {
         let Location::Dir(dest) = self.tab().location.clone() else {
             return;
         };
+        // Always check fresh external/system CF_HDROP clipboard first; only fall back to
+        // internal clipboard if it has not been superseded by an external clipboard write.
         let from_system = read_system_clipboard_files(self.hwnd);
         let used_system = from_system.is_some();
-        let Some(clip) = from_system.or_else(|| self.clipboard.clone()) else {
+        let clip = if let Some(sys_clip) = from_system {
+            Some(sys_clip)
+        } else if self.has_fresh_internal_clipboard() {
+            self.clipboard.clone()
+        } else {
+            self.clipboard = None;
+            self.clipboard_seq = None;
+            None
+        };
+        let Some(clip) = clip else {
             self.set_status("剪贴板为空");
             return;
         };
@@ -2180,11 +2256,12 @@ impl ExplorerApp {
             Ok(()) => {
                 if clip.mode == ClipboardMode::Cut {
                     self.clipboard = None;
+                    self.clipboard_seq = None;
                     if used_system {
                         clear_system_clipboard_if_cut(self.hwnd);
                     }
                 }
-                self.refresh_current();
+                self.refresh_current_on_fs_change();
                 self.set_status(format!("已粘贴 {} 项", clip.paths.len()));
             }
             Err(e) => self.set_status(e),
@@ -2291,6 +2368,11 @@ impl ExplorerApp {
     fn execute_ctx_cmd(&mut self, cmd: CtxCmd) {
         let target = self.ctx_target_entry.take();
         self.ctx_menu = None;
+        let current_dir = match &self.tab().location {
+            Location::Dir(d) => Some(d.clone()),
+            Location::ZipArchive(p) => p.parent().map(|pp| pp.to_path_buf()),
+            Location::ThisPc => None,
+        };
         match cmd {
             CtxCmd::Open => {
                 if let Some(e) = target {
@@ -2310,9 +2392,29 @@ impl ExplorerApp {
             CtxCmd::Rename => self.begin_rename(),
             CtxCmd::Delete => self.action_delete(false),
             CtxCmd::NewFolder => self.action_new_folder(),
-            CtxCmd::Terminal => self.action_terminal(),
-            CtxCmd::NativeExplorer => self.action_native_explorer(),
-            CtxCmd::Properties => self.action_properties(),
+            CtxCmd::Terminal => {
+                let target_ref = target.as_ref().map(|e| (e.path.as_path(), e.is_dir));
+                if let Some(dir) = resolve_ctx_terminal_dir(target_ref, current_dir.as_deref()) {
+                    open_terminal_here(&dir);
+                }
+            }
+            CtxCmd::NativeExplorer => {
+                let (sel, fallback) = resolve_ctx_native_explorer_target(
+                    target.as_ref().map(|e| e.path.as_path()),
+                    current_dir.as_deref(),
+                );
+                open_in_native_explorer(sel.as_deref(), fallback.as_deref());
+            }
+            CtxCmd::Properties => {
+                if let Some(p) = resolve_ctx_properties_target(
+                    target.as_ref().map(|e| e.path.as_path()),
+                    current_dir.as_deref(),
+                ) {
+                    if !show_properties(self.hwnd, &p) {
+                        self.set_status("无法打开属性对话框");
+                    }
+                }
+            }
         }
         self.render();
     }
@@ -2382,16 +2484,17 @@ impl ExplorerApp {
                 HitId::TabClose(i) => self.close_tab(i),
                 HitId::NewTab => self.open_new_tab(Location::ThisPc),
                 HitId::WinMin => unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                    // Post WM_SYSCOMMAND asynchronously so WM_SIZE / WM_ACTIVATE never re-enter
+                    // wndproc while APP.borrow_mut() is held.
+                    let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
                 },
                 HitId::WinMax => unsafe {
-                    let cmd = if IsZoomed(self.hwnd).as_bool() {
-                        SW_RESTORE
+                    let sc = if IsZoomed(self.hwnd).as_bool() {
+                        SC_RESTORE
                     } else {
-                        SW_MAXIMIZE
+                        SC_MAXIMIZE
                     };
-                    let _ = ShowWindow(self.hwnd, cmd);
-                    self.ensure_backdrop(false);
+                    let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(sc as usize), LPARAM(0));
                 },
                 HitId::WinClose => unsafe {
                     let _ = PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -2515,6 +2618,11 @@ impl ExplorerApp {
     }
 
     fn on_lbutton_dblclk(&mut self, x: f32, y: f32) {
+        if self.ctx_menu.is_some() {
+            self.dismiss_ctx_menu();
+            self.render();
+            return;
+        }
         if !matches!(self.tab().location, Location::ThisPc) && self.list_rect.contains(x, y) {
             if let Some(row) = self.viewport.hit_test(y - self.list_rect.y) {
                 if let Some(&eidx) = self.tab().filtered.get(row) {
@@ -2527,6 +2635,11 @@ impl ExplorerApp {
     }
 
     fn on_mbutton_up(&mut self, x: f32, y: f32) {
+        if self.ctx_menu.is_some() {
+            self.dismiss_ctx_menu();
+            self.render();
+            return;
+        }
         // Middle-click a tab to close it, or middle-click a folder to open in a new tab!
         if let Some((HitId::Tab(i), _)) = self.hit_spots.iter().rev().find(|(_, r)| r.contains(x, y)) {
             let idx = *i;
@@ -2563,8 +2676,7 @@ impl ExplorerApp {
         });
 
         let has_sel = !self.tab().selected_names.is_empty();
-        let has_clip =
-            self.clipboard.as_ref().is_some_and(|c| !c.paths.is_empty()) || has_system_clipboard_files();
+        let has_clip = self.has_any_clipboard_files();
         let items = build_explorer_menu_items(clicked_entry.as_ref().map(|e| e.is_dir), has_sel, has_clip);
         self.ctx_target_entry = clicked_entry;
         self.ctx_menu = Some(ContextMenuState {
@@ -2641,6 +2753,9 @@ impl ExplorerApp {
     }
 
     fn on_char(&mut self, ch: char) {
+        if self.ctx_menu.is_some() {
+            return;
+        }
         if ch.is_control() {
             return;
         }
@@ -2671,9 +2786,11 @@ impl ExplorerApp {
     }
 
     fn on_keydown(&mut self, vk: u16) {
-        if self.ctx_menu.is_some() && vk == VK_ESCAPE.0 {
-            self.dismiss_ctx_menu();
-            self.render();
+        if self.ctx_menu.is_some() {
+            if vk == VK_ESCAPE.0 {
+                self.dismiss_ctx_menu();
+                self.render();
+            }
             return;
         }
 
@@ -2944,36 +3061,39 @@ impl ExplorerApp {
         let y = pt.y as f32;
         let w = self.width as f32;
         let h = self.height as f32;
-        let b = (7.0 * self.dpi).round();
+        let is_zoomed = unsafe { IsZoomed(self.hwnd).as_bool() };
+        if !is_zoomed {
+            let b = (7.0 * self.dpi).round();
 
-        let left = x < b;
-        let right = x >= w - b;
-        let top = y < b;
-        let bottom = y >= h - b;
+            let left = x < b;
+            let right = x >= w - b;
+            let top = y < b;
+            let bottom = y >= h - b;
 
-        if top && left {
-            return HTTOPLEFT as isize;
-        }
-        if top && right {
-            return HTTOPRIGHT as isize;
-        }
-        if bottom && left {
-            return HTBOTTOMLEFT as isize;
-        }
-        if bottom && right {
-            return HTBOTTOMRIGHT as isize;
-        }
-        if left {
-            return HTLEFT as isize;
-        }
-        if right {
-            return HTRIGHT as isize;
-        }
-        if top {
-            return HTTOP as isize;
-        }
-        if bottom {
-            return HTBOTTOM as isize;
+            if top && left {
+                return HTTOPLEFT as isize;
+            }
+            if top && right {
+                return HTTOPRIGHT as isize;
+            }
+            if bottom && left {
+                return HTBOTTOMLEFT as isize;
+            }
+            if bottom && right {
+                return HTBOTTOMRIGHT as isize;
+            }
+            if left {
+                return HTLEFT as isize;
+            }
+            if right {
+                return HTRIGHT as isize;
+            }
+            if top {
+                return HTTOP as isize;
+            }
+            if bottom {
+                return HTBOTTOM as isize;
+            }
         }
 
         let tabbar_h = (42.0 * self.dpi).round();
@@ -3000,6 +3120,19 @@ fn lparam_xy(lp: LPARAM) -> (f32, f32) {
     (x, y)
 }
 
+/// Inset a maximized borderless (`WS_THICKFRAME`) window's client rect by the DPI-scaled standard
+/// frame thickness (`SM_CXFRAME/SM_CYFRAME + SM_CXPADDEDBORDER`) so all 4 edges stay flush with
+/// the monitor work area instead of clipping 7-8px offscreen or covering the taskbar.
+fn inset_maximized_client_rect(rect: &mut RECT, cx_frame: i32, cy_frame: i32, padded_border: i32) {
+    let pad = padded_border.max(0);
+    let inset_x = cx_frame.max(0).saturating_add(pad);
+    let inset_y = cy_frame.max(0).saturating_add(pad);
+    rect.left = rect.left.saturating_add(inset_x);
+    rect.right = rect.right.saturating_sub(inset_x);
+    rect.top = rect.top.saturating_add(inset_y);
+    rect.bottom = rect.bottom.saturating_sub(inset_y);
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_CLOSE {
         let _ = DestroyWindow(hwnd);
@@ -3010,6 +3143,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return LRESULT(0);
     }
     if msg == WM_NCCALCSIZE && wp.0 != 0 {
+        if IsZoomed(hwnd).as_bool() {
+            let params = lp.0 as *mut NCCALCSIZE_PARAMS;
+            if !params.is_null() {
+                let dpi = GetDpiForWindow(hwnd);
+                let dpi = if dpi == 0 { 96 } else { dpi };
+                let cx = GetSystemMetricsForDpi(SM_CXFRAME, dpi);
+                let cy = GetSystemMetricsForDpi(SM_CYFRAME, dpi);
+                let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                inset_maximized_client_rect(&mut (*params).rgrc[0], cx, cy, pad);
+            }
+        }
         return LRESULT(0);
     }
     if msg == WM_NCHITTEST {
@@ -3096,12 +3240,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (x, y) = lparam_xy(lp);
                 app.on_rbutton_up(x, y);
             }
+            WM_KILLFOCUS => {
+                if app.ctx_menu.is_some() {
+                    app.dismiss_ctx_menu();
+                    app.render();
+                }
+            }
+            WM_ACTIVATE => {
+                let active_state = (wp.0 & 0xFFFF) as u32;
+                if active_state == WA_INACTIVE && app.ctx_menu.is_some() {
+                    app.dismiss_ctx_menu();
+                    app.render();
+                }
+            }
             WM_MOUSEWHEEL => {
-                app.dismiss_ctx_menu();
-                let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
-                app.viewport.scroll_by(-delta / 120.0 * app.viewport.row_height * 3.0);
-                app.tab_mut().scroll_y = app.viewport.scroll_y;
-                app.render();
+                if app.ctx_menu.is_some() {
+                    app.dismiss_ctx_menu();
+                    app.render();
+                } else {
+                    let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+                    app.viewport.scroll_by(-delta / 120.0 * app.viewport.row_height * 3.0);
+                    app.tab_mut().scroll_y = app.viewport.scroll_y;
+                    app.render();
+                }
             }
             WM_CHAR => {
                 if let Some(ch) = char::from_u32(wp.0 as u32) {
@@ -3115,7 +3276,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.process_ipc_queue();
             }
             WM_FS_CHANGED => {
-                app.refresh_current();
+                app.refresh_current_on_fs_change();
+                app.render();
+            }
+            WM_ICON_HYDRATE => {
+                app.pending_icon_hydrate = false;
                 app.render();
             }
             _ => {}
@@ -3306,5 +3471,39 @@ fn main() {
     });
     unsafe {
         CoUninitialize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maximized_nccalcsize_inset_aligns_client_rect_with_work_area() {
+        // 100% DPI: SM_CXFRAME=4, SM_CYFRAME=4, SM_CXPADDEDBORDER=4 -> 8px inset on each edge
+        let mut r_100 = RECT {
+            left: -8,
+            top: -8,
+            right: 1928,
+            bottom: 1048,
+        };
+        inset_maximized_client_rect(&mut r_100, 4, 4, 4);
+        assert_eq!(r_100.left, 0);
+        assert_eq!(r_100.top, 0);
+        assert_eq!(r_100.right, 1920);
+        assert_eq!(r_100.bottom, 1040);
+
+        // 150% DPI: SM_CXFRAME=6, SM_CYFRAME=6, SM_CXPADDEDBORDER=6 -> 12px inset on each edge
+        let mut r_150 = RECT {
+            left: -12,
+            top: -12,
+            right: 2572,
+            bottom: 1392,
+        };
+        inset_maximized_client_rect(&mut r_150, 6, 6, 6);
+        assert_eq!(r_150.left, 0);
+        assert_eq!(r_150.top, 0);
+        assert_eq!(r_150.right, 2560);
+        assert_eq!(r_150.bottom, 1380);
     }
 }

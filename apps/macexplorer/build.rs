@@ -1,8 +1,12 @@
 use embed_manifest::manifest::{DpiAwareness, HeapType};
 use embed_manifest::{embed_manifest, new_manifest};
+use std::env;
+#[cfg(windows)]
+use std::fs;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Command;
-use std::{env, fs};
 
 #[cfg(windows)]
 fn find_rc_exe(target: &str) -> Option<PathBuf> {
@@ -51,12 +55,26 @@ fn embed_win32_resources(target: &str) {
     let res_path = out.join("macexplorer_app.res");
     let ico_escaped = ico.canonicalize().unwrap_or(ico).to_string_lossy().replace("\\\\?\\", "").replace('\\', "\\\\");
     let pkg_ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".to_string());
+    let major: u16 = env::var("CARGO_PKG_VERSION_MAJOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let minor: u16 = env::var("CARGO_PKG_VERSION_MINOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let patch: u16 = env::var("CARGO_PKG_VERSION_PATCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let ver_commas = format!("{major},{minor},{patch},0");
+    let file_ver_str = format!("{major}.{minor}.{patch}.0");
     let rc_src = format!(
         r#"1 ICON "{ico_escaped}"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {ver_commas}
+PRODUCTVERSION {ver_commas}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -69,7 +87,7 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "MacDock\0"
             VALUE "FileDescription", "MacExplorer - Crystal Liquid Glass File Explorer\0"
-            VALUE "FileVersion", "{pkg_ver}.0\0"
+            VALUE "FileVersion", "{file_ver_str}\0"
             VALUE "InternalName", "MacExplorer\0"
             VALUE "OriginalFilename", "MacExplorer.exe\0"
             VALUE "ProductName", "MacExplorer\0"

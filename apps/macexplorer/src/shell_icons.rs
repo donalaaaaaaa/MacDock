@@ -9,6 +9,37 @@ use crate::fs_engine::DriveKind;
 
 /// Maximum number of cached shell icons (strictly bounded LRU).
 pub const MAX_SHELL_ICONS: usize = 256;
+/// Maximum icon bitmap dimension accepted from Win32 GDI (prevents OOM/overflow on malformed icons).
+pub const MAX_ICON_DIM: u32 = 1024;
+
+/// Validate Win32 icon bitmap dimensions and optional row stride, returning `(width, height, bgra_byte_len)`.
+pub fn checked_icon_buffer_len(
+    width: i32,
+    height: i32,
+    width_bytes: Option<i32>,
+    bits_pixel: Option<u16>,
+) -> Option<(u32, u32, usize)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let w = width as u32;
+    let h = height as u32;
+    if w > MAX_ICON_DIM || h > MAX_ICON_DIM {
+        return None;
+    }
+    if let (Some(stride), Some(bpp)) = (width_bytes, bits_pixel) {
+        if stride <= 0 || bpp == 0 {
+            return None;
+        }
+        let min_row_bits = (w as u64).checked_mul(bpp as u64)?;
+        let min_row_bytes = min_row_bits.div_ceil(8);
+        if (stride as u64) < min_row_bytes {
+            return None;
+        }
+    }
+    let byte_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    Some((w, h, byte_len))
+}
 
 /// Cache key for authentic Windows shell icons.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -56,15 +87,17 @@ impl<K: Eq + Hash, V> BoundedLruCache<K, V> {
         }
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.map.len()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
 
+    #[cfg(test)]
     pub fn capacity(&self) -> usize {
         self.capacity
     }
@@ -102,7 +135,7 @@ impl<K: Eq + Hash, V> BoundedLruCache<K, V> {
         self.map.insert(key, (now, value));
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn contains_key(&self, key: &K) -> bool {
         self.map.contains_key(key)
     }
@@ -206,7 +239,25 @@ mod win_extract {
         s.encode_utf16().chain(Some(0)).collect()
     }
 
+    fn make_topdown_bgra_bmi(w: u32, h: u32) -> BITMAPINFO {
+        BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     fn hicon_to_pixmap(hicon: HICON) -> Option<(u32, u32, Pixmap)> {
+        if hicon.0.is_null() {
+            return None;
+        }
         let _icon_guard = IconGuard(hicon);
         unsafe {
             let mut ii = ICONINFO::default();
@@ -226,24 +277,11 @@ mod win_extract {
                 std::mem::size_of::<BITMAP>() as i32,
                 Some(&mut bm as *mut _ as *mut _),
             );
-            if got <= 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+            if got < std::mem::size_of::<BITMAP>() as i32 {
                 return None;
             }
-
-            let w = bm.bmWidth as u32;
-            let h = bm.bmHeight as u32;
-            let mut bi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w as i32,
-                    biHeight: -(h as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
+            let (w, h, byte_len) =
+                checked_icon_buffer_len(bm.bmWidth, bm.bmHeight, Some(bm.bmWidthBytes), Some(bm.bmBitsPixel))?;
 
             let hdc = GetDC(HWND::default());
             if hdc.0.is_null() {
@@ -251,14 +289,15 @@ mod win_extract {
             }
             let _dc_guard = ScreenDcGuard(hdc);
 
-            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            let mut bgra = vec![0u8; byte_len];
+            let mut color_bi = make_topdown_bgra_bmi(w, h);
             let lines = GetDIBits(
                 hdc,
                 ii.hbmColor,
                 0,
                 h,
                 Some(bgra.as_mut_ptr().cast()),
-                &mut bi,
+                &mut color_bi,
                 DIB_RGB_COLORS,
             );
             if lines <= 0 {
@@ -267,17 +306,39 @@ mod win_extract {
 
             let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
             let mask_bytes = if !has_alpha && !ii.hbmMask.0.is_null() {
-                let mut m_buf = vec![0u8; (w * h * 4) as usize];
-                let m_lines = GetDIBits(
-                    hdc,
-                    ii.hbmMask,
-                    0,
-                    h,
-                    Some(m_buf.as_mut_ptr().cast()),
-                    &mut bi,
-                    DIB_RGB_COLORS,
+                let mut mbm = BITMAP::default();
+                let mgot = GetObjectW(
+                    HGDIOBJ(ii.hbmMask.0),
+                    std::mem::size_of::<BITMAP>() as i32,
+                    Some(&mut mbm as *mut _ as *mut _),
                 );
-                if m_lines > 0 { Some(m_buf) } else { None }
+                let mask_ok = mgot >= std::mem::size_of::<BITMAP>() as i32
+                    && mbm.bmWidth == bm.bmWidth
+                    && mbm.bmHeight >= bm.bmHeight
+                    && checked_icon_buffer_len(
+                        mbm.bmWidth,
+                        bm.bmHeight,
+                        Some(mbm.bmWidthBytes),
+                        Some(mbm.bmBitsPixel),
+                    )
+                    .is_some();
+                if mask_ok {
+                    let mut m_buf = vec![0u8; byte_len];
+                    // Always construct a fresh BITMAPINFO header; never reuse `color_bi` mutated by GetDIBits.
+                    let mut mask_bi = make_topdown_bgra_bmi(w, h);
+                    let m_lines = GetDIBits(
+                        hdc,
+                        ii.hbmMask,
+                        0,
+                        h,
+                        Some(m_buf.as_mut_ptr().cast()),
+                        &mut mask_bi,
+                        DIB_RGB_COLORS,
+                    );
+                    if m_lines > 0 { Some(m_buf) } else { None }
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -320,6 +381,23 @@ mod win_extract {
             Self {
                 lru: BoundedLruCache::new(MAX_SHELL_ICONS),
             }
+        }
+
+        pub fn get_for_entry_budgeted(
+            &mut self,
+            is_dir: bool,
+            path: &Path,
+            remaining_budget: &mut usize,
+        ) -> (Option<(u64, Arc<Pixmap>)>, bool) {
+            let key = icon_key_for_entry(is_dir, path);
+            if let Some(cached) = self.lru.get(&key) {
+                return (cached.clone(), false);
+            }
+            if *remaining_budget == 0 {
+                return (None, true);
+            }
+            *remaining_budget -= 1;
+            (self.get_for_entry(is_dir, path), false)
         }
 
         pub fn get_for_entry(&mut self, is_dir: bool, path: &Path) -> Option<(u64, Arc<Pixmap>)> {
@@ -426,6 +504,7 @@ mod tests {
     #[test]
     fn bounded_lru_cache_evicts_least_recently_used_and_respects_256_cap() {
         let mut cache: BoundedLruCache<ShellIconKey, usize> = BoundedLruCache::new(3);
+        assert!(cache.is_empty());
         let k1 = ShellIconKey::Folder;
         let k2 = ShellIconKey::Extension("rs".into());
         let k3 = ShellIconKey::Drive(DriveKind::Fixed);
@@ -469,5 +548,20 @@ mod tests {
         let mask = vec![255, 255, 255, 0, 0, 0, 0, 0];
         finalize_icon_bgra(&mut legacy, Some(&mask));
         assert_eq!(legacy, vec![0, 0, 0, 0, 40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn checked_icon_buffer_len_rejects_negative_oversized_and_bad_stride() {
+        assert_eq!(checked_icon_buffer_len(16, 16, Some(64), Some(32)), Some((16, 16, 1024)));
+        assert_eq!(checked_icon_buffer_len(32, 32, Some(4), Some(1)), Some((32, 32, 4096)));
+        assert_eq!(checked_icon_buffer_len(0, 16, Some(64), Some(32)), None);
+        assert_eq!(checked_icon_buffer_len(-16, 16, Some(64), Some(32)), None);
+        assert_eq!(checked_icon_buffer_len(16, -1, Some(64), Some(32)), None);
+        assert_eq!(checked_icon_buffer_len(2048, 32, Some(8192), Some(32)), None);
+        assert_eq!(checked_icon_buffer_len(i32::MAX, i32::MAX, Some(4), Some(32)), None);
+        // Insufficient stride for 32px * 32bpp (needs >= 128 bytes)
+        assert_eq!(checked_icon_buffer_len(32, 32, Some(64), Some(32)), None);
+        assert_eq!(checked_icon_buffer_len(32, 32, Some(0), Some(32)), None);
+        assert_eq!(checked_icon_buffer_len(32, 32, Some(128), Some(0)), None);
     }
 }
