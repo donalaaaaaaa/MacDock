@@ -42,6 +42,9 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
@@ -54,13 +57,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SIZE_RESTORED,
     SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SIZE,
-    WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const TIMER_TELEMETRY: usize = 1;
 const WM_IPC_ACTIVATE: u32 = WM_APP + 1;
+const WM_IPC_THEME_SYNC: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,6 +366,165 @@ fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
     haystack.to_lowercase().contains(needle_lower)
 }
 
+/// Read Windows `AppsUseLightTheme` (`0` = Dark, `1` = Light). Returns `None` if unavailable.
+fn read_windows_dark_mode() -> Option<bool> {
+    const THEME_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    unsafe {
+        let mut hk = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, THEME_KEY, 0, KEY_READ, &mut hk).is_err() {
+            return None;
+        }
+        let mut val = 1u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let ok = RegQueryValueExW(
+            hk,
+            w!("AppsUseLightTheme"),
+            None,
+            None,
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hk);
+        if ok { Some(val == 0) } else { None }
+    }
+}
+
+/// Cohesive monochrome-graphite + single refined Apple Cobalt accent palette for both Dark and Light glass.
+#[derive(Clone, Copy)]
+struct Palette {
+    ink: [u8; 3],
+    secondary: [u8; 3],
+    muted: [u8; 3],
+
+    accent_rgb: [u8; 3],
+    accent_rgba: [f32; 4],
+    selected_row_bg: [f32; 4],
+    selected_child_bg: [f32; 4],
+    selected_ink: [u8; 3],
+
+    chart_stroke: [f32; 4],
+    chart_fill: [f32; 4],
+    chart_fill_lg: [f32; 4],
+    chart_dot: [f32; 4],
+    bar_neutral: [f32; 4],
+
+    warn_rgb: [u8; 3],
+    warn_rgba: [f32; 4],
+    warn_fill: [f32; 4],
+    crit_rgb: [u8; 3],
+    crit_rgba: [f32; 4],
+    crit_fill: [f32; 4],
+    ok_rgb: [u8; 3],
+    ok_rgba: [f32; 4],
+
+    menu_bg: [f32; 4],
+    menu_shadow: [f32; 4],
+    menu_border_a: f32,
+    menu_hover_bg: [f32; 4],
+    menu_danger_bg: [f32; 4],
+    menu_danger_rgb: [u8; 3],
+    close_hover_bg: [f32; 4],
+}
+
+impl Palette {
+    fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self {
+                ink: [242, 245, 250],
+                secondary: [198, 206, 220],
+                muted: [142, 150, 166],
+
+                accent_rgb: [96, 168, 255],
+                accent_rgba: [0.376, 0.659, 1.0, 1.0],
+                selected_row_bg: [0.376, 0.659, 1.0, 0.20],
+                selected_child_bg: [0.376, 0.659, 1.0, 0.15],
+                selected_ink: [250, 252, 255],
+
+                chart_stroke: [0.76, 0.80, 0.88, 0.85],
+                chart_fill: [0.76, 0.80, 0.88, 0.10],
+                chart_fill_lg: [0.76, 0.80, 0.88, 0.12],
+                chart_dot: [0.92, 0.95, 1.0, 0.95],
+                bar_neutral: [0.74, 0.78, 0.86, 0.56],
+
+                warn_rgb: [235, 184, 96],
+                warn_rgba: [0.92, 0.72, 0.38, 0.84],
+                warn_fill: [0.92, 0.72, 0.38, 0.14],
+                crit_rgb: [238, 122, 122],
+                crit_rgba: [0.93, 0.48, 0.48, 0.88],
+                crit_fill: [0.93, 0.48, 0.48, 0.16],
+                ok_rgb: [112, 206, 158],
+                ok_rgba: [0.44, 0.81, 0.62, 0.88],
+
+                menu_bg: [0.088, 0.095, 0.110, 0.95],
+                menu_shadow: [0.0, 0.0, 0.0, 0.48],
+                menu_border_a: 0.18,
+                menu_hover_bg: [0.28, 0.56, 0.92, 0.86],
+                menu_danger_bg: [0.78, 0.24, 0.28, 0.88],
+                menu_danger_rgb: [236, 124, 126],
+                close_hover_bg: [0.80, 0.24, 0.28, 0.88],
+            }
+        } else {
+            Self {
+                ink: [20, 24, 32],
+                secondary: [58, 66, 80],
+                muted: [106, 115, 130],
+
+                accent_rgb: [18, 108, 224],
+                accent_rgba: [0.071, 0.424, 0.878, 1.0],
+                selected_row_bg: [0.071, 0.424, 0.878, 0.13],
+                selected_child_bg: [0.071, 0.424, 0.878, 0.10],
+                selected_ink: [14, 20, 30],
+
+                chart_stroke: [0.24, 0.29, 0.38, 0.80],
+                chart_fill: [0.24, 0.29, 0.38, 0.09],
+                chart_fill_lg: [0.24, 0.29, 0.38, 0.11],
+                chart_dot: [0.18, 0.22, 0.30, 0.95],
+                bar_neutral: [0.26, 0.31, 0.40, 0.46],
+
+                warn_rgb: [178, 116, 20],
+                warn_rgba: [0.78, 0.52, 0.12, 0.82],
+                warn_fill: [0.78, 0.52, 0.12, 0.13],
+                crit_rgb: [196, 56, 62],
+                crit_rgba: [0.80, 0.24, 0.26, 0.86],
+                crit_fill: [0.80, 0.24, 0.26, 0.14],
+                ok_rgb: [28, 138, 86],
+                ok_rgba: [0.16, 0.60, 0.38, 0.86],
+
+                menu_bg: [0.965, 0.970, 0.980, 0.96],
+                menu_shadow: [0.0, 0.0, 0.0, 0.18],
+                menu_border_a: 0.14,
+                menu_hover_bg: [0.071, 0.424, 0.878, 0.90],
+                menu_danger_bg: [0.80, 0.22, 0.26, 0.90],
+                menu_danger_rgb: [188, 52, 58],
+                close_hover_bg: [0.82, 0.22, 0.26, 0.90],
+            }
+        }
+    }
+
+    /// Unified neutral silver/slate metric tone; shifts to muted amber (`>= 80%`) or soft coral (`>= 92%`)
+    /// only under genuinely high load.
+    fn metric_chart(&self, pct: f32, large: bool) -> ([u8; 3], [f32; 4], [f32; 4]) {
+        if pct >= 92.0 {
+            (self.crit_rgb, self.crit_rgba, self.crit_fill)
+        } else if pct >= 80.0 {
+            (self.warn_rgb, self.warn_rgba, self.warn_fill)
+        } else {
+            (self.ink, self.chart_stroke, if large { self.chart_fill_lg } else { self.chart_fill })
+        }
+    }
+
+    fn metric_bar(&self, pct: f32) -> ([u8; 3], [f32; 4]) {
+        if pct >= 92.0 {
+            (self.crit_rgb, self.crit_rgba)
+        } else if pct >= 80.0 {
+            (self.warn_rgb, self.warn_rgba)
+        } else {
+            (self.ink, self.bar_neutral)
+        }
+    }
+}
+
 impl TaskMgrApp {
     fn new(hwnd: HWND, smoke_only: bool) -> windows::core::Result<Self> {
         let disp = Display::from_hwnd(hwnd);
@@ -393,6 +556,14 @@ impl TaskMgrApp {
                     IpcCommand::Shutdown => unsafe {
                         let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
                     },
+                    IpcCommand::ThemeSync { dark_mode } => unsafe {
+                        let _ = PostMessageW(
+                            HWND(raw_hwnd as *mut _),
+                            WM_IPC_THEME_SYNC,
+                            WPARAM(usize::from(dark_mode)),
+                            LPARAM(0),
+                        );
+                    },
                     _ => {}
                 }
             }))
@@ -403,7 +574,7 @@ impl TaskMgrApp {
             surface,
             backdrop: None,
             backdrop_monitor: 0,
-            dark_mode: true,
+            dark_mode: read_windows_dark_mode().unwrap_or(true),
             dpi,
             width: w,
             height: h,
@@ -481,9 +652,10 @@ impl TaskMgrApp {
         }
         self.backdrop_monitor = mon_id;
         let mut strip = wallpaper::capture_bottom_band(disp.rect, disp.height_px() as u32);
-        let blur_r = (12.0 * self.dpi).round().max(8.0) as usize;
+        let blur_r = (26.0 * self.dpi).round().max(18.0) as usize;
         wallpaper::blur_pixmap_separable(&mut strip.pixmap, blur_r);
-        self.dark_mode = strip.is_dark();
+        wallpaper::desaturate_pixmap(&mut strip.pixmap, 0.68);
+        self.dark_mode = read_windows_dark_mode().unwrap_or_else(|| strip.is_dark());
         self.backdrop = SharedBackdrop::upload(&strip).ok();
     }
 
@@ -705,19 +877,15 @@ impl TaskMgrApp {
         self.status_msg = Some((msg.into(), is_error, Instant::now()));
     }
 
-    fn ink(&self) -> [u8; 3] {
-        if self.dark_mode { [246, 249, 255] } else { [18, 22, 30] }
-    }
-
-    fn muted(&self) -> [u8; 3] {
-        if self.dark_mode { [170, 180, 202] } else { [78, 88, 106] }
+    fn palette(&self) -> Palette {
+        Palette::for_mode(self.dark_mode)
     }
 
     fn subtle(&self, alpha: f32) -> [f32; 4] {
         if self.dark_mode {
-            [1.0, 1.0, 1.0, alpha]
+            [0.92, 0.95, 1.0, alpha]
         } else {
-            [0.05, 0.08, 0.14, alpha]
+            [0.06, 0.09, 0.16, alpha]
         }
     }
 
@@ -792,9 +960,9 @@ impl TaskMgrApp {
             plate_radius: 0.0,
             dpi,
             tint_rgba: if self.dark_mode {
-                [0.06, 0.08, 0.12, 0.68]
+                [0.075, 0.082, 0.095, 0.82]
             } else {
-                [0.97, 0.98, 1.0, 0.72]
+                [0.955, 0.962, 0.974, 0.86]
             },
             lens_pos: [w * 0.5, 0.0],
             lens_power: 0.0,
@@ -802,15 +970,16 @@ impl TaskMgrApp {
             bd_xform,
             has_backdrop: has_bd,
             dark_mode: if self.dark_mode { 1.0 } else { 0.0 },
-            frost_strength: 0.42,
+            frost_strength: if self.dark_mode { 0.56 } else { 0.54 },
             bevel_scale: 0.35,
             shadow_scale: 0.0,
             shadow_alpha: 0.0,
             _plate_pad: [0.0, 0.0],
         };
 
-        let ink = self.ink();
-        let muted = self.muted();
+        let pal = self.palette();
+        let ink = pal.ink;
+        let muted = pal.muted;
         let pad = (18.0 * dpi).round();
         let title_h = (48.0 * dpi).round();
         let kpi_h = (60.0 * dpi).round();
@@ -829,8 +998,8 @@ impl TaskMgrApp {
             (16.0 * dpi).round() as u32,
             pad,
             ((title_h - 16.0 * dpi) * 0.5).round(),
-            [72, 184, 255],
-            1.0,
+            pal.secondary,
+            0.95,
         );
         let title_x = pad + app_ico_w + (8.0 * dpi).round();
         let tw = self.draw_text("任务管理器", font_lg, 600, title_x, ((title_h - 18.0 * dpi) * 0.5).round(), ink, 1.0);
@@ -861,7 +1030,7 @@ impl TaskMgrApp {
                 );
             }
             let col = if active { ink } else { muted };
-            let ic_col = if active { [72, 184, 255] } else { muted };
+            let ic_col = if active { pal.accent_rgb } else { muted };
             let ix = r.x + (10.0 * dpi).round();
             let iw = self.draw_icon(icon, ico_sm, ix, ((title_h - ico_sm as f32) * 0.5).round(), ic_col, 1.0);
             if let Some(m) = self.text.get_or_rasterize(label, font_md, if active { 600 } else { 400 }) {
@@ -877,7 +1046,7 @@ impl TaskMgrApp {
                     ul_w,
                     ul_h,
                     ul_h * 0.5,
-                    [0.24, 0.72, 1.0, 1.0],
+                    pal.accent_rgba,
                     0.0,
                     0.0,
                 );
@@ -902,14 +1071,14 @@ impl TaskMgrApp {
             let hov = self.hover_hit == Some(id);
             if hov {
                 let bg = if danger {
-                    [0.86, 0.22, 0.28, 0.88]
+                    pal.close_hover_bg
                 } else {
-                    self.subtle(0.12)
+                    self.subtle(0.11)
                 };
                 self.surface.push_rrect(r.x, r.y, r.w, r.h, 6.0 * dpi, bg, 0.0, 0.0);
             }
             let col = if hov && danger { [255, 255, 255] } else { ink };
-            self.draw_icon_centered(glyph, (11.0 * dpi).round() as u32, r, col, 0.92);
+            self.draw_icon_centered(glyph, (11.0 * dpi).round() as u32, r, col, 0.90);
             self.hit_spots.push((id, r));
             bx -= btn_w + (2.0 * dpi).round();
         }
@@ -926,9 +1095,9 @@ impl TaskMgrApp {
             };
             let focused = self.search_focused || !self.search.is_empty();
             let line_col = if focused {
-                [0.24, 0.72, 1.0, 0.85]
+                [pal.accent_rgba[0], pal.accent_rgba[1], pal.accent_rgba[2], 0.85]
             } else {
-                self.subtle(0.18)
+                self.subtle(0.16)
             };
             self.surface.push_rrect(
                 sr.x,
@@ -965,21 +1134,29 @@ impl TaskMgrApp {
 
         // Thin 1px horizontal divider below titlebar
         self.surface
-            .push_rrect(pad, title_h, w - pad * 2.0, 1.0, 0.0, self.subtle(0.11), 0.0, 0.0);
+            .push_rrect(pad, title_h, w - pad * 2.0, 1.0, 0.0, self.subtle(0.10), 0.0, 0.0);
 
-        // ---- 2. Open Borderless 4-Column KPI Strip (separated ONLY by subtle 1px vertical hairlines — NO boxes!)
+        // ---- 2. Open Borderless 4-Column KPI Strip (unified neutral silver/slate; semantic shift only >= 80% / >= 92%)
         let kpi_y = title_h + (6.0 * dpi).round();
         let kpi_w = ((w - pad * 2.0) / 4.0).floor();
         let io_max = self.io_hist.max_val(10.0);
+        let (cpu_val_rgb, cpu_stroke, cpu_fill) = pal.metric_chart(self.summary.cpu_pct, false);
+        let (ram_val_rgb, ram_stroke, ram_fill) = pal.metric_chart(self.summary.ram_pct, false);
+        let (gpu_val_rgb, gpu_stroke, gpu_fill) = pal.metric_chart(self.gpu_info.vram_pct, false);
+        let (io_val_rgb, io_stroke, io_fill) = if self.summary.total_io_bytes_per_sec >= 200 * 1024 * 1024 {
+            (pal.warn_rgb, pal.warn_rgba, pal.warn_fill)
+        } else {
+            (ink, pal.chart_stroke, pal.chart_fill)
+        };
         let kpi_cols = [
             (
                 "\u{E950}",
                 "CPU",
                 format!("{:.1}%", self.summary.cpu_pct),
                 format!("{} 核 · {} 进程", self.summary.logical_cores, self.summary.process_count),
-                [0.24, 0.72, 1.0, 1.0],
-                [0.24, 0.72, 1.0, 0.16],
-                [88, 198, 255],
+                cpu_val_rgb,
+                cpu_stroke,
+                cpu_fill,
                 self.cpu_hist.as_slice().to_vec(),
                 100.0f32,
             ),
@@ -1001,9 +1178,9 @@ impl TaskMgrApp {
                         format_bytes_gb(self.summary.ram_total_bytes)
                     )
                 },
-                [0.68, 0.48, 1.0, 1.0],
-                [0.68, 0.48, 1.0, 0.16],
-                [186, 146, 255],
+                ram_val_rgb,
+                ram_stroke,
+                ram_fill,
                 self.ram_hist.as_slice().to_vec(),
                 100.0f32,
             ),
@@ -1016,9 +1193,9 @@ impl TaskMgrApp {
                     format_bytes_gb(self.gpu_info.dedicated_used_bytes),
                     format_bytes_gb(self.gpu_info.dedicated_total_bytes)
                 ),
-                [0.18, 0.84, 0.56, 1.0],
-                [0.18, 0.84, 0.56, 0.16],
-                [76, 226, 160],
+                gpu_val_rgb,
+                gpu_stroke,
+                gpu_fill,
                 self.gpu_hist.as_slice().to_vec(),
                 100.0f32,
             ),
@@ -1027,15 +1204,15 @@ impl TaskMgrApp {
                 "磁盘 I/O",
                 format_rate(self.summary.total_io_bytes_per_sec),
                 format!("{} 线程 · {}", self.summary.thread_count, format_uptime(self.summary.uptime_secs)),
-                [1.0, 0.70, 0.24, 1.0],
-                [1.0, 0.70, 0.24, 0.16],
-                [255, 192, 88],
+                io_val_rgb,
+                io_stroke,
+                io_fill,
                 self.io_hist.as_slice().to_vec(),
                 io_max,
             ),
         ];
 
-        for (idx, (icon, lbl, big, sub, stroke, fill, accent_rgb, hist, max_v)) in kpi_cols.into_iter().enumerate() {
+        for (idx, (icon, lbl, big, sub, val_rgb, stroke, fill, hist, max_v)) in kpi_cols.into_iter().enumerate() {
             let rx = pad + idx as f32 * kpi_w;
             let r = RectF { x: rx, y: kpi_y, w: kpi_w, h: kpi_h };
             let hov = self.hover_hit == Some(HitId::Kpi(idx));
@@ -1045,14 +1222,14 @@ impl TaskMgrApp {
             }
             if idx > 0 {
                 self.surface
-                    .push_rrect(r.x, r.y + (10.0 * dpi).round(), 1.0, r.h - (20.0 * dpi).round(), 0.0, self.subtle(0.10), 0.0, 0.0);
+                    .push_rrect(r.x, r.y + (10.0 * dpi).round(), 1.0, r.h - (20.0 * dpi).round(), 0.0, self.subtle(0.09), 0.0, 0.0);
             }
             let lx = r.x + if idx == 0 { 2.0 } else { (14.0 * dpi).round() };
             let ly = r.y + (5.0 * dpi).round();
-            let iw = self.draw_icon(icon, (11.5 * dpi).round() as u32, lx, ly + 1.0, accent_rgb, 1.0);
+            let iw = self.draw_icon(icon, (11.5 * dpi).round() as u32, lx, ly + 1.0, pal.muted, 0.95);
             self.draw_text(lbl, font_sm, 600, lx + iw + (6.0 * dpi).round(), ly, muted, 1.0);
-            self.draw_text(&big, font_kpi, 700, lx, r.y + (20.0 * dpi).round(), ink, 1.0);
-            self.draw_text(&sub, font_xs, 400, lx, r.y + (43.0 * dpi).round(), muted, 0.90);
+            self.draw_text(&big, font_kpi, 700, lx, r.y + (20.0 * dpi).round(), val_rgb, 1.0);
+            self.draw_text(&sub, font_xs, 400, lx, r.y + (43.0 * dpi).round(), muted, 0.88);
 
             let sp_w = (r.w * 0.36).min(88.0 * dpi);
             if sp_w > 32.0 * dpi {
@@ -1060,7 +1237,7 @@ impl TaskMgrApp {
                 let sp_y = r.y + (12.0 * dpi).round();
                 let sp_h = r.h - (24.0 * dpi).round();
                 self.surface
-                    .push_sparkline(sp_x, sp_y, sp_w, sp_h, &hist, max_v, 1.6 * dpi, stroke, Some(fill));
+                    .push_sparkline(sp_x, sp_y, sp_w, sp_h, &hist, max_v, 1.5 * dpi, stroke, Some(fill));
             }
             self.hit_spots.push((HitId::Kpi(idx), r));
         }
@@ -1068,7 +1245,7 @@ impl TaskMgrApp {
         // Thin 1px horizontal divider between KPI strip and main content
         let body_y = kpi_y + kpi_h + (6.0 * dpi).round();
         self.surface
-            .push_rrect(pad, body_y, w - pad * 2.0, 1.0, 0.0, self.subtle(0.12), 0.0, 0.0);
+            .push_rrect(pad, body_y, w - pad * 2.0, 1.0, 0.0, self.subtle(0.10), 0.0, 0.0);
 
         // ---- 3. Open Borderless Content Area
         let body_h = (h - body_y - footer_h - (2.0 * dpi).round()).max(80.0);
@@ -1088,12 +1265,12 @@ impl TaskMgrApp {
         // ---- 4. Open Borderless Bottom Action Toolbar (ZERO boxes around buttons!)
         let foot_top = h - footer_h;
         self.surface
-            .push_rrect(pad, foot_top, w - pad * 2.0, 1.0, 0.0, self.subtle(0.12), 0.0, 0.0);
+            .push_rrect(pad, foot_top, w - pad * 2.0, 1.0, 0.0, self.subtle(0.10), 0.0, 0.0);
         let fy = foot_top + ((footer_h - (30.0 * dpi).round()) * 0.5).round();
         let bh = (30.0 * dpi).round();
         let mut ax = pad;
 
-        let mut push_action = |this: &mut Self, id: HitId, icon: &str, label: &str, accent: [u8; 3]| {
+        let mut push_action = |this: &mut Self, id: HitId, icon: &str, label: &str, rest_rgb: [u8; 3]| {
             let icon_w = (14.0 * dpi).round();
             let text_w = this
                 .text
@@ -1105,16 +1282,17 @@ impl TaskMgrApp {
             let hov = this.hover_hit == Some(id);
             if hov {
                 this.surface
-                    .push_rrect(r.x, r.y, r.w, r.h, 7.0 * dpi, this.subtle(0.11), 0.0, 0.0);
+                    .push_rrect(r.x, r.y, r.w, r.h, 7.0 * dpi, this.subtle(0.10), 0.0, 0.0);
             }
+            let fg = if hov { ink } else { rest_rgb };
             let ix = r.x + (8.0 * dpi).round();
-            let iw = this.draw_icon(icon, (12.5 * dpi).round() as u32, ix, r.y + ((r.h - 12.5 * dpi) * 0.5).round(), accent, 1.0);
+            let iw = this.draw_icon(icon, (12.5 * dpi).round() as u32, ix, r.y + ((r.h - 12.5 * dpi) * 0.5).round(), fg, 1.0);
             if let Some(m) = this.text.get_or_rasterize(label, font_sm, 500) {
                 this.surface.push_text_ct(
                     &m,
                     ix + iw + (6.0 * dpi).round(),
                     r.y + (r.h - m.h as f32) * 0.5,
-                    if hov { ink } else { accent },
+                    fg,
                     1.0,
                 );
             }
@@ -1122,8 +1300,8 @@ impl TaskMgrApp {
             ax += bw + (6.0 * dpi).round();
         };
 
-        // Global RAM cleanup + borderless RAMMap dropdown chevron on the bottom bar
-        push_action(self, HitId::ActCleanRam, "\u{E74D}", "一键清理内存", [88, 226, 166]);
+        // Global RAM cleanup + borderless RAMMap dropdown chevron in calm neutral luminous ink
+        push_action(self, HitId::ActCleanRam, "\u{E74D}", "一键清理内存", pal.secondary);
         {
             let chev_w = (24.0 * dpi).round();
             let chev_r = RectF {
@@ -1135,14 +1313,14 @@ impl TaskMgrApp {
             let hov = self.hover_hit == Some(HitId::ActRamMapMenu);
             if hov {
                 self.surface
-                    .push_rrect(chev_r.x, chev_r.y, chev_r.w, chev_r.h, 7.0 * dpi, self.subtle(0.11), 0.0, 0.0);
+                    .push_rrect(chev_r.x, chev_r.y, chev_r.w, chev_r.h, 7.0 * dpi, self.subtle(0.10), 0.0, 0.0);
             }
             self.draw_icon_centered(
                 "\u{E70D}",
                 (10.0 * dpi).round() as u32,
                 chev_r,
-                if hov { ink } else { [88, 226, 166] },
-                if hov { 1.0 } else { 0.85 },
+                if hov { ink } else { pal.secondary },
+                if hov { 1.0 } else { 0.84 },
             );
             self.hit_spots.push((HitId::ActRamMapMenu, chev_r));
             ax = chev_r.x + chev_r.w + (6.0 * dpi).round();
@@ -1158,15 +1336,17 @@ impl TaskMgrApp {
             .unwrap_or(84.0 * dpi);
         let stock_w = stock_tw + (30.0 * dpi).round();
         let stock_r = RectF { x: right_x - stock_w, y: fy, w: stock_w, h: bh };
-        if self.hover_hit == Some(HitId::ActStockTaskMgr) {
+        let stock_hov = self.hover_hit == Some(HitId::ActStockTaskMgr);
+        if stock_hov {
             self.surface
-                .push_rrect(stock_r.x, stock_r.y, stock_r.w, stock_r.h, 7.0 * dpi, self.subtle(0.10), 0.0, 0.0);
+                .push_rrect(stock_r.x, stock_r.y, stock_r.w, stock_r.h, 7.0 * dpi, self.subtle(0.09), 0.0, 0.0);
         }
+        let stock_fg = if stock_hov { ink } else { muted };
         let sx = stock_r.x + (8.0 * dpi).round();
-        let siw = self.draw_icon("\u{E9D9}", (12.0 * dpi).round() as u32, sx, stock_r.y + ((stock_r.h - 12.0 * dpi) * 0.5).round(), muted, 1.0);
+        let siw = self.draw_icon("\u{E9D9}", (12.0 * dpi).round() as u32, sx, stock_r.y + ((stock_r.h - 12.0 * dpi) * 0.5).round(), stock_fg, 1.0);
         if let Some(m) = self.text.get_or_rasterize(stock_lbl, font_sm, 400) {
             self.surface
-                .push_text_ct(&m, sx + siw + (6.0 * dpi).round(), stock_r.y + (stock_r.h - m.h as f32) * 0.5, muted, 1.0);
+                .push_text_ct(&m, sx + siw + (6.0 * dpi).round(), stock_r.y + (stock_r.h - m.h as f32) * 0.5, stock_fg, 1.0);
         }
         self.hit_spots.push((HitId::ActStockTaskMgr, stock_r));
         right_x = stock_r.x - (6.0 * dpi).round();
@@ -1180,18 +1360,20 @@ impl TaskMgrApp {
                 .unwrap_or(68.0 * dpi);
             let ew = etw + (30.0 * dpi).round();
             let er = RectF { x: right_x - ew, y: fy, w: ew, h: bh };
-            if self.hover_hit == Some(HitId::ActElevate) {
+            let e_hov = self.hover_hit == Some(HitId::ActElevate);
+            if e_hov {
                 self.surface
                     .push_rrect(er.x, er.y, er.w, er.h, 7.0 * dpi, self.subtle(0.10), 0.0, 0.0);
             }
+            let e_fg = if e_hov { ink } else { pal.secondary };
             let ex = er.x + (8.0 * dpi).round();
-            let eiw = self.draw_icon("\u{E7EF}", (12.0 * dpi).round() as u32, ex, er.y + ((er.h - 12.0 * dpi) * 0.5).round(), [255, 198, 92], 1.0);
+            let eiw = self.draw_icon("\u{E7EF}", (12.0 * dpi).round() as u32, ex, er.y + ((er.h - 12.0 * dpi) * 0.5).round(), e_fg, 1.0);
             if let Some(m) = self.text.get_or_rasterize(e_lbl, font_sm, 500) {
                 self.surface.push_text_ct(
                     &m,
                     ex + eiw + (6.0 * dpi).round(),
                     er.y + (er.h - m.h as f32) * 0.5,
-                    [255, 198, 92],
+                    e_fg,
                     1.0,
                 );
             }
@@ -1199,11 +1381,11 @@ impl TaskMgrApp {
             right_x = er.x - (8.0 * dpi).round();
         }
 
-        // Inline status message, selected process path, or right-click hint in the open middle gap
+        // Inline status message (muted green/coral ONLY for transient feedback), selected path, or right-click hint
         if right_x > ax + (40.0 * dpi) {
             if let Some((ref msg, is_err, _)) = self.status_msg {
                 let msg_copy = truncate_str(msg, 56);
-                let scol = if is_err { [255, 138, 132] } else { [98, 232, 168] };
+                let scol = if is_err { pal.crit_rgb } else { pal.ok_rgb };
                 self.draw_text(&msg_copy, font_sm, 500, ax + (10.0 * dpi).round(), fy + (7.0 * dpi).round(), scol, 1.0);
             } else if let Some(pid) = self.selected_primary_pid() {
                 if let Some((_, Some(ref pth))) = self.selected_path_cache.as_ref().filter(|(p, _)| *p == pid) {
@@ -1272,7 +1454,8 @@ impl TaskMgrApp {
 
         let (mx, my) = clamp_context_menu_pos(menu.x, menu.y, menu_w, menu_h, win_w, win_h, 8.0 * dpi);
 
-        // Soft grounded elevation shadow + frosted dark/light glass floating card
+        // Soft grounded elevation shadow + frosted obsidian / alabaster glass floating card
+        let pal = self.palette();
         let sh = (10.0 * dpi).round();
         self.surface.push_rrect(
             mx - sh * 0.35,
@@ -1280,19 +1463,14 @@ impl TaskMgrApp {
             menu_w + sh * 0.7,
             menu_h + sh * 0.45,
             13.0 * dpi,
-            [0.0, 0.0, 0.0, if self.dark_mode { 0.46 } else { 0.22 }],
+            pal.menu_shadow,
             0.0,
             0.0,
         );
-        let bg = if self.dark_mode {
-            [0.11, 0.13, 0.18, 0.94]
-        } else {
-            [0.98, 0.99, 1.0, 0.95]
-        };
         self.surface
-            .push_rrect(mx, my, menu_w, menu_h, 11.0 * dpi, bg, 1.0, if self.dark_mode { 0.20 } else { 0.16 });
+            .push_rrect(mx, my, menu_w, menu_h, 11.0 * dpi, pal.menu_bg, 1.0, pal.menu_border_a);
 
-        let ink = self.ink();
+        let ink = pal.ink;
         let ico_px = (12.5 * dpi).round() as u32;
         let mut cy = my + pad_y;
 
@@ -1304,7 +1482,7 @@ impl TaskMgrApp {
                     menu_w - (24.0 * dpi).round(),
                     1.0,
                     0.0,
-                    self.subtle(0.12),
+                    self.subtle(0.11),
                     0.0,
                     0.0,
                 );
@@ -1320,16 +1498,16 @@ impl TaskMgrApp {
             let hov = self.hover_hit == Some(hit_id);
             if hov {
                 let hbg = if item.danger {
-                    [0.86, 0.24, 0.28, 0.85]
+                    pal.menu_danger_bg
                 } else {
-                    [0.18, 0.56, 0.98, 0.82]
+                    pal.menu_hover_bg
                 };
                 self.surface.push_rrect(r.x, r.y, r.w, r.h, 7.0 * dpi, hbg, 0.0, 0.0);
             }
             let col = if hov {
                 [255, 255, 255]
             } else if item.danger {
-                [255, 118, 118]
+                pal.menu_danger_rgb
             } else {
                 ink
             };
@@ -1368,8 +1546,9 @@ impl TaskMgrApp {
         let font_hdr = (11.5 * dpi).round() as u32;
         let font_sec = (11.5 * dpi).round() as u32;
         let font_row = (12.0 * dpi).round() as u32;
-        let ink = self.ink();
-        let muted = self.muted();
+        let pal = self.palette();
+        let ink = pal.ink;
+        let muted = pal.muted;
 
         // Column headers (borderless on open glass + 1px bottom hairline)
         let mut cx = body.x;
@@ -1426,12 +1605,11 @@ impl TaskMgrApp {
                 ProcRow::Section { category, group_count } => {
                     let sec_txt = format!("{} ({group_count})", category.label());
                     let ty = ry + ((row_h - 14.0 * dpi) * 0.5).round();
-                    let accent = match category {
-                        ProcessCategory::App => [88, 198, 255],
-                        ProcessCategory::Background => muted,
-                        ProcessCategory::Windows => [166, 176, 198],
+                    let sec_col = match category {
+                        ProcessCategory::App => pal.secondary,
+                        ProcessCategory::Background | ProcessCategory::Windows => muted,
                     };
-                    let sw = self.draw_text(&sec_txt, font_sec, 600, body.x + (6.0 * dpi).round(), ty, accent, 0.95);
+                    let sw = self.draw_text(&sec_txt, font_sec, 600, body.x + (6.0 * dpi).round(), ty, sec_col, 0.95);
                     let lx = body.x + (14.0 * dpi).round() + sw;
                     if lx < body.x + inner_w - (12.0 * dpi) {
                         self.surface.push_rrect(
@@ -1452,12 +1630,26 @@ impl TaskMgrApp {
                     let hovered = self.hover_row == Some(row_idx);
                     if selected || hovered {
                         let bg = if selected {
-                            [0.18, 0.56, 0.98, 0.30]
+                            pal.selected_row_bg
                         } else {
-                            self.subtle(0.08)
+                            self.subtle(0.07)
                         };
                         self.surface
                             .push_rrect(list_r.x, ry + 1.0, inner_w, row_h - 2.0, 6.0 * dpi, bg, 0.0, 0.0);
+                        if selected {
+                            let ind_w = (2.5 * dpi).round().max(2.0);
+                            let ind_h = (row_h * 0.56).round();
+                            self.surface.push_rrect(
+                                list_r.x + 1.0,
+                                ry + (row_h - ind_h) * 0.5,
+                                ind_w,
+                                ind_h,
+                                ind_w * 0.5,
+                                pal.accent_rgba,
+                                0.0,
+                                0.0,
+                            );
+                        }
                     }
 
                     let mut rx = body.x;
@@ -1506,7 +1698,7 @@ impl TaskMgrApp {
                         if g.category == ProcessCategory::App || selected { 600 } else { 400 },
                         name_x,
                         ty,
-                        if selected { [255, 255, 255] } else { ink },
+                        if selected { pal.selected_ink } else { ink },
                         1.0,
                     );
                     rx += w0;
@@ -1521,37 +1713,24 @@ impl TaskMgrApp {
                     self.draw_text_right(&pid_s, font_row, 400, rx + w1 - (10.0 * dpi).round(), ty, muted, 0.85);
                     rx += w1;
 
-                    // CPU % + subtle bottom micro-bar
+                    // CPU % + subtle neutral micro-bar (shifts to amber/coral ONLY at >= 80% / >= 92%)
                     let w2 = (inner_w * cols[2].2).floor();
                     let bar_y = ry + row_h - (4.0 * dpi).round();
+                    let (cpu_col, cpu_bar_col) = pal.metric_bar(g.total_cpu_pct);
                     if g.total_cpu_pct >= 0.4 {
                         let bw = (w2 - 18.0 * dpi).max(20.0 * dpi);
                         let fw = (bw * (g.total_cpu_pct / 60.0).clamp(0.06, 1.0)).max(bar_h);
-                        let col_b = if g.total_cpu_pct >= 25.0 {
-                            [0.98, 0.36, 0.36, 0.85]
-                        } else if g.total_cpu_pct >= 8.0 {
-                            [0.98, 0.72, 0.24, 0.82]
-                        } else {
-                            [0.24, 0.72, 1.0, 0.72]
-                        };
                         self.surface.push_rrect(
                             rx + w2 - (10.0 * dpi).round() - fw,
                             bar_y,
                             fw,
                             bar_h,
                             bar_h * 0.5,
-                            col_b,
+                            cpu_bar_col,
                             0.0,
                             0.0,
                         );
                     }
-                    let cpu_col = if g.total_cpu_pct >= 25.0 {
-                        [255, 128, 118]
-                    } else if g.total_cpu_pct >= 8.0 {
-                        [255, 204, 102]
-                    } else {
-                        ink
-                    };
                     self.draw_text_right(
                         &format!("{:.1}%", g.total_cpu_pct),
                         font_row,
@@ -1563,9 +1742,15 @@ impl TaskMgrApp {
                     );
                     rx += w2;
 
-                    // Memory + subtle bottom violet micro-bar
+                    // Memory + subtle neutral micro-bar (shifts to amber/coral ONLY under heavy footprint)
                     let w3 = (inner_w * cols[3].2).floor();
                     let m_frac = (g.total_working_set_bytes as f32 / mem_heat_cap).clamp(0.0, 1.0);
+                    let m_sys_pct = if self.summary.ram_total_bytes > 0 {
+                        (g.total_working_set_bytes as f64 / self.summary.ram_total_bytes as f64 * 100.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let (mem_col, mem_bar_col) = pal.metric_bar(m_sys_pct);
                     if m_frac >= 0.03 {
                         let bw = (w3 - 18.0 * dpi).max(24.0 * dpi);
                         let fw = (bw * m_frac).max(bar_h);
@@ -1575,7 +1760,7 @@ impl TaskMgrApp {
                             fw,
                             bar_h,
                             bar_h * 0.5,
-                            [0.68, 0.48, 1.0, 0.78],
+                            mem_bar_col,
                             0.0,
                             0.0,
                         );
@@ -1586,18 +1771,24 @@ impl TaskMgrApp {
                         400,
                         rx + w3 - (10.0 * dpi).round(),
                         ty,
-                        ink,
+                        mem_col,
                         1.0,
                     );
                     rx += w3;
 
-                    // Disk I/O
+                    // Disk I/O (calm neutral ink when active; amber only under sustained heavy throughput)
                     let w4 = (inner_w * cols[4].2).floor();
-                    let io_col = if g.total_io_bytes_per_sec >= 1024 * 1024 { [255, 198, 98] } else { muted };
+                    let io_col = if g.total_io_bytes_per_sec >= 200 * 1024 * 1024 {
+                        pal.warn_rgb
+                    } else if g.total_io_bytes_per_sec >= 1024 * 1024 {
+                        ink
+                    } else {
+                        muted
+                    };
                     self.draw_text_right(
                         &format_rate(g.total_io_bytes_per_sec),
                         font_row,
-                        400,
+                        if g.total_io_bytes_per_sec >= 1024 * 1024 { 500 } else { 400 },
                         rx + w4 - (10.0 * dpi).round(),
                         ty,
                         io_col,
@@ -1623,12 +1814,26 @@ impl TaskMgrApp {
                     let hovered = self.hover_row == Some(row_idx);
                     if selected || hovered {
                         let bg = if selected {
-                            [0.18, 0.56, 0.98, 0.28]
+                            pal.selected_child_bg
                         } else {
                             self.subtle(0.06)
                         };
                         self.surface
                             .push_rrect(list_r.x + (18.0 * dpi).round(), ry + 1.0, inner_w - (18.0 * dpi).round(), row_h - 2.0, 5.0 * dpi, bg, 0.0, 0.0);
+                        if selected {
+                            let ind_w = (2.0 * dpi).round().max(2.0);
+                            let ind_h = (row_h * 0.52).round();
+                            self.surface.push_rrect(
+                                list_r.x + (19.0 * dpi).round(),
+                                ry + (row_h - ind_h) * 0.5,
+                                ind_w,
+                                ind_h,
+                                ind_w * 0.5,
+                                pal.accent_rgba,
+                                0.0,
+                                0.0,
+                            );
+                        }
                     }
                     let mut rx = body.x;
                     let ty = ry + ((row_h - 14.0 * dpi) * 0.5).round();
@@ -1640,7 +1845,7 @@ impl TaskMgrApp {
                         1.0,
                         row_h,
                         0.0,
-                        self.subtle(0.12),
+                        self.subtle(0.11),
                         0.0,
                         0.0,
                     );
@@ -1650,7 +1855,7 @@ impl TaskMgrApp {
                         400,
                         rx + (38.0 * dpi).round(),
                         ty,
-                        if selected { [255, 255, 255] } else { muted },
+                        if selected { pal.selected_ink } else { muted },
                         0.95,
                     );
                     rx += w0;
@@ -1686,8 +1891,9 @@ impl TaskMgrApp {
         let gap = (20.0 * dpi).round();
         let cw = ((body.w - gap) * 0.5).floor();
         let ch = ((body.h - pad * 2.0 - gap) * 0.5).floor();
-        let ink = self.ink();
-        let muted = self.muted();
+        let pal = self.palette();
+        let ink = pal.ink;
+        let muted = pal.muted;
         let font_t = (13.5 * dpi).round() as u32;
         let font_s = (11.0 * dpi).round() as u32;
         let font_axis = (10.0 * dpi).round() as u32;
@@ -1700,7 +1906,7 @@ impl TaskMgrApp {
             1.0,
             body.h - pad * 2.0,
             0.0,
-            self.subtle(0.10),
+            self.subtle(0.09),
             0.0,
             0.0,
         );
@@ -1710,10 +1916,19 @@ impl TaskMgrApp {
             body.w,
             1.0,
             0.0,
-            self.subtle(0.10),
+            self.subtle(0.09),
             0.0,
             0.0,
         );
+
+        let (cpu_val_rgb, cpu_stroke, cpu_fill) = pal.metric_chart(self.summary.cpu_pct, true);
+        let (ram_val_rgb, ram_stroke, ram_fill) = pal.metric_chart(self.summary.ram_pct, true);
+        let (gpu_val_rgb, gpu_stroke, gpu_fill) = pal.metric_chart(self.gpu_info.vram_pct, true);
+        let (io_val_rgb, io_stroke, io_fill) = if self.summary.total_io_bytes_per_sec >= 200 * 1024 * 1024 {
+            (pal.warn_rgb, pal.warn_rgba, pal.warn_fill)
+        } else {
+            (ink, pal.chart_stroke, pal.chart_fill_lg)
+        };
 
         let quads = [
             (
@@ -1730,9 +1945,9 @@ impl TaskMgrApp {
                 "100%",
                 "50%",
                 "0%",
-                [0.24, 0.72, 1.0, 1.0],
-                [0.24, 0.72, 1.0, 0.20],
-                [88, 198, 255],
+                cpu_val_rgb,
+                cpu_stroke,
+                cpu_fill,
                 self.cpu_hist.as_slice().to_vec(),
                 100.0f32,
             ),
@@ -1754,9 +1969,9 @@ impl TaskMgrApp {
                 "100%",
                 "50%",
                 "0%",
-                [0.68, 0.48, 1.0, 1.0],
-                [0.68, 0.48, 1.0, 0.20],
-                [186, 146, 255],
+                ram_val_rgb,
+                ram_stroke,
+                ram_fill,
                 self.ram_hist.as_slice().to_vec(),
                 100.0f32,
             ),
@@ -1777,9 +1992,9 @@ impl TaskMgrApp {
                 "100%",
                 "50%",
                 "0%",
-                [0.18, 0.84, 0.56, 1.0],
-                [0.18, 0.84, 0.56, 0.20],
-                [76, 226, 160],
+                gpu_val_rgb,
+                gpu_stroke,
+                gpu_fill,
                 self.gpu_hist.as_slice().to_vec(),
                 100.0f32,
             ),
@@ -1797,24 +2012,24 @@ impl TaskMgrApp {
                 "峰值",
                 "50%",
                 "0",
-                [1.0, 0.70, 0.24, 1.0],
-                [1.0, 0.70, 0.24, 0.20],
-                [255, 192, 88],
+                io_val_rgb,
+                io_stroke,
+                io_fill,
                 self.io_hist.as_slice().to_vec(),
                 io_max,
             ),
         ];
 
-        for (i, (icon, title, val, sub, y_top, y_mid, y_bot, stroke, fill, accent_rgb, hist, max_v)) in
+        for (i, (icon, title, val, sub, y_top, y_mid, y_bot, val_rgb, stroke, fill, hist, max_v)) in
             quads.into_iter().enumerate()
         {
             let col = (i % 2) as f32;
             let row = (i / 2) as f32;
             let x = body.x + col * (cw + gap);
             let y = body.y + pad + row * (ch + gap);
-            let iw = self.draw_icon(icon, (13.0 * dpi).round() as u32, x + 2.0, y + (4.0 * dpi).round(), accent_rgb, 1.0);
+            let iw = self.draw_icon(icon, (13.0 * dpi).round() as u32, x + 2.0, y + (4.0 * dpi).round(), pal.secondary, 0.92);
             self.draw_text(title, font_t, 600, x + iw + (9.0 * dpi).round(), y + (2.0 * dpi).round(), ink, 1.0);
-            self.draw_text_right(&val, font_t, 700, x + cw - (4.0 * dpi).round(), y + (2.0 * dpi).round(), ink, 1.0);
+            self.draw_text_right(&val, font_t, 700, x + cw - (4.0 * dpi).round(), y + (2.0 * dpi).round(), val_rgb, 1.0);
             self.draw_text(&sub, font_s, 400, x + 2.0, y + (24.0 * dpi).round(), muted, 0.92);
 
             let axis_w = (32.0 * dpi).round();
@@ -1830,23 +2045,23 @@ impl TaskMgrApp {
             for frac in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
                 let ly = (gy + gh * frac).round();
                 self.surface
-                    .push_rrect(gx, ly, gw, 1.0, 0.0, self.subtle(if frac == 0.0 || frac == 1.0 { 0.14 } else { 0.07 }), 0.0, 0.0);
+                    .push_rrect(gx, ly, gw, 1.0, 0.0, self.subtle(if frac == 0.0 || frac == 1.0 { 0.13 } else { 0.06 }), 0.0, 0.0);
             }
             self.surface
-                .push_sparkline(gx, gy + 1.0, gw, gh - 2.0, &hist, max_v, 2.2 * dpi, stroke, Some(fill));
+                .push_sparkline(gx, gy + 1.0, gw, gh - 2.0, &hist, max_v, 2.0 * dpi, stroke, Some(fill));
             if let Some(&last_v) = hist.last() {
                 let ny = (gy + 1.0) + (gh - 2.0) * (1.0 - (last_v / max_v.max(1e-5)).clamp(0.0, 1.0));
-                let glow = (12.0 * dpi).round();
-                let dot = (6.0 * dpi).round();
+                let glow = (10.0 * dpi).round();
+                let dot = (5.0 * dpi).round();
                 self.surface
-                    .push_glow(gx + gw - glow * 0.5, ny - glow * 0.5, glow, glow, stroke);
+                    .push_glow(gx + gw - glow * 0.5, ny - glow * 0.5, glow, glow, [stroke[0], stroke[1], stroke[2], 0.45]);
                 self.surface.push_rrect(
                     gx + gw - dot * 0.5,
                     ny - dot * 0.5,
                     dot,
                     dot,
                     dot * 0.5,
-                    [1.0, 1.0, 1.0, 1.0],
+                    pal.chart_dot,
                     0.0,
                     0.0,
                 );
@@ -1860,8 +2075,9 @@ impl TaskMgrApp {
         let row_h = (32.0 * dpi).round();
         let sb_w = (12.0 * dpi).round();
         let inner_w = body.w - sb_w;
-        let ink = self.ink();
-        let muted = self.muted();
+        let pal = self.palette();
+        let ink = pal.ink;
+        let muted = pal.muted;
         let font_hdr = (11.5 * dpi).round() as u32;
         let font_row = (12.0 * dpi).round() as u32;
 
@@ -1894,12 +2110,34 @@ impl TaskMgrApp {
             let selected = self.selected_startup.as_deref() == Some(item.name.as_str());
             let hovered = self.hover_row == Some(row_idx);
             if selected || hovered {
-                let bg = if selected { [0.18, 0.56, 0.98, 0.30] } else { self.subtle(0.08) };
+                let bg = if selected { pal.selected_row_bg } else { self.subtle(0.07) };
                 self.surface
                     .push_rrect(list_r.x, ry + 1.0, inner_w, row_h - 2.0, 6.0 * dpi, bg, 0.0, 0.0);
+                if selected {
+                    let ind_w = (2.5 * dpi).round().max(2.0);
+                    let ind_h = (row_h * 0.56).round();
+                    self.surface.push_rrect(
+                        list_r.x + 1.0,
+                        ry + (row_h - ind_h) * 0.5,
+                        ind_w,
+                        ind_h,
+                        ind_w * 0.5,
+                        pal.accent_rgba,
+                        0.0,
+                        0.0,
+                    );
+                }
             }
             let ty = ry + ((row_h - 15.0 * dpi) * 0.5).round();
-            self.draw_text(&truncate_str(&item.name, 25), font_row, 500, body.x + (6.0 * dpi).round(), ty, ink, 1.0);
+            self.draw_text(
+                &truncate_str(&item.name, 25),
+                font_row,
+                500,
+                body.x + (6.0 * dpi).round(),
+                ty,
+                if selected { pal.selected_ink } else { ink },
+                1.0,
+            );
             let scope_s = match item.scope {
                 StartupScope::CurrentUser => "当前用户",
                 StartupScope::LocalMachine => "本机系统",
@@ -1908,9 +2146,9 @@ impl TaskMgrApp {
             let dot_sz = (6.0 * dpi).round();
             let sx = body.x + (inner_w * 0.37).round();
             let (dot_col, st_s, st_col) = if item.enabled {
-                ([0.24, 0.86, 0.56, 1.0], "已启用", [96, 232, 162])
+                (pal.ok_rgba, "已启用", pal.secondary)
             } else {
-                ([0.92, 0.42, 0.44, 0.9], "已禁用", [244, 142, 146])
+                (self.subtle(0.28), "已禁用", muted)
             };
             self.surface
                 .push_rrect(sx, ry + (row_h - dot_sz) * 0.5, dot_sz, dot_sz, dot_sz * 0.5, dot_col, 0.0, 0.0);
@@ -1927,8 +2165,9 @@ impl TaskMgrApp {
         let row_h = (30.0 * dpi).round();
         let sb_w = (12.0 * dpi).round();
         let inner_w = body.w - sb_w;
-        let ink = self.ink();
-        let muted = self.muted();
+        let pal = self.palette();
+        let ink = pal.ink;
+        let muted = pal.muted;
         let font_hdr = (11.5 * dpi).round() as u32;
         let font_row = (12.0 * dpi).round() as u32;
 
@@ -1961,20 +2200,42 @@ impl TaskMgrApp {
             let selected = self.selected_service.as_deref() == Some(svc.name.as_str());
             let hovered = self.hover_row == Some(row_idx);
             if selected || hovered {
-                let bg = if selected { [0.18, 0.56, 0.98, 0.30] } else { self.subtle(0.08) };
+                let bg = if selected { pal.selected_row_bg } else { self.subtle(0.07) };
                 self.surface
                     .push_rrect(list_r.x, ry + 1.0, inner_w, row_h - 2.0, 6.0 * dpi, bg, 0.0, 0.0);
+                if selected {
+                    let ind_w = (2.5 * dpi).round().max(2.0);
+                    let ind_h = (row_h * 0.56).round();
+                    self.surface.push_rrect(
+                        list_r.x + 1.0,
+                        ry + (row_h - ind_h) * 0.5,
+                        ind_w,
+                        ind_h,
+                        ind_w * 0.5,
+                        pal.accent_rgba,
+                        0.0,
+                        0.0,
+                    );
+                }
             }
             let ty = ry + ((row_h - 15.0 * dpi) * 0.5).round();
-            self.draw_text(&truncate_str(&svc.name, 26), font_row, 500, body.x + (6.0 * dpi).round(), ty, ink, 1.0);
+            self.draw_text(
+                &truncate_str(&svc.name, 26),
+                font_row,
+                500,
+                body.x + (6.0 * dpi).round(),
+                ty,
+                if selected { pal.selected_ink } else { ink },
+                1.0,
+            );
             let pid_s = if svc.pid > 0 { svc.pid.to_string() } else { "—".to_string() };
             self.draw_text(&pid_s, font_row, 400, body.x + (inner_w * 0.27).round(), ty, muted, 1.0);
             let dot_sz = (6.0 * dpi).round();
             let sx = body.x + (inner_w * 0.36).round();
             let (dot_col, st_col) = match svc.state {
-                ServiceState::Running => ([0.24, 0.86, 0.56, 1.0], [96, 232, 162]),
+                ServiceState::Running => (pal.ok_rgba, pal.secondary),
                 ServiceState::Stopped => (self.subtle(0.28), muted),
-                ServiceState::Paused | ServiceState::Pending => ([0.98, 0.72, 0.24, 1.0], [255, 204, 102]),
+                ServiceState::Paused | ServiceState::Pending => (pal.warn_rgba, pal.warn_rgb),
             };
             self.surface
                 .push_rrect(sx, ry + (row_h - dot_sz) * 0.5, dot_sz, dot_sz, dot_sz * 0.5, dot_col, 0.0, 0.0);
@@ -2824,6 +3085,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.refresh_wallpaper_backdrop(msg == WM_DPICHANGED);
                 app.render();
             }
+            WM_SETTINGCHANGE => {
+                if let Some(dark) = read_windows_dark_mode() {
+                    if app.dark_mode != dark {
+                        app.dark_mode = dark;
+                        app.render();
+                    }
+                }
+            }
+            WM_IPC_THEME_SYNC => {
+                let dark = wp.0 != 0;
+                if app.dark_mode != dark {
+                    app.dark_mode = dark;
+                    app.render();
+                }
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = lparam_xy(lp);
                 app.on_mouse_move(x, y);
@@ -3165,5 +3441,21 @@ mod tests {
         assert_eq!(tiny.right, 20);
         assert_eq!(tiny.top, 10);
         assert_eq!(tiny.bottom, 20);
+    }
+
+    #[test]
+    fn palette_metric_thresholds_stay_neutral_until_high_load() {
+        for dark in [true, false] {
+            let pal = Palette::for_mode(dark);
+            // Normal load stays unified neutral silver/slate
+            let (v0, s0, _) = pal.metric_chart(64.0, false);
+            assert_eq!(v0, pal.ink);
+            assert_eq!(s0, pal.chart_stroke);
+            assert_eq!(pal.metric_bar(79.9), (pal.ink, pal.bar_neutral));
+            // >= 80% shifts to muted amber warning
+            assert_eq!(pal.metric_bar(80.0), (pal.warn_rgb, pal.warn_rgba));
+            // >= 92% shifts to muted coral critical
+            assert_eq!(pal.metric_bar(92.0), (pal.crit_rgb, pal.crit_rgba));
+        }
     }
 }

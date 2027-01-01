@@ -201,6 +201,25 @@ pub fn blur_pixmap_separable(pm: &mut Pixmap, radius: usize) {
     }
 }
 
+/// Desaturate a `Pixmap` toward neutral Rec.709 luminance by `amount` (`0.0` = unchanged, `1.0` = grayscale).
+/// Preserves alpha and luminance so large frosted-glass windows stay visually clean over colorful wallpapers.
+pub fn desaturate_pixmap(pm: &mut Pixmap, amount: f32) {
+    let amt = amount.clamp(0.0, 1.0);
+    if amt <= 0.0 {
+        return;
+    }
+    let keep = 1.0 - amt;
+    for p in pm.data_mut().chunks_exact_mut(4) {
+        let b = p[0] as f32;
+        let g = p[1] as f32;
+        let r = p[2] as f32;
+        let luma = 0.0722 * b + 0.7152 * g + 0.2126 * r;
+        p[0] = (b * keep + luma * amt).round().clamp(0.0, 255.0) as u8;
+        p[1] = (g * keep + luma * amt).round().clamp(0.0, 255.0) as u8;
+        p[2] = (r * keep + luma * amt).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
 /// Capture the real-time live desktop pixels under `rect` (including open app windows & text)
 /// right before a Liquid Glass flyout appears, pre-smoothed with true separable Gaussian-approx blur.
 pub fn capture_live_rect(rect: RECT, blur_radius: usize) -> Option<WallpaperStrip> {
@@ -306,6 +325,29 @@ mod tests {
 
         // Normal 4K wallpaper on 1080p monitor scales cleanly
         assert_eq!(compute_wallpaper_scale(3840, 2160, 1920, 1080), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn desaturate_pixmap_moves_chroma_toward_neutral_luminance() {
+        let mut pm = Pixmap::new(4, 4).unwrap();
+        // Warm saturated orange-brown BGRA pixel (B=40, G=110, R=210, A=255)
+        for p in pm.data_mut().chunks_exact_mut(4) {
+            p.copy_from_slice(&[40, 110, 210, 255]);
+        }
+        let orig_luma = average_luma(&pm);
+        desaturate_pixmap(&mut pm, 0.65);
+        let p = &pm.data()[0..4];
+        assert_eq!(p[3], 255);
+        // Channel spread (R - B) reduced significantly from 170 to ~60
+        let spread = (p[2] as i32 - p[0] as i32).abs();
+        assert!(spread < 70 && spread > 45, "unexpected spread: {spread}");
+        assert!((average_luma(&pm) - orig_luma).abs() < 0.02);
+
+        // Full desaturation yields neutral grayscale
+        desaturate_pixmap(&mut pm, 1.0);
+        let g = &pm.data()[0..4];
+        assert_eq!(g[0], g[1]);
+        assert_eq!(g[1], g[2]);
     }
 }
 
