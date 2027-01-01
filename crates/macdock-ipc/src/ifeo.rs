@@ -16,7 +16,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::restore::{
-    read_reg_value, write_reg_value, RegEntrySnapshot, RegRoot, RegValue, RegView, RestoreManifest,
+    is_allowed_restore_target, is_reparse_point, read_reg_value, write_reg_value, RegEntrySnapshot,
+    RegRoot, RegValue, RegView, RestoreManifest,
 };
 
 pub const TASKMGR_IFEO_SUBKEY: &str =
@@ -163,6 +164,38 @@ pub fn validate_ifeo_shim_path(shim_path: &Path) -> Result<PathBuf, IfeoError> {
     validate_shim_path_with_roots(shim_path, &allowed, &denied)
 }
 
+fn path_is_under_any_root(norm_path: &str, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| {
+        let r_norm = normalize_windows_path_lower(root);
+        if !r_norm.is_empty() && norm_path != r_norm && is_under_root(norm_path, &r_norm) {
+            return true;
+        }
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            let c_norm = normalize_windows_path_lower(&canon_root);
+            if !c_norm.is_empty() && norm_path != c_norm && is_under_root(norm_path, &c_norm) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn path_is_in_any_denied_root(norm_path: &str, denied_roots: &[PathBuf]) -> Option<PathBuf> {
+    for denied in denied_roots {
+        let d_norm = normalize_windows_path_lower(denied);
+        if is_under_root(norm_path, &d_norm) {
+            return Some(denied.clone());
+        }
+        if let Ok(canon_denied) = fs::canonicalize(denied) {
+            let cd_norm = normalize_windows_path_lower(&canon_denied);
+            if is_under_root(norm_path, &cd_norm) {
+                return Some(denied.clone());
+            }
+        }
+    }
+    None
+}
+
 fn validate_shim_path_with_roots(
     shim_path: &Path,
     allowed_roots: &[PathBuf],
@@ -172,13 +205,23 @@ fn validate_shim_path_with_roots(
     if raw.is_empty() {
         return Err(IfeoError::UnsafeShimPath("path is empty".into()));
     }
-    if raw.contains('"') || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+    if raw.chars().any(|c| c.is_control() || c == '"') {
         return Err(IfeoError::UnsafeShimPath(
             "path contains forbidden quotes or control characters".into(),
         ));
     }
-    if raw.starts_with(r"\\") && !raw.starts_with(r"\\?\") {
-        return Err(IfeoError::UnsafeShimPath("UNC network paths are forbidden for HKLM IFEO".into()));
+    if raw.starts_with("//") {
+        return Err(IfeoError::UnsafeShimPath(
+            "UNC network paths are forbidden for HKLM IFEO".into(),
+        ));
+    }
+    if raw.starts_with(r"\\") {
+        let lower = raw.to_ascii_lowercase();
+        if !lower.starts_with(r"\\?\") || lower.starts_with(r"\\?\unc\") {
+            return Err(IfeoError::UnsafeShimPath(
+                "UNC network paths are forbidden for HKLM IFEO".into(),
+            ));
+        }
     }
     if !shim_path.is_absolute() {
         return Err(IfeoError::UnsafeShimPath(
@@ -211,31 +254,127 @@ fn validate_shim_path_with_roots(
         )));
     }
 
-    for denied in denied_roots {
-        let d_norm = normalize_windows_path_lower(denied);
-        if is_under_root(&norm, &d_norm) {
-            return Err(IfeoError::UnsafeShimPath(format!(
-                "path is inside user-writable directory ({}) and forbidden for HKLM IFEO: {}",
-                denied.display(),
-                shim_path.display()
-            )));
-        }
+    if let Some(denied) = path_is_in_any_denied_root(&norm, denied_roots) {
+        return Err(IfeoError::UnsafeShimPath(format!(
+            "path is inside user-writable directory ({}) and forbidden for HKLM IFEO: {}",
+            denied.display(),
+            shim_path.display()
+        )));
     }
 
-    let in_allowed = allowed_roots.iter().any(|root| {
-        let r_norm = normalize_windows_path_lower(root);
-        !r_norm.is_empty() && norm != r_norm && is_under_root(&norm, &r_norm)
-    });
-    if !in_allowed {
+    if !path_is_under_any_root(&norm, allowed_roots) {
         return Err(IfeoError::UnsafeShimPath(format!(
             "HKLM IFEO shim must reside inside an ACL-protected Program Files directory (e.g. C:\\Program Files\\MacDock\\macdock-ifeo-shim.exe), got: {}",
             shim_path.display()
         )));
     }
 
+    // Where the path exists on disk, reject NTFS symlinks/junctions and re-validate the canonical target.
+    if fs::symlink_metadata(shim_path).is_ok() {
+        if is_reparse_point(shim_path) {
+            return Err(IfeoError::UnsafeShimPath(format!(
+                "IFEO shim binary must not be a symlink or reparse point: {}",
+                shim_path.display()
+            )));
+        }
+        if let Some(parent) = shim_path.parent() {
+            if is_reparse_point(parent) {
+                return Err(IfeoError::UnsafeShimPath(format!(
+                    "IFEO shim parent directory must not be a symlink or junction: {}",
+                    parent.display()
+                )));
+            }
+        }
+        let canon = fs::canonicalize(shim_path).map_err(|e| {
+            IfeoError::UnsafeShimPath(format!(
+                "failed to canonicalize IFEO shim path {}: {e}",
+                shim_path.display()
+            ))
+        })?;
+        let canon_raw = canon.to_string_lossy();
+        if canon_raw.to_ascii_lowercase().starts_with(r"\\?\unc\") {
+            return Err(IfeoError::UnsafeShimPath(
+                "canonical IFEO shim path resolves to forbidden UNC share".into(),
+            ));
+        }
+        let canon_is_exe = canon
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if !canon_is_exe {
+            return Err(IfeoError::UnsafeShimPath(
+                "canonical IFEO shim target must be a .exe binary".into(),
+            ));
+        }
+        let canon_norm = normalize_windows_path_lower(&canon);
+        if canon_norm.contains(r"\users\")
+            || canon_norm.contains(r"\appdata\")
+            || canon_norm.contains(r"\temp\")
+        {
+            return Err(IfeoError::UnsafeShimPath(format!(
+                "canonical IFEO shim resolves inside user-writable directory: {}",
+                canon.display()
+            )));
+        }
+        if let Some(denied) = path_is_in_any_denied_root(&canon_norm, denied_roots) {
+            return Err(IfeoError::UnsafeShimPath(format!(
+                "canonical IFEO shim resolves inside user-writable directory ({}): {}",
+                denied.display(),
+                canon.display()
+            )));
+        }
+        if !path_is_under_any_root(&canon_norm, allowed_roots) {
+            return Err(IfeoError::UnsafeShimPath(format!(
+                "canonical IFEO shim resolves outside ACL-protected Program Files directory: {}",
+                canon.display()
+            )));
+        }
+    }
+
     let clean_str = raw.replace('/', "\\");
     let clean_str = clean_str.strip_prefix(r"\\?\").unwrap_or(&clean_str);
     Ok(PathBuf::from(clean_str))
+}
+
+/// Validates a `previous` IFEO `Debugger` registry value read from `restore_manifest.json`.
+/// Because `restore_manifest.json` lives in a user-writable directory, an attacker could tamper
+/// with `previous` to inject an arbitrary binary path into HKLM when rollback runs elevated.
+/// Any non-`Absent` value that does not resolve to an ACL-protected `.exe` path is cleared to
+/// `RegValue::Absent`.
+pub(crate) fn sanitize_ifeo_previous_value(val: &RegValue) -> RegValue {
+    let allowed = default_allowed_program_roots();
+    let denied = default_denied_user_roots();
+    sanitize_ifeo_previous_value_with_roots(val, &allowed, &denied)
+}
+
+fn sanitize_ifeo_previous_value_with_roots(
+    val: &RegValue,
+    allowed_roots: &[PathBuf],
+    denied_roots: &[PathBuf],
+) -> RegValue {
+    match val {
+        RegValue::Absent => RegValue::Absent,
+        RegValue::Sz(raw) => {
+            let candidate = if raw.starts_with('"') || raw.ends_with('"') {
+                if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+                    &raw[1..raw.len() - 1]
+                } else {
+                    return RegValue::Absent;
+                }
+            } else {
+                raw.as_str()
+            };
+            if validate_shim_path_with_roots(Path::new(candidate), allowed_roots, denied_roots)
+                .is_ok()
+            {
+                RegValue::Sz(raw.clone())
+            } else {
+                RegValue::Absent
+            }
+        }
+        // Reject REG_EXPAND_SZ (e.g. %TEMP%\evil.exe) and REG_DWORD for HKLM IFEO Debugger.
+        RegValue::ExpandSz(_) | RegValue::Dword(_) => RegValue::Absent,
+    }
 }
 
 fn enable_with_backend<R: RegBackend>(
@@ -291,14 +430,20 @@ fn enable_with_backend<R: RegBackend>(
     ) {
         // Atomic rollback of 64-bit view if 32-bit view write failed
         if let Some(snap64) = manifest.entries.iter().find(|e| {
-            e.tag == IFEO_MANIFEST_TAG && e.root == RegRoot::Hklm && e.view == RegView::Native64
+            e.tag == IFEO_MANIFEST_TAG
+                && e.root == RegRoot::Hklm
+                && e.view == RegView::Native64
+                && e.subkey.eq_ignore_ascii_case(TASKMGR_IFEO_SUBKEY)
+                && e.value_name.eq_ignore_ascii_case(IFEO_DEBUGGER_VALUE)
         }) {
+            let safe_prev =
+                sanitize_ifeo_previous_value_with_roots(&snap64.previous, allowed_roots, denied_roots);
             let _ = backend.write(
                 snap64.root,
                 snap64.view,
                 &snap64.subkey,
                 &snap64.value_name,
-                &snap64.previous,
+                &safe_prev,
             );
         }
         return Err(IfeoError::RegistryWriteFailed(
@@ -325,12 +470,21 @@ fn disable_with_backend<R: RegBackend>(
                 remaining.push(entry);
                 continue;
             }
+            if !is_allowed_restore_target(entry.root, &entry.subkey, &entry.value_name)
+                || entry.root != RegRoot::Hklm
+                || !entry.subkey.eq_ignore_ascii_case(TASKMGR_IFEO_SUBKEY)
+                || !entry.value_name.eq_ignore_ascii_case(IFEO_DEBUGGER_VALUE)
+            {
+                // Drop disallowed/tampered manifest entries instead of writing arbitrary registry keys.
+                continue;
+            }
+            let safe_prev = sanitize_ifeo_previous_value(&entry.previous);
             if backend.write(
                 entry.root,
                 entry.view,
                 &entry.subkey,
                 &entry.value_name,
-                &entry.previous,
+                &safe_prev,
             ) {
                 manifest_restored += 1;
             } else {
@@ -662,5 +816,155 @@ mod tests {
         );
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn disable_rejects_tampered_manifest_arbitrary_hklm_keys_and_untrusted_debugger_payloads() {
+        let tmp = std::env::temp_dir().join(format!(
+            "macdock_ifeo_tampered_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let mut manifest = RestoreManifest::default();
+        // 1. Tampered entry targeting arbitrary HKLM Winlogon\Shell with IFEO tag
+        manifest.entries.push(RegEntrySnapshot {
+            tag: IFEO_MANIFEST_TAG.into(),
+            root: RegRoot::Hklm,
+            view: RegView::Native64,
+            subkey: r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon".into(),
+            value_name: "Shell".into(),
+            previous: RegValue::Sz(r"C:\Users\Attacker\evil.exe".into()),
+        });
+        // 2. Tampered entry targeting arbitrary HKLM Run key
+        manifest.entries.push(RegEntrySnapshot {
+            tag: IFEO_MANIFEST_TAG.into(),
+            root: RegRoot::Hklm,
+            view: RegView::Native64,
+            subkey: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run".into(),
+            value_name: "Backdoor".into(),
+            previous: RegValue::Sz(r"C:\Temp\backdoor.exe".into()),
+        });
+        // 3. Tampered IFEO Debugger with user-writable LPE payload (Native64)
+        manifest.entries.push(RegEntrySnapshot {
+            tag: IFEO_MANIFEST_TAG.into(),
+            root: RegRoot::Hklm,
+            view: RegView::Native64,
+            subkey: TASKMGR_IFEO_SUBKEY.into(),
+            value_name: IFEO_DEBUGGER_VALUE.into(),
+            previous: RegValue::Sz(r"C:\Users\Attacker\AppData\Local\evil.exe".into()),
+        });
+        // 4. Tampered IFEO Debugger with ExpandSz %TEMP% payload (Wow6432)
+        manifest.entries.push(RegEntrySnapshot {
+            tag: IFEO_MANIFEST_TAG.into(),
+            root: RegRoot::Hklm,
+            view: RegView::Wow6432,
+            subkey: TASKMGR_IFEO_SUBKEY.into(),
+            value_name: IFEO_DEBUGGER_VALUE.into(),
+            previous: RegValue::ExpandSz(r"%TEMP%\evil.exe".into()),
+        });
+        manifest.save_atomic(&tmp).expect("save tampered manifest");
+
+        let mut reg = MockReg::default();
+        // Seed active MacDock shim so we verify it gets cleared to Absent (never replaced with evil.exe)
+        reg.write(
+            RegRoot::Hklm,
+            RegView::Native64,
+            TASKMGR_IFEO_SUBKEY,
+            IFEO_DEBUGGER_VALUE,
+            &RegValue::Sz(r#""C:\Program Files\MacDock\macdock-ifeo-shim.exe""#.into()),
+        );
+        reg.write(
+            RegRoot::Hklm,
+            RegView::Wow6432,
+            TASKMGR_IFEO_SUBKEY,
+            IFEO_DEBUGGER_VALUE,
+            &RegValue::Sz(r#""C:\Program Files\MacDock\macdock-ifeo-shim.exe""#.into()),
+        );
+
+        let report = disable_with_backend(&mut reg, &tmp).expect("disable with tampered manifest");
+        // Only the 2 valid IFEO entries were processed; the 2 arbitrary HKLM entries were dropped.
+        assert_eq!(report.manifest_restored, 2);
+        assert_eq!(report.manifest_remaining, 0);
+        assert!(!report.needs_elevation);
+
+        // Arbitrary HKLM keys must NEVER be written
+        assert_eq!(
+            reg.read(
+                RegRoot::Hklm,
+                RegView::Native64,
+                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                "Shell"
+            ),
+            RegValue::Absent
+        );
+        assert_eq!(
+            reg.read(
+                RegRoot::Hklm,
+                RegView::Native64,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                "Backdoor"
+            ),
+            RegValue::Absent
+        );
+
+        // Both IFEO Debugger views must be cleared to Absent, NOT set to attacker payloads
+        assert_eq!(
+            reg.read(RegRoot::Hklm, RegView::Native64, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE),
+            RegValue::Absent
+        );
+        assert_eq!(
+            reg.read(RegRoot::Hklm, RegView::Wow6432, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE),
+            RegValue::Absent
+        );
+
+        // Tampered entries must be purged from manifest
+        assert!(RestoreManifest::load(&tmp).entries.is_empty());
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn sanitize_ifeo_previous_value_allows_acl_protected_and_blocks_lpe_payloads() {
+        let allowed = vec![
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files (x86)"),
+        ];
+        let denied = vec![
+            PathBuf::from(r"C:\Users\Alice\AppData\Local"),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\Temp"),
+        ];
+
+        assert_eq!(
+            sanitize_ifeo_previous_value_with_roots(&RegValue::Absent, &allowed, &denied),
+            RegValue::Absent
+        );
+        let safe_unquoted = RegValue::Sz(r"C:\Program Files\Sysinternals\procexp.exe".into());
+        assert_eq!(
+            sanitize_ifeo_previous_value_with_roots(&safe_unquoted, &allowed, &denied),
+            safe_unquoted
+        );
+        let safe_quoted = RegValue::Sz(r#""C:\Program Files\Sysinternals\procexp.exe""#.into());
+        assert_eq!(
+            sanitize_ifeo_previous_value_with_roots(&safe_quoted, &allowed, &denied),
+            safe_quoted
+        );
+
+        let unsafe_payloads = [
+            RegValue::Sz(r"C:\Users\Alice\evil.exe".into()),
+            RegValue::Sz(r#""C:\Users\Alice\evil.exe""#.into()),
+            RegValue::Sz(r"C:\Program Files\Sysinternals\procexp.exe /c evil".into()),
+            RegValue::Sz(r"\\attacker\share\evil.exe".into()),
+            RegValue::Sz(r#""C:\Program Files\Sysinternals\procexp.exe"#.into()),
+            RegValue::ExpandSz(r"%ProgramFiles%\Sysinternals\procexp.exe".into()),
+            RegValue::Dword(1),
+        ];
+        for payload in unsafe_payloads {
+            assert_eq!(
+                sanitize_ifeo_previous_value_with_roots(&payload, &allowed, &denied),
+                RegValue::Absent,
+                "expected untrusted payload {payload:?} to be sanitized to Absent"
+            );
+        }
     }
 }

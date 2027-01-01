@@ -20,7 +20,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::restore::{
-    read_reg_value, write_reg_value, RegEntrySnapshot, RegRoot, RegValue, RegView, RestoreManifest,
+    is_allowed_restore_target, is_reparse_point, read_reg_value, write_reg_value, RegEntrySnapshot,
+    RegRoot, RegValue, RegView, RestoreManifest,
 };
 
 pub const EXPLORER_DIR_COMMAND_SUBKEY: &str = r"Software\Classes\Directory\shell\open\command";
@@ -277,6 +278,45 @@ fn validate_explorer_exe_path_inner(
         return Err(ExplorerL2Error::ExeNotFound(cleaned));
     }
 
+    if fs::symlink_metadata(&cleaned).is_ok() {
+        if is_reparse_point(&cleaned) {
+            return Err(ExplorerL2Error::InvalidExePath(format!(
+                "MacExplorer.exe must not be a symlink or reparse point: {}",
+                cleaned.display()
+            )));
+        }
+        if let Some(parent) = cleaned.parent() {
+            if is_reparse_point(parent) {
+                return Err(ExplorerL2Error::InvalidExePath(format!(
+                    "MacExplorer.exe parent directory must not be a symlink or junction: {}",
+                    parent.display()
+                )));
+            }
+        }
+        let canon = fs::canonicalize(&cleaned).map_err(|e| {
+            ExplorerL2Error::InvalidExePath(format!(
+                "failed to canonicalize MacExplorer.exe path {}: {e}",
+                cleaned.display()
+            ))
+        })?;
+        let canon_raw = canon.to_string_lossy();
+        if canon_raw.to_ascii_lowercase().starts_with(r"\\?\unc\") {
+            return Err(ExplorerL2Error::InvalidExePath(
+                "canonical MacExplorer.exe path resolves to forbidden UNC share".into(),
+            ));
+        }
+        let canon_name = canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if !canon_name.eq_ignore_ascii_case("MacExplorer.exe") {
+            return Err(ExplorerL2Error::InvalidExePath(format!(
+                "canonical target executable must end in MacExplorer.exe, got: {}",
+                canon.display()
+            )));
+        }
+    }
+
     Ok(cleaned)
 }
 
@@ -390,6 +430,16 @@ fn disable_with_backend<R: RegBackend>(
         for entry in manifest.entries.drain(..).rev() {
             if entry.tag != EXPLORER_L2_MANIFEST_TAG {
                 remaining.push(entry);
+                continue;
+            }
+            if !is_allowed_restore_target(entry.root, &entry.subkey, &entry.value_name)
+                || entry.root != RegRoot::Hkcu
+                || !TARGET_SUBKEYS
+                    .iter()
+                    .any(|s| entry.subkey.eq_ignore_ascii_case(s))
+                || entry.value_name != EXPLORER_DEFAULT_VALUE_NAME
+            {
+                // Drop disallowed/tampered manifest entries instead of writing arbitrary registry keys.
                 continue;
             }
             if backend.write(
@@ -977,6 +1027,80 @@ mod tests {
         write_offline_explorer_recovery_reg(&reg_path).expect("write offline .reg");
         let written = fs::read_to_string(&reg_path).expect("read written .reg");
         assert_eq!(written, reg);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disable_rejects_tampered_manifest_entries_targeting_hklm_or_forbidden_hkcu_keys() {
+        let dir = unique_temp_dir("tampered_manifest");
+        let manifest_path = dir.join("restore_manifest.json");
+
+        let mut manifest = RestoreManifest::default();
+        // 1. Tampered HKLM Winlogon\Shell entry disguised with explorer_l2 tag
+        manifest.entries.push(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hklm,
+            view: RegView::Native64,
+            subkey: r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon".into(),
+            value_name: "Shell".into(),
+            previous: RegValue::Sz(r"C:\Temp\evil.exe".into()),
+        });
+        // 2. Tampered HKCU Folder key (red-line violation)
+        manifest.entries.push(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: r"Software\Classes\Folder\shell\open\command".into(),
+            value_name: String::new(),
+            previous: RegValue::Sz(r"C:\Temp\evil.exe".into()),
+        });
+        // 3. Tampered DelegateExecute value on Directory key
+        manifest.entries.push(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: EXPLORER_DIR_COMMAND_SUBKEY.into(),
+            value_name: "DelegateExecute".into(),
+            previous: RegValue::Sz("{00000000-0000-0000-0000-000000000000}".into()),
+        });
+        // 4. Legitimate Directory entry should still be restored cleanly
+        manifest.entries.push(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: EXPLORER_DIR_COMMAND_SUBKEY.into(),
+            value_name: EXPLORER_DEFAULT_VALUE_NAME.into(),
+            previous: RegValue::Absent,
+        });
+        manifest
+            .save_atomic(&manifest_path)
+            .expect("save tampered manifest");
+
+        let mut reg = MockReg::default();
+        reg.write(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DIR_COMMAND_SUBKEY,
+            EXPLORER_DEFAULT_VALUE_NAME,
+            &RegValue::Sz(r#""C:\Program Files\MacDock\MacExplorer.exe" "%1""#.into()),
+        );
+
+        // MockReg::write panics on any Winlogon, Folder, or DelegateExecute write;
+        // reaching here without panic proves all 3 tampered entries were blocked.
+        let report = disable_with_backend(&mut reg, &manifest_path).expect("disable succeeds");
+        assert_eq!(report.manifest_restored, 1);
+        assert_eq!(report.manifest_remaining, 0);
+        assert_eq!(
+            reg.read(
+                RegRoot::Hkcu,
+                RegView::Native64,
+                EXPLORER_DIR_COMMAND_SUBKEY,
+                EXPLORER_DEFAULT_VALUE_NAME
+            ),
+            RegValue::Absent
+        );
+        assert!(RestoreManifest::load(&manifest_path).entries.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

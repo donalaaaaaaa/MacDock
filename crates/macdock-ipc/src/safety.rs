@@ -48,6 +48,9 @@ impl BootGuard {
     }
 
     fn load_timestamps(&self) -> Vec<u64> {
+        if crate::restore::is_reparse_point(&self.path) {
+            return Vec::new();
+        }
         let Ok(raw) = fs::read_to_string(&self.path) else {
             return Vec::new();
         };
@@ -61,18 +64,12 @@ impl BootGuard {
     }
 
     fn save_timestamps(&self, stamps: &[u64]) {
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let body = serde_json::json!({
             "version": 1,
             "unclean_starts": stamps,
         });
-        let tmp = self.path.with_extension("json.tmp");
         if let Ok(text) = serde_json::to_string_pretty(&body) {
-            if fs::write(&tmp, text).is_ok() {
-                let _ = fs::rename(&tmp, &self.path);
-            }
+            let _ = crate::restore::write_file_atomic_no_reparse(&self.path, text.as_bytes());
         }
     }
 
