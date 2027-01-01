@@ -119,7 +119,7 @@ pub struct BoundedLruCache<K, V> {
     map: HashMap<K, (u64, V)>,
 }
 
-impl<K: Eq + Hash, V> BoundedLruCache<K, V> {
+impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
         Self {
@@ -185,19 +185,24 @@ impl<K: Eq + Hash, V> BoundedLruCache<K, V> {
             return;
         }
         if self.map.len() >= self.capacity {
-            let min_tick = self.map.values().map(|(used, _)| *used).min().unwrap_or(0);
-            let mut removed = false;
-            self.map.retain(|_, (used, _)| {
-                if !removed && *used == min_tick {
-                    removed = true;
-                    false
-                } else {
-                    true
-                }
-            });
+            if let Some(evict_key) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+            {
+                self.map.remove(&evict_key);
+            }
         }
         self.map.insert(key, (now, value));
         self.frame_slots = self.frame_slots.saturating_sub(1);
+    }
+
+    pub fn clear_and_shrink(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.frame_start = self.tick;
+        self.frame_slots = self.capacity;
     }
 
     #[cfg(test)]
@@ -372,7 +377,7 @@ mod win_extract {
                 &mut color_bi,
                 DIB_RGB_COLORS,
             );
-            if lines <= 0 {
+            if lines as u32 != h {
                 return None;
             }
 
@@ -407,7 +412,7 @@ mod win_extract {
                         &mut mask_bi,
                         DIB_RGB_COLORS,
                     );
-                    if m_lines > 0 { Some(m_buf) } else { None }
+                    if m_lines as u32 == h { Some(m_buf) } else { None }
                 } else {
                     None
                 }
@@ -553,6 +558,16 @@ mod win_extract {
             self.thumb_lru.begin_frame(slots);
         }
 
+        /// Release cached icons, decoded WIC thumbnails, and the COM WIC factory on standby entry.
+        pub fn clear_for_standby(&mut self) {
+            self.lru.clear_and_shrink();
+            self.lru_large.clear_and_shrink();
+            self.thumb_lru.clear_and_shrink();
+            self.thumb_dim = MAX_THUMB_DIM;
+            self.wic_factory = None;
+            self.wic_init_attempted = false;
+        }
+
         fn ensure_wic_factory(&mut self) -> Option<&IWICImagingFactory> {
             if !self.wic_init_attempted {
                 self.wic_init_attempted = true;
@@ -679,17 +694,20 @@ mod win_extract {
                     )
                 }
                 ShellIconKey::UniquePath(_) => {
-                    let path_s = path.to_string_lossy();
-                    query_shgfi_icon(&path_s, FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_ICON | size_flag).or_else(
-                        || {
-                            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("exe");
-                            query_shgfi_icon(
-                                &format!("file.{ext}"),
-                                FILE_ATTRIBUTE_NORMAL,
-                                SHGFI_ICON | size_flag | SHGFI_USEFILEATTRIBUTES,
-                            )
-                        },
-                    )
+                    let direct = if !crate::fs_engine::is_unc_or_device_path(path) {
+                        let path_s = path.to_string_lossy();
+                        query_shgfi_icon(&path_s, FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_ICON | size_flag)
+                    } else {
+                        None
+                    };
+                    direct.or_else(|| {
+                        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("exe");
+                        query_shgfi_icon(
+                            &format!("file.{ext}"),
+                            FILE_ATTRIBUTE_NORMAL,
+                            SHGFI_ICON | size_flag | SHGFI_USEFILEATTRIBUTES,
+                        )
+                    })
                 }
                 ShellIconKey::Drive(_) => None,
             }
@@ -884,5 +902,18 @@ mod tests {
         assert_eq!(compute_thumbnail_fit(0, 100, 96), None);
         assert_eq!(compute_thumbnail_fit(100, 0, 96), None);
         assert_eq!(compute_thumbnail_fit(MAX_THUMB_SRC_DIM + 1, 100, 96), None);
+    }
+
+    #[test]
+    fn bounded_lru_clear_and_shrink_resets_entries_and_frame_slots() {
+        let mut cache: BoundedLruCache<ShellIconKey, u32> = BoundedLruCache::new(4);
+        cache.insert(ShellIconKey::Folder, 1);
+        cache.insert(ShellIconKey::Extension("rs".into()), 2);
+        assert_eq!(cache.len(), 2);
+        cache.clear_and_shrink();
+        assert!(cache.is_empty());
+        assert_eq!(cache.frame_slots, 4);
+        cache.insert(ShellIconKey::Drive(DriveKind::Fixed), 3);
+        assert_eq!(cache.len(), 1);
     }
 }

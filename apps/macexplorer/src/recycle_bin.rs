@@ -29,7 +29,7 @@ use windows::Win32::UI::Shell::{
     SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
 };
 
-use crate::fs_engine::is_unc_or_device_path;
+use crate::fs_engine::{cmp_ascii_ci, is_reserved_windows_device_name, is_unc_or_device_path};
 
 /// Maximum accepted `$I` metadata file size (64 KiB) to guard against crafted/corrupt files.
 pub const MAX_RECYCLE_I_BYTES: usize = 64 * 1024;
@@ -238,8 +238,9 @@ pub fn enumerate_recycle_bin() -> Result<Vec<RecycleEntry>, String> {
                 .unwrap_or(data.cFileName.len());
             let i_name = String::from_utf16_lossy(&data.cFileName[..name_len]);
             let is_i_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let is_i_reparse = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
 
-            if !is_i_dir {
+            if !is_i_dir && !is_i_reparse {
                 let suffix = i_name
                     .strip_prefix("$I")
                     .or_else(|| i_name.strip_prefix("$i"));
@@ -313,11 +314,7 @@ pub fn enumerate_recycle_bin() -> Result<Vec<RecycleEntry>, String> {
         b.deleted_unix_secs
             .cmp(&a.deleted_unix_secs)
             .then_with(|| b.deleted_filetime.cmp(&a.deleted_filetime))
-            .then_with(|| {
-                a.original_name
-                    .to_ascii_lowercase()
-                    .cmp(&b.original_name.to_ascii_lowercase())
-            })
+            .then_with(|| cmp_ascii_ci(&a.original_name, &b.original_name))
     });
 
     Ok(entries)
@@ -389,11 +386,23 @@ fn validate_restore_target(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("回收站元数据缺少原始路径".to_string());
     }
+    if path.to_string_lossy().chars().any(|c| c.is_control()) {
+        return Err("已阻止包含非法控制字符的还原路径".to_string());
+    }
     if is_unc_or_device_path(path) {
         return Err("已阻止还原到远程 UNC 或设备路径".to_string());
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("已阻止包含上级目录遍历 (..) 的不安全还原路径".to_string());
+    }
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            let s = seg.to_string_lossy();
+            let stem = s.split('.').next().unwrap_or(&s).trim_end();
+            if is_reserved_windows_device_name(stem) {
+                return Err("已阻止还原到 Windows 保留设备名路径".to_string());
+            }
+        }
     }
     if !path.is_absolute() {
         return Err("已阻止还原到非绝对路径".to_string());
@@ -471,7 +480,7 @@ pub fn restore_entry(entry: &RecycleEntry) -> Result<PathBuf, String> {
     }
     .map_err(|e| format!("还原「{}」失败: {e}", entry.original_name))?;
 
-    let _ = fs::remove_file(&entry.i_path);
+    let _ = safe_remove_path(&entry.i_path);
     #[cfg(not(test))]
     notify_shell_recycle_change(Some(&dest), Some(parent));
     Ok(dest)
@@ -883,5 +892,27 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_restore_target_rejects_control_chars_reserved_names_and_relative_paths() {
+        assert!(validate_restore_target(Path::new(r"C:\Users\Demo\report.txt")).is_ok());
+        for bad in [
+            "",
+            r"relative\path.txt",
+            r"\\evil\share\file.txt",
+            r"\\?\C:\Windows\win.ini",
+            r"C:\Users\Demo\..\escape.txt",
+            "C:\\Users\\Demo\\bad\nname.txt",
+            r"C:\Users\Demo\CON.txt",
+            r"C:\Users\NUL\file.txt",
+            r"C:\Users\Demo\COM1",
+            r"C:\",
+        ] {
+            assert!(
+                validate_restore_target(Path::new(bad)).is_err(),
+                "expected restore target rejection for {bad:?}"
+            );
+        }
     }
 }
