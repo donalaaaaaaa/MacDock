@@ -9,8 +9,38 @@ use crate::fs_engine::DriveKind;
 
 /// Maximum number of cached shell icons (strictly bounded LRU).
 pub const MAX_SHELL_ICONS: usize = 256;
+/// Maximum number of cached WIC image thumbnails (strictly bounded LRU).
+pub const MAX_THUMBNAILS: usize = 128;
 /// Maximum icon bitmap dimension accepted from Win32 GDI (prevents OOM/overflow on malformed icons).
 pub const MAX_ICON_DIM: u32 = 1024;
+/// Maximum decoded thumbnail dimension in pixels (`<= 96x96` premultiplied BGRA).
+pub const MAX_THUMB_DIM: u32 = 96;
+/// Maximum source image file size decoded for thumbnails (20 MB).
+pub const MAX_THUMB_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// Maximum source image dimension accepted before scaling (prevents decompression bombs).
+pub const MAX_THUMB_SRC_DIM: u32 = 32_768;
+
+/// Returns `true` for image formats supported by the WIC thumbnail decoder.
+pub fn is_supported_thumbnail_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|ext| matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp"))
+}
+
+/// Compute aspect-ratio-preserving thumbnail target dimensions bounded by `max_dim` (never upscaling).
+pub fn compute_thumbnail_fit(src_w: u32, src_h: u32, max_dim: u32) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 || max_dim == 0 || src_w > MAX_THUMB_SRC_DIM || src_h > MAX_THUMB_SRC_DIM {
+        return None;
+    }
+    if src_w <= max_dim && src_h <= max_dim {
+        return Some((src_w, src_h));
+    }
+    let scale = (max_dim as f64 / src_w as f64).min(max_dim as f64 / src_h as f64);
+    let dst_w = ((src_w as f64 * scale).round() as u32).clamp(1, max_dim);
+    let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_dim);
+    Some((dst_w, dst_h))
+}
 
 /// Validate Win32 icon bitmap dimensions and optional row stride, returning `(width, height, bgra_byte_len)`.
 pub fn checked_icon_buffer_len(
@@ -185,20 +215,27 @@ fn key_hash(key: &ShellIconKey) -> u64 {
 #[cfg(target_os = "windows")]
 mod win_extract {
     use super::*;
+    use std::os::windows::fs::MetadataExt;
     use std::sync::Arc;
     use macdock_glass::draw::hash_key;
     use tiny_skia::{IntSize, Pixmap};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{GENERIC_READ, HWND};
     use windows::Win32::Graphics::Gdi::{
         DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
         DIB_RGB_COLORS, HDC, HGDIOBJ,
     };
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
+        WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
     };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{
-        SHGetFileInfoW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
+        SHGetFileInfoW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON,
+        SHGFI_USEFILEATTRIBUTES,
     };
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
@@ -372,15 +409,107 @@ mod win_extract {
         }
     }
 
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct ThumbKey {
+        path_lc: String,
+        modified_filetime: u64,
+        size: u64,
+    }
+
+    fn thumb_key_hash(key: &ThumbKey) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        h.finish()
+    }
+
+    fn decode_wic_thumbnail(
+        factory: &IWICImagingFactory,
+        path: &Path,
+        max_dim: u32,
+    ) -> Option<(u32, u32, Pixmap)> {
+        if crate::fs_engine::is_unc_or_device_path(path) {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        // Reject directories, empty/oversized files (>20 MB), and reparse points (0x0400)
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_THUMB_FILE_BYTES {
+            return None;
+        }
+        if (meta.file_attributes() & 0x0400) != 0 {
+            return None;
+        }
+
+        let wpath = wide_z(&path.to_string_lossy());
+        unsafe {
+            let decoder = factory
+                .CreateDecoderFromFilename(
+                    PCWSTR(wpath.as_ptr()),
+                    None,
+                    GENERIC_READ,
+                    WICDecodeMetadataCacheOnDemand,
+                )
+                .ok()?;
+            let frame = decoder.GetFrame(0).ok()?;
+            let mut src_w = 0u32;
+            let mut src_h = 0u32;
+            frame.GetSize(&mut src_w, &mut src_h).ok()?;
+            let (dst_w, dst_h) = compute_thumbnail_fit(src_w, src_h, max_dim)?;
+
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(&frame, dst_w, dst_h, WICBitmapInterpolationModeFant)
+                .ok()?;
+
+            let converter = factory.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &scaler,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+
+            let stride = dst_w.checked_mul(4)?;
+            let byte_len = (stride as usize).checked_mul(dst_h as usize)?;
+            let mut bgra = vec![0u8; byte_len];
+            converter.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+
+            let sz = IntSize::from_wh(dst_w, dst_h)?;
+            let pm = Pixmap::from_vec(bgra, sz)?;
+            Some((dst_w, dst_h, pm))
+        }
+    }
+
     pub struct ShellIconCache {
         lru: BoundedLruCache<ShellIconKey, Option<(u64, Arc<Pixmap>)>>,
+        lru_large: BoundedLruCache<ShellIconKey, Option<(u64, Arc<Pixmap>)>>,
+        thumb_lru: BoundedLruCache<ThumbKey, Option<(u64, Arc<Pixmap>)>>,
+        wic_factory: Option<IWICImagingFactory>,
+        wic_init_attempted: bool,
     }
 
     impl ShellIconCache {
         pub fn new() -> Self {
             Self {
                 lru: BoundedLruCache::new(MAX_SHELL_ICONS),
+                lru_large: BoundedLruCache::new(MAX_SHELL_ICONS),
+                thumb_lru: BoundedLruCache::new(MAX_THUMBNAILS),
+                wic_factory: None,
+                wic_init_attempted: false,
             }
+        }
+
+        fn ensure_wic_factory(&mut self) -> Option<&IWICImagingFactory> {
+            if !self.wic_init_attempted {
+                self.wic_init_attempted = true;
+                self.wic_factory = unsafe {
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+                };
+            }
+            self.wic_factory.as_ref()
         }
 
         pub fn get_for_entry_budgeted(
@@ -397,19 +526,84 @@ mod win_extract {
                 return (None, true);
             }
             *remaining_budget -= 1;
-            (self.get_for_entry(is_dir, path), false)
+            (self.get_for_entry_with_size(is_dir, path, false), false)
+        }
+
+        pub fn get_for_entry_large_budgeted(
+            &mut self,
+            is_dir: bool,
+            path: &Path,
+            remaining_budget: &mut usize,
+        ) -> (Option<(u64, Arc<Pixmap>)>, bool) {
+            let key = icon_key_for_entry(is_dir, path);
+            if let Some(cached) = self.lru_large.get(&key) {
+                return (cached.clone(), false);
+            }
+            if *remaining_budget == 0 {
+                return (None, true);
+            }
+            *remaining_budget -= 1;
+            (self.get_for_entry_with_size(is_dir, path, true), false)
+        }
+
+        pub fn get_thumbnail_budgeted(
+            &mut self,
+            path: &Path,
+            modified_filetime: u64,
+            size: u64,
+            remaining_budget: &mut usize,
+        ) -> (Option<(u64, Arc<Pixmap>)>, bool) {
+            if !is_supported_thumbnail_ext(path) || size == 0 || size > MAX_THUMB_FILE_BYTES {
+                return (None, false);
+            }
+            let key = ThumbKey {
+                path_lc: path.to_string_lossy().to_ascii_lowercase(),
+                modified_filetime,
+                size,
+            };
+            if let Some(cached) = self.thumb_lru.get(&key) {
+                return (cached.clone(), false);
+            }
+            if *remaining_budget == 0 {
+                return (None, true);
+            }
+            *remaining_budget -= 1;
+
+            let decoded = self
+                .ensure_wic_factory()
+                .and_then(|fac| decode_wic_thumbnail(fac, path, MAX_THUMB_DIM))
+                .map(|(w, h, pm)| {
+                    let hkey = hash_key("me_thm", &[thumb_key_hash(&key), w as u64, h as u64]);
+                    (hkey, Arc::new(pm))
+                });
+            self.thumb_lru.insert(key, decoded.clone());
+            (decoded, false)
         }
 
         pub fn get_for_entry(&mut self, is_dir: bool, path: &Path) -> Option<(u64, Arc<Pixmap>)> {
+            self.get_for_entry_with_size(is_dir, path, false)
+        }
+
+        fn get_for_entry_with_size(
+            &mut self,
+            is_dir: bool,
+            path: &Path,
+            large: bool,
+        ) -> Option<(u64, Arc<Pixmap>)> {
             let key = icon_key_for_entry(is_dir, path);
-            if let Some(cached) = self.lru.get(&key) {
+            if large {
+                if let Some(cached) = self.lru_large.get(&key) {
+                    return cached.clone();
+                }
+            } else if let Some(cached) = self.lru.get(&key) {
                 return cached.clone();
             }
+            let size_flag = if large { SHGFI_LARGEICON } else { SHGFI_SMALLICON };
             let extracted = match &key {
                 ShellIconKey::Folder => query_shgfi_icon(
                     "folder",
                     FILE_ATTRIBUTE_DIRECTORY,
-                    SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+                    SHGFI_ICON | size_flag | SHGFI_USEFILEATTRIBUTES,
                 ),
                 ShellIconKey::Extension(ext) => {
                     let probe = if ext.is_empty() {
@@ -420,18 +614,18 @@ mod win_extract {
                     query_shgfi_icon(
                         &probe,
                         FILE_ATTRIBUTE_NORMAL,
-                        SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+                        SHGFI_ICON | size_flag | SHGFI_USEFILEATTRIBUTES,
                     )
                 }
                 ShellIconKey::UniquePath(_) => {
                     let path_s = path.to_string_lossy();
-                    query_shgfi_icon(&path_s, FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_ICON | SHGFI_SMALLICON).or_else(
+                    query_shgfi_icon(&path_s, FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_ICON | size_flag).or_else(
                         || {
                             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("exe");
                             query_shgfi_icon(
                                 &format!("file.{ext}"),
                                 FILE_ATTRIBUTE_NORMAL,
-                                SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+                                SHGFI_ICON | size_flag | SHGFI_USEFILEATTRIBUTES,
                             )
                         },
                     )
@@ -439,10 +633,15 @@ mod win_extract {
                 ShellIconKey::Drive(_) => None,
             }
             .map(|(w, h, pm)| {
-                let hkey = hash_key("me_ico", &[key_hash(&key), w as u64, h as u64]);
+                let tag = if large { "me_ico_lg" } else { "me_ico" };
+                let hkey = hash_key(tag, &[key_hash(&key), w as u64, h as u64]);
                 (hkey, Arc::new(pm))
             });
-            self.lru.insert(key, extracted.clone());
+            if large {
+                self.lru_large.insert(key, extracted.clone());
+            } else {
+                self.lru.insert(key, extracted.clone());
+            }
             extracted
         }
 
@@ -563,5 +762,25 @@ mod tests {
         assert_eq!(checked_icon_buffer_len(32, 32, Some(64), Some(32)), None);
         assert_eq!(checked_icon_buffer_len(32, 32, Some(0), Some(32)), None);
         assert_eq!(checked_icon_buffer_len(32, 32, Some(128), Some(0)), None);
+    }
+
+    #[test]
+    fn thumbnail_ext_filter_and_aspect_ratio_fit_work() {
+        for ok in ["a.png", "b.JPG", "c.jpeg", "d.bmp", "e.Gif", "f.webp"] {
+            assert!(is_supported_thumbnail_ext(Path::new(ok)), "expected supported: {ok}");
+        }
+        for no in ["a.txt", "b.pdf", "c.svg", "d.ico", "README"] {
+            assert!(!is_supported_thumbnail_ext(Path::new(no)), "expected unsupported: {no}");
+        }
+
+        // Preserve aspect ratio without upscaling
+        assert_eq!(compute_thumbnail_fit(64, 48, 96), Some((64, 48)));
+        assert_eq!(compute_thumbnail_fit(1920, 1080, 96), Some((96, 54)));
+        assert_eq!(compute_thumbnail_fit(1080, 1920, 96), Some((54, 96)));
+        assert_eq!(compute_thumbnail_fit(4000, 10, 96), Some((96, 1)));
+        // Reject degenerate/oversized dimensions
+        assert_eq!(compute_thumbnail_fit(0, 100, 96), None);
+        assert_eq!(compute_thumbnail_fit(100, 0, 96), None);
+        assert_eq!(compute_thumbnail_fit(MAX_THUMB_SRC_DIM + 1, 100, 96), None);
     }
 }

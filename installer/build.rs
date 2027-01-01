@@ -3,9 +3,7 @@ use embed_manifest::{embed_manifest, new_manifest};
 use std::env;
 #[cfg(windows)]
 use std::fs;
-#[cfg(windows)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
 
@@ -24,14 +22,8 @@ fn parse_pkg_version() -> (String, u16, u16, u16) {
     (pkg_ver, v1, v2, v3)
 }
 
-fn resolve_payload_exe(root_dir: &PathBuf) -> PathBuf {
-    if let Some(explicit) = env::var_os("MACDOCK_PAYLOAD_EXE") {
-        let p = PathBuf::from(explicit);
-        if !p.as_os_str().is_empty() {
-            return p;
-        }
-    }
-    let target_dir = match env::var_os("CARGO_TARGET_DIR") {
+fn resolve_target_dir(root_dir: &Path) -> PathBuf {
+    match env::var_os("CARGO_TARGET_DIR") {
         Some(dir) if !dir.is_empty() => {
             let p = PathBuf::from(dir);
             if p.is_absolute() {
@@ -41,8 +33,17 @@ fn resolve_payload_exe(root_dir: &PathBuf) -> PathBuf {
             }
         }
         _ => root_dir.join("target"),
-    };
-    target_dir.join("release").join("winbar-a.exe")
+    }
+}
+
+fn resolve_payload_exe(root_dir: &Path, env_var: &str, default_bin: &str) -> PathBuf {
+    if let Some(explicit) = env::var_os(env_var) {
+        let p = PathBuf::from(explicit);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    resolve_target_dir(root_dir).join("release").join(default_bin)
 }
 
 #[cfg(windows)]
@@ -137,20 +138,41 @@ END
 fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let root_dir = manifest_dir.parent().expect("workspace root").to_path_buf();
-    let payload_exe = resolve_payload_exe(&root_dir);
 
-    println!("cargo:rerun-if-env-changed=MACDOCK_PAYLOAD_EXE");
+    const PAYLOADS: [(&str, &str, &str); 4] = [
+        ("MACDOCK_PAYLOAD_EXE", "winbar-a.exe", "MACDOCK_EMBED_EXE"),
+        (
+            "MACDOCK_PAYLOAD_TASKMGR_EXE",
+            "mactaskmgr.exe",
+            "MACDOCK_EMBED_TASKMGR_EXE",
+        ),
+        (
+            "MACDOCK_PAYLOAD_EXPLORER_EXE",
+            "macexplorer.exe",
+            "MACDOCK_EMBED_EXPLORER_EXE",
+        ),
+        (
+            "MACDOCK_PAYLOAD_IFEO_SHIM_EXE",
+            "macdock-ifeo-shim.exe",
+            "MACDOCK_EMBED_IFEO_SHIM_EXE",
+        ),
+    ];
+
     println!("cargo:rerun-if-env-changed=CARGO_TARGET_DIR");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
-    println!("cargo:rerun-if-changed={}", payload_exe.display());
     println!("cargo:rerun-if-changed=build.rs");
 
-    assert!(
-        payload_exe.is_file(),
-        "Payload binary not found at {}. Run `cargo build --release` first.",
-        payload_exe.display()
-    );
-    println!("cargo:rustc-env=MACDOCK_EMBED_EXE={}", payload_exe.display());
+    for (env_var, default_bin, emit_var) in PAYLOADS {
+        println!("cargo:rerun-if-env-changed={env_var}");
+        let payload_exe = resolve_payload_exe(&root_dir, env_var, default_bin);
+        println!("cargo:rerun-if-changed={}", payload_exe.display());
+        assert!(
+            payload_exe.is_file(),
+            "Payload binary ({default_bin}) not found at {}. Run `cargo build --release -p winbar-a -p mactaskmgr -p macexplorer -p macdock-ifeo-shim` first.",
+            payload_exe.display()
+        );
+        println!("cargo:rustc-env={emit_var}={}", payload_exe.display());
+    }
 
     if env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let target = env::var("TARGET").unwrap_or_default();

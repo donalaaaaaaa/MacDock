@@ -59,12 +59,53 @@ const APP_NAME: &str = "MacDock";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const PAYLOAD_EXE: &[u8] = include_bytes!(env!("MACDOCK_EMBED_EXE"));
+const PAYLOAD_TASKMGR_EXE: &[u8] = include_bytes!(env!("MACDOCK_EMBED_TASKMGR_EXE"));
+const PAYLOAD_EXPLORER_EXE: &[u8] = include_bytes!(env!("MACDOCK_EMBED_EXPLORER_EXE"));
+const PAYLOAD_IFEO_SHIM_EXE: &[u8] = include_bytes!(env!("MACDOCK_EMBED_IFEO_SHIM_EXE"));
 const PAYLOAD_NILESOFT_SHELL: &[u8] = include_bytes!("../../nilesoft/shell.nss");
 const PAYLOAD_NILESOFT_THEME: &[u8] = include_bytes!("../../nilesoft/theme.nss");
 const PAYLOAD_NILESOFT_MODIFY: &[u8] = include_bytes!("../../nilesoft/modify.nss");
 const PAYLOAD_NILESOFT_ARCHIVE: &[u8] = include_bytes!("../../nilesoft/archive.nss");
 const PAYLOAD_GUIDE_MD: &str = include_str!("../../docs/使用说明.md");
 const RESTORE_CMD: &str = "@echo off\r\nchcp 65001 >nul\r\n\"%~dp0MacDock.exe\" --restore\r\necho Windows 11 原生任务栏已恢复。\r\ntimeout /t 2 >nul\r\n";
+
+fn installed_payload_filenames() -> [&'static str; 4] {
+    [
+        "MacDock.exe",
+        "MacTaskMgr.exe",
+        "MacExplorer.exe",
+        "macdock-ifeo-shim.exe",
+    ]
+}
+
+fn installed_payload_binaries() -> [(&'static str, &'static [u8]); 4] {
+    let names = installed_payload_filenames();
+    [
+        (names[0], PAYLOAD_EXE),
+        (names[1], PAYLOAD_TASKMGR_EXE),
+        (names[2], PAYLOAD_EXPLORER_EXE),
+        (names[3], PAYLOAD_IFEO_SHIM_EXE),
+    ]
+}
+
+fn estimated_install_size_kb(uninst_bytes: usize) -> u32 {
+    let bins_bytes: usize = installed_payload_binaries()
+        .iter()
+        .map(|(_, data)| data.len())
+        .sum();
+    let extra_bytes = PAYLOAD_NILESOFT_SHELL.len()
+        + PAYLOAD_NILESOFT_THEME.len()
+        + PAYLOAD_NILESOFT_MODIFY.len()
+        + PAYLOAD_NILESOFT_ARCHIVE.len()
+        + PAYLOAD_GUIDE_MD.len()
+        + RESTORE_CMD.len()
+        + macdock_ipc::ifeo::generate_offline_recovery_reg().len();
+    bins_bytes
+        .saturating_add(uninst_bytes)
+        .saturating_add(extra_bytes)
+        .div_ceil(1024)
+        .min(u32::MAX as usize) as u32
+}
 
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: PCWSTR = w!("MacDock");
@@ -833,7 +874,9 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
     ensure_not_reparse_point(&nilesoft_dir)?;
 
     let exe_dst = opts.dir.join("MacDock.exe");
-    write_file_retry(&exe_dst, PAYLOAD_EXE)?;
+    for (filename, data) in installed_payload_binaries() {
+        write_file_retry(&opts.dir.join(filename), data)?;
+    }
     write_file_retry(&nilesoft_dir.join("shell.nss"), PAYLOAD_NILESOFT_SHELL)?;
     write_file_retry(&nilesoft_dir.join("theme.nss"), PAYLOAD_NILESOFT_THEME)?;
     write_file_retry(&nilesoft_dir.join("modify.nss"), PAYLOAD_NILESOFT_MODIFY)?;
@@ -847,13 +890,23 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
 
     // Copy self as Uninstall.exe inside the install directory
     let uninst_dst = opts.dir.join("Uninstall.exe");
+    let mut uninst_bytes = 0usize;
     if let Ok(cur_exe) = std::env::current_exe() {
         let same_file = fs::canonicalize(&cur_exe).ok() == fs::canonicalize(&uninst_dst).ok();
         if !same_file {
             if let Ok(self_bytes) = fs::read(&cur_exe) {
-                let _ = write_file_retry(&uninst_dst, &self_bytes);
+                if write_file_retry(&uninst_dst, &self_bytes).is_ok() {
+                    uninst_bytes = self_bytes.len();
+                }
             }
+        } else if let Ok(meta) = fs::metadata(&uninst_dst) {
+            uninst_bytes = meta.len() as usize;
         }
+    }
+    if uninst_bytes == 0 {
+        uninst_bytes = fs::metadata(&uninst_dst)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
     }
 
     if opts.desktop_shortcut {
@@ -946,7 +999,7 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
             .ok()
             .map_err(|e| format!("注册卸载信息失败: {e}"))?;
 
-            let total_kb = ((PAYLOAD_EXE.len() * 2 + 65536) / 1024) as u32;
+            let total_kb = estimated_install_size_kb(uninst_bytes);
             let _ = write_reg_sz(hkey, w!("DisplayName"), APP_NAME);
             let _ = write_reg_sz(hkey, w!("DisplayVersion"), APP_VERSION);
             let _ = write_reg_sz(hkey, w!("Publisher"), "MacDock");
@@ -2065,5 +2118,52 @@ mod tests {
             cleared_drive: true,
         };
         assert!(check_explorer_l2_disable_result(Ok(ok_l2)).is_none());
+    }
+
+    #[test]
+    fn installed_payloads_and_estimated_size_cover_all_four_binaries() {
+        let names = installed_payload_filenames();
+        assert_eq!(
+            names,
+            [
+                "MacDock.exe",
+                "MacTaskMgr.exe",
+                "MacExplorer.exe",
+                "macdock-ifeo-shim.exe",
+            ]
+        );
+        for name in names {
+            assert!(
+                UNINSTALL_ALLOWLIST_FILES.contains(&name),
+                "installed payload {name} must be listed in UNINSTALL_ALLOWLIST_FILES"
+            );
+        }
+
+        let binaries = installed_payload_binaries();
+        for (name, bytes) in binaries {
+            assert!(
+                bytes.len() > 2 && &bytes[..2] == b"MZ",
+                "embedded payload {name} must be a valid PE binary"
+            );
+        }
+
+        let all_bins_bytes: usize = binaries.iter().map(|(_, data)| data.len()).sum();
+        let extra_bytes = PAYLOAD_NILESOFT_SHELL.len()
+            + PAYLOAD_NILESOFT_THEME.len()
+            + PAYLOAD_NILESOFT_MODIFY.len()
+            + PAYLOAD_NILESOFT_ARCHIVE.len()
+            + PAYLOAD_GUIDE_MD.len()
+            + RESTORE_CMD.len()
+            + macdock_ipc::ifeo::generate_offline_recovery_reg().len();
+
+        let base_kb = estimated_install_size_kb(0);
+        assert_eq!(base_kb, (all_bins_bytes + extra_bytes).div_ceil(1024) as u32);
+        assert!(base_kb > (PAYLOAD_EXE.len() / 1024) as u32);
+
+        let sample_uninst_bytes = 512 * 1024;
+        assert_eq!(
+            estimated_install_size_kb(sample_uninst_bytes),
+            (all_bins_bytes + extra_bytes + sample_uninst_bytes).div_ceil(1024) as u32
+        );
     }
 }

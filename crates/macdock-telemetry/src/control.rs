@@ -25,21 +25,37 @@ use windows::Win32::System::SystemInformation::{
     GetSystemWindowsDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, ProcessPowerThrottling,
-    QueryFullProcessImageNameW, ResumeThread, SetPriorityClass, SetProcessAffinityMask, SetProcessInformation,
-    TerminateProcess, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED,
-    DEBUG_ONLY_THIS_PROCESS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
-    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    CreateProcessW, GetCurrentProcess, GetPriorityClass, GetProcessTimes, OpenProcess, OpenProcessToken,
+    ProcessPowerThrottling, QueryFullProcessImageNameW, ResumeThread, SetPriorityClass, SetProcessAffinityMask,
+    SetProcessInformation, TerminateProcess, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
+    CREATE_SUSPENDED, DEBUG_ONLY_THIS_PROCESS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, STARTUPINFOW,
+    PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, REALTIME_PRIORITY_CLASS,
+    STARTUPINFOW,
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO, SW_SHOWNORMAL};
+
+const CF_UNICODETEXT: u32 = 13;
+const GMEM_MOVEABLE: u32 = 0x0002;
 
 #[link(name = "kernel32")]
 extern "system" {
     fn DebugSetProcessKillOnExit(kill_on_exit: i32) -> i32;
     fn DebugActiveProcessStop(dw_process_id: u32) -> i32;
+    fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut core::ffi::c_void;
+    fn GlobalLock(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn GlobalUnlock(h_mem: *mut core::ffi::c_void) -> i32;
+    fn GlobalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn OpenClipboard(hwnd_new_owner: *mut core::ffi::c_void) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(u_format: u32, h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn CloseClipboard() -> i32;
 }
 
 use crate::process::{is_windows_system_process, ProcessEntry};
@@ -750,14 +766,15 @@ pub fn extract_exe_icon_bgra(exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-/// Process priority classes exposed for safe `SetPriorityClass` adjustments.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Process priority classes exposed for safe `GetPriorityClass` / `SetPriorityClass` queries & adjustments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProcessPriority {
     Idle,
     BelowNormal,
     Normal,
     AboveNormal,
     High,
+    Realtime,
 }
 
 impl ProcessPriority {
@@ -768,7 +785,88 @@ impl ProcessPriority {
             ProcessPriority::Normal => NORMAL_PRIORITY_CLASS,
             ProcessPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
             ProcessPriority::High => HIGH_PRIORITY_CLASS,
+            ProcessPriority::Realtime => REALTIME_PRIORITY_CLASS,
         }
+    }
+
+    /// Map a raw Win32 priority class value returned by `GetPriorityClass` to `ProcessPriority`.
+    pub fn from_win32_class(raw: u32) -> Option<Self> {
+        match raw {
+            x if x == IDLE_PRIORITY_CLASS.0 => Some(ProcessPriority::Idle),
+            x if x == BELOW_NORMAL_PRIORITY_CLASS.0 => Some(ProcessPriority::BelowNormal),
+            x if x == NORMAL_PRIORITY_CLASS.0 => Some(ProcessPriority::Normal),
+            x if x == ABOVE_NORMAL_PRIORITY_CLASS.0 => Some(ProcessPriority::AboveNormal),
+            x if x == HIGH_PRIORITY_CLASS.0 => Some(ProcessPriority::High),
+            x if x == REALTIME_PRIORITY_CLASS.0 => Some(ProcessPriority::Realtime),
+            _ => None,
+        }
+    }
+
+    /// Concise localized Chinese display label for Task Manager UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            ProcessPriority::Idle => "低",
+            ProcessPriority::BelowNormal => "低于正常",
+            ProcessPriority::Normal => "正常",
+            ProcessPriority::AboveNormal => "高于正常",
+            ProcessPriority::High => "高",
+            ProcessPriority::Realtime => "实时",
+        }
+    }
+}
+
+/// Query the scheduling priority class of `pid` using `PROCESS_QUERY_LIMITED_INFORMATION`.
+pub fn query_process_priority(pid: u32) -> Option<ProcessPriority> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let cls = GetPriorityClass(h);
+        let _ = CloseHandle(h);
+        if cls == 0 {
+            None
+        } else {
+            ProcessPriority::from_win32_class(cls)
+        }
+    }
+}
+
+/// Copy UTF-8 text to the Windows clipboard as `CF_UNICODETEXT` with zero external crate dependencies.
+pub fn copy_text_to_clipboard(text: &str) -> bool {
+    let wide = wide_z(text);
+    let byte_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
+    unsafe {
+        if OpenClipboard(core::ptr::null_mut()) == 0 {
+            return false;
+        }
+        if EmptyClipboard() == 0 {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return false;
+        }
+        core::ptr::copy_nonoverlapping(wide.as_ptr(), ptr.cast::<u16>(), wide.len());
+        let _ = GlobalUnlock(hmem);
+
+        let res = SetClipboardData(CF_UNICODETEXT, hmem);
+        if res.is_null() {
+            let _ = GlobalFree(hmem);
+            let _ = CloseClipboard();
+            return false;
+        }
+        // Ownership of `hmem` transfers to the OS clipboard on success; never call GlobalFree here.
+        let _ = CloseClipboard();
+        true
     }
 }
 
@@ -1244,5 +1342,38 @@ mod tests {
                 "expected candidate to be rejected: {candidate}"
             );
         }
+    }
+
+    #[test]
+    fn process_priority_win32_mapping_labels_and_ordering() {
+        let cases = [
+            (IDLE_PRIORITY_CLASS, ProcessPriority::Idle, "低"),
+            (BELOW_NORMAL_PRIORITY_CLASS, ProcessPriority::BelowNormal, "低于正常"),
+            (NORMAL_PRIORITY_CLASS, ProcessPriority::Normal, "正常"),
+            (ABOVE_NORMAL_PRIORITY_CLASS, ProcessPriority::AboveNormal, "高于正常"),
+            (HIGH_PRIORITY_CLASS, ProcessPriority::High, "高"),
+            (REALTIME_PRIORITY_CLASS, ProcessPriority::Realtime, "实时"),
+        ];
+
+        for (win_flag, expected, expected_label) in cases {
+            assert_eq!(ProcessPriority::from_win32_class(win_flag.0), Some(expected));
+            assert_eq!(expected.to_win32_flag(), win_flag);
+            assert_eq!(expected.label(), expected_label);
+        }
+
+        assert_eq!(ProcessPriority::from_win32_class(0), None);
+        assert_eq!(ProcessPriority::from_win32_class(0xDEAD_BEEF), None);
+
+        assert!(ProcessPriority::Idle < ProcessPriority::BelowNormal);
+        assert!(ProcessPriority::BelowNormal < ProcessPriority::Normal);
+        assert!(ProcessPriority::Normal < ProcessPriority::AboveNormal);
+        assert!(ProcessPriority::AboveNormal < ProcessPriority::High);
+        assert!(ProcessPriority::High < ProcessPriority::Realtime);
+    }
+
+    #[test]
+    fn query_process_priority_handles_idle_and_self_pid() {
+        assert_eq!(query_process_priority(0), None);
+        assert!(query_process_priority(std::process::id()).is_some());
     }
 }

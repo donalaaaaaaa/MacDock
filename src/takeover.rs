@@ -20,8 +20,8 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, MessageBoxW, HMENU, MB_ICONERROR, MB_OK, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_HIDE,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, MessageBoxW, HMENU, MB_ICONERROR, MB_ICONINFORMATION,
+    MB_OK, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_HIDE,
 };
 
 use crate::{config, find_companion_exe_in, find_macexplorer_exe, find_mactaskmgr_exe};
@@ -29,6 +29,7 @@ use crate::{config, find_companion_exe_in, find_macexplorer_exe, find_mactaskmgr
 pub const CMD_TOGGLE_IFEO_L2: u32 = 210;
 pub const CMD_TOGGLE_EXPLORER_L2: u32 = 211;
 pub const CMD_SYNC_IFEO_FILES: u32 = 212;
+pub const CMD_SYNC_NILESOFT: u32 = 213;
 
 const ERROR_CANCELLED: u32 = 1223;
 const IFEO_SUBDIR_NAME: &str = "MacDock";
@@ -529,6 +530,142 @@ pub fn emergency_disable_all_l2(allow_elevate: bool, show_ui_errors: bool) {
     }
 }
 
+const NILESOFT_IMPORT_FILES: &[&str] = &["theme.nss", "modify.nss", "archive.nss"];
+
+fn find_nilesoft_install_dir_in(roots: &[PathBuf]) -> Option<PathBuf> {
+    for root in roots {
+        let cand = root.join("Nilesoft Shell");
+        if cand.is_dir()
+            && !is_reparse_point(&cand)
+            && (cand.join("shell.exe").is_file() || cand.join("shell.dll").is_file())
+        {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub fn find_nilesoft_install_dir() -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    for key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(v) = std::env::var_os(key).filter(|s| !s.is_empty()) {
+            roots.push(PathBuf::from(v));
+        }
+    }
+    if roots.is_empty() {
+        roots.push(PathBuf::from(r"C:\Program Files"));
+    }
+    find_nilesoft_install_dir_in(&roots)
+}
+
+fn find_nilesoft_preset_dir_in(exe_dir: &Path) -> Option<PathBuf> {
+    let mut cands = vec![exe_dir.join("nilesoft")];
+    if let Some(p) = exe_dir.parent() {
+        cands.push(p.join("nilesoft"));
+        if let Some(gp) = p.parent() {
+            cands.push(gp.join("nilesoft"));
+        }
+    }
+    cands
+        .into_iter()
+        .find(|d| d.is_dir() && !is_reparse_point(d) && d.join("shell.nss").is_file())
+}
+
+pub fn find_nilesoft_preset_dir() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    find_nilesoft_preset_dir_in(&dir)
+}
+
+fn copy_nilesoft_file_with_backup(src: &Path, dst: &Path) -> Result<(), String> {
+    if is_reparse_point(src) {
+        return Err(format!("拒绝读取符号链接：{}", src.display()));
+    }
+    if dst.exists() && is_reparse_point(dst) {
+        return Err(format!("拒绝覆盖符号链接：{}", dst.display()));
+    }
+    if let Some(parent) = dst.parent() {
+        if is_reparse_point(parent) {
+            return Err(format!("拒绝写入重解析点目录：{}", parent.display()));
+        }
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录 {} 失败：{e}", parent.display()))?;
+    }
+    if dst.is_file() {
+        let bak = dst.with_extension("nss.macdock.bak");
+        if !bak.exists() {
+            let _ = fs::copy(dst, &bak);
+        }
+    }
+    let data = fs::read(src).map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
+    config::atomic_write_file(dst, &data)
+        .map_err(|e| format!("写入 {} 失败：{e}", dst.display()))
+}
+
+fn sync_nilesoft_presets_direct(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    let src_dir = validate_safe_dir_arg(src_dir)?;
+    let dst_dir = validate_safe_dir_arg(dst_dir)?;
+    if !src_dir.join("shell.nss").is_file() {
+        return Err(format!("源预设目录缺少 shell.nss：{}", src_dir.display()));
+    }
+    copy_nilesoft_file_with_backup(&src_dir.join("shell.nss"), &dst_dir.join("shell.nss"))?;
+    let imports_dst = dst_dir.join("imports");
+    if imports_dst.exists() && is_reparse_point(&imports_dst) {
+        return Err(format!("Nilesoft imports 目录是重解析点：{}", imports_dst.display()));
+    }
+    for name in NILESOFT_IMPORT_FILES {
+        let s = src_dir.join(name);
+        if s.is_file() {
+            copy_nilesoft_file_with_backup(&s, &imports_dst.join(name))?;
+        }
+    }
+    // Reload Nilesoft Shell silently if shell.exe is present in dst_dir.
+    let shell_exe = dst_dir.join("shell.exe");
+    if shell_exe.is_file() && !is_reparse_point(&shell_exe) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new(&shell_exe)
+            .arg("-r")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    Ok(())
+}
+
+pub fn sync_nilesoft_presets_flow(
+    src_override: Option<PathBuf>,
+    dst_override: Option<PathBuf>,
+    allow_elevate: bool,
+) -> Result<PathBuf, String> {
+    let src_dir = src_override
+        .or_else(find_nilesoft_preset_dir)
+        .ok_or_else(|| "未找到 MacDock 配套 nilesoft 预设目录（缺少 shell.nss）".to_string())?;
+    let dst_dir = dst_override
+        .or_else(find_nilesoft_install_dir)
+        .ok_or_else(|| {
+            "未检测到本机安装的 Nilesoft Shell（如 C:\\Program Files\\Nilesoft Shell）。\n请先安装 Nilesoft Shell 后再点击同步。".to_string()
+        })?;
+
+    let src_dir = validate_safe_dir_arg(&src_dir)?;
+    let dst_dir = validate_safe_dir_arg(&dst_dir)?;
+
+    if is_elevated() {
+        sync_nilesoft_presets_direct(&src_dir, &dst_dir)?;
+        return Ok(dst_dir);
+    }
+    if !allow_elevate {
+        return Err(format!("写入 {} 需要管理员权限", dst_dir.display()));
+    }
+
+    let mut parts = vec!["--sync-nilesoft".to_string(), "--no-elevate".to_string()];
+    if config::is_portable_mode() {
+        parts.push("--portable".to_string());
+    }
+    parts.push(format!("--nilesoft-src={}", quote_cli_arg(&src_dir.to_string_lossy())?));
+    parts.push(format!("--nilesoft-dst={}", quote_cli_arg(&dst_dir.to_string_lossy())?));
+
+    run_elevated_self(&parts.join(" "))?;
+    Ok(dst_dir)
+}
+
 pub fn print_takeover_status() {
     let ifeo = macdock_ipc::ifeo::read_taskmgr_ifeo_status();
     let exp = macdock_ipc::explorer_l2::read_explorer_l2_status();
@@ -576,6 +713,11 @@ pub fn print_takeover_status() {
     println!(
         "  Detected IFEO shim       : {:?}",
         find_ifeo_shim_exe()
+    );
+    println!(
+        "Nilesoft Shell detected    : {:?} (presets={:?})",
+        find_nilesoft_install_dir(),
+        find_nilesoft_preset_dir()
     );
 }
 
@@ -643,7 +785,34 @@ pub fn handle_cli_args(args: &[String]) -> Option<i32> {
             }
         };
     }
+    if args.iter().any(|a| a == "--sync-nilesoft") {
+        let src = parse_flag_value(args, "--nilesoft-src").map(PathBuf::from);
+        let dst = parse_flag_value(args, "--nilesoft-dst").map(PathBuf::from);
+        return match sync_nilesoft_presets_flow(src, dst, !no_elevate) {
+            Ok(dir) => {
+                println!("WinBarA: Nilesoft dark glass presets synced to {}.", dir.display());
+                Some(0)
+            }
+            Err(e) => {
+                eprintln!("WinBarA: --sync-nilesoft failed: {e}");
+                Some(1)
+            }
+        };
+    }
     None
+}
+
+fn show_info_dialog(title: &str, body: &str) {
+    let w_title = wide_z(title);
+    let w_body = wide_z(body);
+    unsafe {
+        let _ = MessageBoxW(
+            HWND::default(),
+            PCWSTR(w_body.as_ptr()),
+            PCWSTR(w_title.as_ptr()),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
 }
 
 fn show_error_dialog(title: &str, body: &str) {
@@ -690,6 +859,12 @@ pub unsafe fn append_takeover_submenu(parent_menu: HMENU) {
         CMD_SYNC_IFEO_FILES as usize,
         w!("同步任务管理器副本到 Program Files"),
     );
+    let _ = AppendMenuW(
+        sub,
+        MF_STRING,
+        CMD_SYNC_NILESOFT as usize,
+        w!("同步 Nilesoft 右键暗玻璃预设"),
+    );
 
     if AppendMenuW(parent_menu, MF_POPUP, sub.0 as usize, w!("系统接管")).is_err() {
         let _ = DestroyMenu(sub);
@@ -719,6 +894,21 @@ pub fn handle_menu_cmd(cmd: u32) -> bool {
                 if let Err(e) = enable_ifeo_flow(None, None, None, true) {
                     show_error_dialog("同步任务管理器 IFEO 副本", &e);
                 }
+            });
+            true
+        }
+        CMD_SYNC_NILESOFT => {
+            std::thread::spawn(move || match sync_nilesoft_presets_flow(None, None, true) {
+                Ok(dir) => {
+                    show_info_dialog(
+                        "Nilesoft 右键暗玻璃预设",
+                        &format!(
+                            "已同步暗玻璃右键预设到：\n{}\n\n原配置已备份为 *.nss.macdock.bak；如菜单未立即刷新，请按 Ctrl + 右键重载。",
+                            dir.display()
+                        ),
+                    );
+                }
+                Err(e) => show_error_dialog("同步 Nilesoft 右键预设", &e),
             });
             true
         }
@@ -794,6 +984,43 @@ mod tests {
         let colocated = dock_dir.join(SHIM_EXE_NAME);
         fs::write(&colocated, b"local").unwrap();
         assert_eq!(find_ifeo_shim_exe_in(&dock_dir, None, &pf_dir), Some(colocated));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_nilesoft_presets_direct_writes_files_and_backs_up_originals_once() {
+        let root = std::env::temp_dir().join(format!("macdock_nilesoft_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src_nilesoft");
+        let dst = root.join("dst_nilesoft");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(dst.join("imports")).unwrap();
+
+        fs::write(src.join("shell.nss"), b"new_shell").unwrap();
+        fs::write(src.join("theme.nss"), b"new_theme").unwrap();
+        fs::write(src.join("modify.nss"), b"new_modify").unwrap();
+        fs::write(src.join("archive.nss"), b"new_archive").unwrap();
+
+        fs::write(dst.join("shell.nss"), b"orig_shell").unwrap();
+        fs::write(dst.join("imports").join("theme.nss"), b"orig_theme").unwrap();
+
+        sync_nilesoft_presets_direct(&src, &dst).unwrap();
+        assert_eq!(fs::read(dst.join("shell.nss")).unwrap(), b"new_shell");
+        assert_eq!(fs::read(dst.join("shell.nss.macdock.bak")).unwrap(), b"orig_shell");
+        assert_eq!(fs::read(dst.join("imports").join("theme.nss")).unwrap(), b"new_theme");
+        assert_eq!(
+            fs::read(dst.join("imports").join("theme.nss.macdock.bak")).unwrap(),
+            b"orig_theme"
+        );
+        assert_eq!(fs::read(dst.join("imports").join("modify.nss")).unwrap(), b"new_modify");
+        assert_eq!(fs::read(dst.join("imports").join("archive.nss")).unwrap(), b"new_archive");
+
+        // Second sync must NOT overwrite the first original backup.
+        fs::write(src.join("shell.nss"), b"newer_shell").unwrap();
+        sync_nilesoft_presets_direct(&src, &dst).unwrap();
+        assert_eq!(fs::read(dst.join("shell.nss")).unwrap(), b"newer_shell");
+        assert_eq!(fs::read(dst.join("shell.nss.macdock.bak")).unwrap(), b"orig_shell");
 
         let _ = fs::remove_dir_all(&root);
     }

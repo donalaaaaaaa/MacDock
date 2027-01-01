@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [switch]$SkipTests,
     [switch]$SkipSmokeTest
@@ -77,6 +77,7 @@ try {
         New-Item -ItemType Directory -Path $TaskMgrDir -Force | Out-Null
         Copy-Item $ExplorerExe (Join-Path $ExplorerDir "MacExplorer.exe") -Force
         Copy-Item $TaskMgrExe (Join-Path $TaskMgrDir "MacTaskMgr.exe") -Force
+        Copy-Item $IfeoShimExe (Join-Path $TaskMgrDir "macdock-ifeo-shim.exe") -Force
 
         # Non-destructively sync into $PortableDir (preserving data\ intact!)
         New-Item -ItemType Directory -Path (Join-Path $PortableDir "nilesoft") -Force | Out-Null
@@ -89,6 +90,9 @@ try {
 
     Write-Host "[4/5] Building Native Windows Installer ($SetupOut)..." -ForegroundColor Yellow
     $env:MACDOCK_PAYLOAD_EXE = $RawExe
+    $env:MACDOCK_PAYLOAD_TASKMGR_EXE = $TaskMgrExe
+    $env:MACDOCK_PAYLOAD_EXPLORER_EXE = $ExplorerExe
+    $env:MACDOCK_PAYLOAD_IFEO_SHIM_EXE = $IfeoShimExe
     cargo build --release -p macdock-setup
     if ($LASTEXITCODE -ne 0) { throw "macdock-setup build failed" }
 

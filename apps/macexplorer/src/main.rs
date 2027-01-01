@@ -19,11 +19,12 @@ use context_menu::{
     resolve_ctx_properties_target, resolve_ctx_terminal_dir, ContextMenuState, CtxCmd,
 };
 use fs_engine::{
-    breadcrumbs, classify_file, clear_system_clipboard_if_cut, clipboard_sequence_number, create_new_folder,
-    delete_items, enumerate_dir, enumerate_drives, enumerate_zip_entries, filter_and_sort, format_drive_gb,
-    format_size, has_system_clipboard_files, is_zip_path, open_in_native_explorer, open_recycle_bin,
-    open_terminal_here, open_with_shell, paste_items, quick_places, read_system_clipboard_files, rename_item,
-    resolve_user_location, show_properties, write_system_clipboard_files, ClipboardMode, DirWatcher, DriveInfo,
+    breadcrumbs, classify_file, clear_system_clipboard_if_cut, clipboard_sequence_number, compress_paths_to_zip,
+    create_new_folder, delete_items, enumerate_dir, enumerate_drives, enumerate_zip_entries, extract_zip_to_folder,
+    filter_and_sort, format_drive_gb, format_size, has_system_clipboard_files, is_unc_or_device_path, is_zip_path,
+    open_in_native_explorer, open_recycle_bin, open_terminal_here, open_with_shell, paste_items,
+    paths_on_same_drive, quick_places, read_system_clipboard_files, rename_item, resolve_user_location,
+    show_properties, transfer_items_to_dir, write_system_clipboard_files, ClipboardMode, DirWatcher, DriveInfo,
     FileClipboard, FsEntry, Location, QuickPlace, QuickTarget, SortKey,
 };
 use macdock_glass::display::Display;
@@ -36,7 +37,7 @@ use recycle_bin::{
     empty_recycle_bin, enumerate_recycle_bin, permanently_delete_entry, query_recycle_bin_summary, restore_all,
     restore_entry, RecycleEntry,
 };
-use shell_icons::ShellIconCache;
+use shell_icons::{is_supported_thumbnail_ext, ShellIconCache};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -52,6 +53,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
     VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect,
     IsIconic, IsZoomed, KillTimer, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
@@ -59,10 +61,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     ICON_BIG, ICON_SMALL, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
     SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN,
-    WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 const WM_IPC_CMD: u32 = WM_APP + 1;
@@ -73,6 +76,8 @@ const TIMER_CONFIRM_RESET: usize = 1;
 const DANGER_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
 /// Maximum uncached shell icons extracted synchronously during a single paint frame.
 const MAX_ICON_EXTRACTIONS_PER_FRAME: usize = 8;
+/// Maximum uncached WIC image thumbnails decoded synchronously during a single paint frame.
+const MAX_THUMB_DECODES_PER_FRAME: usize = 6;
 
 #[derive(Clone, Copy, Default)]
 struct RectF {
@@ -92,6 +97,137 @@ impl RectF {
 enum ViewDensity {
     Comfortable,
     Compact,
+    Grid,
+}
+
+/// Pure, unit-testable responsive thumbnail grid layout metrics.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct GridMetrics {
+    cols: usize,
+    cell_w: f32,
+    cell_h: f32,
+    gap_x: f32,
+    gap_y: f32,
+    pad_x: f32,
+    row_stride: f32,
+    total_items: usize,
+    total_rows: usize,
+}
+
+fn compute_grid_metrics(area_w: f32, dpi: f32, total_items: usize) -> GridMetrics {
+    let dpi = dpi.max(0.5);
+    let pad_x = (6.0 * dpi).round();
+    let gap_x = (8.0 * dpi).round();
+    let gap_y = (8.0 * dpi).round();
+    let min_cell_w = (112.0 * dpi).round();
+    let max_cell_w = (140.0 * dpi).round();
+    let cell_h = (116.0 * dpi).round();
+
+    let usable_w = (area_w - pad_x * 2.0).max(min_cell_w);
+    let cols = (((usable_w + gap_x) / (min_cell_w + gap_x)).floor() as usize).max(1);
+    let cell_w = ((usable_w - gap_x * (cols - 1) as f32) / cols as f32)
+        .floor()
+        .clamp(min_cell_w, max_cell_w);
+    let row_stride = cell_h + gap_y;
+    let total_rows = total_items.div_ceil(cols);
+
+    GridMetrics {
+        cols,
+        cell_w,
+        cell_h,
+        gap_x,
+        gap_y,
+        pad_x,
+        row_stride,
+        total_items,
+        total_rows,
+    }
+}
+
+impl GridMetrics {
+    fn item_rect(self, list_x: f32, list_y: f32, scroll_y: f32, item_idx: usize) -> RectF {
+        let cols = self.cols.max(1);
+        let row = item_idx / cols;
+        let col = item_idx % cols;
+        RectF {
+            x: list_x + self.pad_x + col as f32 * (self.cell_w + self.gap_x),
+            y: list_y + row as f32 * self.row_stride - scroll_y,
+            w: self.cell_w,
+            h: self.cell_h,
+        }
+    }
+
+    fn hit_test(self, local_x: f32, local_y: f32, scroll_y: f32) -> Option<usize> {
+        if self.total_items == 0
+            || self.cols == 0
+            || !local_x.is_finite()
+            || !local_y.is_finite()
+            || local_y < 0.0
+            || local_x < self.pad_x
+        {
+            return None;
+        }
+        let rel_x = local_x - self.pad_x;
+        let stride_x = self.cell_w + self.gap_x;
+        if stride_x <= 0.0 || self.row_stride <= 0.0 {
+            return None;
+        }
+        let col = (rel_x / stride_x).floor() as usize;
+        if col >= self.cols || (rel_x - col as f32 * stride_x) > self.cell_w {
+            return None;
+        }
+        let abs_y = local_y + scroll_y.max(0.0);
+        let row = (abs_y / self.row_stride).floor() as usize;
+        if (abs_y - row as f32 * self.row_stride) > self.cell_h {
+            return None;
+        }
+        let idx = row.checked_mul(self.cols)?.checked_add(col)?;
+        (idx < self.total_items).then_some(idx)
+    }
+}
+
+/// Split a filename into up to 2 display lines for compact grid tiles.
+fn wrap_filename_two_lines(name: &str, max_chars_per_line: usize) -> (String, Option<String>) {
+    let cap = max_chars_per_line.max(4);
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= cap {
+        return (name.to_string(), None);
+    }
+    let line1: String = chars[..cap].iter().collect();
+    let rest: String = chars[cap..].iter().collect();
+    let line2 = truncate_str(&rest, cap);
+    (line1, Some(line2))
+}
+
+#[derive(Clone, Debug)]
+struct DragState {
+    start_x: f32,
+    start_y: f32,
+    cur_x: f32,
+    cur_y: f32,
+    active: bool,
+    paths: Vec<PathBuf>,
+    clicked_row: usize,
+    clicked_was_selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DropTarget {
+    Row(usize, PathBuf),
+    Breadcrumb(usize, PathBuf),
+    SidebarPlace(usize, PathBuf),
+    SidebarDrive(usize, PathBuf),
+}
+
+impl DropTarget {
+    fn dir(&self) -> &Path {
+        match self {
+            DropTarget::Row(_, p)
+            | DropTarget::Breadcrumb(_, p)
+            | DropTarget::SidebarPlace(_, p)
+            | DropTarget::SidebarDrive(_, p) => p.as_path(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +275,7 @@ enum HitId {
     ActTerminal,
     ActToggleHidden,
     ActToggleDensity,
+    ActExtractZip,
     ActOpenExternal,
     ActNativeExplorer,
     ActRestore,
@@ -413,10 +550,13 @@ struct ExplorerApp {
     pending_icon_hydrate: bool,
 
     viewport: VirtualViewport,
+    grid_metrics: GridMetrics,
     list_rect: RectF,
     scrollbar_track: RectF,
     scrollbar_thumb: Option<RectF>,
     dragging_scrollbar: Option<(f32, f32)>,
+    drag_state: Option<DragState>,
+    drag_drop_target: Option<DropTarget>,
 
     hover_hit: Option<HitId>,
     hover_row: Option<usize>,
@@ -509,10 +649,13 @@ impl ExplorerApp {
             watcher: None,
             pending_icon_hydrate: false,
             viewport: VirtualViewport::new(0, 32.0 * dpi, 420.0),
+            grid_metrics: GridMetrics::default(),
             list_rect: RectF::default(),
             scrollbar_track: RectF::default(),
             scrollbar_thumb: None,
             dragging_scrollbar: None,
+            drag_state: None,
+            drag_drop_target: None,
             hover_hit: None,
             hover_row: None,
             tracking_mouse: false,
@@ -841,7 +984,96 @@ impl ExplorerApp {
         match self.density {
             ViewDensity::Comfortable => (32.0 * self.dpi).round(),
             ViewDensity::Compact => (24.0 * self.dpi).round(),
+            ViewDensity::Grid => (124.0 * self.dpi).round(),
         }
+    }
+
+    fn hit_test_file_item(&self, x: f32, y: f32) -> Option<usize> {
+        if matches!(self.tab().location, Location::ThisPc) || !self.list_rect.contains(x, y) {
+            return None;
+        }
+        if self.density == ViewDensity::Grid {
+            self.grid_metrics
+                .hit_test(x - self.list_rect.x, y - self.list_rect.y, self.viewport.scroll_y)
+        } else {
+            self.viewport.hit_test(y - self.list_rect.y)
+        }
+    }
+
+    fn cancel_drag(&mut self) {
+        if self.drag_state.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        self.drag_drop_target = None;
+    }
+
+    fn is_valid_drop_dir(&self, target_dir: &Path, dragged_paths: &[PathBuf], allow_current_dir: bool) -> bool {
+        if is_unc_or_device_path(target_dir) {
+            return false;
+        }
+        let target_lc = target_dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+        if target_lc.is_empty() {
+            return false;
+        }
+        if !allow_current_dir {
+            if let Location::Dir(ref cur) = self.tab().location {
+                let cur_lc = cur.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+                if cur_lc == target_lc {
+                    return false;
+                }
+            }
+        }
+        for p in dragged_paths {
+            let p_lc = p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+            if p_lc == target_lc || target_lc.starts_with(&format!("{p_lc}\\")) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn resolve_drop_target(&self, x: f32, y: f32, dragged_paths: &[PathBuf]) -> Option<DropTarget> {
+        if let Some((id, _)) = self.hit_spots.iter().rev().find(|(_, r)| r.contains(x, y)) {
+            match *id {
+                HitId::Breadcrumb(ci) => {
+                    if let Some((_, Location::Dir(dir))) = self.current_crumbs.get(ci) {
+                        if self.is_valid_drop_dir(dir, dragged_paths, false) {
+                            return Some(DropTarget::Breadcrumb(ci, dir.clone()));
+                        }
+                    }
+                }
+                HitId::SidebarPlace(i) => {
+                    if let Some(p) = self.places.get(i) {
+                        if let QuickTarget::Location(Location::Dir(dir)) = &p.target {
+                            if self.is_valid_drop_dir(dir, dragged_paths, false) {
+                                return Some(DropTarget::SidebarPlace(i, dir.clone()));
+                            }
+                        }
+                    }
+                }
+                HitId::SidebarDrive(i) => {
+                    if let Some(d) = self.drives.get(i) {
+                        let dir = PathBuf::from(&d.root);
+                        if self.is_valid_drop_dir(&dir, dragged_paths, false) {
+                            return Some(DropTarget::SidebarDrive(i, dir));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(item_idx) = self.hit_test_file_item(x, y) {
+            if let Some(&eidx) = self.tab().filtered.get(item_idx) {
+                let entry = &self.tab().entries[eidx];
+                if entry.is_dir && self.is_valid_drop_dir(&entry.path, dragged_paths, true) {
+                    return Some(DropTarget::Row(item_idx, entry.path.clone()));
+                }
+            }
+        }
+        None
     }
 
     fn render(&mut self) {
@@ -1247,8 +1479,22 @@ impl ExplorerApp {
                 let cw = text_w + (10.0 * dpi).round();
                 let cr = RectF { x: cx, y: crumb_y, w: cw, h: crumb_h };
                 let is_last = ci + 1 == crumbs.len();
+                let is_drop = matches!(self.drag_drop_target, Some(DropTarget::Breadcrumb(di, _)) if di == ci);
                 let hov = self.hover_hit == Some(HitId::Breadcrumb(ci));
-                if hov {
+                if is_drop {
+                    self.surface
+                        .push_rrect(cr.x, cr.y, cr.w, cr.h, 6.0 * dpi, [0.18, 0.64, 1.0, 0.36], 0.0, 0.0);
+                    self.surface.push_rrect(
+                        cr.x,
+                        cr.y + cr.h - 2.0,
+                        cr.w,
+                        2.0,
+                        1.0,
+                        [0.32, 0.82, 1.0, 0.95],
+                        0.0,
+                        0.0,
+                    );
+                } else if hov {
                     self.surface
                         .push_rrect(cr.x, cr.y, cr.w, cr.h, 6.0 * dpi, self.surface_fill(0.12), 0.0, 0.0);
                 }
@@ -1386,7 +1632,8 @@ impl ExplorerApp {
             );
             push_act(self, HitId::ActNativeRecycleBin, "\u{E8A7}", "原生回收站", true, false, false);
         } else if in_zip {
-            push_act(self, HitId::ActOpenExternal, "\u{E8A7}", "用默认程序打开/解压", true, true, false);
+            push_act(self, HitId::ActExtractZip, "\u{E896}", "解压到文件夹", true, true, false);
+            push_act(self, HitId::ActOpenExternal, "\u{E8A7}", "用默认程序打开", true, false, false);
         } else {
             push_act(self, HitId::ActNewFolder, "\u{E8F4}", "新建文件夹", in_dir, false, false);
             push_act(self, HitId::ActRename, "\u{E8AC}", "重命名", in_dir && has_sel, false, false);
@@ -1407,16 +1654,18 @@ impl ExplorerApp {
                 false,
             );
         }
+        let (dens_icon, dens_label) = match self.density {
+            ViewDensity::Comfortable => ("\u{E8FD}", "舒适"),
+            ViewDensity::Compact => ("\u{E8FD}", "紧凑"),
+            ViewDensity::Grid => ("\u{F0E2}", "缩略图网格"),
+        };
         push_act(
             self,
             HitId::ActToggleDensity,
-            "\u{E8FD}",
-            match self.density {
-                ViewDensity::Comfortable => "舒适",
-                ViewDensity::Compact => "紧凑",
-            },
+            dens_icon,
+            dens_label,
             true,
-            self.density == ViewDensity::Compact,
+            self.density != ViewDensity::Comfortable,
             false,
         );
 
@@ -1498,7 +1747,13 @@ impl ExplorerApp {
 
         match self.tab().location {
             Location::ThisPc => self.render_this_pc(main_r),
-            Location::Dir(_) | Location::ZipArchive(_) | Location::RecycleBin => self.render_file_list(main_r),
+            Location::Dir(_) | Location::ZipArchive(_) | Location::RecycleBin => {
+                if self.density == ViewDensity::Grid {
+                    self.render_file_grid(main_r);
+                } else {
+                    self.render_file_list(main_r);
+                }
+            }
         }
 
         // =========================================================================
@@ -1521,11 +1776,85 @@ impl ExplorerApp {
         }
 
         // =========================================================================
-        // 6. Floating Liquid Glass Context Menu (rendered above all layers)
+        // 6. Floating Liquid Glass Context Menu & Drag Pill Overlay
         // =========================================================================
         self.render_context_menu(w, h);
+        self.render_drag_overlay(w, h);
 
         let _ = self.surface.present(&[plate], self.backdrop.as_ref());
+    }
+
+    fn render_drag_overlay(&mut self, win_w: f32, win_h: f32) {
+        let Some(ref drag) = self.drag_state else {
+            return;
+        };
+        if !drag.active || drag.paths.is_empty() {
+            return;
+        }
+        let dpi = self.dpi;
+        let is_copy = key_down(VK_CONTROL.0);
+        let count = drag.paths.len();
+        let target_suffix = self.drag_drop_target.as_ref().map(|t| {
+            let d = t.dir();
+            let name = d
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| d.to_string_lossy().to_string());
+            truncate_str(&name, 18)
+        });
+        let label = match target_suffix {
+            Some(dest) if is_copy => format!("Ctrl 复制 {count} 项 → {dest}"),
+            Some(dest) => format!("移动 {count} 项 → {dest}"),
+            None if is_copy => format!("Ctrl 复制 {count} 项"),
+            None => format!("移动 {count} 项"),
+        };
+        let font_sz = (11.5 * dpi).round() as u32;
+        let tw = self
+            .text
+            .get_or_rasterize(&label, font_sz, 600)
+            .map(|m| m.w as f32)
+            .unwrap_or(96.0 * dpi);
+        let pill_w = tw + (28.0 * dpi).round();
+        let pill_h = (28.0 * dpi).round();
+        let margin = (8.0 * dpi).round();
+        let px = (drag.cur_x + (14.0 * dpi).round()).clamp(margin, (win_w - pill_w - margin).max(margin));
+        let py = (drag.cur_y + (14.0 * dpi).round()).clamp(margin, (win_h - pill_h - margin).max(margin));
+
+        let has_target = self.drag_drop_target.is_some();
+        let bg = if has_target {
+            if is_copy {
+                [0.12, 0.56, 0.36, 0.90]
+            } else {
+                [0.14, 0.50, 0.92, 0.92]
+            }
+        } else {
+            [0.10, 0.12, 0.16, 0.86]
+        };
+        self.surface
+            .push_rrect(px + 2.0, py + 3.0, pill_w, pill_h, 8.0 * dpi, [0.0, 0.0, 0.0, 0.34], 0.0, 0.0);
+        self.surface
+            .push_rrect(px, py, pill_w, pill_h, 8.0 * dpi, bg, 0.0, 0.0);
+        let icon = if is_copy { "\u{E8C8}" } else { "\u{E7C2}" };
+        let ico_sz = (12.0 * dpi).round() as u32;
+        self.draw_icon(
+            icon,
+            ico_sz,
+            px + (8.0 * dpi).round(),
+            py + ((pill_h - ico_sz as f32) * 0.5).round(),
+            [255, 255, 255],
+            0.96,
+        );
+        if let Some(m) = self.text.get_or_rasterize(&label, font_sz, 600) {
+            self.surface.push_text_ct(
+                &m,
+                px + (23.0 * dpi).round(),
+                py + (pill_h - m.h as f32) * 0.5,
+                [255, 255, 255],
+                1.0,
+            );
+        }
     }
 
     fn render_context_menu(&mut self, win_w: f32, win_h: f32) {
@@ -1745,8 +2074,24 @@ impl ExplorerApp {
             }
             let ir = RectF { x: ix, y, w: iw, h: item_h };
             let is_active = matches!(&p.target, QuickTarget::Location(l) if l == &active_loc);
+            let is_drop = matches!(self.drag_drop_target, Some(DropTarget::SidebarPlace(di, _)) if di == idx);
             let hov = self.hover_hit == Some(HitId::SidebarPlace(idx));
-            if is_active {
+            if is_drop {
+                self.surface
+                    .push_rrect(ir.x, ir.y, ir.w, ir.h, 7.0 * dpi, [0.18, 0.64, 1.0, 0.36], 0.0, 0.0);
+                let pill_w = (3.0 * dpi).round().max(2.0);
+                let pill_h = (ir.h - (8.0 * dpi).round()).max(10.0);
+                self.surface.push_rrect(
+                    ir.x + 1.0,
+                    ir.y + (ir.h - pill_h) * 0.5,
+                    pill_w,
+                    pill_h,
+                    pill_w * 0.5,
+                    [0.36, 0.84, 1.0, 1.0],
+                    0.0,
+                    0.0,
+                );
+            } else if is_active {
                 self.surface
                     .push_rrect(ir.x, ir.y, ir.w, ir.h, 7.0 * dpi, [0.18, 0.56, 0.98, 0.24], 0.0, 0.0);
                 let pill_w = (3.0 * dpi).round().max(2.0);
@@ -1803,8 +2148,24 @@ impl ExplorerApp {
             }
             let dr = RectF { x: ix, y, w: iw, h: drv_h };
             let is_active = matches!(&active_loc, Location::Dir(p) if p.to_string_lossy().eq_ignore_ascii_case(&d.root));
+            let is_drop = matches!(self.drag_drop_target, Some(DropTarget::SidebarDrive(di, _)) if di == idx);
             let hov = self.hover_hit == Some(HitId::SidebarDrive(idx));
-            if is_active {
+            if is_drop {
+                self.surface
+                    .push_rrect(dr.x, dr.y, dr.w, dr.h, 7.0 * dpi, [0.18, 0.64, 1.0, 0.36], 0.0, 0.0);
+                let pill_w = (3.0 * dpi).round().max(2.0);
+                let pill_h = (dr.h - (10.0 * dpi).round()).max(12.0);
+                self.surface.push_rrect(
+                    dr.x + 1.0,
+                    dr.y + (dr.h - pill_h) * 0.5,
+                    pill_w,
+                    pill_h,
+                    pill_w * 0.5,
+                    [0.36, 0.84, 1.0, 1.0],
+                    0.0,
+                    0.0,
+                );
+            } else if is_active {
                 self.surface
                     .push_rrect(dr.x, dr.y, dr.w, dr.h, 7.0 * dpi, [0.18, 0.56, 0.98, 0.24], 0.0, 0.0);
                 let pill_w = (3.0 * dpi).round().max(2.0);
@@ -2077,11 +2438,11 @@ impl ExplorerApp {
         let muted = self.muted();
         let font_hdr = (11.5 * dpi).round() as u32;
         let font_row = match self.density {
-            ViewDensity::Comfortable => (12.0 * dpi).round() as u32,
+            ViewDensity::Comfortable | ViewDensity::Grid => (12.0 * dpi).round() as u32,
             ViewDensity::Compact => (11.2 * dpi).round() as u32,
         };
         let ico_px = match self.density {
-            ViewDensity::Comfortable => (15.0 * dpi).round() as u32,
+            ViewDensity::Comfortable | ViewDensity::Grid => (15.0 * dpi).round() as u32,
             ViewDensity::Compact => (13.0 * dpi).round() as u32,
         };
 
@@ -2210,10 +2571,13 @@ impl ExplorerApp {
             let entry = self.tab().entries[eidx].clone();
             let sel_key = self.tab().selection_key_for(&entry);
             let selected = self.tab().selected_names.contains(&sel_key);
+            let is_drop = matches!(self.drag_drop_target, Some(DropTarget::Row(di, _)) if di == row_idx);
             let hovered = self.hover_row == Some(row_idx);
             let ry = list_r.y + self.viewport.row_y(row_idx);
 
-            let row_bg = if selected {
+            let row_bg = if is_drop {
+                [0.18, 0.64, 1.0, 0.36]
+            } else if selected {
                 [0.18, 0.56, 0.98, 0.30]
             } else if hovered {
                 self.surface_fill(0.08)
@@ -2231,12 +2595,25 @@ impl ExplorerApp {
                     0.0,
                     0.0,
                 );
+                if is_drop {
+                    let pill_w = (3.0 * dpi).round().max(2.0);
+                    self.surface.push_rrect(
+                        list_r.x + (3.0 * dpi).round(),
+                        ry + (4.0 * dpi).round(),
+                        pill_w,
+                        (row_h - (8.0 * dpi).round()).max(8.0),
+                        pill_w * 0.5,
+                        [0.36, 0.84, 1.0, 1.0],
+                        0.0,
+                        0.0,
+                    );
+                }
             }
 
             let mut rx = body.x + (6.0 * dpi).round();
             let ty = ry + ((row_h - (15.0 * dpi)) * 0.5).round();
             let ico_sz = match self.density {
-                ViewDensity::Comfortable => (16.0 * dpi).round(),
+                ViewDensity::Comfortable | ViewDensity::Grid => (16.0 * dpi).round(),
                 ViewDensity::Compact => (14.0 * dpi).round(),
             };
             let iy = ry + ((row_h - ico_sz) * 0.5).round();
@@ -2345,6 +2722,354 @@ impl ExplorerApp {
         self.surface.pop_scissor();
 
         if deferred_icons && !self.pending_icon_hydrate && !self.smoke_only {
+            self.pending_icon_hydrate = true;
+            unsafe {
+                let _ = PostMessageW(self.hwnd, WM_ICON_HYDRATE, WPARAM(0), LPARAM(0));
+            }
+        }
+
+        // Interactive scrollbar
+        let track_pad = (4.0 * dpi).round();
+        let track_w = (8.0 * dpi).round();
+        let track_r = RectF {
+            x: list_r.x + list_r.w - track_w - (3.0 * dpi).round(),
+            y: list_r.y + track_pad,
+            w: track_w,
+            h: (list_r.h - track_pad * 2.0).max(12.0),
+        };
+        self.scrollbar_track = track_r;
+        if let Some((ty, th)) = self.viewport.scrollbar_thumb(track_r.h, 28.0 * dpi) {
+            let thumb_r = RectF {
+                x: track_r.x + 1.0,
+                y: track_r.y + ty,
+                w: (track_r.w - 2.0).max(4.0),
+                h: th,
+            };
+            let active = self.dragging_scrollbar.is_some();
+            self.surface.push_rrect(
+                thumb_r.x,
+                thumb_r.y,
+                thumb_r.w,
+                thumb_r.h,
+                thumb_r.w * 0.5,
+                self.surface_fill(if active { 0.55 } else { 0.34 }),
+                0.0,
+                0.0,
+            );
+            self.scrollbar_thumb = Some(thumb_r);
+        }
+    }
+
+    fn render_file_grid(&mut self, body: RectF) {
+        let dpi = self.dpi;
+        let hdr_h = (30.0 * dpi).round();
+        let sb_w = (10.0 * dpi).round();
+        let inner_w = (body.w - sb_w - (6.0 * dpi).round()).max(140.0);
+        let ink = self.ink();
+        let muted = self.muted();
+        let font_hdr = (11.5 * dpi).round() as u32;
+        let font_lbl = (11.0 * dpi).round() as u32;
+
+        let in_dir = matches!(self.tab().location, Location::Dir(_));
+        let in_recycle = matches!(self.tab().location, Location::RecycleBin);
+        let sort_cols = if in_recycle {
+            [
+                (SortKey::Name, "名称"),
+                (SortKey::Modified, "删除日期"),
+                (SortKey::Type, "原位置"),
+                (SortKey::Size, "大小"),
+            ]
+        } else {
+            [
+                (SortKey::Name, "名称"),
+                (SortKey::Modified, "修改日期"),
+                (SortKey::Type, "类型"),
+                (SortKey::Size, "大小"),
+            ]
+        };
+
+        // Compact borderless sort bar at top + 1px hairline
+        let sort_key = self.tab().sort_key;
+        let sort_desc = self.tab().sort_desc;
+        let mut sx = body.x + (8.0 * dpi).round();
+        self.draw_text("排序:", font_hdr, 500, sx, body.y + (7.0 * dpi).round(), muted, 0.78);
+        sx += (36.0 * dpi).round();
+        for (key, label) in sort_cols {
+            let txt = if sort_key == key {
+                format!("{label} {}", if sort_desc { "▼" } else { "▲" })
+            } else {
+                label.to_string()
+            };
+            let tw = self
+                .text
+                .get_or_rasterize(&txt, font_hdr, 600)
+                .map(|m| m.w as f32)
+                .unwrap_or(48.0 * dpi);
+            let hr = RectF {
+                x: sx,
+                y: body.y + (3.0 * dpi).round(),
+                w: tw + (14.0 * dpi).round(),
+                h: hdr_h - (6.0 * dpi).round(),
+            };
+            let hov = self.hover_hit == Some(HitId::Sort(key));
+            if hov {
+                self.surface
+                    .push_rrect(hr.x, hr.y, hr.w, hr.h, 5.0 * dpi, self.surface_fill(0.09), 0.0, 0.0);
+            }
+            self.draw_text(
+                &txt,
+                font_hdr,
+                if sort_key == key { 600 } else { 500 },
+                hr.x + (7.0 * dpi).round(),
+                body.y + (7.0 * dpi).round(),
+                if sort_key == key { ink } else { muted },
+                1.0,
+            );
+            self.hit_spots.push((HitId::Sort(key), hr));
+            sx += hr.w + (4.0 * dpi).round();
+        }
+        self.surface
+            .push_rrect(body.x, body.y + hdr_h, body.w, 1.0, 0.0, self.surface_fill(0.10), 0.0, 0.0);
+
+        let top_pad = (6.0 * dpi).round();
+        let list_r = RectF {
+            x: body.x,
+            y: body.y + hdr_h + top_pad,
+            w: body.w,
+            h: (body.h - hdr_h - top_pad).max(1.0),
+        };
+        self.list_rect = list_r;
+
+        if let Some(err) = self.tab().load_error.clone() {
+            self.grid_metrics = compute_grid_metrics(inner_w, dpi, 0);
+            self.draw_text(
+                &err,
+                (13.0 * dpi).round() as u32,
+                500,
+                list_r.x + (20.0 * dpi).round(),
+                list_r.y + (20.0 * dpi).round(),
+                [248, 128, 128],
+                1.0,
+            );
+            return;
+        }
+
+        let total_items = self.tab().filtered.len();
+        let metrics = compute_grid_metrics(inner_w, dpi, total_items);
+        self.grid_metrics = metrics;
+
+        if total_items == 0 {
+            let empty_txt = if self.tab().search.is_empty() {
+                if in_recycle {
+                    "回收站为空"
+                } else {
+                    "此文件夹为空"
+                }
+            } else {
+                "没有匹配筛选条件的文件"
+            };
+            self.draw_text(
+                empty_txt,
+                (13.0 * dpi).round() as u32,
+                400,
+                list_r.x + (20.0 * dpi).round(),
+                list_r.y + (20.0 * dpi).round(),
+                muted,
+                0.85,
+            );
+            return;
+        }
+
+        self.viewport.row_height = metrics.row_stride;
+        self.viewport.viewport_height = list_r.h;
+        self.viewport.total_rows = metrics.total_rows;
+        self.viewport.set_scroll(self.tab().scroll_y);
+        self.tab_mut().scroll_y = self.viewport.scroll_y;
+
+        let vis = self.viewport.visible_rows();
+        let rename_target = match &self.focus {
+            InputFocus::Rename { old_path, buf } => Some((old_path.clone(), buf.clone())),
+            _ => None,
+        };
+
+        let thumb_box = (64.0 * dpi).round();
+        let shell_ico_sz = (44.0 * dpi).round();
+        let fallback_ico_px = (32.0 * dpi).round() as u32;
+        let max_line_chars = ((metrics.cell_w - (12.0 * dpi)) / (6.8 * dpi)).max(8.0) as usize;
+
+        self.surface.push_scissor(list_r.x, list_r.y, list_r.w, list_r.h);
+        let mut icon_budget = MAX_ICON_EXTRACTIONS_PER_FRAME;
+        let mut thumb_budget = MAX_THUMB_DECODES_PER_FRAME;
+        let mut deferred = false;
+
+        for grow in vis.first..vis.end {
+            for col in 0..metrics.cols {
+                let item_idx = grow * metrics.cols + col;
+                let Some(&eidx) = self.tab().filtered.get(item_idx) else {
+                    break;
+                };
+                let entry = self.tab().entries[eidx].clone();
+                let sel_key = self.tab().selection_key_for(&entry);
+                let selected = self.tab().selected_names.contains(&sel_key);
+                let is_drop = matches!(self.drag_drop_target, Some(DropTarget::Row(di, _)) if di == item_idx);
+                let hovered = self.hover_row == Some(item_idx);
+                let card = metrics.item_rect(list_r.x, list_r.y, self.viewport.scroll_y, item_idx);
+                let alpha = if entry.is_hidden { 0.62 } else { 1.0 };
+
+                // Liquid Glass tile surface
+                let tile_bg = if is_drop {
+                    [0.18, 0.64, 1.0, 0.36]
+                } else if selected {
+                    [0.18, 0.56, 0.98, 0.30]
+                } else if hovered {
+                    self.surface_fill(0.10)
+                } else {
+                    self.surface_fill(0.035)
+                };
+                self.surface
+                    .push_rrect(card.x, card.y, card.w, card.h, 10.0 * dpi, tile_bg, 0.0, 0.0);
+                if is_drop || selected {
+                    let bar_col = if is_drop {
+                        [0.36, 0.84, 1.0, 0.98]
+                    } else {
+                        [0.24, 0.72, 1.0, 0.92]
+                    };
+                    let bar_w = (card.w - (24.0 * dpi).round()).max(20.0);
+                    self.surface.push_rrect(
+                        card.x + (card.w - bar_w) * 0.5,
+                        card.y + card.h - (3.0 * dpi).round().max(2.0),
+                        bar_w,
+                        (2.0 * dpi).round().max(2.0),
+                        1.0,
+                        bar_col,
+                        0.0,
+                        0.0,
+                    );
+                }
+
+                // Centered 64dp thumbnail or large Shell icon
+                let box_x = card.x + ((card.w - thumb_box) * 0.5).round();
+                let box_y = card.y + (8.0 * dpi).round();
+
+                let mut drew_visual = false;
+                if in_dir && !entry.is_dir && is_supported_thumbnail_ext(&entry.path) {
+                    let (thumb_opt, was_def) = self.shell_icons.get_thumbnail_budgeted(
+                        &entry.path,
+                        entry.modified_filetime,
+                        entry.size,
+                        &mut thumb_budget,
+                    );
+                    if was_def {
+                        deferred = true;
+                    }
+                    if let Some((tkey, pm)) = thumb_opt {
+                        let pw = pm.width() as f32;
+                        let ph = pm.height() as f32;
+                        if pw > 0.0 && ph > 0.0 {
+                            let scale = (thumb_box / pw).min(thumb_box / ph);
+                            let dw = (pw * scale).round().max(1.0);
+                            let dh = (ph * scale).round().max(1.0);
+                            let dx = box_x + ((thumb_box - dw) * 0.5).round();
+                            let dy = box_y + ((thumb_box - dh) * 0.5).round();
+                            // Subtle framing backdrop behind transparent images
+                            self.surface.push_rrect(
+                                dx - 1.0,
+                                dy - 1.0,
+                                dw + 2.0,
+                                dh + 2.0,
+                                5.0 * dpi,
+                                self.surface_fill(0.06),
+                                0.0,
+                                0.0,
+                            );
+                            self.surface.push_pixmap(tkey, &pm, dx, dy, dw, dh, alpha, 0.0);
+                            drew_visual = true;
+                        }
+                    }
+                }
+
+                if !drew_visual {
+                    let (ico_opt, was_def) = self.shell_icons.get_for_entry_large_budgeted(
+                        entry.is_dir,
+                        &entry.path,
+                        &mut icon_budget,
+                    );
+                    if was_def {
+                        deferred = true;
+                    }
+                    if let Some((ikey, pm)) = ico_opt {
+                        let ix = box_x + ((thumb_box - shell_ico_sz) * 0.5).round();
+                        let iy = box_y + ((thumb_box - shell_ico_sz) * 0.5).round();
+                        self.surface
+                            .push_pixmap(ikey, &pm, ix, iy, shell_ico_sz, shell_ico_sz, alpha, 0.0);
+                    } else {
+                        let icon_rect = RectF {
+                            x: box_x,
+                            y: box_y,
+                            w: thumb_box,
+                            h: thumb_box,
+                        };
+                        self.draw_icon_centered(
+                            entry.icon_glyph,
+                            fallback_ico_px,
+                            icon_rect,
+                            entry.icon_accent,
+                            alpha,
+                        );
+                    }
+                }
+
+                // 2-line centered filename or inline rename field
+                let lbl_y = box_y + thumb_box + (5.0 * dpi).round();
+                let is_renaming = rename_target
+                    .as_ref()
+                    .is_some_and(|(p, _)| p == &entry.path);
+                if let Some((_, ref rbuf)) = rename_target.as_ref().filter(|_| is_renaming) {
+                    let rx = card.x + (5.0 * dpi).round();
+                    let rw = (card.w - (10.0 * dpi).round()).max(40.0);
+                    let rh = (22.0 * dpi).round();
+                    self.surface
+                        .push_rrect(rx, lbl_y, rw, rh, 4.0 * dpi, [0.18, 0.56, 0.98, 0.32], 0.0, 0.0);
+                    self.surface.push_rrect(
+                        rx,
+                        lbl_y + rh - 1.5,
+                        rw,
+                        1.5,
+                        0.0,
+                        [0.24, 0.72, 1.0, 0.95],
+                        0.0,
+                        0.0,
+                    );
+                    let disp = format!("{}|", truncate_str(rbuf, max_line_chars));
+                    if let Some(m) = self.text.get_or_rasterize(&disp, font_lbl, 600) {
+                        self.surface.push_text_ct(
+                            &m,
+                            rx + (4.0 * dpi).round(),
+                            lbl_y + (rh - m.h as f32) * 0.5,
+                            [255, 255, 255],
+                            1.0,
+                        );
+                    }
+                } else {
+                    let weight = if selected { 600 } else { 400 };
+                    let (line1, line2) = wrap_filename_two_lines(&entry.name, max_line_chars);
+                    let line_h = (15.0 * dpi).round();
+                    if let Some(m1) = self.text.get_or_rasterize(&line1, font_lbl, weight) {
+                        let tx1 = (card.x + (card.w - m1.w as f32) * 0.5).max(card.x + (4.0 * dpi));
+                        self.surface.push_text_ct(&m1, tx1, lbl_y, ink, alpha);
+                    }
+                    if let Some(ref l2) = line2 {
+                        if let Some(m2) = self.text.get_or_rasterize(l2, font_lbl, weight) {
+                            let tx2 = (card.x + (card.w - m2.w as f32) * 0.5).max(card.x + (4.0 * dpi));
+                            self.surface.push_text_ct(&m2, tx2, lbl_y + line_h, ink, alpha);
+                        }
+                    }
+                }
+            }
+        }
+        self.surface.pop_scissor();
+
+        if deferred && !self.pending_icon_hydrate && !self.smoke_only {
             self.pending_icon_hydrate = true;
             unsafe {
                 let _ = PostMessageW(self.hwnd, WM_ICON_HYDRATE, WPARAM(0), LPARAM(0));
@@ -2732,6 +3457,183 @@ impl ExplorerApp {
         open_in_native_explorer(sel.as_deref(), cur.as_deref());
     }
 
+    fn action_extract_zip(&mut self, explicit_zip: Option<PathBuf>, navigate_into: bool) {
+        let zip_path = explicit_zip.or_else(|| match &self.tab().location {
+            Location::ZipArchive(p) => Some(p.clone()),
+            Location::Dir(_) => {
+                let sel = self.tab().selected_entries();
+                if sel.len() == 1 && !sel[0].is_dir && is_zip_path(&sel[0].path) {
+                    Some(sel[0].path.clone())
+                } else {
+                    None
+                }
+            }
+            Location::ThisPc | Location::RecycleBin => None,
+        });
+        let Some(zip_path) = zip_path else {
+            self.set_status("请先选中单个 .zip 压缩包");
+            return;
+        };
+        match extract_zip_to_folder(&zip_path) {
+            Ok(dest_dir) => {
+                let folder_name = dest_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("解压文件")
+                    .to_string();
+                if navigate_into {
+                    self.navigate_current(Location::Dir(dest_dir));
+                    self.set_status(format!("已解压并打开「{folder_name}」"));
+                } else {
+                    self.refresh_current_on_fs_change();
+                    self.tab_mut().selected_names.clear();
+                    self.tab_mut().selected_names.insert(folder_name.clone());
+                    self.set_status(format!("已解压至「{folder_name}」"));
+                }
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn action_compress_to_zip(&mut self) {
+        let Location::Dir(dest_dir) = self.tab().location.clone() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = self
+            .tab()
+            .selected_entries()
+            .into_iter()
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.set_status("请先选中要压缩的文件或文件夹");
+            return;
+        }
+        match compress_paths_to_zip(&paths, &dest_dir) {
+            Ok(archive_path) => {
+                let archive_name = archive_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("归档.zip")
+                    .to_string();
+                self.refresh_current_on_fs_change();
+                self.tab_mut().selected_names.clear();
+                self.tab_mut().selected_names.insert(archive_name.clone());
+                self.set_status(format!("已创建压缩包「{archive_name}」"));
+            }
+            Err(e) => self.set_status(e),
+        }
+    }
+
+    fn on_drop_files(&mut self, hdrop: HDROP) {
+        struct DropGuard(HDROP);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    DragFinish(self.0);
+                }
+            }
+        }
+        let _guard = DropGuard(hdrop);
+
+        let count = unsafe { DragQueryFileW(hdrop, 0xFFFF_FFFF, None) };
+        let mut raw_paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let len = unsafe { DragQueryFileW(hdrop, i, None) };
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let got = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) };
+            if got > 0 {
+                raw_paths.push(PathBuf::from(String::from_utf16_lossy(&buf[..got as usize])));
+            }
+        }
+
+        let total_dropped = raw_paths.len();
+        let paths: Vec<PathBuf> = raw_paths
+            .into_iter()
+            .filter(|p| !is_unc_or_device_path(p))
+            .collect();
+        if paths.is_empty() {
+            if total_dropped > 0 {
+                self.set_status("已阻止拖入远程 UNC 或设备路径");
+                self.render();
+            }
+            return;
+        }
+
+        match self.tab().location.clone() {
+            Location::Dir(dest) => {
+                let is_move = key_down(VK_SHIFT.0) && paths_on_same_drive(&paths, &dest);
+                match transfer_items_to_dir(self.hwnd, &paths, &dest, is_move) {
+                    Ok(()) => {
+                        self.refresh_current_on_fs_change();
+                        self.set_status(format!(
+                            "已{} {} 项至当前文件夹",
+                            if is_move { "移动" } else { "复制" },
+                            paths.len()
+                        ));
+                    }
+                    Err(e) => self.set_status(e),
+                }
+            }
+            Location::RecycleBin => match delete_items(self.hwnd, &paths, true) {
+                Ok(()) => {
+                    self.refresh_current();
+                    self.set_status(format!("已将 {} 项移至回收站", paths.len()));
+                }
+                Err(e) => self.set_status(e),
+            },
+            Location::ThisPc | Location::ZipArchive(_) => {
+                self.set_status("请将外部文件拖放到具体文件夹或回收站中");
+            }
+        }
+        self.render();
+    }
+
+    fn on_lbutton_up(&mut self) {
+        if self.dragging_scrollbar.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.render();
+            return;
+        }
+        if let Some(drag) = self.drag_state.take() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let target = self.drag_drop_target.take();
+            if drag.active {
+                if let Some(drop_target) = target {
+                    let target_dir = drop_target.dir().to_path_buf();
+                    let is_copy = key_down(VK_CONTROL.0);
+                    match transfer_items_to_dir(self.hwnd, &drag.paths, &target_dir, !is_copy) {
+                        Ok(()) => {
+                            self.refresh_current_on_fs_change();
+                            let dest_name = target_dir
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| target_dir.to_string_lossy().to_string());
+                            self.set_status(format!(
+                                "已{} {} 项至「{dest_name}」",
+                                if is_copy { "复制" } else { "移动" },
+                                drag.paths.len()
+                            ));
+                        }
+                        Err(e) => self.set_status(e),
+                    }
+                }
+            } else if drag.clicked_was_selected && !key_down(VK_CONTROL.0) && !key_down(VK_SHIFT.0) {
+                self.select_row(drag.clicked_row, false, false);
+            }
+            self.render();
+        }
+    }
+
     fn select_row(&mut self, row: usize, ctrl: bool, shift: bool) {
         let Some(&eidx) = self.tab().filtered.get(row) else { return };
         let key = self.tab().selection_key_for(&self.tab().entries[eidx]);
@@ -2794,6 +3696,11 @@ impl ExplorerApp {
             CtxCmd::Paste => self.action_paste(),
             CtxCmd::Rename => self.begin_rename(),
             CtxCmd::Delete => self.action_delete(false),
+            CtxCmd::ExtractZip => {
+                let explicit = target.filter(|e| !e.is_dir && is_zip_path(&e.path)).map(|e| e.path);
+                self.action_extract_zip(explicit, false);
+            }
+            CtxCmd::CompressToZip => self.action_compress_to_zip(),
             CtxCmd::NewFolder => self.action_new_folder(),
             CtxCmd::Terminal => {
                 let target_ref = target.as_ref().map(|e| (e.path.as_path(), e.is_dir));
@@ -2969,9 +3876,13 @@ impl ExplorerApp {
                 HitId::ActToggleDensity => {
                     self.density = match self.density {
                         ViewDensity::Comfortable => ViewDensity::Compact,
-                        ViewDensity::Compact => ViewDensity::Comfortable,
+                        ViewDensity::Compact => ViewDensity::Grid,
+                        ViewDensity::Grid => ViewDensity::Comfortable,
                     };
+                    self.tab_mut().scroll_y = 0.0;
+                    self.viewport.set_scroll(0.0);
                 }
+                HitId::ActExtractZip => self.action_extract_zip(None, true),
                 HitId::ActOpenExternal => {
                     if let Location::ZipArchive(ref p) = self.tab().location {
                         open_with_shell(p);
@@ -3016,15 +3927,53 @@ impl ExplorerApp {
             return;
         }
 
-        // 3. File list row click
+        // 3. File list / grid item click (+ arm in-window drag in Location::Dir)
         if !matches!(self.tab().location, Location::ThisPc) && self.list_rect.contains(x, y) {
             if matches!(self.focus, InputFocus::Rename { .. }) {
                 self.commit_rename();
             } else {
                 self.focus = InputFocus::None;
             }
-            if let Some(row) = self.viewport.hit_test(y - self.list_rect.y) {
-                self.select_row(row, key_down(VK_CONTROL.0), key_down(VK_SHIFT.0));
+            if let Some(row) = self.hit_test_file_item(x, y) {
+                let ctrl = key_down(VK_CONTROL.0);
+                let shift = key_down(VK_SHIFT.0);
+                let already_selected = self
+                    .tab()
+                    .filtered
+                    .get(row)
+                    .map(|&eidx| {
+                        let k = self.tab().selection_key_for(&self.tab().entries[eidx]);
+                        self.tab().selected_names.contains(&k)
+                    })
+                    .unwrap_or(false);
+                let preserve_multi = !ctrl && !shift && already_selected && self.tab().selected_names.len() > 1;
+                if !preserve_multi {
+                    self.select_row(row, ctrl, shift);
+                }
+                if matches!(self.tab().location, Location::Dir(_)) {
+                    let paths: Vec<PathBuf> = self
+                        .tab()
+                        .selected_entries()
+                        .into_iter()
+                        .map(|e| e.path.clone())
+                        .collect();
+                    if !paths.is_empty() {
+                        self.drag_state = Some(DragState {
+                            start_x: x,
+                            start_y: y,
+                            cur_x: x,
+                            cur_y: y,
+                            active: false,
+                            paths,
+                            clicked_row: row,
+                            clicked_was_selected: preserve_multi,
+                        });
+                        self.drag_drop_target = None;
+                        unsafe {
+                            SetCapture(self.hwnd);
+                        }
+                    }
+                }
             } else {
                 self.tab_mut().selected_names.clear();
                 self.disarm_confirm();
@@ -3037,18 +3986,17 @@ impl ExplorerApp {
     }
 
     fn on_lbutton_dblclk(&mut self, x: f32, y: f32) {
+        self.cancel_drag();
         if self.ctx_menu.is_some() {
             self.dismiss_ctx_menu();
             self.render();
             return;
         }
-        if !matches!(self.tab().location, Location::ThisPc) && self.list_rect.contains(x, y) {
-            if let Some(row) = self.viewport.hit_test(y - self.list_rect.y) {
-                if let Some(&eidx) = self.tab().filtered.get(row) {
-                    let entry = self.tab().entries[eidx].clone();
-                    self.activate_entry(&entry);
-                    self.render();
-                }
+        if let Some(row) = self.hit_test_file_item(x, y) {
+            if let Some(&eidx) = self.tab().filtered.get(row) {
+                let entry = self.tab().entries[eidx].clone();
+                self.activate_entry(&entry);
+                self.render();
             }
         }
     }
@@ -3066,8 +4014,8 @@ impl ExplorerApp {
             self.render();
             return;
         }
-        if matches!(self.tab().location, Location::Dir(_)) && self.list_rect.contains(x, y) {
-            if let Some(row) = self.viewport.hit_test(y - self.list_rect.y) {
+        if matches!(self.tab().location, Location::Dir(_)) {
+            if let Some(row) = self.hit_test_file_item(x, y) {
                 if let Some(&eidx) = self.tab().filtered.get(row) {
                     let entry = self.tab().entries[eidx].clone();
                     if entry.is_dir {
@@ -3080,6 +4028,7 @@ impl ExplorerApp {
     }
 
     fn on_rbutton_up(&mut self, x: f32, y: f32) {
+        self.cancel_drag();
         self.dismiss_ctx_menu();
         let in_dir = matches!(self.tab().location, Location::Dir(_));
         let in_recycle = matches!(self.tab().location, Location::RecycleBin);
@@ -3087,7 +4036,7 @@ impl ExplorerApp {
             self.render();
             return;
         }
-        let clicked_entry = self.viewport.hit_test(y - self.list_rect.y).and_then(|row| {
+        let clicked_entry = self.hit_test_file_item(x, y).and_then(|row| {
             let &eidx = self.tab().filtered.get(row)?;
             let sel_key = self.tab().selection_key_for(&self.tab().entries[eidx]);
             if !self.tab().selected_names.contains(&sel_key) {
@@ -3102,7 +4051,15 @@ impl ExplorerApp {
             build_recycle_bin_menu_items(has_sel, has_any)
         } else {
             let has_clip = self.has_any_clipboard_files();
-            build_explorer_menu_items(clicked_entry.as_ref().map(|e| e.is_dir), has_sel, has_clip)
+            let sel = self.tab().selected_entries();
+            let single_zip_selected =
+                clicked_entry.is_some() && sel.len() == 1 && !sel[0].is_dir && is_zip_path(&sel[0].path);
+            build_explorer_menu_items(
+                clicked_entry.as_ref().map(|e| e.is_dir),
+                has_sel,
+                has_clip,
+                single_zip_selected,
+            )
         };
         self.ctx_target_entry = clicked_entry;
         self.ctx_menu = Some(ContextMenuState {
@@ -3122,6 +4079,25 @@ impl ExplorerApp {
                 let delta_scroll = (y - start_y) / travel * self.viewport.max_scroll();
                 self.viewport.set_scroll(start_scroll + delta_scroll);
                 self.tab_mut().scroll_y = self.viewport.scroll_y;
+                self.render();
+            }
+            return;
+        }
+
+        if let Some(ref mut drag) = self.drag_state {
+            drag.cur_x = x;
+            drag.cur_y = y;
+            let threshold = 8.0 * self.dpi;
+            if !drag.active {
+                let dx = x - drag.start_x;
+                let dy = y - drag.start_y;
+                if dx * dx + dy * dy >= threshold * threshold {
+                    drag.active = true;
+                }
+            }
+            if drag.active {
+                let paths = drag.paths.clone();
+                self.drag_drop_target = self.resolve_drop_target(x, y, &paths);
                 self.render();
             }
             return;
@@ -3166,11 +4142,7 @@ impl ExplorerApp {
             .rev()
             .find(|(_, r)| r.contains(x, y))
             .map(|(id, _)| *id);
-        let next_row = if !matches!(self.tab().location, Location::ThisPc) && self.list_rect.contains(x, y) {
-            self.viewport.hit_test(y - self.list_rect.y)
-        } else {
-            None
-        };
+        let next_row = self.hit_test_file_item(x, y);
         if next_hit != self.hover_hit || next_row != self.hover_row {
             self.hover_hit = next_hit;
             self.hover_row = next_row;
@@ -3442,7 +4414,10 @@ impl ExplorerApp {
                 }
             }
             x if x == VK_ESCAPE.0 => {
-                if self.danger_confirm.is_some() {
+                if self.drag_state.is_some() {
+                    self.cancel_drag();
+                    self.set_status("已取消拖拽");
+                } else if self.danger_confirm.is_some() {
                     self.disarm_confirm();
                     self.set_status("已取消确认");
                 } else if !self.tab().search.is_empty() {
@@ -3460,17 +4435,37 @@ impl ExplorerApp {
                     self.render();
                 }
             }
-            x if x == VK_UP.0 || x == VK_DOWN.0 || x == VK_HOME.0 || x == VK_END.0 || x == VK_PRIOR.0 || x == VK_NEXT.0 => {
+            x if x == VK_UP.0
+                || x == VK_DOWN.0
+                || x == VK_LEFT.0
+                || x == VK_RIGHT.0
+                || x == VK_HOME.0
+                || x == VK_END.0
+                || x == VK_PRIOR.0
+                || x == VK_NEXT.0 =>
+            {
                 let len = self.tab().filtered.len();
                 if len == 0 {
                     return;
                 }
-                let page = (self.viewport.viewport_height / self.viewport.row_height).floor().max(1.0) as usize;
+                let is_grid = self.density == ViewDensity::Grid;
+                if !is_grid && (x == VK_LEFT.0 || x == VK_RIGHT.0) {
+                    return;
+                }
+                let cols = if is_grid { self.grid_metrics.cols.max(1) } else { 1 };
+                let page_rows = (self.viewport.viewport_height / self.viewport.row_height)
+                    .floor()
+                    .max(1.0) as usize;
+                let page = page_rows * cols;
                 let cur = self.tab().cursor_row.unwrap_or(0);
-                let next = if x == VK_UP.0 {
+                let next = if x == VK_LEFT.0 {
                     cur.saturating_sub(1)
-                } else if x == VK_DOWN.0 {
+                } else if x == VK_RIGHT.0 {
                     (cur + 1).min(len - 1)
+                } else if x == VK_UP.0 {
+                    cur.saturating_sub(cols)
+                } else if x == VK_DOWN.0 {
+                    (cur + cols).min(len - 1)
                 } else if x == VK_HOME.0 {
                     0
                 } else if x == VK_END.0 {
@@ -3481,7 +4476,7 @@ impl ExplorerApp {
                     (cur + page).min(len - 1)
                 };
                 self.select_row(next, false, shift);
-                self.viewport.ensure_row_visible(next);
+                self.viewport.ensure_row_visible(next / cols);
                 self.tab_mut().scroll_y = self.viewport.scroll_y;
                 self.render();
             }
@@ -3660,10 +4655,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.on_lbutton_down(x, y);
             }
             WM_LBUTTONUP => {
-                if app.dragging_scrollbar.take().is_some() {
-                    let _ = ReleaseCapture();
-                    app.render();
-                }
+                app.on_lbutton_up();
+            }
+            WM_DROPFILES => {
+                let hdrop = HDROP(wp.0 as *mut _);
+                app.on_drop_files(hdrop);
             }
             WM_LBUTTONDBLCLK => {
                 let (x, y) = lparam_xy(lp);
@@ -3678,16 +4674,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.on_rbutton_up(x, y);
             }
             WM_KILLFOCUS => {
+                let mut changed = false;
+                if app.drag_state.is_some() {
+                    app.cancel_drag();
+                    changed = true;
+                }
                 if app.ctx_menu.is_some() {
                     app.dismiss_ctx_menu();
+                    changed = true;
+                }
+                if changed {
                     app.render();
                 }
             }
             WM_ACTIVATE => {
                 let active_state = (wp.0 & 0xFFFF) as u32;
-                if active_state == WA_INACTIVE && app.ctx_menu.is_some() {
-                    app.dismiss_ctx_menu();
-                    app.render();
+                if active_state == WA_INACTIVE {
+                    let mut changed = false;
+                    if app.drag_state.is_some() {
+                        app.cancel_drag();
+                        changed = true;
+                    }
+                    if app.ctx_menu.is_some() {
+                        app.dismiss_ctx_menu();
+                        changed = true;
+                    }
+                    if changed {
+                        app.render();
+                    }
                 }
             }
             WM_MOUSEWHEEL => {
@@ -3696,7 +4710,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.render();
                 } else {
                     let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
-                    app.viewport.scroll_by(-delta / 120.0 * app.viewport.row_height * 3.0);
+                    let mult = if app.density == ViewDensity::Grid { 1.0 } else { 3.0 };
+                    app.viewport.scroll_by(-delta / 120.0 * app.viewport.row_height * mult);
                     app.tab_mut().scroll_y = app.viewport.scroll_y;
                     app.render();
                 }
@@ -3786,6 +4801,7 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
             &no_border as *const _ as *const _,
             std::mem::size_of_val(&no_border) as u32,
         );
+        DragAcceptFiles(hwnd, true);
         if visible {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
@@ -3820,12 +4836,15 @@ fn run_smoke_test() -> i32 {
             return Err(format!("enumerate_dir({home}) returned 0 entries"));
         }
 
-        // Exercise compact density + sort toggle render path
+        // Exercise compact density + thumbnail grid density + sort toggle render paths
         app.density = ViewDensity::Compact;
         app.tab_mut().sort_key = SortKey::Size;
         app.tab_mut().sort_desc = true;
         let sh = app.show_hidden;
         app.tab_mut().rebuild_filter(sh);
+        app.render();
+
+        app.density = ViewDensity::Grid;
         app.render();
 
         println!("SMOKE_OK macexplorer drives={drive_count} entries={entry_count}");
@@ -4030,5 +5049,48 @@ mod tests {
                 "UNC/device path {bad:?} (cleaned: {cleaned:?}) must still be rejected"
             );
         }
+    }
+
+    #[test]
+    fn grid_layout_metrics_and_hit_testing_handle_columns_gaps_and_scrolling() {
+        // 800px wide at 1.0 DPI -> pad_x=6, usable=788, min_cell_w=112, gap=8 -> (788+8)/(112+8) = 6 cols
+        let m = compute_grid_metrics(800.0, 1.0, 14);
+        assert_eq!(m.cols, 6);
+        assert_eq!(m.total_rows, 3);
+        assert!(m.cell_w >= 112.0);
+        assert_eq!(m.cell_h, 116.0);
+        assert_eq!(m.row_stride, 124.0);
+
+        // Hit-test item 0 center
+        let r0 = m.item_rect(0.0, 0.0, 0.0, 0);
+        assert_eq!(m.hit_test(r0.x + r0.w * 0.5, r0.y + r0.h * 0.5, 0.0), Some(0));
+
+        // Hit-test item 7 (row 1, col 1)
+        let r7 = m.item_rect(0.0, 0.0, 0.0, 7);
+        assert_eq!(m.hit_test(r7.x + 10.0, r7.y + 10.0, 0.0), Some(7));
+
+        // Hit-test inside horizontal gap between col 0 and col 1 returns None
+        assert_eq!(m.hit_test(r0.x + r0.w + 3.0, r0.y + 20.0, 0.0), None);
+
+        // Hit-test inside vertical gap between row 0 and row 1 returns None
+        assert_eq!(m.hit_test(r0.x + 20.0, r0.y + r0.h + 3.0, 0.0), None);
+
+        // Hit-test past last item (row 2, col 2 -> idx 14 >= 14) returns None
+        let r14 = m.item_rect(0.0, 0.0, 0.0, 14);
+        assert_eq!(m.hit_test(r14.x + 10.0, r14.y + 10.0, 0.0), None);
+
+        // Scrolled down by 1 row: local y=20 hits row 1 col 0 (item 6)
+        assert_eq!(m.hit_test(r0.x + 20.0, 20.0, m.row_stride), Some(6));
+
+        // Narrow viewport still has >= 1 column
+        let narrow = compute_grid_metrics(80.0, 1.0, 5);
+        assert_eq!(narrow.cols, 1);
+        assert_eq!(narrow.total_rows, 5);
+
+        // Two-line filename wrapping
+        assert_eq!(wrap_filename_two_lines("short.png", 14), ("short.png".to_string(), None));
+        let (l1, l2) = wrap_filename_two_lines("very_long_screenshot_2026_final.png", 12);
+        assert_eq!(l1.chars().count(), 12);
+        assert!(l2.is_some());
     }
 }

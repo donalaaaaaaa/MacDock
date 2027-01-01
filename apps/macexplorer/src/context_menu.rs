@@ -12,6 +12,8 @@ pub enum CtxCmd {
     Paste,
     Rename,
     Delete,
+    ExtractZip,
+    CompressToZip,
     NewFolder,
     Terminal,
     NativeExplorer,
@@ -91,8 +93,9 @@ pub fn build_explorer_menu_items(
     clicked_is_dir: Option<bool>,
     has_sel: bool,
     has_clip: bool,
+    single_zip_selected: bool,
 ) -> Vec<CtxMenuItem> {
-    let mut items = Vec::with_capacity(11);
+    let mut items = Vec::with_capacity(13);
     if let Some(is_dir) = clicked_is_dir {
         items.push(CtxMenuItem {
             cmd: CtxCmd::Open,
@@ -159,6 +162,28 @@ pub fn build_explorer_menu_items(
             danger: true,
             separator_before: false,
         });
+        if single_zip_selected {
+            items.push(CtxMenuItem {
+                cmd: CtxCmd::ExtractZip,
+                icon: "\u{E896}",
+                label: "解压到文件夹",
+                shortcut: "",
+                enabled: true,
+                danger: false,
+                separator_before: true,
+            });
+        }
+        if has_sel {
+            items.push(CtxMenuItem {
+                cmd: CtxCmd::CompressToZip,
+                icon: "\u{E7B8}",
+                label: "压缩为 ZIP",
+                shortcut: "",
+                enabled: true,
+                danger: false,
+                separator_before: !single_zip_selected,
+            });
+        }
         items.push(CtxMenuItem {
             cmd: CtxCmd::Terminal,
             icon: "\u{E756}",
@@ -370,9 +395,11 @@ mod tests {
 
     #[test]
     fn menu_layout_clamps_inside_window_bounds() {
-        let items = build_explorer_menu_items(Some(true), true, true);
+        let items = build_explorer_menu_items(Some(true), true, true, false);
         assert!(items.iter().any(|i| i.cmd == CtxCmd::OpenNewTab));
         assert!(items.iter().any(|i| i.cmd == CtxCmd::Delete && i.danger));
+        assert!(items.iter().any(|i| i.cmd == CtxCmd::CompressToZip));
+        assert!(!items.iter().any(|i| i.cmd == CtxCmd::ExtractZip));
 
         // Right-click near bottom-right corner should clamp cleanly inside 800x600
         let layout = compute_layout(790.0, 590.0, 800.0, 600.0, 1.0, &items);
@@ -389,7 +416,7 @@ mod tests {
 
     #[test]
     fn menu_hit_testing_respects_enabled_and_outside_clicks() {
-        let items = build_explorer_menu_items(Some(false), true, false);
+        let items = build_explorer_menu_items(Some(false), true, false, false);
         // Paste should be disabled when has_clip == false
         let paste_idx = items.iter().position(|i| i.cmd == CtxCmd::Paste).unwrap();
         assert!(!items[paste_idx].enabled);
@@ -416,7 +443,7 @@ mod tests {
 
     #[test]
     fn background_menu_includes_new_folder_and_shell_actions() {
-        let items = build_explorer_menu_items(None, false, true);
+        let items = build_explorer_menu_items(None, false, true, false);
         let cmds: Vec<CtxCmd> = items.iter().map(|i| i.cmd).collect();
         assert_eq!(
             cmds,
@@ -498,5 +525,40 @@ mod tests {
 
         let with_sel = build_recycle_bin_menu_items(true, true);
         assert!(with_sel.iter().all(|i| i.enabled));
+    }
+
+    #[test]
+    fn zip_context_menu_items_appear_for_single_zip_and_selected_entries() {
+        // Single .zip selected: both ExtractZip and CompressToZip appear
+        let zip_items = build_explorer_menu_items(Some(false), true, false, true);
+        let extract_pos = zip_items
+            .iter()
+            .position(|i| i.cmd == CtxCmd::ExtractZip)
+            .expect("ExtractZip should appear for single .zip");
+        let compress_pos = zip_items
+            .iter()
+            .position(|i| i.cmd == CtxCmd::CompressToZip)
+            .expect("CompressToZip should appear when selection is non-empty");
+        assert!(zip_items[extract_pos].enabled);
+        assert_eq!(zip_items[extract_pos].label, "解压到文件夹");
+        assert!(zip_items[extract_pos].separator_before);
+        assert!(zip_items[compress_pos].enabled);
+        assert_eq!(zip_items[compress_pos].label, "压缩为 ZIP");
+        assert!(!zip_items[compress_pos].separator_before);
+
+        // Non-zip file or multi-selection: only CompressToZip appears
+        let regular_items = build_explorer_menu_items(Some(false), true, false, false);
+        assert!(!regular_items.iter().any(|i| i.cmd == CtxCmd::ExtractZip));
+        let comp = regular_items
+            .iter()
+            .find(|i| i.cmd == CtxCmd::CompressToZip)
+            .expect("CompressToZip should appear for selected regular items");
+        assert!(comp.enabled);
+        assert!(comp.separator_before);
+
+        // Empty background right-click: neither archive item appears
+        let bg_items = build_explorer_menu_items(None, false, false, false);
+        assert!(!bg_items.iter().any(|i| i.cmd == CtxCmd::ExtractZip));
+        assert!(!bg_items.iter().any(|i| i.cmd == CtxCmd::CompressToZip));
     }
 }

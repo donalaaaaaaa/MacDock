@@ -11,7 +11,10 @@ use std::cmp::Ordering;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::os::windows::fs::MetadataExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -1247,17 +1250,301 @@ pub fn delete_items(hwnd: HWND, paths: &[PathBuf], allow_undo: bool) -> Result<(
     }
 }
 
+/// Windows `CREATE_NO_WINDOW` process creation flag for silent background CLI tools (`tar.exe`).
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Windows `FILE_ATTRIBUTE_REPARSE_POINT` bitmask.
+const FILE_ATTR_REPARSE_POINT: u32 = 0x0400;
+
+/// Returns `true` if `path` exists as a Windows reparse point (symlink / NTFS junction).
+pub fn is_reparse_point(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| (m.file_attributes() & FILE_ATTR_REPARSE_POINT) != 0)
+        .unwrap_or(false)
+}
+
+fn has_control_chars(path: &Path) -> bool {
+    path.to_string_lossy().chars().any(|c| c.is_control())
+}
+
+/// Validate that all ZIP entry paths are strictly relative and free of zip-slip (`..`),
+/// rooted slashes, drive prefixes, UNC/device prefixes, and control characters.
+pub fn validate_zip_extract_safe(entry_names: &[&str]) -> Result<(), String> {
+    for &raw in entry_names {
+        if raw.is_empty() || raw.chars().any(|c| c.is_control()) {
+            return Err("压缩包包含空路径或非法控制字符，已中止解压".to_string());
+        }
+        if is_unc_or_device_str(raw) {
+            return Err(format!("压缩包包含危险 UNC/设备路径「{raw}」，已中止解压"));
+        }
+        if raw.starts_with('/') || raw.starts_with('\\') {
+            return Err(format!("压缩包包含绝对路径「{raw}」，已中止解压"));
+        }
+        if raw.contains(':') {
+            return Err(format!("压缩包包含盘符或流路径「{raw}」，已中止解压"));
+        }
+        for comp in raw.split(['/', '\\']) {
+            if comp == ".." {
+                return Err(format!("检测到目录穿越路径（Zip-Slip）「{raw}」，已中止解压"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Choose a non-colliding directory path `<parent>\<stem>` (or `<stem> (2)`, ...) for ZIP extraction.
+pub fn next_available_dir_path(parent: &Path, raw_stem: &str) -> Result<PathBuf, String> {
+    if is_unc_or_device_path(parent) || has_control_chars(parent) {
+        return Err("已阻止在远程 UNC 或设备路径下解压".to_string());
+    }
+    let trimmed = raw_stem.trim().trim_end_matches(['.', ' ']);
+    let base = if !trimmed.is_empty() && validate_windows_filename(trimmed).is_ok() {
+        trimmed
+    } else {
+        "解压文件"
+    };
+    let first = parent.join(base);
+    if !first.exists() {
+        return Ok(first);
+    }
+    for n in 2..=999 {
+        let cand = parent.join(format!("{base} ({n})"));
+        if !cand.exists() {
+            return Ok(cand);
+        }
+    }
+    Err("目标解压文件夹重名数量已达上限".to_string())
+}
+
+/// Choose a non-colliding `.zip` output path inside `dest_dir`:
+/// `<single_stem>.zip` when compressing 1 item, else `归档.zip` / `归档 (2).zip`.
+pub fn next_available_zip_path(dest_dir: &Path, paths: &[PathBuf]) -> Result<PathBuf, String> {
+    if is_unc_or_device_path(dest_dir) || has_control_chars(dest_dir) {
+        return Err("已阻止在远程 UNC 或设备路径下创建压缩包".to_string());
+    }
+    let candidate_base = if paths.len() == 1 {
+        paths[0]
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim().trim_end_matches(['.', ' ']))
+            .filter(|s| !s.is_empty() && validate_windows_filename(s).is_ok())
+            .unwrap_or("归档")
+    } else {
+        "归档"
+    };
+    let first = dest_dir.join(format!("{candidate_base}.zip"));
+    if !first.exists() {
+        return Ok(first);
+    }
+    for n in 2..=999 {
+        let cand = dest_dir.join(format!("{candidate_base} ({n}).zip"));
+        if !cand.exists() {
+            return Ok(cand);
+        }
+    }
+    Err("目标压缩包重名数量已达上限".to_string())
+}
+
+/// Extract a local `.zip` archive into a non-colliding sibling folder using Windows' built-in
+/// `%SystemRoot%\System32\tar.exe` after pre-scanning central directory entries against Zip-Slip.
+pub fn extract_zip_to_folder(zip_path: &Path) -> Result<PathBuf, String> {
+    if is_unc_or_device_path(zip_path) || has_control_chars(zip_path) {
+        return Err("已阻止解压远程 UNC、设备或非法路径".to_string());
+    }
+    if !is_zip_path(zip_path) {
+        return Err("仅支持解压 .zip 压缩包".to_string());
+    }
+    let meta = std::fs::symlink_metadata(zip_path).map_err(|e| format!("无法访问压缩包: {e}"))?;
+    if (meta.file_attributes() & FILE_ATTR_REPARSE_POINT) != 0 {
+        return Err("已阻止解压符号链接或重解析点文件".to_string());
+    }
+    if !meta.is_file() {
+        return Err("目标不是有效的 ZIP 文件".to_string());
+    }
+    let parent = zip_path
+        .parent()
+        .ok_or_else(|| "无法定位压缩包所在目录".to_string())?;
+    if is_unc_or_device_path(parent) || is_reparse_point(parent) || !parent.is_dir() {
+        return Err("压缩包所在目录无效或为受限路径".to_string());
+    }
+
+    // Pre-scan entries to reject zip-slip / absolute / UNC paths BEFORE invoking tar.exe
+    let entries = enumerate_zip_entries(zip_path)?;
+    if entries.len() >= MAX_ZIP_PREVIEW_ENTRIES {
+        return Err("压缩包条目过多，无法完成安全预检，请使用外部程序解压".to_string());
+    }
+    let entry_names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    validate_zip_extract_safe(&entry_names)?;
+
+    let stem = zip_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("解压文件");
+    let dest_dir = next_available_dir_path(parent, stem)?;
+    std::fs::create_dir(&dest_dir).map_err(|e| format!("创建解压目录失败: {e}"))?;
+
+    let tar_exe = system_root_path(r"System32\tar.exe");
+    let output = Command::new(&tar_exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .arg("-xf")
+        .arg(zip_path)
+        .arg("-C")
+        .arg(&dest_dir)
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() => Ok(dest_dir),
+        Ok(out) => {
+            let _ = std::fs::remove_dir(&dest_dir);
+            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if err_txt.is_empty() {
+                Err(format!("解压失败（退出码 {:?}）", out.status.code()))
+            } else {
+                Err(format!("解压失败: {err_txt}"))
+            }
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir(&dest_dir);
+            Err(format!("无法启动系统解压工具 tar.exe: {e}"))
+        }
+    }
+}
+
+/// Compress one or more local files/folders inside `dest_dir` into a non-colliding `.zip` archive
+/// using Windows' built-in `%SystemRoot%\System32\tar.exe`.
+pub fn compress_paths_to_zip(paths: &[PathBuf], dest_dir: &Path) -> Result<PathBuf, String> {
+    if paths.is_empty() {
+        return Err("请先选择要压缩的文件或文件夹".to_string());
+    }
+    if is_unc_or_device_path(dest_dir) || has_control_chars(dest_dir) {
+        return Err("已阻止在远程 UNC、设备或非法目录中压缩".to_string());
+    }
+    if !dest_dir.is_dir() || is_reparse_point(dest_dir) {
+        return Err("目标目录无效或为重解析点目录".to_string());
+    }
+
+    let norm_dest = normalize_dir_path(dest_dir)
+        .to_string_lossy()
+        .to_lowercase();
+    let mut rel_names: Vec<String> = Vec::with_capacity(paths.len());
+    for p in paths {
+        if is_unc_or_device_path(p) || has_control_chars(p) {
+            return Err("已阻止压缩远程 UNC、设备或包含控制字符的路径".to_string());
+        }
+        let meta = std::fs::symlink_metadata(p).map_err(|e| format!("无法访问待压缩项: {e}"))?;
+        if (meta.file_attributes() & FILE_ATTR_REPARSE_POINT) != 0 {
+            return Err("已阻止压缩符号链接或重解析点".to_string());
+        }
+        let Some(parent) = p.parent() else {
+            return Err("无法压缩驱动器根目录".to_string());
+        };
+        let norm_parent = normalize_dir_path(parent).to_string_lossy().to_lowercase();
+        if norm_parent != norm_dest {
+            return Err("待压缩项目必须位于当前目录内".to_string());
+        }
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| "待压缩项目文件名无效".to_string())?;
+        if fname.is_empty() || fname == "." || fname == ".." || fname.chars().any(|c| c.is_control()) {
+            return Err("待压缩项目名称无效".to_string());
+        }
+        rel_names.push(fname.to_string());
+    }
+
+    let out_zip = next_available_zip_path(dest_dir, paths)?;
+    let tar_exe = system_root_path(r"System32\tar.exe");
+    let mut cmd = Command::new(&tar_exe);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .arg("-a")
+        .arg("-cf")
+        .arg(&out_zip)
+        .arg("-C")
+        .arg(dest_dir)
+        .arg("--");
+    for name in &rel_names {
+        cmd.arg(name);
+    }
+
+    match cmd.output() {
+        Ok(out) if out.status.success() => Ok(out_zip),
+        Ok(out) => {
+            let _ = std::fs::remove_file(&out_zip);
+            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if err_txt.is_empty() {
+                Err(format!("压缩失败（退出码 {:?}）", out.status.code()))
+            } else {
+                Err(format!("压缩失败: {err_txt}"))
+            }
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_zip);
+            Err(format!("无法启动系统压缩工具 tar.exe: {e}"))
+        }
+    }
+}
+
+/// Extract ASCII drive letter (`'A'..='Z'`) from a local path like `C:\Foo`.
+fn drive_letter_ascii(path: &Path) -> Option<u8> {
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Some(b[0].to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `dest_dir` and every non-empty path in `paths` share the same local drive letter.
+pub fn paths_on_same_drive(paths: &[PathBuf], dest_dir: &Path) -> bool {
+    let Some(dest_drv) = drive_letter_ascii(dest_dir) else {
+        return false;
+    };
+    !paths.is_empty() && paths.iter().all(|p| drive_letter_ascii(p) == Some(dest_drv))
+}
+
 /// Copy or move files/folders into `dest_dir` via `SHFileOperationW` with Undo & collision auto-rename.
-pub fn paste_items(hwnd: HWND, clip: &FileClipboard, dest_dir: &Path) -> Result<(), String> {
-    if clip.paths.is_empty() {
+pub fn transfer_items_to_dir(
+    hwnd: HWND,
+    paths: &[PathBuf],
+    dest_dir: &Path,
+    is_move: bool,
+) -> Result<(), String> {
+    if paths.is_empty() {
         return Ok(());
     }
-    let from = wide_zz_paths(&clip.paths);
+    if is_unc_or_device_path(dest_dir) || !dest_dir.is_dir() {
+        return Err("目标文件夹无效或为受限路径".to_string());
+    }
+    let norm_dest = normalize_dir_path(dest_dir);
+    let norm_dest_lc = norm_dest.to_string_lossy().to_lowercase();
+    let mut valid_paths = Vec::with_capacity(paths.len());
+    for p in paths {
+        if is_unc_or_device_path(p) {
+            return Err("已阻止传输远程 UNC 或设备路径".to_string());
+        }
+        let norm_p = normalize_dir_path(p);
+        let norm_p_lc = norm_p.to_string_lossy().to_lowercase();
+        if norm_dest_lc == norm_p_lc
+            || norm_dest_lc.starts_with(&format!("{}\\", norm_p_lc.trim_end_matches('\\')))
+        {
+            return Err("无法将文件夹复制或移动到自身或其子文件夹内".to_string());
+        }
+        if is_move {
+            if let Some(parent) = p.parent() {
+                let norm_parent_lc = normalize_dir_path(parent).to_string_lossy().to_lowercase();
+                if norm_parent_lc == norm_dest_lc {
+                    continue;
+                }
+            }
+        }
+        valid_paths.push(p.clone());
+    }
+    if valid_paths.is_empty() {
+        return Ok(());
+    }
+    let from = wide_zz_paths(&valid_paths);
     let to = wide_zz_paths(&[dest_dir.to_path_buf()]);
-    let func = match clip.mode {
-        ClipboardMode::Copy => FO_COPY,
-        ClipboardMode::Cut => FO_MOVE,
-    };
+    let func = if is_move { FO_MOVE } else { FO_COPY };
     let mut op = SHFILEOPSTRUCTW {
         hwnd,
         wFunc: func,
@@ -1274,6 +1561,11 @@ pub fn paste_items(hwnd: HWND, clip: &FileClipboard, dest_dir: &Path) -> Result<
     } else {
         Err(format!("操作失败 (错误码 {rc})"))
     }
+}
+
+/// Copy or move files/folders into `dest_dir` via `SHFileOperationW` with Undo & collision auto-rename.
+pub fn paste_items(hwnd: HWND, clip: &FileClipboard, dest_dir: &Path) -> Result<(), String> {
+    transfer_items_to_dir(hwnd, &clip.paths, dest_dir, clip.mode == ClipboardMode::Cut)
 }
 
 /// Returns `true` if `stem` (case-insensitively) matches a reserved Windows DOS device name.
@@ -1982,5 +2274,110 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
 
         assert_eq!(parsed.len(), MAX_ZIP_PREVIEW_ENTRIES);
+    }
+
+    #[test]
+    fn zip_slip_validator_rejects_traversal_absolute_drive_and_unc_entries() {
+        assert!(validate_zip_extract_safe(&["hello.txt", "sub/dir/file.rs", "a\\b\\c.png"]).is_ok());
+
+        for bad in [
+            "../evil.txt",
+            "sub/../../evil.txt",
+            "..\\evil.txt",
+            "a\\..\\..\\evil.txt",
+            "/etc/passwd",
+            "\\Windows\\System32\\cmd.exe",
+            "C:\\Windows\\win.ini",
+            "C:relative.txt",
+            "file.txt:ads",
+            "\\\\server\\share\\file.txt",
+            "//server/share/file.txt",
+            "bad\0name.txt",
+            "bad\nname.txt",
+            "",
+        ] {
+            assert!(
+                validate_zip_extract_safe(&[bad]).is_err(),
+                "expected zip-slip rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_colliding_zip_and_extract_folder_naming_increments_cleanly() {
+        let dir = std::env::temp_dir().join(format!("macexplorer_zip_naming_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        // Extract folder naming
+        let d1 = next_available_dir_path(&dir, "bundle").expect("d1");
+        assert_eq!(d1, dir.join("bundle"));
+        std::fs::create_dir(&d1).expect("mkdir d1");
+        let d2 = next_available_dir_path(&dir, "bundle").expect("d2");
+        assert_eq!(d2, dir.join("bundle (2)"));
+        std::fs::create_dir(&d2).expect("mkdir d2");
+        let d3 = next_available_dir_path(&dir, "bundle").expect("d3");
+        assert_eq!(d3, dir.join("bundle (3)"));
+
+        // Reserved/invalid stem falls back to 解压文件
+        let fallback = next_available_dir_path(&dir, "CON").expect("fallback");
+        assert_eq!(fallback, dir.join("解压文件"));
+
+        // Single-item archive naming uses stem
+        let single = vec![dir.join("report.pdf")];
+        let z1 = next_available_zip_path(&dir, &single).expect("z1");
+        assert_eq!(z1, dir.join("report.zip"));
+        std::fs::write(&z1, b"PK").expect("write z1");
+        let z2 = next_available_zip_path(&dir, &single).expect("z2");
+        assert_eq!(z2, dir.join("report (2).zip"));
+
+        // Multi-item archive naming uses 归档.zip -> 归档 (2).zip
+        let multi = vec![dir.join("a.txt"), dir.join("b.txt")];
+        let m1 = next_available_zip_path(&dir, &multi).expect("m1");
+        assert_eq!(m1, dir.join("归档.zip"));
+        std::fs::write(&m1, b"PK").expect("write m1");
+        let m2 = next_available_zip_path(&dir, &multi).expect("m2");
+        assert_eq!(m2, dir.join("归档 (2).zip"));
+
+        // Same-drive check
+        assert!(paths_on_same_drive(
+            &[PathBuf::from(r"C:\A\1.txt"), PathBuf::from(r"c:\B\2.txt")],
+            Path::new(r"C:\Dest")
+        ));
+        assert!(!paths_on_same_drive(
+            &[PathBuf::from(r"C:\A\1.txt"), PathBuf::from(r"D:\B\2.txt")],
+            Path::new(r"C:\Dest")
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_tar_compress_and_extract_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("macexplorer_tar_roundtrip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let f1 = dir.join("hello.txt");
+        let sub = dir.join("nested");
+        std::fs::create_dir(&sub).expect("create nested");
+        let f2 = sub.join("note.md");
+        std::fs::write(&f1, b"hello zip world").expect("write f1");
+        std::fs::write(&f2, b"# nested markdown").expect("write f2");
+
+        let archive = compress_paths_to_zip(&[f1.clone(), sub.clone()], &dir)
+            .expect("compress_paths_to_zip should succeed");
+        assert_eq!(archive, dir.join("归档.zip"));
+        assert!(archive.is_file());
+
+        let extracted = extract_zip_to_folder(&archive).expect("extract_zip_to_folder should succeed");
+        assert_eq!(extracted, dir.join("归档"));
+        assert_eq!(std::fs::read(extracted.join("hello.txt")).unwrap(), b"hello zip world");
+        assert_eq!(
+            std::fs::read(extracted.join("nested").join("note.md")).unwrap(),
+            b"# nested markdown"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
