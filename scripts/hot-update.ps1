@@ -16,7 +16,8 @@ param(
     [ValidateSet("dock", "explorer", "taskmgr", "all")]
     [string]$Target = "explorer",
     [switch]$SkipSmokeTest,
-    [switch]$NoLaunch
+    [switch]$NoLaunch,
+    [switch]$SkipIfeoSync
 )
 
 $ErrorActionPreference = "Stop"
@@ -103,6 +104,78 @@ function Update-SingleApp {
     }
 }
 
+function Test-TaskMgrIfeoActive {
+    foreach ($regPath in @(
+        "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\Taskmgr.exe",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\Taskmgr.exe"
+    )) {
+        try {
+            $item = Get-ItemProperty -Path $regPath -Name Debugger -ErrorAction Stop
+            if ($item.Debugger -and $item.Debugger.Trim().Length -gt 0) {
+                return $true
+            }
+        } catch {
+            # Key or value absent
+        }
+    }
+    return $false
+}
+
+function Sync-TaskMgrIfeoProgramFiles {
+    param(
+        [Parameter(Mandatory)][string]$PortableDir,
+        [Parameter(Mandatory)][string]$TaskMgrExe,
+        [switch]$SkipSmokeTest
+    )
+
+    if (-not (Test-TaskMgrIfeoActive)) {
+        Write-Host "  [IFEO] Task Manager IFEO is inactive; skipping C:\Program Files\MacDock sync." -ForegroundColor DarkGray
+        return
+    }
+
+    Write-Host "`n=== Syncing Active IFEO Copies to C:\Program Files\MacDock ===" -ForegroundColor Cyan
+    cargo build --release -p macdock-ifeo-shim
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --release -p macdock-ifeo-shim failed" }
+
+    $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
+    $BuiltShim = Join-Path $TargetDir "release\macdock-ifeo-shim.exe"
+    if (-not (Test-Path $BuiltShim)) { throw "Missing release binary: $BuiltShim" }
+
+    if (-not $SkipSmokeTest) {
+        $p = Start-Process -FilePath $BuiltShim -ArgumentList "--smoke-test" -Wait -PassThru
+        if ($p.ExitCode -ne 0) { throw "macdock-ifeo-shim --smoke-test failed (exit=$($p.ExitCode))" }
+    }
+
+    if (Test-Path $PortableDir) {
+        try {
+            Copy-Item $BuiltShim (Join-Path $PortableDir "macdock-ifeo-shim.exe") -Force
+        } catch {
+            Write-Warning "Mirror copy of macdock-ifeo-shim.exe to $PortableDir skipped: $($_.Exception.Message)"
+        }
+    }
+
+    $DockExe = Join-Path $PortableDir "MacDock.exe"
+    if (-not (Test-Path $DockExe)) {
+        $DockExe = Join-Path $TargetDir "release\winbar-a.exe"
+    }
+    if (-not (Test-Path $DockExe)) {
+        throw "Cannot sync IFEO: MacDock.exe not found in $PortableDir or $TargetDir\release"
+    }
+
+    $ManifestDir = Join-Path $PortableDir "data"
+    Write-Host "  Triggering UAC-elevated IFEO sync via MacDock.exe --enable-ifeo..." -ForegroundColor Yellow
+    $syncProc = Start-Process -FilePath $DockExe -ArgumentList @(
+        "--enable-ifeo",
+        "--manifest-dir=$ManifestDir",
+        "--shim-src=$BuiltShim",
+        "--taskmgr-src=$TaskMgrExe"
+    ) -Wait -PassThru
+    if ($syncProc.ExitCode -ne 0) {
+        throw "IFEO Program Files sync failed or UAC cancelled (exit=$($syncProc.ExitCode)). Use -SkipIfeoSync to bypass."
+    }
+    Write-Host "  [IFEO] Synced MacTaskMgr.exe + macdock-ifeo-shim.exe to C:\Program Files\MacDock." -ForegroundColor Green
+}
+
 try {
     $CargoToml = Get-Content (Join-Path $Root "Cargo.toml") -Raw
     $Version = if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.1.0" }
@@ -119,6 +192,11 @@ try {
         "taskmgr" {
             Update-SingleApp -CargoPkg "mactaskmgr" -BuiltBinName "mactaskmgr.exe" -ProcName "MacTaskMgr" `
                 -DistExeName "MacTaskMgr.exe" -PrimaryDir $TaskMgrDir -MirrorDir $PortableDir
+            if (-not $SkipIfeoSync) {
+                Sync-TaskMgrIfeoProgramFiles -PortableDir $PortableDir -TaskMgrExe (Join-Path $TaskMgrDir "MacTaskMgr.exe") -SkipSmokeTest:$SkipSmokeTest
+            } else {
+                Write-Host "  [IFEO] Skipped Program Files sync (-SkipIfeoSync)." -ForegroundColor DarkYellow
+            }
         }
         "dock" {
             Update-SingleApp -CargoPkg "winbar-a" -BuiltBinName "winbar-a.exe" -ProcName "MacDock" `
@@ -131,6 +209,11 @@ try {
                 -DistExeName "MacExplorer.exe" -PrimaryDir $ExplorerDir -MirrorDir $PortableDir
             Update-SingleApp -CargoPkg "mactaskmgr" -BuiltBinName "mactaskmgr.exe" -ProcName "MacTaskMgr" `
                 -DistExeName "MacTaskMgr.exe" -PrimaryDir $TaskMgrDir -MirrorDir $PortableDir
+            if (-not $SkipIfeoSync) {
+                Sync-TaskMgrIfeoProgramFiles -PortableDir $PortableDir -TaskMgrExe (Join-Path $TaskMgrDir "MacTaskMgr.exe") -SkipSmokeTest:$SkipSmokeTest
+            } else {
+                Write-Host "  [IFEO] Skipped Program Files sync (-SkipIfeoSync)." -ForegroundColor DarkYellow
+            }
         }
     }
 } finally {

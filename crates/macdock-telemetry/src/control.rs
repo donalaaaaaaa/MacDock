@@ -1,11 +1,13 @@
 //! Process control & on-demand UAC elevation helpers (asInvoker-safe with clean AccessDenied feedback).
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
-use windows::core::{w, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::core::{w, PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ELEVATION_REQUIRED, FILETIME, HANDLE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
@@ -15,19 +17,30 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    REG_EXPAND_SZ, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+};
 use windows::Win32::System::SystemInformation::{
     GetSystemWindowsDirectoryW, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, ProcessPowerThrottling,
-    QueryFullProcessImageNameW, SetPriorityClass, SetProcessAffinityMask, SetProcessInformation, TerminateProcess,
-    ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS,
-    NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    CreateProcessW, GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, ProcessPowerThrottling,
+    QueryFullProcessImageNameW, ResumeThread, SetPriorityClass, SetProcessAffinityMask, SetProcessInformation,
+    TerminateProcess, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED,
+    DEBUG_ONLY_THIS_PROCESS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
+    PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, STARTUPINFOW,
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO, SW_SHOWNORMAL};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn DebugSetProcessKillOnExit(kill_on_exit: i32) -> i32;
+    fn DebugActiveProcessStop(dw_process_id: u32) -> i32;
+}
 
 use crate::process::{is_windows_system_process, ProcessEntry};
 
@@ -109,9 +122,346 @@ pub(crate) fn resolve_windows_exe(system_root: &Path, rel: &str) -> PathBuf {
     system_root.join(rel)
 }
 
+const TASKMGR_IFEO_SUBKEY: PCWSTR =
+    w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\Taskmgr.exe");
+const IFEO_DEBUGGER_VALUE: PCWSTR = w!("Debugger");
+const TRUSTED_IFEO_SHIM_FILENAME: &str = "macdock-ifeo-shim.exe";
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Microsoft's documented anti-recursion creation flags for launching an IFEO-intercepted binary:
+/// spawn suspended with `DEBUG_ONLY_THIS_PROCESS`, detach debugger, then resume.
+pub(crate) const ANTI_RECURSION_CREATION_FLAGS: PROCESS_CREATION_FLAGS =
+    PROCESS_CREATION_FLAGS(CREATE_SUSPENDED.0 | DEBUG_ONLY_THIS_PROCESS.0);
+
+fn read_taskmgr_ifeo_debugger_in_view(view: REG_SAM_FLAGS) -> Option<String> {
+    const MAX_DEBUGGER_BYTES: u32 = 64 * 1024;
+    unsafe {
+        let mut hk = HKEY::default();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, TASKMGR_IFEO_SUBKEY, 0, KEY_READ | view, &mut hk).is_err() {
+            return None;
+        }
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut byte_len = 0u32;
+        let query_sz = RegQueryValueExW(
+            hk,
+            IFEO_DEBUGGER_VALUE,
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut byte_len),
+        );
+        let result = if query_sz.is_ok()
+            && (val_type == REG_SZ || val_type == REG_EXPAND_SZ)
+            && byte_len >= 2
+            && byte_len <= MAX_DEBUGGER_BYTES
+        {
+            let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+            let mut actual_len = (buf.len() * 2) as u32;
+            if RegQueryValueExW(
+                hk,
+                IFEO_DEBUGGER_VALUE,
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&mut actual_len),
+            )
+            .is_ok()
+                && (val_type == REG_SZ || val_type == REG_EXPAND_SZ)
+            {
+                let u16_len = (actual_len as usize / 2).min(buf.len());
+                buf.truncate(u16_len);
+                while buf.last() == Some(&0) {
+                    buf.pop();
+                }
+                let val = String::from_utf16_lossy(&buf).trim().to_string();
+                if val.is_empty() {
+                    None
+                } else {
+                    Some(val)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = RegCloseKey(hk);
+        result
+    }
+}
+
+/// Returns the non-empty HKLM IFEO `Debugger` value for `Taskmgr.exe` (native 64-bit view first,
+/// then WOW6432 view), or `None` when IFEO interception is not active.
+fn query_taskmgr_ifeo_debugger() -> Option<String> {
+    read_taskmgr_ifeo_debugger_in_view(KEY_WOW64_64KEY)
+        .or_else(|| read_taskmgr_ifeo_debugger_in_view(KEY_WOW64_32KEY))
+}
+
+fn extract_debugger_exe_token(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let end_quote = rest.find('"')?;
+        let token = rest[..end_quote].trim();
+        if token.is_empty() {
+            None
+        } else {
+            Some(token)
+        }
+    } else {
+        if s.contains('"') {
+            return None;
+        }
+        let lower = s.to_ascii_lowercase();
+        if lower.ends_with(".exe") {
+            return Some(s);
+        }
+        let mut search_from = 0;
+        while let Some(rel_idx) = lower[search_from..].find(".exe") {
+            let end = search_from + rel_idx + 4;
+            if let Some(next_ch) = s[end..].chars().next() {
+                if next_ch.is_ascii_whitespace() {
+                    return Some(&s[..end]);
+                }
+            }
+            search_from = end;
+        }
+        None
+    }
+}
+
+fn normalize_windows_path_lower(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn is_under_root_strict(norm_path: &str, norm_root: &str) -> bool {
+    if norm_root.is_empty() {
+        return false;
+    }
+    norm_path
+        .strip_prefix(norm_root)
+        .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+fn is_local_drive_abs_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn default_trusted_program_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Some(v) = std::env::var_os(key) {
+            let s = v.to_string_lossy();
+            if is_local_drive_abs_path(&s) {
+                roots.push(PathBuf::from(v));
+            }
+        }
+    }
+    if roots.is_empty() {
+        roots.push(PathBuf::from(r"C:\Program Files"));
+        roots.push(PathBuf::from(r"C:\Program Files (x86)"));
+    }
+    roots
+}
+
+fn is_path_under_allowed_roots(norm_path: &str, allowed_roots: &[PathBuf]) -> bool {
+    allowed_roots.iter().any(|root| {
+        let root_norm = normalize_windows_path_lower(root);
+        if is_under_root_strict(norm_path, &root_norm) {
+            return true;
+        }
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            let canon_norm = normalize_windows_path_lower(&canon_root);
+            if is_under_root_strict(norm_path, &canon_norm) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Parses and validates an HKLM IFEO `Debugger` value against `allowed_roots`.
+/// Accepts only a local drive-letter absolute path (quoted or unquoted) under an ACL-protected
+/// `Program Files` root pointing specifically to `macdock-ifeo-shim.exe`, rejecting UNC paths,
+/// path traversal (`..` / `.`), environment expansion (`%`), control chars, and non-shim targets.
+pub(crate) fn parse_trusted_ifeo_shim_path_with_roots(
+    raw_debugger: &str,
+    allowed_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    let token = extract_debugger_exe_token(raw_debugger)?;
+    if token.chars().any(|c| c.is_control() || c == '"' || c == '%') {
+        return None;
+    }
+    if token.starts_with(r"\\") || token.starts_with("//") || !is_local_drive_abs_path(token) {
+        return None;
+    }
+    if token.split(['\\', '/']).any(|seg| seg == "." || seg == "..") {
+        return None;
+    }
+    let path = Path::new(token);
+    if !path.is_absolute() {
+        return None;
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir | Component::CurDir) {
+            return None;
+        }
+    }
+    let file_name = path.file_name()?.to_str()?;
+    if !file_name.eq_ignore_ascii_case(TRUSTED_IFEO_SHIM_FILENAME) {
+        return None;
+    }
+    let norm = normalize_windows_path_lower(path);
+    if norm.contains(r"\users\")
+        || norm.contains(r"\appdata\")
+        || norm.contains(r"\temp\")
+        || norm.contains(r"\programdata\")
+    {
+        return None;
+    }
+    if !is_path_under_allowed_roots(&norm, allowed_roots) {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        .unwrap_or(true)
+}
+
+/// Validates an IFEO `Debugger` value both syntactically and on disk (must be an existing regular
+/// non-reparse-point `macdock-ifeo-shim.exe` whose canonical target remains under `Program Files`).
+fn resolve_trusted_ifeo_shim_on_disk(raw_debugger: &str) -> Option<PathBuf> {
+    let allowed = default_trusted_program_roots();
+    let path = parse_trusted_ifeo_shim_path_with_roots(raw_debugger, &allowed)?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return None;
+    }
+    if let Some(parent) = path.parent() {
+        if is_reparse_point(parent) {
+            return None;
+        }
+    }
+    let canon = fs::canonicalize(&path).ok()?;
+    let canon_name = canon.file_name()?.to_str()?;
+    if !canon_name.eq_ignore_ascii_case(TRUSTED_IFEO_SHIM_FILENAME) {
+        return None;
+    }
+    let canon_norm = normalize_windows_path_lower(&canon);
+    if canon_norm.contains(r"\users\")
+        || canon_norm.contains(r"\appdata\")
+        || canon_norm.contains(r"\temp\")
+        || canon_norm.contains(r"\programdata\")
+    {
+        return None;
+    }
+    if !is_path_under_allowed_roots(&canon_norm, &allowed) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Spawns `%SystemRoot%\System32\taskmgr.exe` using Microsoft's documented IFEO anti-recursion
+/// sequence (`CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS` -> `DebugSetProcessKillOnExit(FALSE)` ->
+/// `DebugActiveProcessStop(pid)` -> `ResumeThread(hThread)`).
+fn try_launch_stock_taskmgr_anti_recursion(exe_path: &Path) -> Result<(), u32> {
+    let wexe = wide_z(&exe_path.to_string_lossy());
+    let mut cmd_buf = wide_z(&format!("\"{}\"", exe_path.to_string_lossy()));
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+
+    unsafe {
+        if CreateProcessW(
+            PCWSTR(wexe.as_ptr()),
+            PWSTR(cmd_buf.as_mut_ptr()),
+            None,
+            None,
+            false,
+            ANTI_RECURSION_CREATION_FLAGS,
+            None,
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        )
+        .is_err()
+        {
+            return Err(GetLastError().0);
+        }
+
+        // Best-effort: prevent OS from killing taskmgr.exe if this process exits before detach.
+        let _ = DebugSetProcessKillOnExit(0);
+        let detached = DebugActiveProcessStop(pi.dwProcessId) != 0;
+        let has_thread = !pi.hThread.is_invalid() && !pi.hThread.0.is_null();
+        let has_process = !pi.hProcess.is_invalid() && !pi.hProcess.0.is_null();
+        let resumed = detached && has_thread && ResumeThread(pi.hThread) != u32::MAX;
+        if !resumed && has_process {
+            let _ = TerminateProcess(pi.hProcess, 1);
+        }
+        if has_thread {
+            let _ = CloseHandle(pi.hThread);
+        }
+        if has_process {
+            let _ = CloseHandle(pi.hProcess);
+        }
+
+        if resumed {
+            Ok(())
+        } else {
+            Err(0)
+        }
+    }
+}
+
 /// Launch stock Windows Task Manager (`%SystemRoot%\System32\taskmgr.exe`) via full trusted path.
+///
+/// When HKLM IFEO `Taskmgr.exe` `Debugger` is active, uses Microsoft's documented anti-recursion
+/// `CreateProcessW(CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS)` launch so stock Task Manager opens
+/// without looping back into `MacTaskMgr`. If `CreateProcessW` fails (e.g. `ERROR_ELEVATION_REQUIRED`
+/// (740) when running unelevated), delegates to the validated `macdock-ifeo-shim.exe` via UAC
+/// `ShellExecuteW("runas", ..., "--bypass-stock")` so the elevated shim opens stock Task Manager.
 pub fn launch_stock_taskmgr() {
     let exe_path = resolve_windows_exe(&resolve_system_root(), r"System32\taskmgr.exe");
+
+    if let Some(debugger) = query_taskmgr_ifeo_debugger() {
+        match try_launch_stock_taskmgr_anti_recursion(&exe_path) {
+            Ok(()) => return,
+            Err(last_err) => {
+                // When unelevated, CreateProcessW on taskmgr.exe fails with ERROR_ELEVATION_REQUIRED (740).
+                // For 740 or any failure while IFEO is active, fall back only to a validated
+                // Program Files `macdock-ifeo-shim.exe --bypass-stock` elevated via UAC.
+                let _ = last_err == ERROR_ELEVATION_REQUIRED.0;
+                if let Some(shim_path) = resolve_trusted_ifeo_shim_on_disk(&debugger) {
+                    let wshim = wide_z(&shim_path.to_string_lossy());
+                    unsafe {
+                        let _ = ShellExecuteW(
+                            None,
+                            w!("runas"),
+                            PCWSTR(wshim.as_ptr()),
+                            w!("--bypass-stock"),
+                            PCWSTR::null(),
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                }
+                return;
+            }
+        }
+    }
+
     let wexe = wide_z(&exe_path.to_string_lossy());
     unsafe {
         let _ = ShellExecuteW(
@@ -813,5 +1163,86 @@ mod tests {
             resolve_windows_exe(root, "explorer.exe"),
             PathBuf::from(r"C:\Windows").join("explorer.exe")
         );
+    }
+
+    #[test]
+    fn anti_recursion_creation_flags_match_documented_debug_bypass() {
+        assert_eq!(
+            ANTI_RECURSION_CREATION_FLAGS,
+            PROCESS_CREATION_FLAGS(CREATE_SUSPENDED.0 | DEBUG_ONLY_THIS_PROCESS.0)
+        );
+        assert_eq!(ANTI_RECURSION_CREATION_FLAGS.0, 0x0000_0006);
+        assert_eq!(ERROR_ELEVATION_REQUIRED.0, 740);
+    }
+
+    #[test]
+    fn parse_trusted_ifeo_shim_path_accepts_quoted_and_unquoted_program_files() {
+        let roots = vec![
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files (x86)"),
+        ];
+
+        assert_eq!(
+            parse_trusted_ifeo_shim_path_with_roots(r#""C:\Program Files\MacDock\macdock-ifeo-shim.exe""#, &roots),
+            Some(PathBuf::from(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe"))
+        );
+        assert_eq!(
+            parse_trusted_ifeo_shim_path_with_roots(
+                r#"  "C:\Program Files\MacDock\macdock-ifeo-shim.exe" /extra  "#,
+                &roots
+            ),
+            Some(PathBuf::from(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe"))
+        );
+        assert_eq!(
+            parse_trusted_ifeo_shim_path_with_roots(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe", &roots),
+            Some(PathBuf::from(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe"))
+        );
+        assert_eq!(
+            parse_trusted_ifeo_shim_path_with_roots(
+                r"C:\Program Files (x86)\MacDock\MacDock-IFEO-Shim.EXE --arg",
+                &roots
+            ),
+            Some(PathBuf::from(r"C:\Program Files (x86)\MacDock\MacDock-IFEO-Shim.EXE"))
+        );
+    }
+
+    #[test]
+    fn parse_trusted_ifeo_shim_path_rejects_unc_non_shim_untrusted_and_traversal() {
+        let roots = vec![
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files (x86)"),
+        ];
+
+        let rejected = [
+            "",
+            "   ",
+            r#""""#,
+            r#""C:\Program Files\MacDock\macdock-ifeo-shim.exe"#,
+            r"\\attacker\share\macdock-ifeo-shim.exe",
+            r#""\\attacker\share\macdock-ifeo-shim.exe""#,
+            "//attacker/share/macdock-ifeo-shim.exe",
+            r"\\?\UNC\attacker\share\macdock-ifeo-shim.exe",
+            r#""C:\Program Files\MacDock\MacTaskMgr.exe""#,
+            r#""C:\Program Files\Sysinternals\procexp64.exe""#,
+            r#""C:\Windows\System32\cmd.exe""#,
+            r#""C:\Program Files\MacDock\macdock-ifeo-shim.bat""#,
+            r#""C:\Program Files\MacDock\..\..\Users\Alice\macdock-ifeo-shim.exe""#,
+            r#""C:\Program Files\..\Temp\macdock-ifeo-shim.exe""#,
+            r#""C:\Program Files\MacDock\.\macdock-ifeo-shim.exe""#,
+            r#""C:\Users\Alice\AppData\Local\Programs\MacDock\macdock-ifeo-shim.exe""#,
+            r#""C:\Temp\macdock-ifeo-shim.exe""#,
+            r#""D:\Downloads\macdock-ifeo-shim.exe""#,
+            r#""C:\Program Files Evil\MacDock\macdock-ifeo-shim.exe""#,
+            r#""%ProgramFiles%\MacDock\macdock-ifeo-shim.exe""#,
+            "macdock-ifeo-shim.exe",
+        ];
+
+        for candidate in rejected {
+            assert_eq!(
+                parse_trusted_ifeo_shim_path_with_roots(candidate, &roots),
+                None,
+                "expected candidate to be rejected: {candidate}"
+            );
+        }
     }
 }

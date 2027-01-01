@@ -2,18 +2,20 @@
 //!
 //! Hard Safety Red Lines:
 //! 1. **Safe HKCU Keys Only**: Mutates ONLY:
-//!    - `HKCU\Software\Classes\Directory\shell\open\command` (default value `""`)
-//!    - `HKCU\Software\Classes\Drive\shell\open\command` (default value `""`)
+//!    - `HKCU\Software\Classes\Directory\shell\open\command` (default value `""` and `DelegateExecute = ""`)
+//!    - `HKCU\Software\Classes\Drive\shell\open\command` (default value `""` and `DelegateExecute = ""`)
 //!
-//!    NEVER touches `HKCU\Software\Classes\Folder`, NEVER writes `DelegateExecute`,
-//!    and NEVER touches `Winlogon\Shell`.
+//!    Writing empty `DelegateExecute = ""` overrides Windows 11's inherited HKLM `DelegateExecute`
+//!    COM handler (`{11dbb47c-a525-400b-9e80-a54615a090c0}`) so Shell invokes our `(default)` command.
+//!    NEVER touches `HKCU\Software\Classes\Folder` and NEVER touches `Winlogon\Shell`.
 //! 2. **Portable Mode Guard**: Detects `portable.flag` adjacent to `MacExplorer.exe` or in the
 //!    parent install directory and refuses all registry writes with `ExplorerL2Error::PortableModeBlocked`.
 //! 3. **Strict Path Validation**: Requires an absolute, existing path ending in `MacExplorer.exe`,
 //!    rejecting UNC paths (`\\...`), relative traversal (`..`), control characters, and embedded quotes.
-//! 4. **Write-Ahead Snapshot & Atomic Partial-Write Rollback**: Snapshots prior HKCU values into
-//!    `RestoreManifest` (`tag = "explorer_l2"`) BEFORE mutating HKCU. If writing `Drive` fails
-//!    after `Directory` succeeds, `Directory` is immediately restored to its exact prior value.
+//! 4. **Write-Ahead Snapshot & Atomic Partial-Write Rollback**: Snapshots prior HKCU `(default)` and
+//!    `DelegateExecute` values into `RestoreManifest` (`tag = "explorer_l2"`) BEFORE mutating HKCU.
+//!    If any write fails mid-transaction, every already-mutated `(subkey, value_name)` is immediately
+//!    restored to its exact snapshotted baseline.
 
 use std::fmt;
 use std::fs;
@@ -27,12 +29,17 @@ use crate::restore::{
 pub const EXPLORER_DIR_COMMAND_SUBKEY: &str = r"Software\Classes\Directory\shell\open\command";
 pub const EXPLORER_DRIVE_COMMAND_SUBKEY: &str = r"Software\Classes\Drive\shell\open\command";
 pub const EXPLORER_DEFAULT_VALUE_NAME: &str = "";
+pub const EXPLORER_DELEGATE_EXECUTE_VALUE_NAME: &str = "DelegateExecute";
 pub const EXPLORER_L2_MANIFEST_TAG: &str = "explorer_l2";
 pub const PORTABLE_FLAG_FILENAME: &str = "portable.flag";
 pub const OFFLINE_EXPLORER_RECOVERY_REG_FILENAME: &str = "恢复原生文件资源管理器_Explorer.reg";
 pub const OFFLINE_EXPLORER_RECOVERY_CMD_FILENAME: &str = "恢复原生文件资源管理器_Explorer.cmd";
 
 const TARGET_SUBKEYS: [&str; 2] = [EXPLORER_DIR_COMMAND_SUBKEY, EXPLORER_DRIVE_COMMAND_SUBKEY];
+const TARGET_VALUE_NAMES: [&str; 2] = [
+    EXPLORER_DEFAULT_VALUE_NAME,
+    EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExplorerL2Error {
@@ -73,6 +80,8 @@ impl std::error::Error for ExplorerL2Error {}
 pub struct ExplorerL2Status {
     pub directory_command: RegValue,
     pub drive_command: RegValue,
+    pub directory_delegate_execute: RegValue,
+    pub drive_delegate_execute: RegValue,
 }
 
 impl ExplorerL2Status {
@@ -85,6 +94,10 @@ impl ExplorerL2Status {
         }
     }
 
+    fn value_clears_delegate_execute(val: &RegValue) -> bool {
+        matches!(val, RegValue::Sz(s) if s.is_empty())
+    }
+
     pub fn is_directory_active(&self) -> bool {
         Self::value_is_macexplorer(&self.directory_command)
     }
@@ -93,12 +106,23 @@ impl ExplorerL2Status {
         Self::value_is_macexplorer(&self.drive_command)
     }
 
+    pub fn is_directory_delegate_overridden(&self) -> bool {
+        Self::value_clears_delegate_execute(&self.directory_delegate_execute)
+    }
+
+    pub fn is_drive_delegate_overridden(&self) -> bool {
+        Self::value_clears_delegate_execute(&self.drive_delegate_execute)
+    }
+
     pub fn is_macdock_active(&self) -> bool {
         self.is_directory_active() || self.is_drive_active()
     }
 
     pub fn is_fully_active(&self) -> bool {
-        self.is_directory_active() && self.is_drive_active()
+        self.is_directory_active()
+            && self.is_drive_active()
+            && self.is_directory_delegate_overridden()
+            && self.is_drive_delegate_overridden()
     }
 }
 
@@ -347,71 +371,89 @@ fn enable_with_backend<R: RegBackend>(
         return Err(ExplorerL2Error::PortableModeBlocked(flag));
     }
 
-    // 3. Write-ahead transactional snapshot of Directory & Drive default values BEFORE mutating HKCU.
+    // 3. Write-ahead transactional snapshot of Directory & Drive (default) and DelegateExecute
+    // values BEFORE mutating HKCU.
     let mut manifest = RestoreManifest::load(manifest_path);
     for subkey in TARGET_SUBKEYS {
-        let prev = backend.read(
-            RegRoot::Hkcu,
-            RegView::Native64,
-            subkey,
-            EXPLORER_DEFAULT_VALUE_NAME,
-        );
-        manifest.record_once(RegEntrySnapshot {
-            tag: EXPLORER_L2_MANIFEST_TAG.to_string(),
-            root: RegRoot::Hkcu,
-            view: RegView::Native64,
-            subkey: subkey.to_string(),
-            value_name: EXPLORER_DEFAULT_VALUE_NAME.to_string(),
-            previous: prev,
-        });
+        for value_name in TARGET_VALUE_NAMES {
+            let prev = backend.read(RegRoot::Hkcu, RegView::Native64, subkey, value_name);
+            manifest.record_once(RegEntrySnapshot {
+                tag: EXPLORER_L2_MANIFEST_TAG.to_string(),
+                root: RegRoot::Hkcu,
+                view: RegView::Native64,
+                subkey: subkey.to_string(),
+                value_name: value_name.to_string(),
+                previous: prev,
+            });
+        }
     }
     manifest
         .save_atomic(manifest_path)
         .map_err(|e| ExplorerL2Error::ManifestIo(e.to_string()))?;
 
-    // 4. Mutate Directory, then Drive. If Drive fails, atomically roll back Directory.
+    // 4. Mutate Directory & Drive (default) + DelegateExecute = "" sequentially.
+    // On partial write failure at ANY step, atomically roll back every already-mutated
+    // (subkey, value_name) back to its exact snapshotted baseline.
     let command_val = format_shell_open_command(&validated);
-    if !backend.write(
-        RegRoot::Hkcu,
-        RegView::Native64,
-        EXPLORER_DIR_COMMAND_SUBKEY,
-        EXPLORER_DEFAULT_VALUE_NAME,
-        &command_val,
-    ) {
-        return Err(ExplorerL2Error::RegistryWriteFailed(
-            "failed to write HKCU Directory\\shell\\open\\command default value".into(),
-        ));
-    }
-
-    if !backend.write(
-        RegRoot::Hkcu,
-        RegView::Native64,
-        EXPLORER_DRIVE_COMMAND_SUBKEY,
-        EXPLORER_DEFAULT_VALUE_NAME,
-        &command_val,
-    ) {
-        // Atomic partial-write rollback: restore Directory to its exact prior baseline.
-        let dir_prev = manifest
-            .entries
-            .iter()
-            .find(|e| {
-                e.tag == EXPLORER_L2_MANIFEST_TAG
-                    && e.root == RegRoot::Hkcu
-                    && e.subkey.eq_ignore_ascii_case(EXPLORER_DIR_COMMAND_SUBKEY)
-                    && e.value_name == EXPLORER_DEFAULT_VALUE_NAME
-            })
-            .map(|e| e.previous.clone())
-            .unwrap_or(RegValue::Absent);
-        let _ = backend.write(
-            RegRoot::Hkcu,
-            RegView::Native64,
+    let empty_delegate = RegValue::Sz(String::new());
+    let writes: [(&str, &str, &RegValue); 4] = [
+        (
             EXPLORER_DIR_COMMAND_SUBKEY,
             EXPLORER_DEFAULT_VALUE_NAME,
-            &dir_prev,
-        );
-        return Err(ExplorerL2Error::RegistryWriteFailed(
-            "failed to write HKCU Drive\\shell\\open\\command; rolled back Directory key".into(),
-        ));
+            &command_val,
+        ),
+        (
+            EXPLORER_DIR_COMMAND_SUBKEY,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+            &empty_delegate,
+        ),
+        (
+            EXPLORER_DRIVE_COMMAND_SUBKEY,
+            EXPLORER_DEFAULT_VALUE_NAME,
+            &command_val,
+        ),
+        (
+            EXPLORER_DRIVE_COMMAND_SUBKEY,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+            &empty_delegate,
+        ),
+    ];
+
+    let mut mutated: Vec<(&str, &str)> = Vec::with_capacity(writes.len());
+    for (subkey, value_name, target_val) in writes {
+        if !backend.write(RegRoot::Hkcu, RegView::Native64, subkey, value_name, target_val) {
+            for (prev_subkey, prev_value_name) in mutated.iter().rev() {
+                let baseline = manifest
+                    .entries
+                    .iter()
+                    .find(|e| {
+                        e.tag == EXPLORER_L2_MANIFEST_TAG
+                            && e.root == RegRoot::Hkcu
+                            && e.view == RegView::Native64
+                            && e.subkey.eq_ignore_ascii_case(prev_subkey)
+                            && e.value_name.eq_ignore_ascii_case(prev_value_name)
+                    })
+                    .map(|e| e.previous.clone())
+                    .unwrap_or(RegValue::Absent);
+                let _ = backend.write(
+                    RegRoot::Hkcu,
+                    RegView::Native64,
+                    prev_subkey,
+                    prev_value_name,
+                    &baseline,
+                );
+            }
+            let val_desc = if value_name.is_empty() {
+                "(default)"
+            } else {
+                value_name
+            };
+            return Err(ExplorerL2Error::RegistryWriteFailed(format!(
+                "failed to write HKCU {subkey} [{val_desc}]; rolled back {} prior write(s)",
+                mutated.len()
+            )));
+        }
+        mutated.push((subkey, value_name));
     }
 
     Ok(())
@@ -434,10 +476,13 @@ fn disable_with_backend<R: RegBackend>(
             }
             if !is_allowed_restore_target(entry.root, &entry.subkey, &entry.value_name)
                 || entry.root != RegRoot::Hkcu
+                || entry.view != RegView::Native64
                 || !TARGET_SUBKEYS
                     .iter()
                     .any(|s| entry.subkey.eq_ignore_ascii_case(s))
-                || entry.value_name != EXPLORER_DEFAULT_VALUE_NAME
+                || !TARGET_VALUE_NAMES
+                    .iter()
+                    .any(|v| entry.value_name.eq_ignore_ascii_case(v))
             {
                 // Drop disallowed/tampered manifest entries instead of writing arbitrary registry keys.
                 continue;
@@ -463,7 +508,8 @@ fn disable_with_backend<R: RegBackend>(
     }
 
     // Defensive cleanup of Directory and Drive in case manifest was deleted or out of sync.
-    // Never touches third-party handlers restored from manifest.
+    // Clears both (default) and DelegateExecute when removing a MacExplorer.exe override;
+    // never touches third-party handlers restored from manifest.
     let mut cleared_directory = false;
     let mut cleared_drive = false;
     for subkey in TARGET_SUBKEYS {
@@ -473,19 +519,27 @@ fn disable_with_backend<R: RegBackend>(
             subkey,
             EXPLORER_DEFAULT_VALUE_NAME,
         );
-        if ExplorerL2Status::value_is_macexplorer(&cur)
-            && backend.write(
+        if ExplorerL2Status::value_is_macexplorer(&cur) {
+            let cleared_cmd = backend.write(
                 RegRoot::Hkcu,
                 RegView::Native64,
                 subkey,
                 EXPLORER_DEFAULT_VALUE_NAME,
                 &RegValue::Absent,
-            )
-        {
-            if subkey == EXPLORER_DIR_COMMAND_SUBKEY {
-                cleared_directory = true;
-            } else if subkey == EXPLORER_DRIVE_COMMAND_SUBKEY {
-                cleared_drive = true;
+            );
+            let _ = backend.write(
+                RegRoot::Hkcu,
+                RegView::Native64,
+                subkey,
+                EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+                &RegValue::Absent,
+            );
+            if cleared_cmd {
+                if subkey == EXPLORER_DIR_COMMAND_SUBKEY {
+                    cleared_directory = true;
+                } else if subkey == EXPLORER_DRIVE_COMMAND_SUBKEY {
+                    cleared_drive = true;
+                }
             }
         }
     }
@@ -511,6 +565,18 @@ fn read_status_with_backend<R: RegBackend>(backend: &R) -> ExplorerL2Status {
             RegView::Native64,
             EXPLORER_DRIVE_COMMAND_SUBKEY,
             EXPLORER_DEFAULT_VALUE_NAME,
+        ),
+        directory_delegate_execute: backend.read(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DIR_COMMAND_SUBKEY,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+        ),
+        drive_delegate_execute: backend.read(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DRIVE_COMMAND_SUBKEY,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
         ),
     }
 }
@@ -544,8 +610,9 @@ pub fn is_explorer_l2_enabled() -> bool {
 }
 
 /// Generates a UTF-8 Windows Registry Editor Version 5.00 (`.reg`) offline recovery script
-/// that cleanly removes MacDock's HKCU `Directory` and `Drive` overrides even if MacDock is uninstalled.
-/// Strictly targets ONLY `Directory` and `Drive` (never `\Folder\` or `DelegateExecute`).
+/// that cleanly removes MacDock's HKCU `Directory` and `Drive` overrides (including
+/// `"DelegateExecute"=-`) even if MacDock is uninstalled.
+/// Strictly targets ONLY `Directory` and `Drive` (never `\Folder\` or `Winlogon`).
 pub fn generate_offline_explorer_recovery_reg() -> String {
     let lines = [
         "Windows Registry Editor Version 5.00",
@@ -554,7 +621,15 @@ pub fn generate_offline_explorer_recovery_reg() -> String {
         "; Double-click or run `reg import` to remove MacDock's Directory and Drive HKCU overrides.",
         "; Safe: targets ONLY Directory and Drive shell\\open\\command keys.",
         "",
+        r"[HKEY_CURRENT_USER\Software\Classes\Directory\shell\open\command]",
+        "@=-",
+        r#""DelegateExecute"=-"#,
+        "",
         r"[-HKEY_CURRENT_USER\Software\Classes\Directory\shell\open\command]",
+        "",
+        r"[HKEY_CURRENT_USER\Software\Classes\Drive\shell\open\command]",
+        "@=-",
+        r#""DelegateExecute"=-"#,
         "",
         r"[-HKEY_CURRENT_USER\Software\Classes\Drive\shell\open\command]",
         "",
@@ -573,15 +648,18 @@ pub fn write_offline_explorer_recovery_reg(path: &Path) -> std::io::Result<()> {
 }
 
 /// Generates a UTF-8 `.cmd` offline recovery script that cleanly deletes MacDock's HKCU
-/// `Directory` and `Drive` `shell\open\command` overrides even if MacDock is uninstalled.
-/// Strictly targets ONLY `Directory` and `Drive` (never `\Folder\` or `DelegateExecute`).
+/// `Directory` and `Drive` `shell\open\command` overrides (including `DelegateExecute`)
+/// even if MacDock is uninstalled.
+/// Strictly targets ONLY `Directory` and `Drive` (never `\Folder\` or `Winlogon`).
 pub fn generate_offline_explorer_recovery_cmd() -> String {
     let lines = [
         "@echo off",
         "chcp 65001 >nul",
         "rem MacDock Offline Recovery Script - Restore Native Windows File Explorer (HKCU L2)",
-        "rem Safely removes MacDock's Directory and Drive HKCU overrides.",
+        "rem Safely removes MacDock's Directory and Drive HKCU overrides (default & DelegateExecute).",
+        r#"reg delete "HKCU\Software\Classes\Directory\shell\open\command" /v DelegateExecute /f >nul 2>&1"#,
         r#"reg delete "HKCU\Software\Classes\Directory\shell\open\command" /f >nul 2>&1"#,
+        r#"reg delete "HKCU\Software\Classes\Drive\shell\open\command" /v DelegateExecute /f >nul 2>&1"#,
         r#"reg delete "HKCU\Software\Classes\Drive\shell\open\command" /f >nul 2>&1"#,
         "echo Native Windows File Explorer HKCU overrides have been removed.",
         "",
@@ -612,6 +690,7 @@ mod tests {
     struct MockReg {
         values: HashMap<(u8, u8, String, String), RegValue>,
         fail_drive_writes: bool,
+        fail_target: Option<(String, String)>,
         deny_all_writes: bool,
         write_calls: usize,
     }
@@ -664,8 +743,14 @@ mod tests {
                 "red line violated: attempted write to forbidden subkey {subkey}"
             );
             assert!(
-                !value_name.eq_ignore_ascii_case("DelegateExecute"),
-                "red line violated: attempted write to forbidden value DelegateExecute"
+                root == RegRoot::Hkcu
+                    && TARGET_SUBKEYS
+                        .iter()
+                        .any(|s| subkey.eq_ignore_ascii_case(s))
+                    && TARGET_VALUE_NAMES
+                        .iter()
+                        .any(|v| value_name.eq_ignore_ascii_case(v)),
+                "red line violated: attempted write to non-allowlisted target ({root:?}, {subkey}, {value_name})"
             );
 
             if self.deny_all_writes {
@@ -675,6 +760,13 @@ mod tests {
                 && subkey.eq_ignore_ascii_case(EXPLORER_DRIVE_COMMAND_SUBKEY)
             {
                 return false;
+            }
+            if let Some((ref fail_subkey, ref fail_val)) = self.fail_target {
+                if subkey.eq_ignore_ascii_case(fail_subkey)
+                    && value_name.eq_ignore_ascii_case(fail_val)
+                {
+                    return false;
+                }
             }
             let k = Self::key(root, view, subkey, value_name);
             if matches!(val, RegValue::Absent) {
@@ -808,7 +900,17 @@ mod tests {
                 EXPLORER_DEFAULT_VALUE_NAME
             ),
             RegValue::Absent,
-            "Directory must be rolled back to Absent when Drive write fails"
+            "Directory (default) must be rolled back to Absent when Drive write fails"
+        );
+        assert_eq!(
+            reg_a.read(
+                RegRoot::Hkcu,
+                RegView::Native64,
+                EXPLORER_DIR_COMMAND_SUBKEY,
+                EXPLORER_DELEGATE_EXECUTE_VALUE_NAME
+            ),
+            RegValue::Absent,
+            "Directory DelegateExecute must be rolled back to Absent when Drive write fails"
         );
         assert_eq!(
             reg_a.read(
@@ -820,9 +922,10 @@ mod tests {
             RegValue::Absent
         );
 
-        // Subcase B: Directory had a prior third-party handler
+        // Subcase B: Directory had a prior third-party handler and DelegateExecute CLSID
         let manifest_b = dir.join("manifest_b.json");
         let prior_handler = RegValue::Sz(r#""C:\Tools\Files.exe" "%1""#.into());
+        let prior_delegate = RegValue::Sz("{11dbb47c-a525-400b-9e80-a54615a090c0}".into());
         let mut reg_b = MockReg {
             fail_drive_writes: true,
             ..Default::default()
@@ -833,6 +936,13 @@ mod tests {
             EXPLORER_DIR_COMMAND_SUBKEY,
             EXPLORER_DEFAULT_VALUE_NAME,
             &prior_handler,
+        );
+        reg_b.write(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DIR_COMMAND_SUBKEY,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+            &prior_delegate,
         );
 
         let res_b = enable_with_backend(&mut reg_b, &exe, &manifest_b, true);
@@ -846,6 +956,140 @@ mod tests {
             ),
             prior_handler,
             "Directory must be rolled back to exact prior third-party handler when Drive write fails"
+        );
+        assert_eq!(
+            reg_b.read(
+                RegRoot::Hkcu,
+                RegView::Native64,
+                EXPLORER_DIR_COMMAND_SUBKEY,
+                EXPLORER_DELEGATE_EXECUTE_VALUE_NAME
+            ),
+            prior_delegate,
+            "Directory DelegateExecute must be rolled back to exact prior value when Drive write fails"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_write_rollback_restores_all_prior_values_when_delegate_execute_write_fails() {
+        let dir = unique_temp_dir("partial_rollback_delegate");
+        let exe = dir.join("MacExplorer.exe");
+        fs::write(&exe, b"stub").unwrap();
+
+        // Case 1: Fail on Directory DelegateExecute after Directory (default) succeeded
+        let manifest_1 = dir.join("manifest_1.json");
+        let prior_dir_cmd = RegValue::Sz(r#""C:\Tools\DirApp.exe" "%1""#.into());
+        let mut reg_1 = MockReg::default();
+        reg_1.write(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DIR_COMMAND_SUBKEY,
+            EXPLORER_DEFAULT_VALUE_NAME,
+            &prior_dir_cmd,
+        );
+        reg_1.fail_target = Some((
+            EXPLORER_DIR_COMMAND_SUBKEY.into(),
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME.into(),
+        ));
+
+        let res_1 = enable_with_backend(&mut reg_1, &exe, &manifest_1, true);
+        assert!(matches!(res_1, Err(ExplorerL2Error::RegistryWriteFailed(_))));
+        assert_eq!(
+            reg_1.read(
+                RegRoot::Hkcu,
+                RegView::Native64,
+                EXPLORER_DIR_COMMAND_SUBKEY,
+                EXPLORER_DEFAULT_VALUE_NAME
+            ),
+            prior_dir_cmd
+        );
+        assert_eq!(
+            reg_1.read(
+                RegRoot::Hkcu,
+                RegView::Native64,
+                EXPLORER_DIR_COMMAND_SUBKEY,
+                EXPLORER_DELEGATE_EXECUTE_VALUE_NAME
+            ),
+            RegValue::Absent
+        );
+
+        // Case 2: Fail on Drive DelegateExecute (4th write) after first 3 writes succeeded
+        let manifest_2 = dir.join("manifest_2.json");
+        let prior_dir_delegate = RegValue::Sz("{11dbb47c-a525-400b-9e80-a54615a090c0}".into());
+        let prior_drive_cmd = RegValue::Sz(r#""C:\Tools\DriveApp.exe" "%1""#.into());
+        let prior_drive_delegate = RegValue::Sz("{22222222-2222-2222-2222-222222222222}".into());
+        let mut reg_2 = MockReg::default();
+        reg_2.write(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DIR_COMMAND_SUBKEY,
+            EXPLORER_DEFAULT_VALUE_NAME,
+            &prior_dir_cmd,
+        );
+        reg_2.write(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DIR_COMMAND_SUBKEY,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+            &prior_dir_delegate,
+        );
+        reg_2.write(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DRIVE_COMMAND_SUBKEY,
+            EXPLORER_DEFAULT_VALUE_NAME,
+            &prior_drive_cmd,
+        );
+        reg_2.write(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DRIVE_COMMAND_SUBKEY,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+            &prior_drive_delegate,
+        );
+        reg_2.fail_target = Some((
+            EXPLORER_DRIVE_COMMAND_SUBKEY.into(),
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME.into(),
+        ));
+
+        let res_2 = enable_with_backend(&mut reg_2, &exe, &manifest_2, true);
+        assert!(matches!(res_2, Err(ExplorerL2Error::RegistryWriteFailed(_))));
+        assert_eq!(
+            reg_2.read(
+                RegRoot::Hkcu,
+                RegView::Native64,
+                EXPLORER_DIR_COMMAND_SUBKEY,
+                EXPLORER_DEFAULT_VALUE_NAME
+            ),
+            prior_dir_cmd
+        );
+        assert_eq!(
+            reg_2.read(
+                RegRoot::Hkcu,
+                RegView::Native64,
+                EXPLORER_DIR_COMMAND_SUBKEY,
+                EXPLORER_DELEGATE_EXECUTE_VALUE_NAME
+            ),
+            prior_dir_delegate
+        );
+        assert_eq!(
+            reg_2.read(
+                RegRoot::Hkcu,
+                RegView::Native64,
+                EXPLORER_DRIVE_COMMAND_SUBKEY,
+                EXPLORER_DEFAULT_VALUE_NAME
+            ),
+            prior_drive_cmd
+        );
+        assert_eq!(
+            reg_2.read(
+                RegRoot::Hkcu,
+                RegView::Native64,
+                EXPLORER_DRIVE_COMMAND_SUBKEY,
+                EXPLORER_DELEGATE_EXECUTE_VALUE_NAME
+            ),
+            prior_drive_delegate
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -869,13 +1113,17 @@ mod tests {
         let active = read_status_with_backend(&reg);
         assert_eq!(active.directory_command, expected_cmd);
         assert_eq!(active.drive_command, expected_cmd);
+        assert_eq!(active.directory_delegate_execute, RegValue::Sz(String::new()));
+        assert_eq!(active.drive_delegate_execute, RegValue::Sz(String::new()));
         assert!(active.is_directory_active());
         assert!(active.is_drive_active());
+        assert!(active.is_directory_delegate_overridden());
+        assert!(active.is_drive_delegate_overridden());
         assert!(active.is_macdock_active());
         assert!(active.is_fully_active());
 
         let loaded = RestoreManifest::load(&manifest);
-        assert_eq!(loaded.entries.len(), 2);
+        assert_eq!(loaded.entries.len(), 4);
         assert!(loaded
             .entries
             .iter()
@@ -884,7 +1132,7 @@ mod tests {
                 && e.previous == RegValue::Absent));
 
         let report = disable_with_backend(&mut reg, &manifest).expect("disable should succeed");
-        assert_eq!(report.manifest_restored, 2);
+        assert_eq!(report.manifest_restored, 4);
         assert_eq!(report.manifest_remaining, 0);
         assert!(!report.cleared_directory);
         assert!(!report.cleared_drive);
@@ -892,7 +1140,10 @@ mod tests {
         let after = read_status_with_backend(&reg);
         assert_eq!(after.directory_command, RegValue::Absent);
         assert_eq!(after.drive_command, RegValue::Absent);
+        assert_eq!(after.directory_delegate_execute, RegValue::Absent);
+        assert_eq!(after.drive_delegate_execute, RegValue::Absent);
         assert!(!after.is_macdock_active());
+        assert!(!after.is_fully_active());
         assert!(RestoreManifest::load(&manifest).entries.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
@@ -918,7 +1169,9 @@ mod tests {
         seed.save_atomic(&manifest).unwrap();
 
         let prior_dir = RegValue::Sz(r#""C:\Program Files\OneCommander\OneCommander.exe" "%1""#.into());
+        let prior_dir_delegate = RegValue::Sz("{11dbb47c-a525-400b-9e80-a54615a090c0}".into());
         let prior_drive = RegValue::ExpandSz(r#"%SystemRoot%\Explorer.exe /idlist,%I,%L"#.into());
+        let prior_drive_delegate = RegValue::Sz("{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".into());
 
         let mut reg = MockReg::default();
         reg.write(
@@ -931,9 +1184,23 @@ mod tests {
         reg.write(
             RegRoot::Hkcu,
             RegView::Native64,
+            EXPLORER_DIR_COMMAND_SUBKEY,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+            &prior_dir_delegate,
+        );
+        reg.write(
+            RegRoot::Hkcu,
+            RegView::Native64,
             EXPLORER_DRIVE_COMMAND_SUBKEY,
             EXPLORER_DEFAULT_VALUE_NAME,
             &prior_drive,
+        );
+        reg.write(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DRIVE_COMMAND_SUBKEY,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+            &prior_drive_delegate,
         );
 
         enable_with_backend(&mut reg, &exe, &manifest, true).expect("enable should succeed");
@@ -942,14 +1209,18 @@ mod tests {
 
         let active = read_status_with_backend(&reg);
         assert!(active.is_fully_active());
+        assert_eq!(active.directory_delegate_execute, RegValue::Sz(String::new()));
+        assert_eq!(active.drive_delegate_execute, RegValue::Sz(String::new()));
 
         let report = disable_with_backend(&mut reg, &manifest).expect("disable should succeed");
-        assert_eq!(report.manifest_restored, 2);
+        assert_eq!(report.manifest_restored, 4);
         assert_eq!(report.manifest_remaining, 0);
 
         let after = read_status_with_backend(&reg);
         assert_eq!(after.directory_command, prior_dir);
+        assert_eq!(after.directory_delegate_execute, prior_dir_delegate);
         assert_eq!(after.drive_command, prior_drive);
+        assert_eq!(after.drive_delegate_execute, prior_drive_delegate);
         assert!(!after.is_macdock_active());
 
         // Unrelated IFEO manifest entry must still be preserved
@@ -961,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn disable_defensively_clears_macexplorer_without_manifest_while_keeping_third_party() {
+    fn disable_defensively_clears_macexplorer_and_delegate_execute_without_manifest_while_keeping_third_party() {
         let dir = unique_temp_dir("defensive_cleanup");
         let missing_manifest = dir.join("nonexistent_manifest.json");
 
@@ -973,13 +1244,28 @@ mod tests {
             EXPLORER_DEFAULT_VALUE_NAME,
             &RegValue::Sz(r#""C:\Program Files\MacDock\MacExplorer.exe" "%1""#.into()),
         );
+        reg.write(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DIR_COMMAND_SUBKEY,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+            &RegValue::Sz(String::new()),
+        );
         let third_party = RegValue::Sz(r#""C:\Tools\TotalCmd.exe" "%1""#.into());
+        let third_party_delegate = RegValue::Sz(String::new());
         reg.write(
             RegRoot::Hkcu,
             RegView::Native64,
             EXPLORER_DRIVE_COMMAND_SUBKEY,
             EXPLORER_DEFAULT_VALUE_NAME,
             &third_party,
+        );
+        reg.write(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DRIVE_COMMAND_SUBKEY,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+            &third_party_delegate,
         );
 
         let report = disable_with_backend(&mut reg, &missing_manifest).expect("defensive disable");
@@ -989,35 +1275,69 @@ mod tests {
 
         let status = read_status_with_backend(&reg);
         assert_eq!(status.directory_command, RegValue::Absent);
+        assert_eq!(status.directory_delegate_execute, RegValue::Absent);
         assert_eq!(status.drive_command, third_party);
+        assert_eq!(status.drive_delegate_execute, third_party_delegate);
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn offline_recovery_reg_and_cmd_strictly_target_directory_and_drive_never_folder_or_delegate_execute()
+    fn status_requires_empty_delegate_execute_for_fully_active() {
+        let cmd = RegValue::Sz(r#""C:\Program Files\MacDock\MacExplorer.exe" "%1""#.into());
+        let partial = ExplorerL2Status {
+            directory_command: cmd.clone(),
+            drive_command: cmd.clone(),
+            directory_delegate_execute: RegValue::Absent,
+            drive_delegate_execute: RegValue::Sz("{11dbb47c-a525-400b-9e80-a54615a090c0}".into()),
+        };
+        assert!(partial.is_macdock_active());
+        assert!(!partial.is_fully_active());
+
+        let full = ExplorerL2Status {
+            directory_command: cmd.clone(),
+            drive_command: cmd,
+            directory_delegate_execute: RegValue::Sz(String::new()),
+            drive_delegate_execute: RegValue::Sz(String::new()),
+        };
+        assert!(full.is_macdock_active());
+        assert!(full.is_fully_active());
+    }
+
+    #[test]
+    fn offline_recovery_reg_and_cmd_target_directory_and_drive_including_delegate_execute_never_folder_or_winlogon()
     {
         let reg = generate_offline_explorer_recovery_reg();
         assert!(reg.starts_with("Windows Registry Editor Version 5.00\r\n"));
         assert!(reg.contains(
+            "[HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\open\\command]\r\n@=-\r\n\"DelegateExecute\"=-\r\n"
+        ));
+        assert!(reg.contains(
             "[-HKEY_CURRENT_USER\\Software\\Classes\\Directory\\shell\\open\\command]\r\n"
+        ));
+        assert!(reg.contains(
+            "[HKEY_CURRENT_USER\\Software\\Classes\\Drive\\shell\\open\\command]\r\n@=-\r\n\"DelegateExecute\"=-\r\n"
         ));
         assert!(reg.contains(
             "[-HKEY_CURRENT_USER\\Software\\Classes\\Drive\\shell\\open\\command]\r\n"
         ));
         assert!(!reg.to_ascii_lowercase().contains(r"\folder\"));
         assert!(!reg.to_ascii_lowercase().contains(r"\folder]"));
-        assert!(!reg.to_ascii_lowercase().contains("delegateexecute"));
         assert!(!reg.to_ascii_lowercase().contains("winlogon"));
         assert!(reg.is_ascii());
 
         let cmd = generate_offline_explorer_recovery_cmd();
         assert!(cmd.contains("chcp 65001"));
+        assert!(cmd.contains(
+            r#"reg delete "HKCU\Software\Classes\Directory\shell\open\command" /v DelegateExecute /f"#
+        ));
         assert!(cmd.contains(r#"HKCU\Software\Classes\Directory\shell\open\command"#));
+        assert!(cmd.contains(
+            r#"reg delete "HKCU\Software\Classes\Drive\shell\open\command" /v DelegateExecute /f"#
+        ));
         assert!(cmd.contains(r#"HKCU\Software\Classes\Drive\shell\open\command"#));
         assert!(!cmd.to_ascii_lowercase().contains(r"\folder\"));
         assert!(!cmd.to_ascii_lowercase().contains(r#"\folder""#));
-        assert!(!cmd.to_ascii_lowercase().contains("delegateexecute"));
         assert!(!cmd.to_ascii_lowercase().contains("winlogon"));
         assert!(cmd.is_ascii());
 
@@ -1055,22 +1375,39 @@ mod tests {
             value_name: String::new(),
             previous: RegValue::Sz(r"C:\Temp\evil.exe".into()),
         });
-        // 3. Tampered DelegateExecute value on Directory key
+        // 3. Tampered arbitrary value name on Directory key
         manifest.entries.push(RegEntrySnapshot {
             tag: EXPLORER_L2_MANIFEST_TAG.into(),
             root: RegRoot::Hkcu,
             view: RegView::Native64,
             subkey: EXPLORER_DIR_COMMAND_SUBKEY.into(),
-            value_name: "DelegateExecute".into(),
+            value_name: "UnexpectedValue".into(),
             previous: RegValue::Sz("{00000000-0000-0000-0000-000000000000}".into()),
         });
-        // 4. Legitimate Directory entry should still be restored cleanly
+        // 4. Tampered Folder DelegateExecute key (red-line violation)
+        manifest.entries.push(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: r"Software\Classes\Folder\shell\open\command".into(),
+            value_name: EXPLORER_DELEGATE_EXECUTE_VALUE_NAME.into(),
+            previous: RegValue::Sz(String::new()),
+        });
+        // 5. Legitimate Directory (default) and DelegateExecute entries should still be restored cleanly
         manifest.entries.push(RegEntrySnapshot {
             tag: EXPLORER_L2_MANIFEST_TAG.into(),
             root: RegRoot::Hkcu,
             view: RegView::Native64,
             subkey: EXPLORER_DIR_COMMAND_SUBKEY.into(),
             value_name: EXPLORER_DEFAULT_VALUE_NAME.into(),
+            previous: RegValue::Absent,
+        });
+        manifest.entries.push(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: EXPLORER_DIR_COMMAND_SUBKEY.into(),
+            value_name: EXPLORER_DELEGATE_EXECUTE_VALUE_NAME.into(),
             previous: RegValue::Absent,
         });
         manifest
@@ -1085,11 +1422,18 @@ mod tests {
             EXPLORER_DEFAULT_VALUE_NAME,
             &RegValue::Sz(r#""C:\Program Files\MacDock\MacExplorer.exe" "%1""#.into()),
         );
+        reg.write(
+            RegRoot::Hkcu,
+            RegView::Native64,
+            EXPLORER_DIR_COMMAND_SUBKEY,
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+            &RegValue::Sz(String::new()),
+        );
 
-        // MockReg::write panics on any Winlogon, Folder, or DelegateExecute write;
-        // reaching here without panic proves all 3 tampered entries were blocked.
+        // MockReg::write panics on any non-allowlisted target (Winlogon, Folder, UnexpectedValue);
+        // reaching here without panic proves all 4 tampered entries were blocked.
         let report = disable_with_backend(&mut reg, &manifest_path).expect("disable succeeds");
-        assert_eq!(report.manifest_restored, 1);
+        assert_eq!(report.manifest_restored, 2);
         assert_eq!(report.manifest_remaining, 0);
         assert_eq!(
             reg.read(
@@ -1097,6 +1441,15 @@ mod tests {
                 RegView::Native64,
                 EXPLORER_DIR_COMMAND_SUBKEY,
                 EXPLORER_DEFAULT_VALUE_NAME
+            ),
+            RegValue::Absent
+        );
+        assert_eq!(
+            reg.read(
+                RegRoot::Hkcu,
+                RegView::Native64,
+                EXPLORER_DIR_COMMAND_SUBKEY,
+                EXPLORER_DELEGATE_EXECUTE_VALUE_NAME
             ),
             RegValue::Absent
         );

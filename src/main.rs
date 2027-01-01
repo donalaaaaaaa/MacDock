@@ -6,6 +6,7 @@ mod ime;
 mod notify_cal;
 mod shell;
 mod sysctl;
+mod takeover;
 mod taskbar;
 mod tray;
 
@@ -4801,6 +4802,7 @@ impl App {
             }
             let _ = AppendMenuW(menu, MF_STRING, CMD_RESYNC_TASKBAR as usize, w!("重新同步 Win11 任务栏固定项"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH as usize, w!("刷新壁纸与图标"));
+            takeover::append_takeover_submenu(menu);
             let auto_flags = MF_STRING | if config::is_autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(menu, auto_flags, CMD_TOGGLE_AUTOSTART as usize, w!("开机自动启动"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -4863,7 +4865,9 @@ impl App {
                     self.shutdown();
                     PostQuitMessage(0);
                 }
-                _ => {}
+                other => {
+                    let _ = takeover::handle_menu_cmd(other);
+                }
             }
         }
         self.enforce_cursor_leave_guard();
@@ -5255,6 +5259,7 @@ impl App {
             let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS as usize, w!("打开 Windows 设置"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_RESYNC_TASKBAR as usize, w!("重新同步 Win11 任务栏固定项"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_REFRESH as usize, w!("刷新壁纸与系统状态"));
+            takeover::append_takeover_submenu(menu);
             let auto_flags = MF_STRING | if config::is_autostart_enabled() { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(menu, auto_flags, CMD_TOGGLE_AUTOSTART as usize, w!("开机自动启动"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -5287,7 +5292,9 @@ impl App {
                     self.shutdown();
                     PostQuitMessage(0);
                 }
-                _ => {}
+                other => {
+                    let _ = takeover::handle_menu_cmd(other);
+                }
             }
         }
         self.enforce_cursor_leave_guard();
@@ -6300,6 +6307,7 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
         },
         (ROLE_CTRL, WM_HOTKEY) if wp.0 as i32 == HOTKEY_EXIT_ID => {
             app.shutdown();
+            takeover::emergency_disable_all_l2(true, true);
             unsafe { PostQuitMessage(0) };
         }
         (ROLE_CTRL, WM_CLOSE) => {
@@ -6752,7 +6760,14 @@ fn main() {
         println!("WinBarA: autostart disabled={ok}.");
         return;
     }
+    if let Some(code) = takeover::handle_cli_args(&args) {
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--restore") {
+        let no_elevate = args.iter().any(|a| a == "--no-elevate");
         let _ = quit_running_instance();
         tray::restore_on_panic();
         taskbar::restore(true);
@@ -6773,11 +6788,26 @@ fn main() {
                         );
                     }
                     if report.needs_elevation || macdock_ipc::ifeo::is_taskmgr_ifeo_enabled() {
-                        eprintln!(
-                            "WinBarA: HKLM Task Manager IFEO is still active and requires Administrator elevation. \
-                             Re-run `MacDock.exe --restore` as Administrator, or run `--generate-ifeo-recovery` and import `{}`.",
-                            macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME
-                        );
+                        if !no_elevate {
+                            match takeover::disable_ifeo_flow(Some(dir.clone()), true) {
+                                Ok(_) => {
+                                    println!("WinBarA: Task Manager IFEO cleaned via Administrator elevation.");
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "WinBarA: HKLM Task Manager IFEO cleanup failed ({e}). \
+                                         Re-run `MacDock.exe --restore` as Administrator, or import `{}`.",
+                                        macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME
+                                    );
+                                }
+                            }
+                        } else {
+                            eprintln!(
+                                "WinBarA: HKLM Task Manager IFEO is still active and requires Administrator elevation. \
+                                 Re-run `MacDock.exe --restore` as Administrator, or run `--generate-ifeo-recovery` and import `{}`.",
+                                macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME
+                            );
+                        }
                     }
                 }
                 Err(e) => {

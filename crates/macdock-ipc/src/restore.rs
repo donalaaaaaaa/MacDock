@@ -114,9 +114,17 @@ pub fn read_reg_value(root: RegRoot, view: RegView, subkey: &str, value_name: &s
             None,
             Some(&mut len),
         );
-        if query_sz.is_err() || len == 0 {
+        if query_sz.is_err() {
             let _ = RegCloseKey(hk);
             return RegValue::Absent;
+        }
+        if len == 0 {
+            let _ = RegCloseKey(hk);
+            return match typ {
+                REG_SZ => RegValue::Sz(String::new()),
+                REG_EXPAND_SZ => RegValue::ExpandSz(String::new()),
+                _ => RegValue::Absent,
+            };
         }
         let mut buf = vec![0u8; len as usize];
         let ok = RegQueryValueExW(
@@ -338,10 +346,11 @@ pub fn is_allowed_restore_target(root: RegRoot, subkey: &str, value_name: &str) 
             ) && value_name.eq_ignore_ascii_case("Debugger")
         }
         RegRoot::Hkcu => {
-            (subkey.eq_ignore_ascii_case(r"Software\Classes\Directory\shell\open\command")
-                && value_name.is_empty())
-                || (subkey.eq_ignore_ascii_case(r"Software\Classes\Drive\shell\open\command")
-                    && value_name.is_empty())
+            let is_explorer_l2_subkey = subkey
+                .eq_ignore_ascii_case(r"Software\Classes\Directory\shell\open\command")
+                || subkey.eq_ignore_ascii_case(r"Software\Classes\Drive\shell\open\command");
+            (is_explorer_l2_subkey
+                && (value_name.is_empty() || value_name.eq_ignore_ascii_case("DelegateExecute")))
                 || (subkey.eq_ignore_ascii_case(
                     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3",
                 ) && value_name.eq_ignore_ascii_case("Settings"))
@@ -550,6 +559,36 @@ mod tests {
             RegRoot::Hkcu,
             r"Software\Classes\Directory\shell\open\command",
             "",
+        ));
+        assert!(is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"Software\Classes\Directory\shell\open\command",
+            "DelegateExecute",
+        ));
+        assert!(is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"Software\Classes\Drive\shell\open\command",
+            "",
+        ));
+        assert!(is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"Software\Classes\Drive\shell\open\command",
+            "delegateexecute",
+        ));
+        assert!(!is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"Software\Classes\Directory\shell\open\command",
+            "UnexpectedValue",
+        ));
+        assert!(!is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"Software\Classes\Folder\shell\open\command",
+            "DelegateExecute",
+        ));
+        assert!(!is_allowed_restore_target(
+            RegRoot::Hklm,
+            r"Software\Classes\Directory\shell\open\command",
+            "DelegateExecute",
         ));
         assert!(!is_allowed_restore_target(
             RegRoot::Hklm,

@@ -561,10 +561,11 @@ impl ExplorerApp {
         for cmd in cmds {
             match cmd {
                 IpcCommand::OpenPath { path, new_tab } => {
-                    let loc = if path.trim().is_empty() {
+                    let clean_path = sanitize_cli_path_arg(&path);
+                    let loc = if clean_path.is_empty() {
                         Location::ThisPc
                     } else {
-                        resolve_user_location(&path).unwrap_or(Location::ThisPc)
+                        resolve_user_location(&clean_path).unwrap_or(Location::ThisPc)
                     };
                     if new_tab {
                         self.open_new_tab(loc);
@@ -3405,6 +3406,38 @@ fn run_smoke_test() -> i32 {
     }
 }
 
+/// Sanitizes a Windows Shell / CLI path argument before IPC dispatch or location resolution.
+///
+/// When Windows Shell invokes `"MacExplorer.exe" "%1"` on a drive root (e.g. `C:\`),
+/// `%1` expands to `C:\`, yielding `"C:\"`. The MSVCRT / Rust argument parser treats `\"`
+/// as an escaped literal double-quote, delivering `C:"` (or `<path>"` for paths ending in `\`).
+/// Normalizes drive-root escapes (`C:"` / `C:\"` -> `C:\`) and strips stray unmatched trailing
+/// double-quotes without weakening UNC or device-path guards.
+fn sanitize_cli_path_arg(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s = s[1..s.len() - 1].trim();
+    }
+
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && s[2..].chars().all(|c| c == '\\' || c == '/' || c == '"')
+        && s[2..].contains('"')
+    {
+        return format!("{}:\\", bytes[0] as char);
+    }
+
+    if let Some(stripped) = s.strip_suffix('"') {
+        if !stripped.contains('"') {
+            return stripped.to_string();
+        }
+    }
+
+    s.to_string()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--smoke-test") {
@@ -3412,7 +3445,11 @@ fn main() {
     }
 
     let req_new_tab = args.iter().any(|a| a == "--new-tab");
-    let raw_path = args.iter().find(|a| !a.starts_with("--")).cloned();
+    let raw_path = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .map(|a| sanitize_cli_path_arg(a))
+        .filter(|p| !p.is_empty());
 
     // Single-instance check: if MacExplorer is already open, send OpenPath / Activate and exit in <5ms.
     let ipc_cmd = if let Some(ref p) = raw_path {
@@ -3505,5 +3542,44 @@ mod tests {
         assert_eq!(r_150.top, 0);
         assert_eq!(r_150.right, 2560);
         assert_eq!(r_150.bottom, 1380);
+    }
+
+    #[test]
+    fn sanitize_cli_path_arg_fixes_drive_root_and_trailing_backslash_escapes_without_bypassing_unc_guard() {
+        assert_eq!(sanitize_cli_path_arg(r#"C:""#), r"C:\");
+        assert_eq!(sanitize_cli_path_arg(r#"d:""#), r"d:\");
+        assert_eq!(sanitize_cli_path_arg(r#"  D:\""#), r"D:\");
+        assert_eq!(sanitize_cli_path_arg(r#""C:\""#), r"C:\");
+        assert_eq!(sanitize_cli_path_arg(r"C:\"), r"C:\");
+        assert_eq!(sanitize_cli_path_arg(r"C:\Users\Demo"), r"C:\Users\Demo");
+        assert_eq!(
+            sanitize_cli_path_arg(r#"C:\Program Files\App""#),
+            r"C:\Program Files\App"
+        );
+        assert_eq!(sanitize_cli_path_arg("   "), "");
+
+        // End-to-end check: sanitized C:" resolves to drive root C:\ on Windows
+        assert_eq!(
+            resolve_user_location(&sanitize_cli_path_arg(r#"C:""#)),
+            Some(Location::Dir(PathBuf::from(r"C:\")))
+        );
+
+        // UNC and Win32/NT device paths must remain rejected even with stray trailing quotes
+        for bad in [
+            r"\\server\share",
+            r#"\\server\share""#,
+            r"//server/share",
+            r#"//server/share""#,
+            r"\\?\C:\",
+            r#"\\?\C:\""#,
+            r"\??\C:\",
+        ] {
+            let cleaned = sanitize_cli_path_arg(bad);
+            assert_eq!(
+                resolve_user_location(&cleaned),
+                None,
+                "UNC/device path {bad:?} (cleaned: {cleaned:?}) must still be rejected"
+            );
+        }
     }
 }
