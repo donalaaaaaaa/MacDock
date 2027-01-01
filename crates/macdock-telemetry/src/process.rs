@@ -7,26 +7,29 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use windows::core::{w, PCSTR};
-use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM};
+use windows::Win32::Foundation::{BOOL, FILETIME, HWND, LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::SystemInformation::{
     GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
-    GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+    EnumWindows, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible,
+    SendMessageTimeoutW, GWL_EXSTYLE, GW_OWNER, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_GETTEXTLENGTH, WS_EX_TOOLWINDOW,
 };
 
 const SYSTEM_PROCESS_INFORMATION: u32 = 5;
 const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+const INITIAL_SYS_PROC_BUF: usize = 512 * 1024;
+const MAX_SYS_PROC_BUF: usize = 64 * 1024 * 1024;
+const WINDOW_TEXT_TIMEOUT_MS: u32 = 50;
 
 type NtQuerySystemInfoFn = unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
 
 static NT_QUERY_SYS_INFO: LazyLock<Option<NtQuerySystemInfoFn>> = LazyLock::new(|| unsafe {
     let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
-    let fp = GetProcAddress(ntdll, PCSTR(b"NtQuerySystemInformation\0".as_ptr()))?;
-    Some(std::mem::transmute::<_, NtQuerySystemInfoFn>(fp))
+    let fp = GetProcAddress(ntdll, PCSTR(c"NtQuerySystemInformation".as_ptr().cast::<u8>()))?;
+    Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQuerySystemInfoFn>(fp))
 });
 
 #[repr(C)]
@@ -112,10 +115,26 @@ fn decode_unicode_string_in_buf(buf: &[u8], us: UnicodeString) -> Option<String>
     let rel = str_start - buf_start;
     let slice = buf.get(rel..rel + byte_len)?;
     let units: Vec<u16> = slice
-        .chunks_exact(2)
-        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_ne_bytes(c))
         .collect();
     Some(String::from_utf16_lossy(&units))
+}
+
+/// Compute the next bounded buffer size for `NtQuerySystemInformation(SystemProcessInformation)`,
+/// preventing integer overflow and runaway allocations on anomalous `ReturnLength` values.
+pub(crate) fn next_process_buffer_size(current_len: usize, needed: u32) -> Option<usize> {
+    if current_len >= MAX_SYS_PROC_BUF {
+        return None;
+    }
+    let doubled = current_len.saturating_mul(2);
+    let target = (needed as usize)
+        .max(doubled)
+        .saturating_add(64 * 1024)
+        .min(MAX_SYS_PROC_BUF);
+    (target > current_len).then_some(target)
 }
 
 /// Parse a raw `NtQuerySystemInformation(SystemProcessInformation)` byte buffer safely using
@@ -127,10 +146,7 @@ pub(crate) fn parse_system_process_buffer(buf: &[u8]) -> Vec<ParsedSystemProcess
         return out;
     }
     let mut offset = 0usize;
-    loop {
-        let Some(entry_end) = offset.checked_add(entry_size) else {
-            break;
-        };
+    while let Some(entry_end) = offset.checked_add(entry_size) {
         if entry_end > buf.len() {
             break;
         }
@@ -186,6 +202,8 @@ pub struct ProcessEntry {
     pub pid: u32,
     pub parent_pid: u32,
     pub name: String,
+    /// Kernel `SYSTEM_PROCESS_INFORMATION::CreateTime` (100ns ticks since 1601-01-01 UTC).
+    pub create_time: i64,
     pub cpu_pct: f32,
     pub working_set_bytes: u64,
     pub private_bytes: u64,
@@ -250,7 +268,7 @@ impl SystemSampler {
         unsafe { GetSystemInfo(&mut si) };
         let cores = si.dwNumberOfProcessors.max(1);
         Self {
-            buf: vec![0u8; 512 * 1024],
+            buf: vec![0u8; INITIAL_SYS_PROC_BUF],
             logical_cores: cores,
             prev_procs: HashMap::with_capacity(512),
             prev_sys: None,
@@ -260,6 +278,16 @@ impl SystemSampler {
 
     pub fn logical_cores(&self) -> u32 {
         self.logical_cores
+    }
+
+    /// Release oversized buffer and previous-sample map capacity while parked in standby.
+    pub fn shrink_for_standby(&mut self) {
+        self.buf.clear();
+        self.buf.shrink_to_fit();
+        self.prev_procs.clear();
+        self.prev_procs.shrink_to_fit();
+        self.prev_sys = None;
+        self.prev_at = None;
     }
 
     fn read_sys_cpu_pct(&mut self) -> f32 {
@@ -298,7 +326,6 @@ impl SystemSampler {
             .map(|t| now.duration_since(t).as_secs_f64().max(0.05))
             .unwrap_or(1.0);
         let dt_100ns_total = dt_secs * 10_000_000.0 * self.logical_cores as f64;
-        self.prev_at = Some(now);
 
         let cpu_pct = self.read_sys_cpu_pct();
 
@@ -325,21 +352,28 @@ impl SystemSampler {
         let mut total_threads = 0u32;
         let mut total_handles = 0u32;
         let mut total_io_bps = 0u64;
+        let mut query_succeeded = false;
 
         if let Some(nt_query) = *NT_QUERY_SYS_INFO {
+            if self.buf.len() < INITIAL_SYS_PROC_BUF {
+                self.buf.resize(INITIAL_SYS_PROC_BUF, 0);
+            }
             let mut needed = 0u32;
             let mut status = -1i32;
-            for _ in 0..6 {
+            for _ in 0..8 {
+                let buf_len_u32 = u32::try_from(self.buf.len()).unwrap_or(u32::MAX);
                 status = unsafe {
                     nt_query(
                         SYSTEM_PROCESS_INFORMATION,
                         self.buf.as_mut_ptr().cast(),
-                        self.buf.len() as u32,
+                        buf_len_u32,
                         &mut needed,
                     )
                 };
                 if status == STATUS_INFO_LENGTH_MISMATCH {
-                    let target = (needed as usize).max(self.buf.len() * 2).saturating_add(64 * 1024);
+                    let Some(target) = next_process_buffer_size(self.buf.len(), needed) else {
+                        break;
+                    };
                     self.buf.resize(target, 0);
                 } else {
                     break;
@@ -347,6 +381,7 @@ impl SystemSampler {
             }
 
             if status >= 0 && self.buf.len() >= std::mem::size_of::<SystemProcessInfo64>() {
+                query_succeeded = true;
                 let valid_len = if needed > 0 {
                     (needed as usize).min(self.buf.len())
                 } else {
@@ -393,6 +428,7 @@ impl SystemSampler {
                             pid,
                             parent_pid: info.parent_pid,
                             name: info.name,
+                            create_time: info.create_time,
                             cpu_pct: p_cpu,
                             working_set_bytes: priv_ws,
                             private_bytes: info.private_page_count as u64,
@@ -407,7 +443,11 @@ impl SystemSampler {
             }
         }
 
-        self.prev_procs = next_prev;
+        // Preserve previous CPU/IO baselines if NtQuerySystemInformation failed transiently.
+        if query_succeeded {
+            self.prev_procs = next_prev;
+            self.prev_at = Some(now);
+        }
 
         let summary = SystemSummary {
             logical_cores: self.logical_cores,
@@ -458,8 +498,8 @@ pub struct ProcessGroup {
 }
 
 /// Enumerate PIDs that currently own at least one visible top-level application window.
-/// Never calls `GetWindowTextLengthW` on our own process's windows (prevents cross-thread
-/// `WM_GETTEXTLENGTH` deadlocks during startup) or hung windows.
+/// Never sends synchronous `WM_GETTEXTLENGTH` to our own process's windows or hung third-party
+/// windows (`IsHungAppWindow` + `SendMessageTimeoutW` with `SMTO_ABORTIFHUNG`).
 pub fn visible_window_pids() -> HashSet<u32> {
     struct Ctx {
         self_pid: u32,
@@ -483,11 +523,25 @@ pub fn visible_window_pids() -> HashSet<u32> {
             return BOOL(1);
         }
         let ctx = &mut *(lp.0 as *mut Ctx);
-        if pid == ctx.self_pid {
+        if ctx.pids.contains(&pid) {
+            return BOOL(1);
+        }
+        if pid == ctx.self_pid || IsHungAppWindow(hwnd).as_bool() {
+            // Keep own process and hung visible top-level apps in the Apps list without blocking.
             ctx.pids.insert(pid);
             return BOOL(1);
         }
-        if GetWindowTextLengthW(hwnd) > 0 {
+        let mut text_len: usize = 0;
+        let ok = SendMessageTimeoutW(
+            hwnd,
+            WM_GETTEXTLENGTH,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            WINDOW_TEXT_TIMEOUT_MS,
+            Some(&mut text_len),
+        );
+        if ok.0 != 0 && text_len > 0 {
             ctx.pids.insert(pid);
         }
         BOOL(1)
@@ -506,8 +560,20 @@ pub fn is_windows_system_process(name: &str, pid: u32) -> bool {
     if pid <= 4 {
         return true;
     }
+    // Zero-allocation ASCII lowercase on stack (longest entry below is 27 bytes).
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 48 {
+        return false;
+    }
+    let mut lower_buf = [0u8; 48];
+    for (dst, &src) in lower_buf.iter_mut().zip(bytes.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let Ok(lower) = std::str::from_utf8(&lower_buf[..bytes.len()]) else {
+        return false;
+    };
     matches!(
-        name.to_ascii_lowercase().as_str(),
+        lower,
         "system"
             | "registry"
             | "memcompression"
@@ -702,5 +768,34 @@ mod tests {
         let parsed_bad = parse_system_process_buffer(unaligned);
         assert_eq!(parsed_bad.len(), 1);
         assert_eq!(parsed_bad[0].name, "PID 4242");
+    }
+
+    #[test]
+    fn next_process_buffer_size_grows_safely_and_respects_cap() {
+        assert_eq!(
+            next_process_buffer_size(512 * 1024, 0),
+            Some(1024 * 1024 + 64 * 1024)
+        );
+        assert_eq!(
+            next_process_buffer_size(512 * 1024, 2 * 1024 * 1024),
+            Some(2 * 1024 * 1024 + 64 * 1024)
+        );
+        assert_eq!(
+            next_process_buffer_size(40 * 1024 * 1024, u32::MAX),
+            Some(MAX_SYS_PROC_BUF)
+        );
+        assert_eq!(next_process_buffer_size(MAX_SYS_PROC_BUF, u32::MAX), None);
+    }
+
+    #[test]
+    fn is_windows_system_process_handles_case_long_names_and_kernel_pids() {
+        assert!(is_windows_system_process("anything.exe", 0));
+        assert!(is_windows_system_process("anything.exe", 4));
+        assert!(is_windows_system_process("SVCHOST.EXE", 1000));
+        assert!(is_windows_system_process("StartMenuExperienceHost.exe", 1000));
+        assert!(!is_windows_system_process("chrome.exe", 1000));
+        assert!(!is_windows_system_process("", 1000));
+        let long_name = format!("{}.exe", "a".repeat(80));
+        assert!(!is_windows_system_process(&long_name, 1000));
     }
 }

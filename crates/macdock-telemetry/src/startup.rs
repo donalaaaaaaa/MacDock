@@ -165,8 +165,10 @@ fn read_run_scope(root: HKEY, scope: StartupScope, out: &mut Vec<StartupItem>) {
                     if typ == REG_SZ || typ == REG_EXPAND_SZ {
                         let name = String::from_utf16_lossy(&name_buf[..name_len]);
                         let u16s: Vec<u16> = data_buf[..data_len]
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&c| u16::from_le_bytes(c))
                             .collect();
                         let n = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
                         let command = String::from_utf16_lossy(&u16s[..n]);
@@ -189,12 +191,15 @@ pub fn list_startup_items() -> Vec<StartupItem> {
     let mut items = Vec::new();
     read_run_scope(HKEY_CURRENT_USER, StartupScope::CurrentUser, &mut items);
     read_run_scope(HKEY_LOCAL_MACHINE, StartupScope::LocalMachine, &mut items);
-    items.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    items.sort_by_key(|a| a.name.to_ascii_lowercase());
     items
 }
 
 /// Toggle enabled/disabled status via Windows native `StartupApproved\Run` binary value (non-destructive).
 pub fn set_startup_enabled(item: &StartupItem, enable: bool) -> bool {
+    if item.name.is_empty() || item.name.contains('\0') {
+        return false;
+    }
     let root = match item.scope {
         StartupScope::CurrentUser => HKEY_CURRENT_USER,
         StartupScope::LocalMachine => HKEY_LOCAL_MACHINE,
@@ -225,5 +230,23 @@ pub fn set_startup_enabled(item: &StartupItem, enable: bool) -> bool {
         let ok = RegSetValueExW(hk, PCWSTR(wname.as_ptr()), 0, REG_BINARY, Some(&payload)).is_ok();
         let _ = RegCloseKey(hk);
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_startup_enabled_rejects_empty_and_nul_names() {
+        for bad in ["", "App\0Bad"] {
+            let item = StartupItem {
+                name: bad.to_string(),
+                command: "app.exe".to_string(),
+                scope: StartupScope::CurrentUser,
+                enabled: true,
+            };
+            assert!(!set_startup_enabled(&item, false));
+        }
     }
 }

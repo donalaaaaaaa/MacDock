@@ -20,8 +20,9 @@ use macdock_ipc::pipe::{pipe_path, try_send, IpcCommand, PipeServer};
 use macdock_telemetry::control::{
     copy_text_to_clipboard, extract_exe_icon_bgra, is_elevated, is_protected_pid, kill_process_tree,
     launch_stock_taskmgr, open_process_location, query_process_path, query_process_priority, relaunch_elevated,
-    resume_process, set_efficiency_mode, set_process_priority, suspend_process, terminate_process, trim_group_memory,
-    trim_process_memory, trim_system_memory, ActionResult, ProcessPriority,
+    resume_process_verified, set_efficiency_mode_verified, set_process_priority_verified, suspend_process_verified,
+    terminate_process_verified, trim_group_memory, trim_process_memory, trim_system_memory, ActionResult,
+    ProcessPriority,
 };
 use macdock_telemetry::gpu::{GpuSampler, GpuTelemetry};
 use macdock_telemetry::network::{NetworkSampler, NetworkTelemetry};
@@ -75,6 +76,7 @@ const WM_BACKDROP_READY: u32 = WM_APP + 3;
 const WM_IPC_SHUTDOWN_IF_HIDDEN: u32 = WM_APP + 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const DETAIL_META_TTL: Duration = Duration::from_secs(3);
+const MAX_DETAIL_META_ENTRIES: usize = 1024;
 
 /// Safe priority levels offered in the context menu (Realtime intentionally excluded to prevent freezes).
 const SAFE_MENU_PRIORITIES: [ProcessPriority; 5] = [
@@ -167,9 +169,19 @@ struct CtxMenuItem {
 #[derive(Clone, Debug)]
 struct ProcessDetailMeta {
     name: String,
+    create_time: i64,
     priority: Option<ProcessPriority>,
     exe_path: Option<String>,
     refreshed_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum HistKind {
+    Cpu,
+    Ram,
+    Gpu,
+    Io,
+    None,
 }
 
 type CachedIcon = (u64, Arc<Pixmap>);
@@ -202,6 +214,7 @@ enum ProcRow {
 struct SelectedProcess {
     pid: u32,
     name: String,
+    create_time: i64,
     parent_pid: u32,
     session_id: u32,
     handle: Option<Owned<HANDLE>>,
@@ -231,6 +244,7 @@ impl SelectedProcess {
         Self {
             pid: p.pid,
             name: p.name.clone(),
+            create_time: p.create_time,
             parent_pid: p.parent_pid,
             session_id: p.session_id,
             handle,
@@ -240,8 +254,13 @@ impl SelectedProcess {
     fn matches(&self, p: &ProcessEntry) -> bool {
         self.pid == p.pid
             && self.name == p.name
+            && self.create_time == p.create_time
             && self.parent_pid == p.parent_pid
             && self.session_id == p.session_id
+    }
+
+    fn expected_create_time(&self) -> Option<u64> {
+        (self.create_time > 0).then_some(self.create_time as u64)
     }
 
     fn is_running(&self) -> bool {
@@ -293,12 +312,29 @@ impl Selection {
         }
     }
 
+    #[cfg(test)]
     fn checked_pids(&self, is_running: impl Fn(&SelectedProcess) -> bool) -> Option<Vec<u32>> {
         let members = self.members();
         if members.is_empty() || !members.iter().all(is_running) {
             return None;
         }
         Some(members.iter().map(|p| p.pid).collect())
+    }
+
+    fn checked_targets(&self, is_running: impl Fn(&SelectedProcess) -> bool) -> Option<Vec<(u32, Option<u64>)>> {
+        let members = self.members();
+        if members.is_empty() || !members.iter().all(is_running) {
+            return None;
+        }
+        Some(members.iter().map(|p| (p.pid, p.expected_create_time())).collect())
+    }
+
+    fn primary_expected_create_time(&self) -> Option<u64> {
+        let primary = self.primary_pid()?;
+        self.members()
+            .iter()
+            .find(|p| p.pid == primary)
+            .and_then(SelectedProcess::expected_create_time)
     }
 
     fn process_row(
@@ -365,6 +401,7 @@ struct TaskMgrApp {
     surface: GlassSurface,
     backdrop: Option<SharedBackdrop>,
     backdrop_monitor: isize,
+    backdrop_gen: u64,
     dark_mode: bool,
     dpi: f32,
     width: u32,
@@ -372,7 +409,7 @@ struct TaskMgrApp {
     smoke_only: bool,
     standby: bool,
     fast_first_tick_pending: bool,
-    pending_backdrop: Arc<Mutex<Option<(isize, wallpaper::WallpaperStrip)>>>,
+    pending_backdrop: Arc<Mutex<Option<(u64, isize, wallpaper::WallpaperStrip)>>>,
 
     text: DirectWriteCache,
     icon_cache: IconCache,
@@ -648,7 +685,35 @@ fn cached_detail_meta_for<'a>(
     meta: &'a HashMap<u32, ProcessDetailMeta>,
     proc_entry: &ProcessEntry,
 ) -> Option<&'a ProcessDetailMeta> {
-    meta.get(&proc_entry.pid).filter(|m| m.name == proc_entry.name)
+    meta.get(&proc_entry.pid)
+        .filter(|m| m.create_time == proc_entry.create_time && m.name == proc_entry.name)
+}
+
+fn evict_detail_meta_if_full(cache: &mut HashMap<u32, ProcessDetailMeta>, max_entries: usize) {
+    if max_entries == 0 || cache.len() < max_entries {
+        return;
+    }
+    if let Some((&oldest_pid, _)) = cache.iter().min_by_key(|(_, m)| m.refreshed_at) {
+        cache.remove(&oldest_pid);
+    }
+}
+
+fn should_apply_backdrop(
+    standby: bool,
+    current_gen: u64,
+    current_monitor: isize,
+    ready_gen: u64,
+    ready_monitor: isize,
+) -> bool {
+    !standby && ready_gen == current_gen && ready_monitor == current_monitor
+}
+
+fn format_service_or_startup_err(elevated: bool, action: &str, subject: &str) -> String {
+    if elevated {
+        format!("{action}{subject}失败（目标受系统保护、状态不兼容或已变更）")
+    } else {
+        format!("{action}{subject}失败（可能需要管理员权限）")
+    }
 }
 
 fn build_details_rows(
@@ -893,18 +958,19 @@ impl Palette {
 }
 
 impl TaskMgrApp {
-    fn new(hwnd: HWND, smoke_only: bool) -> windows::core::Result<Self> {
-        // Collect kernel-only process/network/memory snapshot in parallel with D3D11 + DComp startup.
+    fn new(hwnd: HWND, smoke_only: bool, start_in_standby: bool) -> windows::core::Result<Self> {
+        // Collect kernel-only process/memory snapshot in parallel with D3D11 + DComp startup.
+        // Skip initial sampling when launching directly into `--standby` so zero CPU/IO is wasted.
         // Never call USER32 EnumWindows/GetWindowTextLengthW on a worker thread while the main thread
         // joins it (cross-thread WM_GETTEXTLENGTH would deadlock); visible_window_pids runs on the main thread.
-        let init_worker = std::thread::spawn(|| {
-            let mut sampler = SystemSampler::new();
-            let mut net_sampler = NetworkSampler::new();
-            let sample_time = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
-            let (summary, processes) = sampler.sample();
-            let net_info = net_sampler.sample();
-            let mem_lists = query_memory_lists();
-            (sampler, net_sampler, sample_time, summary, processes, net_info, mem_lists)
+        let init_worker = (!start_in_standby).then(|| {
+            std::thread::spawn(|| {
+                let mut sampler = SystemSampler::new();
+                let sample_time = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
+                let (summary, processes) = sampler.sample();
+                let mem_lists = query_memory_lists();
+                (sampler, sample_time, summary, processes, mem_lists)
+            })
         });
 
         let disp = Display::from_hwnd(hwnd);
@@ -958,34 +1024,40 @@ impl TaskMgrApp {
             }))
         };
 
-        let (sampler, net_sampler, process_sample_time, summary, processes, net_info, mem_lists) =
-            init_worker.join().unwrap_or_else(|_| {
+        let (sampler, process_sample_time, summary, processes, mem_lists, groups) =
+            if let Some(worker) = init_worker {
+                let (sampler, ts, summary, processes, mem_lists) = worker.join().unwrap_or_else(|_| {
+                    let mut s = SystemSampler::new();
+                    let ts = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
+                    let (sum, procs) = s.sample();
+                    let ml = query_memory_lists();
+                    (s, ts, sum, procs, ml)
+                });
+                let vis_pids = visible_window_pids();
+                let groups = group_processes(&processes, &vis_pids);
+                (sampler, ts, summary, processes, mem_lists, groups)
+            } else {
                 let mut s = SystemSampler::new();
-                let mut ns = NetworkSampler::new();
-                let ts = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
-                let (sum, procs) = s.sample();
-                let ni = ns.sample();
-                let ml = query_memory_lists();
-                (s, ns, ts, sum, procs, ni, ml)
-            });
-        let vis_pids = visible_window_pids();
-        let groups = group_processes(&processes, &vis_pids);
+                s.shrink_for_standby();
+                (s, 0, SystemSummary::default(), Vec::new(), None, Vec::new())
+            };
 
         let mut app = Self {
             hwnd,
             surface,
             backdrop: None,
             backdrop_monitor: 0,
+            backdrop_gen: 0,
             dark_mode: read_windows_dark_mode().unwrap_or(true),
             dpi,
             width: w,
             height: h,
             smoke_only,
-            standby: false,
-            fast_first_tick_pending: !smoke_only,
+            standby: start_in_standby,
+            fast_first_tick_pending: !smoke_only && !start_in_standby,
             pending_backdrop: Arc::new(Mutex::new(None)),
             text: DirectWriteCache::with_capacity(512),
-            icon_cache: HashMap::with_capacity(128),
+            icon_cache: HashMap::with_capacity(if start_in_standby { 0 } else { 128 }),
             elevated: is_elevated(),
             tab: Tab::Processes,
             sort_col: SortCol::Memory,
@@ -994,10 +1066,10 @@ impl TaskMgrApp {
             search_focused: false,
             sampler,
             gpu_sampler: GpuSampler::new(),
-            net_sampler,
+            net_sampler: NetworkSampler::new(),
             summary,
             gpu_info: GpuTelemetry::default(),
-            net_info,
+            net_info: NetworkTelemetry::default(),
             mem_lists,
             processes,
             process_sample_time,
@@ -1032,19 +1104,26 @@ impl TaskMgrApp {
             ipc_alive,
             _ipc_server: ipc_server,
         };
-        app.refresh_wallpaper_backdrop(true);
-        app.cpu_hist.push(app.summary.cpu_pct);
-        let ram_init = app.summary.ram_pct;
-        for _ in 0..60 {
-            app.ram_hist.push(ram_init);
+        if start_in_standby {
+            app.enter_standby();
+        } else {
+            app.refresh_wallpaper_backdrop(true);
+            app.cpu_hist.push(app.summary.cpu_pct);
+            let ram_init = app.summary.ram_pct;
+            for _ in 0..60 {
+                app.ram_hist.push(ram_init);
+            }
+            let io_mb = (app.summary.total_io_bytes_per_sec as f64 / (1024.0 * 1024.0)) as f32;
+            app.io_hist.push(io_mb);
+            app.rebuild_rows();
         }
-        let io_mb = (app.summary.total_io_bytes_per_sec as f64 / (1024.0 * 1024.0)) as f32;
-        app.io_hist.push(io_mb);
-        app.rebuild_rows();
         Ok(app)
     }
 
     fn refresh_wallpaper_backdrop(&mut self, force: bool) {
+        if self.standby {
+            return;
+        }
         let mut wr = RECT::default();
         if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_ok() {
             self.surface.set_origin(wr.left, wr.top);
@@ -1056,6 +1135,8 @@ impl TaskMgrApp {
             return;
         }
         self.backdrop_monitor = mon_id;
+        self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
+        let req_gen = self.backdrop_gen;
         let blur_r = (26.0 * self.dpi).round().max(18.0) as usize;
         if let Some(strip) = wallpaper::try_load_cached_frosted_monitor(disp.rect, blur_r, 0.68) {
             self.dark_mode = read_windows_dark_mode().unwrap_or_else(|| strip.is_dark());
@@ -1070,6 +1151,7 @@ impl TaskMgrApp {
         }
         let rect = disp.rect;
         let slot = self.pending_backdrop.clone();
+        let alive = self.ipc_alive.clone();
         let raw_hwnd = self.hwnd.0 as isize;
         std::thread::spawn(move || {
             unsafe {
@@ -1079,41 +1161,78 @@ impl TaskMgrApp {
             unsafe {
                 CoUninitialize();
             }
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some((mon_id, strip));
+            if !alive.load(Ordering::SeqCst) {
+                return;
             }
-            unsafe {
-                let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_BACKDROP_READY, WPARAM(0), LPARAM(0));
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((req_gen, mon_id, strip));
+            }
+            if alive.load(Ordering::SeqCst) {
+                unsafe {
+                    let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_BACKDROP_READY, WPARAM(0), LPARAM(0));
+                }
             }
         });
     }
 
-    fn apply_ready_backdrop(&mut self) {
+    fn apply_ready_backdrop(&mut self) -> bool {
         let ready = self.pending_backdrop.lock().ok().and_then(|mut g| g.take());
-        let Some((mon_id, strip)) = ready else { return };
-        if mon_id == self.backdrop_monitor {
+        let Some((ready_gen, mon_id, strip)) = ready else { return false };
+        if should_apply_backdrop(self.standby, self.backdrop_gen, self.backdrop_monitor, ready_gen, mon_id) {
             self.dark_mode = read_windows_dark_mode().unwrap_or_else(|| strip.is_dark());
             self.backdrop = SharedBackdrop::upload(&strip).ok();
+            return true;
         }
+        false
     }
 
     fn enter_standby(&mut self) {
         self.standby = true;
         self.fast_first_tick_pending = false;
+        self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
+        if let Ok(mut guard) = self.pending_backdrop.lock() {
+            *guard = None;
+        }
+        if self.scrollbar_dragging {
+            self.scrollbar_dragging = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         self.ctx_menu = None;
+        self.hover_row = None;
+        self.hover_hit = None;
+        self.tracking_mouse = false;
+        self.status_msg = None;
         self.clear_selection();
         self.processes.clear();
+        self.processes.shrink_to_fit();
         self.groups.clear();
+        self.groups.shrink_to_fit();
         self.rows.clear();
+        self.rows.shrink_to_fit();
         self.filtered_details.clear();
+        self.filtered_details.shrink_to_fit();
         self.detail_meta_cache.clear();
+        self.detail_meta_cache.shrink_to_fit();
         self.startup_items.clear();
+        self.startup_items.shrink_to_fit();
         self.filtered_startup.clear();
+        self.filtered_startup.shrink_to_fit();
         self.services.clear();
+        self.services.shrink_to_fit();
         self.filtered_services.clear();
+        self.filtered_services.shrink_to_fit();
         self.icon_cache.clear();
+        self.icon_cache.shrink_to_fit();
+        self.hit_spots.clear();
+        self.hit_spots.shrink_to_fit();
+        self.chevron_rects.clear();
+        self.chevron_rects.shrink_to_fit();
         self.backdrop = None;
         self.backdrop_monitor = 0;
+        self.sampler.shrink_for_standby();
+        self.gpu_sampler.release_standby_resources();
         self.surface.clear_texture_cache();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_TELEMETRY);
@@ -1130,7 +1249,9 @@ impl TaskMgrApp {
         self.groups = group_processes(&procs, &vis_pids);
         self.summary = sum;
         self.processes = procs;
-        self.net_info = self.net_sampler.sample();
+        if self.tab == Tab::Performance {
+            self.net_info = self.net_sampler.sample_throughput();
+        }
         self.mem_lists = query_memory_lists();
         self.cpu_hist.push(self.summary.cpu_pct);
         self.ram_hist.push(self.summary.ram_pct);
@@ -1142,14 +1263,12 @@ impl TaskMgrApp {
     fn wake_from_standby(&mut self) {
         self.standby = false;
         self.refresh_wallpaper_backdrop(true);
-        self.sample_telemetry_fast();
         if self.tab == Tab::Startup {
             self.startup_items = list_startup_items();
-            self.rebuild_rows();
         } else if self.tab == Tab::Services {
             self.services = list_services();
-            self.rebuild_rows();
         }
+        self.sample_telemetry_fast();
         self.render();
         self.fast_first_tick_pending = true;
         unsafe {
@@ -1174,7 +1293,9 @@ impl TaskMgrApp {
         self.summary = sum;
         self.processes = procs;
         self.gpu_info = self.gpu_sampler.sample();
-        self.net_info = self.net_sampler.sample();
+        if self.tab == Tab::Performance {
+            self.net_info = self.net_sampler.sample_throughput();
+        }
         self.mem_lists = query_memory_lists();
 
         self.cpu_hist.push(self.summary.cpu_pct);
@@ -1185,14 +1306,22 @@ impl TaskMgrApp {
         self.io_hist
             .push(self.summary.total_io_bytes_per_sec as f32 / (1024.0 * 1024.0));
 
-        // Prune exited or reused PIDs from lazy detail metadata cache without extra Win32 calls.
+        // Prune exited or reused PIDs (matching both create_time and name) without extra Win32 calls.
         if !self.detail_meta_cache.is_empty() {
-            let live: HashMap<u32, &str> = self.processes.iter().map(|p| (p.pid, p.name.as_str())).collect();
+            let live: HashMap<u32, (i64, &str)> = self
+                .processes
+                .iter()
+                .map(|p| (p.pid, (p.create_time, p.name.as_str())))
+                .collect();
             let old_len = self.detail_meta_cache.len();
-            self.detail_meta_cache
-                .retain(|pid, meta| live.get(pid).is_some_and(|&n| n == meta.name));
+            self.detail_meta_cache.retain(|pid, meta| {
+                live.get(pid)
+                    .is_some_and(|&(ct, n)| ct == meta.create_time && n == meta.name)
+            });
             if self.detail_meta_cache.len() < old_len {
-                let paths: HashSet<&str> = self.detail_meta_cache.values()
+                let paths: HashSet<&str> = self
+                    .detail_meta_cache
+                    .values()
                     .filter_map(|m| m.exe_path.as_deref())
                     .collect();
                 self.icon_cache.retain(|(path, _), _| paths.contains(path.as_str()));
@@ -1202,10 +1331,10 @@ impl TaskMgrApp {
         self.rebuild_rows();
     }
 
-    fn ensure_detail_meta(&mut self, pid: u32, name: &str, allow_ttl_refresh: bool) {
+    fn ensure_detail_meta(&mut self, pid: u32, name: &str, create_time: i64, allow_ttl_refresh: bool) {
         let now = Instant::now();
         if let Some(entry) = self.detail_meta_cache.get_mut(&pid) {
-            if entry.name == name {
+            if entry.create_time == create_time && entry.name == name {
                 if allow_ttl_refresh && entry.refreshed_at.elapsed() >= DETAIL_META_TTL {
                     entry.priority = query_process_priority(pid);
                     entry.exe_path = query_process_path(pid);
@@ -1216,10 +1345,12 @@ impl TaskMgrApp {
         }
         let priority = query_process_priority(pid);
         let exe_path = query_process_path(pid);
+        evict_detail_meta_if_full(&mut self.detail_meta_cache, MAX_DETAIL_META_ENTRIES);
         self.detail_meta_cache.insert(
             pid,
             ProcessDetailMeta {
                 name: name.to_string(),
+                create_time,
                 priority,
                 exe_path,
                 refreshed_at: now,
@@ -1227,10 +1358,15 @@ impl TaskMgrApp {
         );
     }
 
-    fn refresh_detail_meta_now(&mut self, pid: u32, name: &str) -> (Option<ProcessPriority>, Option<String>) {
+    fn refresh_detail_meta_now(
+        &mut self,
+        pid: u32,
+        name: &str,
+        create_time: i64,
+    ) -> (Option<ProcessPriority>, Option<String>) {
         let now = Instant::now();
         if let Some(entry) = self.detail_meta_cache.get_mut(&pid) {
-            if entry.name == name {
+            if entry.create_time == create_time && entry.name == name {
                 entry.priority = query_process_priority(pid);
                 entry.exe_path = query_process_path(pid);
                 entry.refreshed_at = now;
@@ -1239,10 +1375,12 @@ impl TaskMgrApp {
         }
         let priority = query_process_priority(pid);
         let exe_path = query_process_path(pid);
+        evict_detail_meta_if_full(&mut self.detail_meta_cache, MAX_DETAIL_META_ENTRIES);
         self.detail_meta_cache.insert(
             pid,
             ProcessDetailMeta {
                 name: name.to_string(),
+                create_time,
                 priority,
                 exe_path: exe_path.clone(),
                 refreshed_at: now,
@@ -1376,14 +1514,14 @@ impl TaskMgrApp {
         if self.tab == Tab::Details && (!q.is_empty() || matches!(col, SortCol::Priority | SortCol::Path)) {
             // Warm only missing entries once so image-path search & priority/path sort stay accurate
             // without causing per-frame handle storms.
-            let missing: Vec<(u32, String)> = self
+            let missing: Vec<(u32, String, i64)> = self
                 .processes
                 .iter()
                 .filter(|p| cached_detail_meta_for(&self.detail_meta_cache, p).is_none())
-                .map(|p| (p.pid, p.name.clone()))
+                .map(|p| (p.pid, p.name.clone(), p.create_time))
                 .collect();
-            for (pid, name) in missing {
-                self.ensure_detail_meta(pid, &name, false);
+            for (pid, name, create_time) in missing {
+                self.ensure_detail_meta(pid, &name, create_time, false);
             }
         }
         self.filtered_details = build_details_rows(
@@ -1417,17 +1555,22 @@ impl TaskMgrApp {
 
     fn group_icon(&mut self, group: &ProcessGroup, size: u32) -> Option<CachedIcon> {
         let pid = group.primary_pid;
-        if !self.detail_meta_cache.contains_key(&pid) {
-            let name = group
-                .member_indices
-                .iter()
-                .filter_map(|&i| self.processes.get(i))
-                .find(|p| p.pid == pid)?
-                .name
-                .clone();
-            self.ensure_detail_meta(pid, &name, false);
+        let primary = group
+            .member_indices
+            .iter()
+            .filter_map(|&i| self.processes.get(i))
+            .find(|p| p.pid == pid)?;
+        let name = primary.name.clone();
+        let create_time = primary.create_time;
+        if cached_detail_meta_for(&self.detail_meta_cache, primary).is_none() {
+            self.ensure_detail_meta(pid, &name, create_time, false);
         }
-        let path = self.detail_meta_cache.get(&pid)?.exe_path.as_deref();
+        let path = self
+            .detail_meta_cache
+            .get(&pid)
+            .filter(|m| m.create_time == create_time && m.name == name)?
+            .exe_path
+            .as_deref();
         cached_exe_icon(&mut self.icon_cache, path, size, extract_exe_icon_bgra)
     }
 
@@ -1509,6 +1652,7 @@ impl TaskMgrApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_text(&mut self, s: &str, px: u32, weight: i32, x: f32, y: f32, rgb: [u8; 3], alpha: f32) -> f32 {
         if let Some(m) = self.text.get_or_rasterize(s, px, weight) {
             self.surface.push_text_ct(&m, x, y, rgb, alpha);
@@ -1518,10 +1662,46 @@ impl TaskMgrApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_text_right(&mut self, s: &str, px: u32, weight: i32, right_x: f32, y: f32, rgb: [u8; 3], alpha: f32) {
         if let Some(m) = self.text.get_or_rasterize(s, px, weight) {
             self.surface.push_text_ct(&m, right_x - m.w as f32, y, rgb, alpha);
         }
+    }
+
+    fn hist_slice(&self, kind: HistKind) -> &[f32] {
+        match kind {
+            HistKind::Cpu => self.cpu_hist.as_slice(),
+            HistKind::Ram => self.ram_hist.as_slice(),
+            HistKind::Gpu => self.gpu_hist.as_slice(),
+            HistKind::Io => self.io_hist.as_slice(),
+            HistKind::None => &[],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_history_sparkline(
+        &mut self,
+        kind: HistKind,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        max_v: f32,
+        thickness: f32,
+        stroke: [f32; 4],
+        fill: Option<[f32; 4]>,
+    ) -> Option<f32> {
+        let hist = match kind {
+            HistKind::Cpu => self.cpu_hist.as_slice(),
+            HistKind::Ram => self.ram_hist.as_slice(),
+            HistKind::Gpu => self.gpu_hist.as_slice(),
+            HistKind::Io => self.io_hist.as_slice(),
+            HistKind::None => &[],
+        };
+        self.surface
+            .push_sparkline(x, y, w, h, hist, max_v, thickness, stroke, fill);
+        hist.last().copied()
     }
 
     fn draw_icon(&mut self, glyph: &str, px: u32, x: f32, y: f32, rgb: [u8; 3], alpha: f32) -> f32 {
@@ -1789,7 +1969,7 @@ impl TaskMgrApp {
                 cpu_val_rgb,
                 cpu_stroke,
                 cpu_fill,
-                self.cpu_hist.as_slice().to_vec(),
+                HistKind::Cpu,
                 100.0f32,
             ),
             (
@@ -1813,7 +1993,7 @@ impl TaskMgrApp {
                 ram_val_rgb,
                 ram_stroke,
                 ram_fill,
-                self.ram_hist.as_slice().to_vec(),
+                HistKind::Ram,
                 100.0f32,
             ),
             (
@@ -1828,7 +2008,7 @@ impl TaskMgrApp {
                 gpu_val_rgb,
                 gpu_stroke,
                 gpu_fill,
-                gpu_pct.map(|_| self.gpu_hist.as_slice().to_vec()).unwrap_or_default(),
+                if gpu_pct.is_some() { HistKind::Gpu } else { HistKind::None },
                 100.0f32,
             ),
             (
@@ -1839,12 +2019,12 @@ impl TaskMgrApp {
                 io_val_rgb,
                 io_stroke,
                 io_fill,
-                self.io_hist.as_slice().to_vec(),
+                HistKind::Io,
                 io_max,
             ),
         ];
 
-        for (idx, (icon, lbl, big, sub, val_rgb, stroke, fill, hist, max_v)) in kpi_cols.into_iter().enumerate() {
+        for (idx, (icon, lbl, big, sub, val_rgb, stroke, fill, hist_kind, max_v)) in kpi_cols.into_iter().enumerate() {
             let rx = pad + idx as f32 * kpi_w;
             let r = RectF { x: rx, y: kpi_y, w: kpi_w, h: kpi_h };
             let hov = self.hover_hit == Some(HitId::Kpi(idx));
@@ -1868,8 +2048,7 @@ impl TaskMgrApp {
                 let sp_x = r.x + r.w - sp_w - (14.0 * dpi).round();
                 let sp_y = r.y + (12.0 * dpi).round();
                 let sp_h = r.h - (24.0 * dpi).round();
-                self.surface
-                    .push_sparkline(sp_x, sp_y, sp_w, sp_h, &hist, max_v, 1.5 * dpi, stroke, Some(fill));
+                self.push_history_sparkline(hist_kind, sp_x, sp_y, sp_w, sp_h, max_v, 1.5 * dpi, stroke, Some(fill));
             }
             self.hit_spots.push((HitId::Kpi(idx), r));
         }
@@ -2442,7 +2621,7 @@ impl TaskMgrApp {
                         0.9,
                     );
                 }
-                ProcRow::Child { proc_idx, .. } => {
+                ProcRow::Child { proc_idx } => {
                     let Some(p) = self.processes.get(proc_idx).cloned() else { continue };
                     let selected = selected_row == Some(row_idx);
                     let hovered = self.hover_row == Some(row_idx);
@@ -2589,7 +2768,7 @@ impl TaskMgrApp {
                 cpu_val_rgb,
                 cpu_stroke,
                 cpu_fill,
-                self.cpu_hist.as_slice().to_vec(),
+                HistKind::Cpu,
                 100.0f32,
             ),
             (
@@ -2613,7 +2792,7 @@ impl TaskMgrApp {
                 ram_val_rgb,
                 ram_stroke,
                 ram_fill,
-                self.ram_hist.as_slice().to_vec(),
+                HistKind::Ram,
                 100.0f32,
             ),
             (
@@ -2627,7 +2806,7 @@ impl TaskMgrApp {
                 gpu_val_rgb,
                 gpu_stroke,
                 gpu_fill,
-                gpu_pct.map(|_| self.gpu_hist.as_slice().to_vec()).unwrap_or_default(),
+                if gpu_pct.is_some() { HistKind::Gpu } else { HistKind::None },
                 100.0f32,
             ),
             (
@@ -2647,12 +2826,12 @@ impl TaskMgrApp {
                 io_val_rgb,
                 io_stroke,
                 io_fill,
-                self.io_hist.as_slice().to_vec(),
+                HistKind::Io,
                 io_max,
             ),
         ];
 
-        for (i, (icon, title, val, sub, y_top, y_mid, y_bot, val_rgb, stroke, fill, hist, max_v)) in
+        for (i, (icon, title, val, sub, y_top, y_mid, y_bot, val_rgb, stroke, fill, hist_kind, max_v)) in
             quads.into_iter().enumerate()
         {
             let col = (i % 2) as f32;
@@ -2663,7 +2842,7 @@ impl TaskMgrApp {
             self.draw_text(title, font_t, 600, x + iw + (9.0 * dpi).round(), y + (2.0 * dpi).round(), ink, 1.0);
             self.draw_text_right(&val, font_t, 700, x + cw - (4.0 * dpi).round(), y + (2.0 * dpi).round(), val_rgb, 1.0);
             self.draw_text(&sub, font_s, 400, x + 2.0, y + (24.0 * dpi).round(), muted, 0.92);
-            if hist.is_empty() {
+            if self.hist_slice(hist_kind).is_empty() {
                 continue;
             }
 
@@ -2682,9 +2861,18 @@ impl TaskMgrApp {
                 self.surface
                     .push_rrect(gx, ly, gw, 1.0, 0.0, self.subtle(if frac == 0.0 || frac == 1.0 { 0.13 } else { 0.06 }), 0.0, 0.0);
             }
-            self.surface
-                .push_sparkline(gx, gy + 1.0, gw, gh - 2.0, &hist, max_v, 2.0 * dpi, stroke, Some(fill));
-            if let Some(&last_v) = hist.last() {
+            let last_v = self.push_history_sparkline(
+                hist_kind,
+                gx,
+                gy + 1.0,
+                gw,
+                gh - 2.0,
+                max_v,
+                2.0 * dpi,
+                stroke,
+                Some(fill),
+            );
+            if let Some(last_v) = last_v {
                 let ny = (gy + 1.0) + (gh - 2.0) * (1.0 - (last_v / max_v.max(1e-5)).clamp(0.0, 1.0));
                 let glow = (10.0 * dpi).round();
                 let dot = (5.0 * dpi).round();
@@ -2944,7 +3132,7 @@ impl TaskMgrApp {
 
         // Lazily populate / 3s-refresh priority & exe_path ONLY for currently visible rows.
         for (_, p) in &vis_procs {
-            self.ensure_detail_meta(p.pid, &p.name, true);
+            self.ensure_detail_meta(p.pid, &p.name, p.create_time, true);
         }
 
         let path_w_px = (inner_w * cols[6].2).floor();
@@ -3282,14 +3470,16 @@ impl TaskMgrApp {
         }
     }
 
-    fn trigger_kill_selected(&mut self, pids: &[u32]) {
+    fn trigger_kill_selected(&mut self, targets: &[(u32, Option<u64>)]) {
         let mut ok_n = 0usize;
         let mut denied = 0usize;
-        for &pid in pids {
-            match terminate_process(pid) {
+        let mut not_found = 0usize;
+        for &(pid, expected_ctime) in targets {
+            match terminate_process_verified(pid, expected_ctime) {
                 ActionResult::Ok => ok_n += 1,
                 ActionResult::AccessDenied => denied += 1,
-                _ => {}
+                ActionResult::NotFound => not_found += 1,
+                ActionResult::Failed => {}
             }
         }
         if ok_n > 0 {
@@ -3297,6 +3487,9 @@ impl TaskMgrApp {
             self.set_status(format!("已结束 {ok_n} 个进程"), false);
         } else if denied > 0 {
             self.set_status("权限不足：请点击右下角「管理员提权」后重试", true);
+        } else if not_found > 0 {
+            self.sample_telemetry();
+            self.set_status("目标进程已退出或 PID 已复用", true);
         } else {
             self.set_status("结束任务失败", true);
         }
@@ -3394,7 +3587,9 @@ impl TaskMgrApp {
                         let action = if item.enabled { "禁用" } else { "启用" };
                         self.set_status(format!("已{action}启动项 {}", item.name), false);
                     }
-                    Some(false) => self.set_status("修改启动项失败（系统级项需管理员权限）", true),
+                    Some(false) => {
+                        self.set_status(format_service_or_startup_err(self.elevated, "修改", "启动项"), true);
+                    }
                     None => self.set_status("启动项已变更，请重新选择", true),
                 }
                 self.rebuild_rows();
@@ -3417,7 +3612,7 @@ impl TaskMgrApp {
                     self.rebuild_rows();
                     self.set_status(format!("已请求{action}服务 {}", svc.name), false);
                 } else {
-                    self.set_status(format!("{action}服务失败（需管理员权限）"), true);
+                    self.set_status(format_service_or_startup_err(self.elevated, action, "服务"), true);
                 }
                 return;
             }
@@ -3425,6 +3620,7 @@ impl TaskMgrApp {
         }
 
         let Some(pid) = target.primary_pid() else { return };
+        let primary_ctime = target.primary_expected_create_time();
         if matches!(target, Selection::Group { .. }) {
             // A new member can join between timer ticks without invalidating any held handle.
             let (_, processes) = SystemSampler::new().sample();
@@ -3435,15 +3631,19 @@ impl TaskMgrApp {
                 return;
             }
         }
-        let Some(pids) = target.checked_pids(SelectedProcess::is_running) else {
+        let Some(targets) = target.checked_targets(SelectedProcess::is_running) else {
             self.clear_selection();
             self.set_status("进程已退出或无法核实进程身份，请重新选择", true);
             return;
         };
+        let pids: Vec<u32> = targets.iter().map(|&(p, _)| p).collect();
         match cmd {
             CtxCmd::TrimSel => self.trigger_trim_selected(&pids),
             CtxCmd::EcoMode => {
-                let ok = pids.iter().filter(|&&p| set_efficiency_mode(p, true) == ActionResult::Ok).count();
+                let ok = targets
+                    .iter()
+                    .filter(|&&(p, ct)| set_efficiency_mode_verified(p, true, ct) == ActionResult::Ok)
+                    .count();
                 if ok > 0 {
                     self.set_status(format!("已为 {ok} 个进程开启效能模式 (EcoQoS)"), false);
                 } else {
@@ -3454,11 +3654,13 @@ impl TaskMgrApp {
                 if is_protected_pid(pid) {
                     self.set_status(format!("受保护的系统或自身进程 (PID {pid})，禁止修改优先级"), true);
                 } else {
-                    match set_process_priority(pid, prio) {
+                    match set_process_priority_verified(pid, prio, primary_ctime) {
                         Ok(()) => {
                             if let Some(entry) = self.detail_meta_cache.get_mut(&pid) {
-                                entry.priority = Some(prio);
-                                entry.refreshed_at = Instant::now();
+                                if primary_ctime.is_none_or(|ct| entry.create_time == ct as i64) {
+                                    entry.priority = Some(prio);
+                                    entry.refreshed_at = Instant::now();
+                                }
                             }
                             if self.tab == Tab::Details && self.sort_col == SortCol::Priority {
                                 self.rebuild_rows();
@@ -3475,7 +3677,7 @@ impl TaskMgrApp {
                 if is_protected_pid(pid) {
                     self.set_status(format!("受保护的系统或自身进程 (PID {pid})，禁止暂停"), true);
                 } else {
-                    match suspend_process(pid) {
+                    match suspend_process_verified(pid, primary_ctime) {
                         Ok(()) => self.set_status(format!("已暂停进程 PID {pid}"), false),
                         Err(e) => self.set_status(format_control_err(self.elevated, "暂停进程", &e), true),
                     }
@@ -3485,7 +3687,7 @@ impl TaskMgrApp {
                 if is_protected_pid(pid) {
                     self.set_status(format!("受保护的系统或自身进程 (PID {pid})，无需恢复"), true);
                 } else {
-                    match resume_process(pid) {
+                    match resume_process_verified(pid, primary_ctime) {
                         Ok(()) => self.set_status(format!("已恢复进程 PID {pid}"), false),
                         Err(e) => self.set_status(format_control_err(self.elevated, "恢复进程", &e), true),
                     }
@@ -3507,7 +3709,7 @@ impl TaskMgrApp {
                     self.set_status("无法读取该系统进程路径（可能需要管理员权限）", true);
                 }
             }
-            CtxCmd::KillTask => self.trigger_kill_selected(&pids),
+            CtxCmd::KillTask => self.trigger_kill_selected(&targets),
             CtxCmd::KillTree => self.trigger_kill_tree_selected(&pids),
             _ => {}
         }
@@ -3583,7 +3785,7 @@ impl TaskMgrApp {
                     separator_before: false,
                 });
                 if let [p] = target.members() {
-                    let (cur_prio, _) = self.refresh_detail_meta_now(p.pid, &p.name);
+                    let (cur_prio, _) = self.refresh_detail_meta_now(p.pid, &p.name, p.create_time);
                     items.extend(build_priority_menu_items(cur_prio, true));
                     items.push(CtxMenuItem {
                         cmd: CtxCmd::SuspendProcess,
@@ -3617,7 +3819,7 @@ impl TaskMgrApp {
             }
             Tab::Details => {
                 let Selection::Pid(p) = target.as_ref() else { return };
-                let (cur_prio, _) = self.refresh_detail_meta_now(p.pid, &p.name);
+                let (cur_prio, _) = self.refresh_detail_meta_now(p.pid, &p.name, p.create_time);
 
                 items.push(CtxMenuItem {
                     cmd: CtxCmd::CopyProcessPath,
@@ -3762,6 +3964,8 @@ impl TaskMgrApp {
                         self.startup_items = list_startup_items();
                     } else if t == Tab::Services {
                         self.services = list_services();
+                    } else if t == Tab::Performance {
+                        self.net_info = self.net_sampler.sample_throughput();
                     }
                     self.rebuild_rows();
                 }
@@ -3769,6 +3973,7 @@ impl TaskMgrApp {
                     self.tab = Tab::Performance;
                     self.hover_row = None;
                     self.ctx_menu = None;
+                    self.net_info = self.net_sampler.sample_throughput();
                     self.rebuild_rows();
                 }
                 HitId::WinMin => unsafe {
@@ -3987,6 +4192,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let Some(app) = guard.as_mut() else { return };
         match msg {
             WM_TIMER if wp.0 == TIMER_TELEMETRY => {
+                if app.standby {
+                    let _ = KillTimer(hwnd, TIMER_TELEMETRY);
+                    return;
+                }
                 if app.fast_first_tick_pending {
                     app.fast_first_tick_pending = false;
                     SetTimer(hwnd, TIMER_TELEMETRY, 1000, None);
@@ -3995,12 +4204,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.render();
             }
             WM_BACKDROP_READY => {
-                app.apply_ready_backdrop();
-                app.render();
+                if !app.standby && app.apply_ready_backdrop() {
+                    app.render();
+                }
             }
             WM_MOVE => {
                 app.sync_window_origin();
-                app.render();
+                if !app.standby {
+                    app.render();
+                }
             }
             WM_SIZE => {
                 let w = (lp.0 & 0xFFFF) as u32;
@@ -4010,21 +4222,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.height = h;
                     app.sync_window_origin();
                     let _ = app.surface.resize(w, h);
-                    if wp.0 == SIZE_MAXIMIZED as usize || wp.0 == SIZE_RESTORED as usize {
-                        app.refresh_wallpaper_backdrop(false);
+                    if !app.standby {
+                        if wp.0 == SIZE_MAXIMIZED as usize || wp.0 == SIZE_RESTORED as usize {
+                            app.refresh_wallpaper_backdrop(false);
+                        }
+                        app.render();
                     }
-                    app.render();
                 }
             }
             WM_EXITSIZEMOVE | WM_DPICHANGED => {
-                app.refresh_wallpaper_backdrop(msg == WM_DPICHANGED);
-                app.render();
+                if !app.standby {
+                    app.refresh_wallpaper_backdrop(msg == WM_DPICHANGED);
+                    app.render();
+                }
             }
             WM_SETTINGCHANGE => {
                 if let Some(dark) = read_windows_dark_mode() {
                     if app.dark_mode != dark {
                         app.dark_mode = dark;
-                        app.render();
+                        if !app.standby {
+                            app.render();
+                        }
                     }
                 }
             }
@@ -4032,7 +4250,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let dark = wp.0 != 0;
                 if app.dark_mode != dark {
                     app.dark_mode = dark;
-                    app.render();
+                    if !app.standby {
+                        app.render();
+                    }
                 }
             }
             WM_MOUSEMOVE => {
@@ -4081,10 +4301,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 match wp.0 {
                     0x74 => {
+                        if app.tab == Tab::Startup {
+                            app.startup_items = list_startup_items();
+                        } else if app.tab == Tab::Services {
+                            app.services = list_services();
+                        }
                         app.sample_telemetry();
-                        app.startup_items = list_startup_items();
-                        app.services = list_services();
-                        app.rebuild_rows();
                         app.render();
                     }
                     0x46 if ctrl => {
@@ -4116,10 +4338,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = SetForegroundWindow(hwnd);
                 }
             }
-            WM_IPC_SHUTDOWN_IF_HIDDEN => {
-                if app.standby {
-                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
+            WM_IPC_SHUTDOWN_IF_HIDDEN if app.standby => {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             _ => {}
         }
@@ -4137,7 +4357,7 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
 
     unsafe {
         let hinst = GetModuleHandleW(None)?;
-        let app_icon = LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default();
+        let app_icon = LoadIconW(hinst, PCWSTR(std::ptr::dangling::<u16>())).unwrap_or_default();
         let cls = w!("MacTaskMgrGlassWnd");
         let wc = WNDCLASSW {
             style: CS_DBLCLKS,
@@ -4195,7 +4415,7 @@ fn run_smoke_test() -> i32 {
     }
     let res = (|| -> Result<(), String> {
         let hwnd = create_main_window(false).map_err(|e| format!("create_main_window: {e}"))?;
-        let mut app = TaskMgrApp::new(hwnd, true).map_err(|e| format!("TaskMgrApp::new: {e}"))?;
+        let mut app = TaskMgrApp::new(hwnd, true, false).map_err(|e| format!("TaskMgrApp::new: {e}"))?;
         std::thread::sleep(Duration::from_millis(80));
         app.sample_telemetry();
         app.startup_items = list_startup_items();
@@ -4272,7 +4492,7 @@ fn main() {
             return;
         }
     };
-    let mut app = match TaskMgrApp::new(hwnd, false) {
+    let mut app = match TaskMgrApp::new(hwnd, false, req_standby) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("MacTaskMgr init error: {e}");
@@ -4285,7 +4505,6 @@ fn main() {
     };
 
     if req_standby {
-        app.enter_standby();
         APP.with(|c| {
             *c.borrow_mut() = Some(app);
         });
@@ -4433,6 +4652,7 @@ mod tests {
             pid,
             parent_pid: 4,
             name: name.to_string(),
+            create_time: pid as i64 * 1000,
             cpu_pct,
             working_set_bytes: mem_mb * 1024 * 1024,
             private_bytes: mem_mb * 1024 * 1024,
@@ -4594,6 +4814,7 @@ mod tests {
             101,
             ProcessDetailMeta {
                 name: "chrome.exe".to_string(),
+                create_time: 101_000,
                 priority: Some(ProcessPriority::Normal),
                 exe_path: Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_string()),
                 refreshed_at: now,
@@ -4603,6 +4824,7 @@ mod tests {
             202,
             ProcessDetailMeta {
                 name: "Code.exe".to_string(),
+                create_time: 202_000,
                 priority: Some(ProcessPriority::AboveNormal),
                 exe_path: Some(r"D:\Tools\VSCode\Code.exe".to_string()),
                 refreshed_at: now,
@@ -4612,6 +4834,7 @@ mod tests {
             303,
             ProcessDetailMeta {
                 name: "svchost.exe".to_string(),
+                create_time: 303_000,
                 priority: Some(ProcessPriority::High),
                 exe_path: Some(r"C:\Windows\System32\svchost.exe".to_string()),
                 refreshed_at: now,
@@ -4647,6 +4870,7 @@ mod tests {
             10,
             ProcessDetailMeta {
                 name: "idle_worker.exe".to_string(),
+                create_time: 10_000,
                 priority: Some(ProcessPriority::Idle),
                 exe_path: Some(r"C:\App\z_idle.exe".to_string()),
                 refreshed_at: now,
@@ -4656,6 +4880,7 @@ mod tests {
             20,
             ProcessDetailMeta {
                 name: "normal_app.exe".to_string(),
+                create_time: 20_000,
                 priority: Some(ProcessPriority::Normal),
                 exe_path: Some(r"C:\App\a_normal.exe".to_string()),
                 refreshed_at: now,
@@ -4665,6 +4890,7 @@ mod tests {
             30,
             ProcessDetailMeta {
                 name: "high_audio.exe".to_string(),
+                create_time: 30_000,
                 priority: Some(ProcessPriority::High),
                 exe_path: Some(r"C:\App\m_audio.exe".to_string()),
                 refreshed_at: now,
@@ -4675,6 +4901,7 @@ mod tests {
             40,
             ProcessDetailMeta {
                 name: "old_exited_proc.exe".to_string(),
+                create_time: 40_000,
                 priority: Some(ProcessPriority::Realtime),
                 exe_path: Some(r"C:\Secret\old_exited_proc.exe".to_string()),
                 refreshed_at: now,
@@ -4750,5 +4977,60 @@ mod tests {
             format_control_err(true, "暂停进程", "Process exited"),
             "暂停进程失败：目标进程受系统保护或已退出"
         );
+    }
+
+    #[test]
+    fn detail_meta_cache_invalidates_same_name_pid_reuse_by_create_time_and_evicts_oldest() {
+        let mut p = sample_proc(500, "python.exe", 1.0, 64, 4);
+        p.create_time = 999_999;
+        let now = Instant::now();
+        let mut cache = HashMap::new();
+        cache.insert(
+            500,
+            ProcessDetailMeta {
+                name: "python.exe".to_string(),
+                create_time: 111_111, // older process with identical name & PID
+                priority: Some(ProcessPriority::High),
+                exe_path: Some(r"C:\OldVenv\python.exe".to_string()),
+                refreshed_at: now - Duration::from_secs(10),
+            },
+        );
+        // Same PID + same exe name but different create_time MUST NOT match stale cache!
+        assert!(cached_detail_meta_for(&cache, &p).is_none());
+
+        cache.insert(
+            501,
+            ProcessDetailMeta {
+                name: "newer.exe".to_string(),
+                create_time: 501_000,
+                priority: Some(ProcessPriority::Normal),
+                exe_path: None,
+                refreshed_at: now,
+            },
+        );
+        evict_detail_meta_if_full(&mut cache, 2);
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.contains_key(&500));
+        assert!(cache.contains_key(&501));
+    }
+
+    #[test]
+    fn backdrop_generation_guard_blocks_standby_and_stale_updates() {
+        assert!(should_apply_backdrop(false, 5, 100, 5, 100));
+        // Standby rejects all late backdrop completions.
+        assert!(!should_apply_backdrop(true, 5, 100, 5, 100));
+        // Stale generation from before standby/resize is rejected.
+        assert!(!should_apply_backdrop(false, 6, 100, 5, 100));
+        // Different monitor ID is rejected.
+        assert!(!should_apply_backdrop(false, 5, 200, 5, 100));
+    }
+
+    #[test]
+    fn service_and_startup_errors_distinguish_elevated_state() {
+        let unelev = format_service_or_startup_err(false, "停止", "服务");
+        let elev = format_service_or_startup_err(true, "停止", "服务");
+        assert!(unelev.contains("管理员权限"));
+        assert!(!elev.contains("管理员权限"));
+        assert!(elev.contains("停止服务失败"));
     }
 }

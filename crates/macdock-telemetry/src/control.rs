@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
 use windows::core::{w, PCSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ELEVATION_REQUIRED, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, FILETIME, HANDLE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
@@ -29,10 +29,10 @@ use windows::Win32::System::Threading::{
     ProcessPowerThrottling, QueryFullProcessImageNameW, ResumeThread, SetPriorityClass, SetProcessAffinityMask,
     SetProcessInformation, TerminateProcess, ABOVE_NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS,
     CREATE_SUSPENDED, DEBUG_ONLY_THIS_PROCESS, HIGH_PRIORITY_CLASS, IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, REALTIME_PRIORITY_CLASS,
-    STARTUPINFOW,
+    PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, REALTIME_PRIORITY_CLASS, STARTUPINFOW,
 };
 use windows::Win32::UI::Shell::{SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO, SW_SHOWNORMAL};
@@ -168,8 +168,7 @@ fn read_taskmgr_ifeo_debugger_in_view(view: REG_SAM_FLAGS) -> Option<String> {
         );
         let result = if query_sz.is_ok()
             && (val_type == REG_SZ || val_type == REG_EXPAND_SZ)
-            && byte_len >= 2
-            && byte_len <= MAX_DEBUGGER_BYTES
+            && (2..=MAX_DEBUGGER_BYTES).contains(&byte_len)
         {
             let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
             let mut actual_len = (buf.len() * 2) as u32;
@@ -455,11 +454,10 @@ pub fn launch_stock_taskmgr() {
     if let Some(debugger) = query_taskmgr_ifeo_debugger() {
         match try_launch_stock_taskmgr_anti_recursion(&exe_path) {
             Ok(()) => return,
-            Err(last_err) => {
+            Err(_last_err) => {
                 // When unelevated, CreateProcessW on taskmgr.exe fails with ERROR_ELEVATION_REQUIRED (740).
                 // For 740 or any failure while IFEO is active, fall back only to a validated
                 // Program Files `macdock-ifeo-shim.exe --bypass-stock` elevated via UAC.
-                let _ = last_err == ERROR_ELEVATION_REQUIRED.0;
                 if let Some(shim_path) = resolve_trusted_ifeo_shim_on_disk(&debugger) {
                     let wshim = wide_z(&shim_path.to_string_lossy());
                     unsafe {
@@ -507,13 +505,25 @@ pub fn query_process_path(pid: u32) -> Option<String> {
     }
 }
 
+/// Reject paths containing quotes or control characters before interpolating into `explorer.exe /select,"<path>"`.
+pub(crate) fn sanitize_explorer_select_path(path: &str) -> Option<&str> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '"' || c.is_control()) {
+        return None;
+    }
+    Some(trimmed)
+}
+
 pub fn open_process_location(pid: u32) -> ActionResult {
     let Some(path) = query_process_path(pid) else {
         return ActionResult::AccessDenied;
     };
+    let Some(safe_path) = sanitize_explorer_select_path(&path) else {
+        return ActionResult::Failed;
+    };
     let explorer_path = resolve_windows_exe(&resolve_system_root(), "explorer.exe");
     let wexplorer = wide_z(&explorer_path.to_string_lossy());
-    let arg = format!("/select,\"{path}\"");
+    let arg = format!("/select,\"{safe_path}\"");
     let warg = wide_z(&arg);
     let r = unsafe {
         ShellExecuteW(
@@ -532,13 +542,63 @@ pub fn open_process_location(pid: u32) -> ActionResult {
     }
 }
 
+/// Read creation time (100ns ticks since 1601-01-01 UTC) from an already-open process handle.
+unsafe fn handle_create_time(h: HANDLE) -> Option<u64> {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user).ok()?;
+    Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+}
+
+/// Compare an observed kernel process creation timestamp against an expected timestamp.
+pub(crate) fn create_time_matches(actual: Option<u64>, expected: Option<u64>) -> bool {
+    match expected {
+        None => true,
+        Some(exp) => actual == Some(exp),
+    }
+}
+
+/// Open `pid` with `access` and, when `expected_create_time` is `Some`, verify `GetProcessTimes`
+/// on the SAME open handle before returning it (eliminating PID-reuse TOCTOU windows).
+unsafe fn open_process_verified(
+    pid: u32,
+    access: PROCESS_ACCESS_RIGHTS,
+    expected_create_time: Option<u64>,
+) -> Result<HANDLE, ActionResult> {
+    let req_access = if expected_create_time.is_some() {
+        access | PROCESS_QUERY_LIMITED_INFORMATION
+    } else {
+        access
+    };
+    let h = OpenProcess(req_access, false, pid).map_err(|_| {
+        if GetLastError() == ERROR_INVALID_PARAMETER {
+            ActionResult::NotFound
+        } else {
+            ActionResult::AccessDenied
+        }
+    })?;
+    if expected_create_time.is_some() && !create_time_matches(handle_create_time(h), expected_create_time) {
+        let _ = CloseHandle(h);
+        return Err(ActionResult::NotFound);
+    }
+    Ok(h)
+}
+
 pub fn terminate_process(pid: u32) -> ActionResult {
-    if pid <= 4 || pid == std::process::id() {
+    terminate_process_verified(pid, None)
+}
+
+/// Terminate `pid`, optionally verifying its creation timestamp on the open handle to prevent PID-reuse TOCTOU.
+pub fn terminate_process_verified(pid: u32, expected_create_time: Option<u64>) -> ActionResult {
+    if is_protected_pid(pid) {
         return ActionResult::AccessDenied;
     }
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) else {
-            return ActionResult::AccessDenied;
+        let h = match open_process_verified(pid, PROCESS_TERMINATE, expected_create_time) {
+            Ok(h) => h,
+            Err(res) => return res,
         };
         let ok = TerminateProcess(h, 1).is_ok();
         let _ = CloseHandle(h);
@@ -552,12 +612,18 @@ pub fn terminate_process(pid: u32) -> ActionResult {
 
 /// Enable or disable Windows 11 Efficiency Mode (EcoQoS + Idle priority) on a target process.
 pub fn set_efficiency_mode(pid: u32, enable: bool) -> ActionResult {
-    if pid <= 4 {
+    set_efficiency_mode_verified(pid, enable, None)
+}
+
+/// Enable or disable Efficiency Mode on `pid`, verifying creation time on the open handle when provided.
+pub fn set_efficiency_mode_verified(pid: u32, enable: bool, expected_create_time: Option<u64>) -> ActionResult {
+    if is_protected_pid(pid) {
         return ActionResult::AccessDenied;
     }
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_SET_INFORMATION, false, pid) else {
-            return ActionResult::AccessDenied;
+        let h = match open_process_verified(pid, PROCESS_SET_INFORMATION, expected_create_time) {
+            Ok(h) => h,
+            Err(res) => return res,
         };
         let state = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -585,18 +651,22 @@ pub fn set_efficiency_mode(pid: u32, enable: bool) -> ActionResult {
     }
 }
 
+type SetWsExFn = unsafe extern "system" fn(HANDLE, usize, usize, u32) -> i32;
+
+static SET_PROCESS_WORKING_SET_SIZE_EX: LazyLock<Option<SetWsExFn>> = LazyLock::new(|| unsafe {
+    let k32 = GetModuleHandleW(w!("kernel32.dll")).ok()?;
+    let fp = GetProcAddress(k32, PCSTR(c"SetProcessWorkingSetSizeEx".as_ptr().cast::<u8>()))?;
+    Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SetWsExFn>(fp))
+});
+
 /// Safely trim a single process's idle working set pages back to the OS standby list.
 /// Returns `Some(reclaimed_bytes)` on success, or `None` if access denied / exited.
 pub fn trim_process_memory(pid: u32) -> Option<u64> {
-    if pid <= 4 {
+    if is_protected_pid(pid) {
         return None;
     }
-    type SetWsExFn = unsafe extern "system" fn(HANDLE, usize, usize, u32) -> i32;
+    let set_ws = (*SET_PROCESS_WORKING_SET_SIZE_EX)?;
     unsafe {
-        let k32 = GetModuleHandleW(w!("kernel32.dll")).ok()?;
-        let fp = GetProcAddress(k32, PCSTR(b"SetProcessWorkingSetSizeEx\0".as_ptr()))?;
-        let set_ws: SetWsExFn = std::mem::transmute(fp);
-
         let h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut before = PROCESS_MEMORY_COUNTERS::default();
         let has_before = GetProcessMemoryInfo(h, &mut before, std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32)
@@ -674,6 +744,12 @@ pub(crate) fn checked_icon_buffer_len(width: i32, height: i32) -> Option<(u32, u
     Some((w, h, byte_len))
 }
 
+/// For monochrome icons (`has_color == false`), Win32 `ICONINFO::hbmMask` is double-height (AND + XOR masks).
+pub(crate) fn icon_bitmap_dims(bm_width: i32, bm_height: i32, has_color: bool) -> (i32, i32) {
+    let eff_height = if has_color { bm_height } else { bm_height / 2 };
+    (bm_width, eff_height)
+}
+
 /// Extract a crisp premultiplied BGRA small app icon `(w, h, bgra_bytes)` for a process executable path.
 pub fn extract_exe_icon_bgra(exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
     if exe_path.is_empty() {
@@ -698,7 +774,8 @@ pub fn extract_exe_icon_bgra(exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
             let _ = DestroyIcon(hicon);
             return None;
         }
-        let hbm = if !ii.hbmColor.0.is_null() { ii.hbmColor } else { ii.hbmMask };
+        let has_color = !ii.hbmColor.0.is_null();
+        let hbm = if has_color { ii.hbmColor } else { ii.hbmMask };
         let out = if !hbm.0.is_null() {
             let mut bm = BITMAP::default();
             let got_bm = windows::Win32::Graphics::Gdi::GetObjectW(
@@ -707,7 +784,8 @@ pub fn extract_exe_icon_bgra(exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
                 Some(&mut bm as *mut _ as *mut _),
             ) > 0;
             if let Some((w, h, byte_len)) = if got_bm {
-                checked_icon_buffer_len(bm.bmWidth, bm.bmHeight)
+                let (iw, ih) = icon_bitmap_dims(bm.bmWidth, bm.bmHeight, has_color);
+                checked_icon_buffer_len(iw, ih)
             } else {
                 None
             } {
@@ -729,13 +807,13 @@ pub fn extract_exe_icon_bgra(exe_path: &str) -> Option<(u32, u32, Vec<u8>)> {
                     let lines = GetDIBits(hdc, hbm, 0, h, Some(bgra.as_mut_ptr().cast()), &mut bi, DIB_RGB_COLORS);
                     let _ = DeleteDC(hdc);
                     if lines > 0 && lines as u32 == h {
-                        let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
+                        let has_alpha = bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
                         if !has_alpha {
-                            for p in bgra.chunks_exact_mut(4) {
+                            for p in bgra.as_chunks_mut::<4>().0 {
                                 p[3] = 255;
                             }
                         } else {
-                            for p in bgra.chunks_exact_mut(4) {
+                            for p in bgra.as_chunks_mut::<4>().0 {
                                 let a = p[3] as u32;
                                 p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
                                 p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
@@ -884,9 +962,9 @@ static NT_RESUME_PROCESS: LazyLock<Option<NtProcessHandleFn>> = LazyLock::new(||
     Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, NtProcessHandleFn>(fp))
 });
 
-/// Returns `true` if `pid` is a protected system or self process (`0`, `4`, or `std::process::id()`).
+/// Returns `true` if `pid` is a protected kernel/system (`0..=4`) or self process (`std::process::id()`).
 pub fn is_protected_pid(pid: u32) -> bool {
-    pid == 0 || pid == 4 || pid == std::process::id()
+    pid <= 4 || pid == std::process::id()
 }
 
 /// Build a post-order termination list (deepest descendants first, `root_pid` last) from `(pid, parent_pid)` pairs.
@@ -1035,8 +1113,9 @@ pub fn kill_process_tree(root_pid: u32) -> Result<usize, String> {
         if is_protected_pid(pid) {
             continue;
         }
+        let expected_ctime = create_times.get(&pid).copied();
         unsafe {
-            match OpenProcess(PROCESS_TERMINATE, false, pid) {
+            match open_process_verified(pid, PROCESS_TERMINATE, expected_ctime) {
                 Ok(h) => {
                     let res = TerminateProcess(h, 1);
                     let _ = CloseHandle(h);
@@ -1045,8 +1124,12 @@ pub fn kill_process_tree(root_pid: u32) -> Result<usize, String> {
                         Err(e) => last_err = Some(format!("TerminateProcess({pid}) failed: {e}")),
                     }
                 }
-                Err(e) => {
-                    last_err = Some(format!("OpenProcess({pid}) failed: {e}"));
+                Err(ActionResult::NotFound) => {
+                    // Process exited or PID was recycled between snapshot and termination; skip safely.
+                    last_err = Some(format!("Process {pid} exited or PID reused before termination"));
+                }
+                Err(_) => {
+                    last_err = Some(format!("OpenProcess({pid}, PROCESS_TERMINATE) access denied"));
                 }
             }
         }
@@ -1061,6 +1144,11 @@ pub fn kill_process_tree(root_pid: u32) -> Result<usize, String> {
 
 /// Suspend all threads in `pid` via dynamically resolved `ntdll.dll!NtSuspendProcess`.
 pub fn suspend_process(pid: u32) -> Result<(), String> {
+    suspend_process_verified(pid, None)
+}
+
+/// Suspend all threads in `pid`, verifying creation time on the open handle when provided.
+pub fn suspend_process_verified(pid: u32, expected_create_time: Option<u64>) -> Result<(), String> {
     if is_protected_pid(pid) {
         return Err(format!("Refusing to suspend protected PID {pid}"));
     }
@@ -1068,8 +1156,10 @@ pub fn suspend_process(pid: u32) -> Result<(), String> {
         return Err("ntdll.dll!NtSuspendProcess is unavailable".to_string());
     };
     unsafe {
-        let h = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid)
-            .map_err(|e| format!("OpenProcess({pid}, PROCESS_SUSPEND_RESUME) failed: {e}"))?;
+        let h = open_process_verified(pid, PROCESS_SUSPEND_RESUME, expected_create_time).map_err(|res| match res {
+            ActionResult::NotFound => format!("Process {pid} exited or PID reused"),
+            _ => format!("OpenProcess({pid}, PROCESS_SUSPEND_RESUME) access denied"),
+        })?;
         let status = nt_suspend(h);
         let _ = CloseHandle(h);
         if status >= 0 {
@@ -1082,6 +1172,11 @@ pub fn suspend_process(pid: u32) -> Result<(), String> {
 
 /// Resume all threads in `pid` via dynamically resolved `ntdll.dll!NtResumeProcess`.
 pub fn resume_process(pid: u32) -> Result<(), String> {
+    resume_process_verified(pid, None)
+}
+
+/// Resume all threads in `pid`, verifying creation time on the open handle when provided.
+pub fn resume_process_verified(pid: u32, expected_create_time: Option<u64>) -> Result<(), String> {
     if is_protected_pid(pid) {
         return Err(format!("Refusing to resume protected PID {pid}"));
     }
@@ -1089,8 +1184,10 @@ pub fn resume_process(pid: u32) -> Result<(), String> {
         return Err("ntdll.dll!NtResumeProcess is unavailable".to_string());
     };
     unsafe {
-        let h = OpenProcess(PROCESS_SUSPEND_RESUME, false, pid)
-            .map_err(|e| format!("OpenProcess({pid}, PROCESS_SUSPEND_RESUME) failed: {e}"))?;
+        let h = open_process_verified(pid, PROCESS_SUSPEND_RESUME, expected_create_time).map_err(|res| match res {
+            ActionResult::NotFound => format!("Process {pid} exited or PID reused"),
+            _ => format!("OpenProcess({pid}, PROCESS_SUSPEND_RESUME) access denied"),
+        })?;
         let status = nt_resume(h);
         let _ = CloseHandle(h);
         if status >= 0 {
@@ -1101,14 +1198,25 @@ pub fn resume_process(pid: u32) -> Result<(), String> {
     }
 }
 
-/// Set the scheduling priority class of `pid`. Rejects protected PIDs (`0`, `4`, or self).
+/// Set the scheduling priority class of `pid`. Rejects protected PIDs (`0..=4` or self).
 pub fn set_process_priority(pid: u32, priority: ProcessPriority) -> Result<(), String> {
+    set_process_priority_verified(pid, priority, None)
+}
+
+/// Set the scheduling priority class of `pid`, verifying creation time on the open handle when provided.
+pub fn set_process_priority_verified(
+    pid: u32,
+    priority: ProcessPriority,
+    expected_create_time: Option<u64>,
+) -> Result<(), String> {
     if is_protected_pid(pid) {
         return Err(format!("Refusing to change priority of protected PID {pid}"));
     }
     unsafe {
-        let h = OpenProcess(PROCESS_SET_INFORMATION, false, pid)
-            .map_err(|e| format!("OpenProcess({pid}, PROCESS_SET_INFORMATION) failed: {e}"))?;
+        let h = open_process_verified(pid, PROCESS_SET_INFORMATION, expected_create_time).map_err(|res| match res {
+            ActionResult::NotFound => format!("Process {pid} exited or PID reused"),
+            _ => format!("OpenProcess({pid}, PROCESS_SET_INFORMATION) access denied"),
+        })?;
         let res = SetPriorityClass(h, priority.to_win32_flag());
         let _ = CloseHandle(h);
         res.map_err(|e| format!("SetPriorityClass({pid}, {priority:?}) failed: {e}"))
@@ -1270,7 +1378,7 @@ mod tests {
             PROCESS_CREATION_FLAGS(CREATE_SUSPENDED.0 | DEBUG_ONLY_THIS_PROCESS.0)
         );
         assert_eq!(ANTI_RECURSION_CREATION_FLAGS.0, 0x0000_0006);
-        assert_eq!(ERROR_ELEVATION_REQUIRED.0, 740);
+        assert_eq!(windows::Win32::Foundation::ERROR_ELEVATION_REQUIRED.0, 740);
     }
 
     #[test]
@@ -1375,5 +1483,44 @@ mod tests {
     fn query_process_priority_handles_idle_and_self_pid() {
         assert_eq!(query_process_priority(0), None);
         assert!(query_process_priority(std::process::id()).is_some());
+    }
+
+    #[test]
+    fn protected_pid_guards_cover_kernel_reserved_and_self_across_all_controls() {
+        for pid in [0u32, 1, 2, 3, 4, std::process::id()] {
+            assert!(is_protected_pid(pid));
+            assert_eq!(terminate_process(pid), ActionResult::AccessDenied);
+            assert_eq!(set_efficiency_mode(pid, true), ActionResult::AccessDenied);
+            assert_eq!(trim_process_memory(pid), None);
+        }
+    }
+
+    #[test]
+    fn explorer_select_path_rejects_quotes_and_control_chars() {
+        assert_eq!(
+            sanitize_explorer_select_path(r"C:\Program Files\App\app.exe"),
+            Some(r"C:\Program Files\App\app.exe")
+        );
+        assert_eq!(sanitize_explorer_select_path(""), None);
+        assert_eq!(sanitize_explorer_select_path("   "), None);
+        assert_eq!(sanitize_explorer_select_path(r#"C:\App\"evil.exe"#), None);
+        assert_eq!(sanitize_explorer_select_path("C:\\App\\app.exe\0/other"), None);
+        assert_eq!(sanitize_explorer_select_path("C:\\App\\app.exe\n"), None);
+    }
+
+    #[test]
+    fn monochrome_icon_dims_halve_mask_height() {
+        assert_eq!(icon_bitmap_dims(16, 16, true), (16, 16));
+        assert_eq!(icon_bitmap_dims(16, 32, false), (16, 16));
+        assert_eq!(icon_bitmap_dims(32, 64, false), (32, 32));
+    }
+
+    #[test]
+    fn create_time_matches_enforces_exact_match_when_expected() {
+        assert!(create_time_matches(None, None));
+        assert!(create_time_matches(Some(100), None));
+        assert!(create_time_matches(Some(100), Some(100)));
+        assert!(!create_time_matches(Some(200), Some(100)));
+        assert!(!create_time_matches(None, Some(100)));
     }
 }
