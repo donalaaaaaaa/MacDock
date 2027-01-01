@@ -2,14 +2,24 @@
 
 use std::ffi::c_void;
 use std::io;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -22,8 +32,17 @@ use windows::Win32::System::Pipes::{
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
+    CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject, INFINITE,
 };
+
+use crate::restore::wide_z;
+
+const READ_CHUNK_SIZE: usize = 4096;
+const MAX_IPC_MESSAGE_BYTES: usize = 64 * 1024;
+const PIPE_CREATE_MAX_RETRIES: usize = 20;
+const PIPE_CREATE_RETRY_DELAY_MS: u32 = 100;
+const FALLBACK_POLL_SLICE_MS: u32 = 200;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum IpcCommand {
@@ -42,7 +61,9 @@ impl IpcCommand {
             Self::OpenPath { path, new_tab } => {
                 serde_json::json!({ "op": "open_path", "path": path, "new_tab": new_tab })
             }
-            Self::ThemeSync { dark_mode } => serde_json::json!({ "op": "theme_sync", "dark_mode": dark_mode }),
+            Self::ThemeSync { dark_mode } => {
+                serde_json::json!({ "op": "theme_sync", "dark_mode": dark_mode })
+            }
             Self::Shutdown => serde_json::json!({ "op": "shutdown" }),
         };
         format!("{val}\n")
@@ -66,24 +87,351 @@ impl IpcCommand {
     }
 }
 
-/// Build a user-scoped Win32 Named Pipe path (e.g. `\\.\pipe\MacDock.MacTaskMgr.<user>`).
-pub fn pipe_path(app_id: &str) -> String {
-    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".to_string());
-    let clean_user: String = user
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    format!(r"\\.\pipe\MacDock.{app_id}.{clean_user}")
+/// Query the current process token user SID string (e.g. `S-1-5-21-...`) via
+/// `GetTokenInformation(TokenUser)` + `ConvertSidToStringSidW`.
+fn current_user_sid_string() -> Option<String> {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let words = (needed as usize).div_ceil(size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_pwstr = PWSTR::null();
+        if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr).is_err()
+            || sid_pwstr.is_null()
+        {
+            return None;
+        }
+        let sid_str = sid_pwstr.to_string().ok();
+        let _ = LocalFree(HLOCAL(sid_pwstr.0 as *mut c_void));
+        sid_str.filter(|s| !s.is_empty())
+    }
 }
 
-fn wide_z(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
+fn format_pipe_path(app_id: &str, user_scope: &str) -> String {
+    let clean_app: String = app_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean_scope: String = user_scope
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let scope = if clean_scope.is_empty() {
+        "user"
+    } else {
+        clean_scope.as_str()
+    };
+    format!(r"\\.\pipe\MacDock.{clean_app}.{scope}")
+}
+
+/// Build a user-scoped Win32 Named Pipe path (e.g. `\\.\pipe\MacDock.MacTaskMgr.S-1-5-21-...`),
+/// derived from the current process token user SID (falling back cleanly to `USERNAME` if unavailable).
+pub fn pipe_path(app_id: &str) -> String {
+    let scope = current_user_sid_string()
+        .or_else(|| std::env::var("USERNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "user".to_string());
+    format_pipe_path(app_id, &scope)
+}
+
+fn is_valid_sid_literal(sid: &str) -> bool {
+    sid.starts_with("S-1-")
+        && sid.len() >= 5
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+}
+
+/// Build a protected SDDL granting `GA` exclusively to SYSTEM (`SY`) and the current user SID
+/// (or Owner Rights `OW` if SID lookup failed), optionally paired with a Medium mandatory label
+/// (`S:(ML;;NW;;;ME)`) to block low-IL processes from writing to the pipe.
+fn build_pipe_sddl(user_sid: Option<&str>, include_mandatory_label: bool) -> String {
+    let owner = user_sid.filter(|s| is_valid_sid_literal(s)).unwrap_or("OW");
+    if include_mandatory_label {
+        format!("D:P(A;;GA;;;SY)(A;;GA;;;{owner})S:(ML;;NW;;;ME)")
+    } else {
+        format!("D:P(A;;GA;;;SY)(A;;GA;;;{owner})")
+    }
+}
+
+struct PipeSecurityDescriptor {
+    sd: PSECURITY_DESCRIPTOR,
+}
+
+impl PipeSecurityDescriptor {
+    fn from_sddl(sddl: &str) -> Option<Self> {
+        let wsddl = wide_z(sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(wsddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .ok()?;
+        }
+        if sd.0.is_null() {
+            return None;
+        }
+        Some(Self { sd })
+    }
+
+    fn as_security_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.sd.0,
+            bInheritHandle: FALSE,
+        }
+    }
+}
+
+impl Drop for PipeSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(HLOCAL(self.sd.0));
+            }
+            self.sd = PSECURITY_DESCRIPTOR::default();
+        }
+    }
+}
+
+/// Accumulates newline-delimited JSON commands across arbitrary read chunks up to `max_bytes`.
+struct ChunkedLineAccumulator {
+    buf: Vec<u8>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl ChunkedLineAccumulator {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn is_at_limit(&self) -> bool {
+        self.total_bytes >= self.max_bytes
+    }
+
+    fn push_chunk<F>(&mut self, chunk: &[u8], handler: &mut F)
+    where
+        F: FnMut(IpcCommand),
+    {
+        if self.total_bytes >= self.max_bytes || chunk.is_empty() {
+            return;
+        }
+        let remaining = self.max_bytes - self.total_bytes;
+        let take = chunk.len().min(remaining);
+        self.buf.extend_from_slice(&chunk[..take]);
+        self.total_bytes += take;
+
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
+            if let Ok(line) = std::str::from_utf8(&line_bytes) {
+                if let Some(cmd) = IpcCommand::from_json_line(line) {
+                    handler(cmd);
+                }
+            }
+        }
+    }
+
+    fn finish<F>(&mut self, handler: &mut F)
+    where
+        F: FnMut(IpcCommand),
+    {
+        if !self.buf.is_empty() {
+            if let Ok(line) = std::str::from_utf8(&self.buf) {
+                if let Some(cmd) = IpcCommand::from_json_line(line) {
+                    handler(cmd);
+                }
+            }
+            self.buf.clear();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitOutcome {
+    Ready,
+    Stop,
+    Timeout,
+}
+
+/// Wait for overlapped I/O (`io_ev`) or shutdown (`stop_h` / `stop_bg`).
+/// If `stop_h` is null (e.g. `CreateEventW` failed), polls in bounded slices so `PipeServer::drop`
+/// can never deadlock waiting on `INFINITE`.
+unsafe fn wait_overlapped(
+    stop_h: HANDLE,
+    io_ev: HANDLE,
+    stop_bg: &AtomicBool,
+    timeout_ms: Option<u32>,
+) -> WaitOutcome {
+    if !stop_h.0.is_null() {
+        let handles = [stop_h, io_ev];
+        let wait = WaitForMultipleObjects(&handles, false, timeout_ms.unwrap_or(INFINITE));
+        if wait == WAIT_OBJECT_0 || stop_bg.load(Ordering::Acquire) {
+            return WaitOutcome::Stop;
+        }
+        if wait.0 == WAIT_OBJECT_0.0 + 1 {
+            return WaitOutcome::Ready;
+        }
+        if wait == WAIT_TIMEOUT {
+            return WaitOutcome::Timeout;
+        }
+        return WaitOutcome::Stop;
+    }
+
+    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms as u64));
+    loop {
+        if stop_bg.load(Ordering::Acquire) {
+            return WaitOutcome::Stop;
+        }
+        let slice_ms = match deadline {
+            Some(dl) => {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                    return WaitOutcome::Timeout;
+                };
+                (rem.as_millis() as u32).clamp(1, FALLBACK_POLL_SLICE_MS)
+            }
+            None => FALLBACK_POLL_SLICE_MS,
+        };
+        let wait = WaitForSingleObject(io_ev, slice_ms);
+        if stop_bg.load(Ordering::Acquire) {
+            return WaitOutcome::Stop;
+        }
+        if wait == WAIT_OBJECT_0 {
+            return WaitOutcome::Ready;
+        }
+        if wait == WAIT_TIMEOUT {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return WaitOutcome::Timeout;
+                }
+            }
+            continue;
+        }
+        return WaitOutcome::Stop;
+    }
+}
+
+unsafe fn create_named_pipe_with_dacl(
+    wname: &[u16],
+    sd_with_ml: Option<&PipeSecurityDescriptor>,
+    sd_dacl_only: Option<&PipeSecurityDescriptor>,
+) -> (HANDLE, windows::Win32::Foundation::WIN32_ERROR) {
+    let try_create = |sd: Option<&PipeSecurityDescriptor>| -> HANDLE {
+        let sa = sd.map(|s| s.as_security_attributes());
+        CreateNamedPipeW(
+            PCWSTR(wname.as_ptr()),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            READ_CHUNK_SIZE as u32,
+            READ_CHUNK_SIZE as u32,
+            0,
+            sa.as_ref().map(|s| s as *const SECURITY_ATTRIBUTES),
+        )
+    };
+
+    if let Some(sd) = sd_with_ml {
+        let h = try_create(Some(sd));
+        if h != INVALID_HANDLE_VALUE && !h.0.is_null() {
+            return (h, windows::Win32::Foundation::ERROR_SUCCESS);
+        }
+        let err = GetLastError();
+        if err == ERROR_ACCESS_DENIED || err == ERROR_PIPE_BUSY {
+            return (INVALID_HANDLE_VALUE, err);
+        }
+    }
+
+    let h = try_create(sd_dacl_only);
+    if h != INVALID_HANDLE_VALUE && !h.0.is_null() {
+        return (h, windows::Win32::Foundation::ERROR_SUCCESS);
+    }
+    (INVALID_HANDLE_VALUE, GetLastError())
+}
+
+/// Create the exclusive pipe instance with owner-only DACL, retrying boundedly on transient
+/// `ERROR_ACCESS_DENIED` / `ERROR_PIPE_BUSY` (e.g. during UAC elevation handover).
+unsafe fn create_hardened_pipe_with_retry(
+    wname: &[u16],
+    stop_h: HANDLE,
+    stop_bg: &AtomicBool,
+) -> HANDLE {
+    let sid = current_user_sid_string();
+    let sddl_with_ml = build_pipe_sddl(sid.as_deref(), true);
+    let sddl_dacl_only = build_pipe_sddl(sid.as_deref(), false);
+    let sd_with_ml = PipeSecurityDescriptor::from_sddl(&sddl_with_ml);
+    let sd_dacl_only = PipeSecurityDescriptor::from_sddl(&sddl_dacl_only);
+
+    for attempt in 0..=PIPE_CREATE_MAX_RETRIES {
+        if stop_bg.load(Ordering::Acquire) {
+            return INVALID_HANDLE_VALUE;
+        }
+        let (h, err) =
+            create_named_pipe_with_dacl(wname, sd_with_ml.as_ref(), sd_dacl_only.as_ref());
+        if h != INVALID_HANDLE_VALUE && !h.0.is_null() {
+            return h;
+        }
+        if (err == ERROR_ACCESS_DENIED || err == ERROR_PIPE_BUSY)
+            && attempt < PIPE_CREATE_MAX_RETRIES
+        {
+            if !stop_h.0.is_null() {
+                let wait = WaitForSingleObject(stop_h, PIPE_CREATE_RETRY_DELAY_MS);
+                if wait == WAIT_OBJECT_0 || stop_bg.load(Ordering::Acquire) {
+                    return INVALID_HANDLE_VALUE;
+                }
+            } else {
+                thread::sleep(Duration::from_millis(PIPE_CREATE_RETRY_DELAY_MS as u64));
+            }
+            continue;
+        }
+        break;
+    }
+    INVALID_HANDLE_VALUE
 }
 
 /// Attempt to send one JSON command to an already-running instance via Named Pipe.
 pub fn try_send(pipe_name: &str, cmd: &IpcCommand, timeout_ms: u32) -> io::Result<()> {
     let wname = wide_z(pipe_name);
     let payload = cmd.to_json_line();
+    let bytes = payload.as_bytes();
     unsafe {
         let _ = WaitNamedPipeW(PCWSTR(wname.as_ptr()), timeout_ms);
         let h = CreateFileW(
@@ -97,10 +445,33 @@ pub fn try_send(pipe_name: &str, cmd: &IpcCommand, timeout_ms: u32) -> io::Resul
             None,
         )
         .map_err(|e| io::Error::new(io::ErrorKind::NotConnected, e.to_string()))?;
-        let mut written = 0u32;
-        let res = WriteFile(h, Some(payload.as_bytes()), Some(&mut written), None);
+
+        let mut offset = 0usize;
+        let mut write_err = None;
+        while offset < bytes.len() {
+            let mut written = 0u32;
+            match WriteFile(h, Some(&bytes[offset..]), Some(&mut written), None) {
+                Ok(()) => {
+                    if written == 0 {
+                        write_err = Some(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "named pipe wrote 0 bytes",
+                        ));
+                        break;
+                    }
+                    offset += written as usize;
+                }
+                Err(e) => {
+                    write_err = Some(io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()));
+                    break;
+                }
+            }
+        }
         let _ = CloseHandle(h);
-        res.map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))
+        match write_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -112,8 +483,9 @@ pub struct PipeServer {
 
 impl PipeServer {
     /// Start a background Named Pipe listener delivering parsed `IpcCommand`s to `handler`.
-    /// Uses `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, and overlapped I/O
-    /// paired with a dedicated stop event so shutdown never races or deadlocks.
+    /// Uses an owner-only DACL (`SECURITY_ATTRIBUTES`), `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+    /// `PIPE_REJECT_REMOTE_CLIENTS`, bounded UAC handover retry, chunked reading up to 64 KB,
+    /// and overlapped I/O paired with a stop event so shutdown never races or deadlocks.
     pub fn start<F>(pipe_name: String, mut handler: F) -> Self
     where
         F: FnMut(IpcCommand) + Send + 'static,
@@ -130,24 +502,14 @@ impl PipeServer {
             let Ok(io_ev) = CreateEventW(None, true, false, None) else {
                 return;
             };
-            // Hold a single exclusive pipe instance across the server's lifetime to close
-            // any squatting window between client connections.
-            let h: HANDLE = CreateNamedPipeW(
-                PCWSTR(wname.as_ptr()),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                4096,
-                4096,
-                0,
-                None,
-            );
+
+            let h = create_hardened_pipe_with_retry(&wname, stop_h, &stop_bg);
             if h == INVALID_HANDLE_VALUE || h.0.is_null() {
                 let _ = CloseHandle(io_ev);
                 return;
             }
 
-            while !stop_bg.load(Ordering::Acquire) {
+            'server: while !stop_bg.load(Ordering::Acquire) {
                 let _ = ResetEvent(io_ev);
                 let mut conn_ov = OVERLAPPED {
                     hEvent: io_ev,
@@ -157,72 +519,63 @@ impl PipeServer {
                     Ok(()) => true,
                     Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
                     Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                        let handles = [stop_h, io_ev];
-                        let wait = if !stop_h.0.is_null() {
-                            WaitForMultipleObjects(&handles, false, INFINITE)
-                        } else {
-                            WaitForMultipleObjects(&[io_ev], false, INFINITE)
-                        };
-                        if (!stop_h.0.is_null() && wait == WAIT_OBJECT_0)
-                            || stop_bg.load(Ordering::Acquire)
-                        {
-                            let _ = CancelIoEx(h, Some(&conn_ov));
-                            let mut ignored = 0u32;
-                            let _ = GetOverlappedResult(h, &conn_ov, &mut ignored, true);
-                            break;
+                        match wait_overlapped(stop_h, io_ev, &stop_bg, None) {
+                            WaitOutcome::Ready => {
+                                let mut ignored = 0u32;
+                                GetOverlappedResult(h, &conn_ov, &mut ignored, false).is_ok()
+                            }
+                            WaitOutcome::Stop | WaitOutcome::Timeout => {
+                                let _ = CancelIoEx(h, Some(&conn_ov));
+                                let mut ignored = 0u32;
+                                let _ = GetOverlappedResult(h, &conn_ov, &mut ignored, true);
+                                break 'server;
+                            }
                         }
-                        let mut ignored = 0u32;
-                        GetOverlappedResult(h, &conn_ov, &mut ignored, false).is_ok()
                     }
                     Err(_) => false,
                 };
 
                 if connected && !stop_bg.load(Ordering::Acquire) {
-                    let _ = ResetEvent(io_ev);
-                    let mut buf = [0u8; 4096];
-                    let mut read_ov = OVERLAPPED {
-                        hEvent: io_ev,
-                        ..Default::default()
-                    };
-                    let mut n = 0u32;
-                    let read_ok = match ReadFile(h, Some(&mut buf), None, Some(&mut read_ov)) {
-                        Ok(()) => GetOverlappedResult(h, &read_ov, &mut n, false).is_ok(),
-                        Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                            let handles = [stop_h, io_ev];
-                            let wait = if !stop_h.0.is_null() {
-                                WaitForMultipleObjects(&handles, false, 2000)
-                            } else {
-                                WaitForMultipleObjects(&[io_ev], false, 2000)
-                            };
-                            if (!stop_h.0.is_null() && wait == WAIT_OBJECT_0)
-                                || stop_bg.load(Ordering::Acquire)
-                            {
-                                let _ = CancelIoEx(h, Some(&read_ov));
-                                let mut ignored = 0u32;
-                                let _ = GetOverlappedResult(h, &read_ov, &mut ignored, true);
-                                let _ = DisconnectNamedPipe(h);
-                                break;
-                            }
-                            if GetOverlappedResult(h, &read_ov, &mut n, false).is_ok() {
-                                true
-                            } else {
-                                let _ = CancelIoEx(h, Some(&read_ov));
-                                let mut ignored = 0u32;
-                                let _ = GetOverlappedResult(h, &read_ov, &mut ignored, true);
-                                false
-                            }
-                        }
-                        Err(_) => false,
-                    };
-                    if read_ok && n > 0 {
-                        if let Ok(text) = std::str::from_utf8(&buf[..n as usize]) {
-                            for line in text.lines() {
-                                if let Some(cmd) = IpcCommand::from_json_line(line) {
-                                    handler(cmd);
+                    let mut acc = ChunkedLineAccumulator::new(MAX_IPC_MESSAGE_BYTES);
+                    let mut chunk = [0u8; READ_CHUNK_SIZE];
+                    while !stop_bg.load(Ordering::Acquire) && !acc.is_at_limit() {
+                        let _ = ResetEvent(io_ev);
+                        let mut read_ov = OVERLAPPED {
+                            hEvent: io_ev,
+                            ..Default::default()
+                        };
+                        let mut n = 0u32;
+                        let read_ok = match ReadFile(h, Some(&mut chunk), None, Some(&mut read_ov))
+                        {
+                            Ok(()) => GetOverlappedResult(h, &read_ov, &mut n, false).is_ok(),
+                            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                                match wait_overlapped(stop_h, io_ev, &stop_bg, Some(2000)) {
+                                    WaitOutcome::Ready => {
+                                        GetOverlappedResult(h, &read_ov, &mut n, false).is_ok()
+                                    }
+                                    WaitOutcome::Stop => {
+                                        let _ = CancelIoEx(h, Some(&read_ov));
+                                        let mut ignored = 0u32;
+                                        let _ = GetOverlappedResult(h, &read_ov, &mut ignored, true);
+                                        let _ = DisconnectNamedPipe(h);
+                                        break 'server;
+                                    }
+                                    WaitOutcome::Timeout => {
+                                        let _ = CancelIoEx(h, Some(&read_ov));
+                                        let mut ignored = 0u32;
+                                        let _ = GetOverlappedResult(h, &read_ov, &mut ignored, true);
+                                        false
+                                    }
                                 }
                             }
+                            Err(_) => false,
+                        };
+                        if !read_ok || n == 0 {
+                            break;
                         }
+                        acc.push_chunk(&chunk[..n as usize], &mut handler);
                     }
+                    acc.finish(&mut handler);
                 }
                 let _ = DisconnectNamedPipe(h);
             }
@@ -283,6 +636,71 @@ mod tests {
     }
 
     #[test]
+    fn sid_based_pipe_naming_and_owner_only_sddl() {
+        let sid = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        assert_eq!(
+            format_pipe_path("MacTaskMgr", sid),
+            format!(r"\\.\pipe\MacDock.MacTaskMgr.{sid}")
+        );
+        assert_eq!(
+            format_pipe_path("MacExplorer", "bad/user\\name"),
+            r"\\.\pipe\MacDock.MacExplorer.bad_user_name"
+        );
+        assert_eq!(
+            format_pipe_path("MacDock", ""),
+            r"\\.\pipe\MacDock.MacDock.user"
+        );
+
+        let live = pipe_path("MacTaskMgr");
+        assert!(live.starts_with(r"\\.\pipe\MacDock.MacTaskMgr."));
+        if let Some(actual_sid) = current_user_sid_string() {
+            assert!(
+                live.ends_with(&actual_sid),
+                "expected pipe_path ({live}) to use current token SID ({actual_sid})"
+            );
+        }
+
+        let sddl_ml = build_pipe_sddl(Some(sid), true);
+        assert_eq!(
+            sddl_ml,
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NW;;;ME)")
+        );
+        let sddl_dacl = build_pipe_sddl(Some(sid), false);
+        assert_eq!(sddl_dacl, format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
+        assert_eq!(
+            build_pipe_sddl(Some("not-a-sid"), false),
+            "D:P(A;;GA;;;SY)(A;;GA;;;OW)"
+        );
+    }
+
+    #[test]
+    fn chunked_line_accumulator_reassembles_split_messages_and_enforces_cap() {
+        let long_path = format!(r"C:\Projects\{}", "segment_".repeat(700)); // > 5600 bytes (> 4096 chunk)
+        let cmd1 = IpcCommand::OpenPath {
+            path: long_path,
+            new_tab: true,
+        };
+        let cmd2 = IpcCommand::ThemeSync { dark_mode: true };
+        let combined = format!("{}{}", cmd1.to_json_line(), cmd2.to_json_line());
+
+        let mut acc = ChunkedLineAccumulator::new(MAX_IPC_MESSAGE_BYTES);
+        let mut received = Vec::new();
+        for piece in combined.as_bytes().chunks(513) {
+            acc.push_chunk(piece, &mut |c| received.push(c));
+        }
+        acc.finish(&mut |c| received.push(c));
+        assert_eq!(received, vec![cmd1, cmd2]);
+
+        // Verify cap enforcement stops accepting bytes past MAX_IPC_MESSAGE_BYTES
+        let mut capped = ChunkedLineAccumulator::new(64);
+        let mut capped_cmds = Vec::new();
+        capped.push_chunk(&[b'a'; 128], &mut |c| capped_cmds.push(c));
+        assert!(capped.is_at_limit());
+        capped.finish(&mut |c| capped_cmds.push(c));
+        assert!(capped_cmds.is_empty());
+    }
+
+    #[test]
     fn named_pipe_server_receives_client_commands() {
         let pname = format!(r"\\.\pipe\MacDock.Test.{}", std::process::id());
         let (tx, rx) = mpsc::channel();
@@ -299,7 +717,9 @@ mod tests {
             500,
         )
         .expect("send over named pipe");
-        let got = rx.recv_timeout(std::time::Duration::from_secs(2)).expect("recv command");
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("recv command");
         assert_eq!(
             got,
             IpcCommand::OpenPath {
@@ -307,5 +727,51 @@ mod tests {
                 new_tab: false,
             }
         );
+    }
+
+    #[test]
+    fn named_pipe_server_reassembles_multi_chunk_message() {
+        let pname = format!(r"\\.\pipe\MacDock.TestChunked.{}", std::process::id());
+        let (tx, rx) = mpsc::channel();
+        let _srv = PipeServer::start(pname.clone(), move |cmd| {
+            let _ = tx.send(cmd);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+
+        let large_cmd = IpcCommand::OpenPath {
+            path: format!(r"D:\Projects\{}", "nested_dir_".repeat(500)),
+            new_tab: true,
+        };
+        let payload = large_cmd.to_json_line();
+        assert!(
+            payload.len() > READ_CHUNK_SIZE,
+            "test payload must exceed single 4 KB read buffer"
+        );
+
+        let wname = wide_z(&pname);
+        unsafe {
+            let _ = WaitNamedPipeW(PCWSTR(wname.as_ptr()), 500);
+            let h = CreateFileW(
+                PCWSTR(wname.as_ptr()),
+                (GENERIC_READ | GENERIC_WRITE).0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0),
+                None,
+            )
+            .expect("open test named pipe");
+            for chunk in payload.as_bytes().chunks(777) {
+                let mut written = 0u32;
+                WriteFile(h, Some(chunk), Some(&mut written), None).expect("write chunk");
+                assert_eq!(written as usize, chunk.len());
+            }
+            let _ = CloseHandle(h);
+        }
+
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("recv multi-chunk command");
+        assert_eq!(got, large_cmd);
     }
 }

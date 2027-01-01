@@ -1,9 +1,12 @@
 //! Write-ahead transactional registry snapshot (`restore_manifest.json`) for atomic L2 rollback
 //! (supports HKCU/HKLM and dual 64-bit / WOW6432Node views for Explorer & Task Manager takeover).
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
@@ -48,7 +51,7 @@ pub struct RestoreManifest {
     pub entries: Vec<RegEntrySnapshot>,
 }
 
-fn wide_z(s: &str) -> Vec<u16> {
+pub(crate) fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -231,11 +234,97 @@ pub fn write_reg_value(root: RegRoot, view: RegView, subkey: &str, value_name: &
 }
 
 /// Reject NTFS symlinks/junctions (`FILE_ATTRIBUTE_REPARSE_POINT`) to prevent symlink overwrite attacks.
-fn is_reparse_point(path: &Path) -> bool {
+pub(crate) fn is_reparse_point(path: &Path) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     fs::symlink_metadata(path)
         .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
         .unwrap_or(false)
+}
+
+/// Write `bytes` atomically to `path` using a unique `create_new` temp file in the same directory,
+/// rejecting reparse points (symlinks/junctions) on both parent and target before write and replace.
+pub(crate) fn write_file_atomic_no_reparse(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if is_reparse_point(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to overwrite symlink/reparse point file",
+        ));
+    }
+
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(p) = parent {
+        if fs::symlink_metadata(p).is_ok() && is_reparse_point(p) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to write file into reparse point directory",
+            ));
+        }
+        fs::create_dir_all(p)?;
+        if is_reparse_point(p) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to write file into reparse point directory",
+            ));
+        }
+    }
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("manifest.json");
+    let tmp_name = format!(".{base_name}.{}.{seq}.{nanos}.tmp", std::process::id());
+    let tmp = match parent {
+        Some(p) => p.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    if is_reparse_point(&tmp) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to write temp file to reparse point",
+        ));
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if let Some(p) = parent {
+        if is_reparse_point(p) {
+            let _ = fs::remove_file(&tmp);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing to replace file inside reparse point directory",
+            ));
+        }
+    }
+    if is_reparse_point(path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to overwrite symlink/reparse point file",
+        ));
+    }
+
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Strict allowlist of registry targets that `RestoreManifest::replay_rollback` is allowed to mutate.
@@ -318,23 +407,8 @@ impl RestoreManifest {
         Self { entries }
     }
 
-    /// Persist atomically via `.json.tmp` + rename BEFORE mutating Windows registry.
+    /// Persist atomically via unique `create_new` temp file + rename BEFORE mutating Windows registry.
     pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
-        if is_reparse_point(path) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "refusing to overwrite symlink/reparse point manifest",
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-            if is_reparse_point(parent) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "refusing to write manifest into reparse point directory",
-                ));
-            }
-        }
         let arr: Vec<serde_json::Value> = self
             .entries
             .iter()
@@ -357,15 +431,8 @@ impl RestoreManifest {
             })
             .collect();
         let doc = serde_json::json!({ "version": 1, "entries": arr });
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        if is_reparse_point(&tmp) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "refusing to write temp manifest to reparse point",
-            ));
-        }
-        fs::write(&tmp, serde_json::to_string_pretty(&doc).unwrap_or_default())?;
-        fs::rename(&tmp, path)
+        let body = serde_json::to_string_pretty(&doc).unwrap_or_default();
+        write_file_atomic_no_reparse(path, body.as_bytes())
     }
 
     /// Record original value only once per `(root, view, subkey, value_name)` so repeated toggles
@@ -399,7 +466,19 @@ impl RestoreManifest {
                 failed += 1;
                 continue;
             }
-            if write_reg_value(entry.root, entry.view, &entry.subkey, &entry.value_name, &entry.previous) {
+            let safe_value = if entry.root == RegRoot::Hklm
+                && entry
+                    .subkey
+                    .eq_ignore_ascii_case(crate::ifeo::TASKMGR_IFEO_SUBKEY)
+                && entry
+                    .value_name
+                    .eq_ignore_ascii_case(crate::ifeo::IFEO_DEBUGGER_VALUE)
+            {
+                crate::ifeo::sanitize_ifeo_previous_value(&entry.previous)
+            } else {
+                entry.previous.clone()
+            };
+            if write_reg_value(entry.root, entry.view, &entry.subkey, &entry.value_name, &safe_value) {
                 restored += 1;
             } else {
                 failed += 1;
@@ -487,5 +566,38 @@ mod tests {
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
             "Evil",
         ));
+    }
+
+    #[test]
+    fn save_atomic_uses_unique_temp_files_and_leaves_no_temp_artifacts() {
+        let dir = std::env::temp_dir().join(format!(
+            "macdock_restore_atomic_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let manifest_path = RestoreManifest::manifest_path(&dir);
+
+        let mut m = RestoreManifest::default();
+        m.record_once(RegEntrySnapshot {
+            tag: "taskmgr_ifeo".into(),
+            root: RegRoot::Hklm,
+            view: RegView::Native64,
+            subkey: crate::ifeo::TASKMGR_IFEO_SUBKEY.into(),
+            value_name: crate::ifeo::IFEO_DEBUGGER_VALUE.into(),
+            previous: RegValue::Absent,
+        });
+        for _ in 0..5 {
+            m.save_atomic(&manifest_path).expect("repeated atomic save");
+        }
+
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .expect("read dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["restore_manifest.json"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
