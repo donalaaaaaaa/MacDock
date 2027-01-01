@@ -25,6 +25,9 @@ use macdock_telemetry::gpu::{GpuSampler, GpuTelemetry};
 use macdock_telemetry::process::{
     group_processes, visible_window_pids, ProcessCategory, ProcessEntry, ProcessGroup, SystemSampler, SystemSummary,
 };
+use macdock_telemetry::rammap::{
+    query_memory_lists, run_rammap_action, run_rammap_elevated_oneshot, MemoryListSnapshot, RamMapAction, RamMapReport,
+};
 use macdock_telemetry::services::{list_services, start_service, stop_service, ServiceEntry, ServiceState};
 use macdock_telemetry::startup::{list_startup_items, set_startup_enabled, StartupItem, StartupScope};
 use macdock_telemetry::HistoryRing;
@@ -100,6 +103,7 @@ enum HitId {
     SearchBox,
     ClearSearch,
     ActCleanRam,
+    ActRamMapMenu,
     ActElevate,
     ActStockTaskMgr,
     CtxAction(CtxCmd),
@@ -115,6 +119,7 @@ enum CtxCmd {
     ToggleStartup,
     StartService,
     StopService,
+    RamMap(RamMapAction),
 }
 
 #[derive(Clone)]
@@ -168,6 +173,7 @@ struct TaskMgrApp {
     gpu_sampler: GpuSampler,
     summary: SystemSummary,
     gpu_info: GpuTelemetry,
+    mem_lists: Option<MemoryListSnapshot>,
     processes: Vec<ProcessEntry>,
     groups: Vec<ProcessGroup>,
     rows: Vec<ProcRow>,
@@ -391,6 +397,7 @@ impl TaskMgrApp {
             gpu_sampler: GpuSampler::new(),
             summary: SystemSummary::default(),
             gpu_info: GpuTelemetry::default(),
+            mem_lists: None,
             processes: Vec::new(),
             groups: Vec::new(),
             rows: Vec::new(),
@@ -470,6 +477,7 @@ impl TaskMgrApp {
         self.summary = sum;
         self.processes = procs;
         self.gpu_info = self.gpu_sampler.sample();
+        self.mem_lists = query_memory_lists();
 
         self.cpu_hist.push(self.summary.cpu_pct);
         self.ram_hist.push(self.summary.ram_pct);
@@ -954,11 +962,20 @@ impl TaskMgrApp {
                 "\u{E964}",
                 "内存",
                 format!("{:.0}%", self.summary.ram_pct),
-                format!(
-                    "{} / {}",
-                    format_bytes_gb(self.summary.ram_used_bytes),
-                    format_bytes_gb(self.summary.ram_total_bytes)
-                ),
+                if let Some(ml) = self.mem_lists {
+                    format!(
+                        "{} / {} · 备用 {}",
+                        format_bytes_gb(self.summary.ram_used_bytes),
+                        format_bytes_gb(self.summary.ram_total_bytes),
+                        format_bytes_gb(ml.standby_bytes),
+                    )
+                } else {
+                    format!(
+                        "{} / {}",
+                        format_bytes_gb(self.summary.ram_used_bytes),
+                        format_bytes_gb(self.summary.ram_total_bytes)
+                    )
+                },
                 [0.68, 0.48, 1.0, 1.0],
                 [0.68, 0.48, 1.0, 0.16],
                 [186, 146, 255],
@@ -1080,8 +1097,31 @@ impl TaskMgrApp {
             ax += bw + (6.0 * dpi).round();
         };
 
-        // Global cleanup action only on the bottom bar; per-item actions live in the right-click context menu!
+        // Global RAM cleanup + borderless RAMMap dropdown chevron on the bottom bar
         push_action(self, HitId::ActCleanRam, "\u{E74D}", "一键清理内存", [88, 226, 166]);
+        {
+            let chev_w = (24.0 * dpi).round();
+            let chev_r = RectF {
+                x: ax - (4.0 * dpi).round(),
+                y: fy,
+                w: chev_w,
+                h: bh,
+            };
+            let hov = self.hover_hit == Some(HitId::ActRamMapMenu);
+            if hov {
+                self.surface
+                    .push_rrect(chev_r.x, chev_r.y, chev_r.w, chev_r.h, 7.0 * dpi, self.subtle(0.11), 0.0, 0.0);
+            }
+            self.draw_icon_centered(
+                "\u{E70D}",
+                (10.0 * dpi).round() as u32,
+                chev_r,
+                if hov { ink } else { [88, 226, 166] },
+                if hov { 1.0 } else { 0.85 },
+            );
+            self.hit_spots.push((HitId::ActRamMapMenu, chev_r));
+            ax = chev_r.x + chev_r.w + (6.0 * dpi).round();
+        }
 
         // Right-aligned open actions: Elevate (if non-admin) + Stock TaskMgr
         let mut right_x = w - pad;
@@ -1157,7 +1197,7 @@ impl TaskMgrApp {
                 }
             } else {
                 let hint = match self.tab {
-                    Tab::Processes => "右键应用或进程可释放内存 · 效能模式 · 打开位置 · 结束任务",
+                    Tab::Processes => "右键进程可操作 · 点 ▾ 或右键「一键清理内存」可选 RAMMap 深度清理",
                     Tab::Startup => "右键启动项可快速切换启用 / 禁用",
                     Tab::Services => "右键服务项可快速启动或停止服务",
                     Tab::Performance => "每 1 秒实时刷新 · 60 秒硬件遥测历史",
@@ -1182,7 +1222,12 @@ impl TaskMgrApp {
         let pad_y = (6.0 * dpi).round();
         let row_h = (32.0 * dpi).round();
         let sep_h = (9.0 * dpi).round();
-        let menu_w = (168.0 * dpi).round();
+        let font_sm = (12.0 * dpi).round() as u32;
+        let max_label_w = items
+            .iter()
+            .filter_map(|it| self.text.get_or_rasterize(it.label, font_sm, 400).map(|m| m.w as f32))
+            .fold(0.0f32, f32::max);
+        let menu_w = (max_label_w + (54.0 * dpi).round()).max((176.0 * dpi).round());
         let menu_h = pad_y * 2.0
             + items.len() as f32 * row_h
             + items.iter().filter(|i| i.separator_before).count() as f32 * sep_h;
@@ -1210,7 +1255,6 @@ impl TaskMgrApp {
             .push_rrect(mx, my, menu_w, menu_h, 11.0 * dpi, bg, 1.0, if self.dark_mode { 0.20 } else { 0.16 });
 
         let ink = self.ink();
-        let font_sm = (12.0 * dpi).round() as u32;
         let ico_px = (12.5 * dpi).round() as u32;
         let mut cy = my + pad_y;
 
@@ -1928,11 +1972,124 @@ impl TaskMgrApp {
         }
     }
 
+    fn format_rammap_report(rep: &RamMapReport) -> String {
+        let mut parts = Vec::new();
+        if rep.standby_reclaimed_bytes > 0 {
+            parts.push(format!("备用 -{}", format_bytes_mb(rep.standby_reclaimed_bytes)));
+        }
+        if rep.avail_delta_bytes > 0 {
+            parts.push(format!("可用 +{}", format_bytes_mb(rep.avail_delta_bytes)));
+        }
+        if rep.modified_flushed_bytes > 0 {
+            parts.push(format!("修改页刷盘 {}", format_bytes_mb(rep.modified_flushed_bytes)));
+        }
+        if rep.combined_bytes > 0 {
+            parts.push(format!("合并页 {}", format_bytes_mb(rep.combined_bytes)));
+        }
+        if parts.is_empty() {
+            format!("{}完成（内核已执行）", rep.action.display_name())
+        } else {
+            format!("{}完成：{}", rep.action.display_name(), parts.join(" · "))
+        }
+    }
+
+    fn open_rammap_menu(&mut self, anchor_x: f32, anchor_y: f32) {
+        let items = vec![
+            CtxMenuItem {
+                cmd: CtxCmd::RamMap(RamMapAction::DeepCleanAll),
+                icon: "\u{E74D}",
+                label: "RAMMap 深度清理（全部 5 项）",
+                danger: false,
+                separator_before: false,
+            },
+            CtxMenuItem {
+                cmd: CtxCmd::RamMap(RamMapAction::EmptyStandbyList),
+                icon: "\u{E945}",
+                label: "清空备用列表 (Standby List)",
+                danger: false,
+                separator_before: true,
+            },
+            CtxMenuItem {
+                cmd: CtxCmd::RamMap(RamMapAction::EmptyPriority0StandbyList),
+                icon: "\u{E9D9}",
+                label: "清空低优先级备用列表 (P0)",
+                danger: false,
+                separator_before: false,
+            },
+            CtxMenuItem {
+                cmd: CtxCmd::RamMap(RamMapAction::EmptyWorkingSets),
+                icon: "\u{E7F4}",
+                label: "清空全局工作集 (Working Sets)",
+                danger: false,
+                separator_before: false,
+            },
+            CtxMenuItem {
+                cmd: CtxCmd::RamMap(RamMapAction::EmptySystemWorkingSet),
+                icon: "\u{E958}",
+                label: "清空系统文件缓存 (System WS)",
+                danger: false,
+                separator_before: false,
+            },
+            CtxMenuItem {
+                cmd: CtxCmd::RamMap(RamMapAction::EmptyModifiedPageList),
+                icon: "\u{E74E}",
+                label: "刷盘修改页列表 (Modified)",
+                danger: false,
+                separator_before: false,
+            },
+            CtxMenuItem {
+                cmd: CtxCmd::RamMap(RamMapAction::CombineMemoryPages),
+                icon: "\u{EA3C}",
+                label: "合并重复内存页 (Combine)",
+                danger: false,
+                separator_before: true,
+            },
+        ];
+        // Pop cleanly upward above the bottom bar anchor
+        let est_h = (12.0 + items.len() as f32 * 32.0 + 18.0) * self.dpi;
+        self.ctx_menu = Some(ContextMenuState {
+            x: anchor_x,
+            y: (anchor_y - est_h - 8.0 * self.dpi).max(8.0 * self.dpi),
+            items,
+        });
+        self.render();
+    }
+
+    fn execute_rammap(&mut self, action: RamMapAction) {
+        if self.elevated {
+            let rep = run_rammap_action(action, &self.processes);
+            self.sample_telemetry();
+            if rep.needs_elevation {
+                self.set_status("内核清理权限不足，请以管理员身份运行", true);
+            } else {
+                self.set_status(Self::format_rammap_report(&rep), false);
+            }
+            return;
+        }
+        // Non-elevated: invoke silent one-shot UAC helper so the window stays open & refreshes live!
+        match run_rammap_elevated_oneshot(action) {
+            Ok(rep) => {
+                self.sample_telemetry();
+                self.set_status(Self::format_rammap_report(&rep), false);
+            }
+            Err(msg) => {
+                self.set_status(msg, true);
+            }
+        }
+    }
+
     fn trigger_clean_ram(&mut self) {
+        if self.elevated {
+            self.execute_rammap(RamMapAction::DeepCleanAll);
+            return;
+        }
         let (cnt, freed) = trim_system_memory(&self.processes);
         self.sample_telemetry();
         self.set_status(
-            format!("内存清理完成：已整理 {cnt} 个进程，释放 {}", format_bytes_mb(freed)),
+            format!(
+                "已整理 {cnt} 个进程（释放 {}）· 点 ▾ 可用 RAMMap 清备用列表",
+                format_bytes_mb(freed)
+            ),
             false,
         );
     }
@@ -2121,12 +2278,25 @@ impl TaskMgrApp {
                     }
                 }
             }
+            CtxCmd::RamMap(action) => {
+                self.execute_rammap(action);
+            }
         }
         self.render();
     }
 
     fn on_right_click(&mut self, x: f32, y: f32) {
         self.ctx_menu = None;
+        let hit_clean = self
+            .hit_spots
+            .iter()
+            .rev()
+            .find(|(id, r)| matches!(id, HitId::ActCleanRam | HitId::ActRamMapMenu) && r.contains(x, y))
+            .map(|(_, r)| *r);
+        if let Some(r) = hit_clean {
+            self.open_rammap_menu(r.x, r.y);
+            return;
+        }
         if self.tab == Tab::Performance || !self.table_rect.contains(x, y) {
             self.render();
             return;
@@ -2343,6 +2513,16 @@ impl TaskMgrApp {
                     self.rebuild_rows();
                 }
                 HitId::ActCleanRam => self.trigger_clean_ram(),
+                HitId::ActRamMapMenu => {
+                    let anchor = self
+                        .hit_spots
+                        .iter()
+                        .find(|(id, _)| *id == HitId::ActCleanRam)
+                        .map(|(_, r)| (r.x, r.y))
+                        .unwrap_or((x, y));
+                    self.open_rammap_menu(anchor.0, anchor.1);
+                    return;
+                }
                 HitId::ActElevate => {
                     if relaunch_elevated("") {
                         unsafe {
@@ -2747,6 +2927,18 @@ fn run_smoke_test() -> i32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(mode) = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--rammap-oneshot="))
+    {
+        let Some(action) = RamMapAction::from_cli_arg(mode) else {
+            std::process::exit(2);
+        };
+        let mut sampler = SystemSampler::new();
+        let (_, procs) = sampler.sample();
+        let rep = run_rammap_action(action, &procs);
+        std::process::exit(if rep.kernel_steps_ok > 0 || rep.user_procs_trimmed > 0 { 0 } else { 1 });
+    }
     if args.iter().any(|a| a == "--smoke-test") {
         std::process::exit(run_smoke_test());
     }
