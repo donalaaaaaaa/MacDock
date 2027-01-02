@@ -51,7 +51,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
 };
@@ -235,9 +237,20 @@ impl Drop for ComGuard {
     }
 }
 
-/// RAII guard declared *after* `ComGuard` in `main()` to guarantee `APP` (holding D3D11 /
-/// DirectWrite / DXGI / Shell COM objects) is always dropped BEFORE `CoUninitialize()` runs
-/// on normal exit, early return, or panic unwind.
+/// Lock down process-wide DLL search order to `%SystemRoot%\System32` and remove CWD from the
+/// legacy DLL search path so attacker-planted DLLs in CWD or Temp cannot hijack `MacTaskMgr.exe`
+/// (especially when running elevated or in `--rammap-oneshot` mode).
+fn harden_dll_search_order() {
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = SetDllDirectoryW(w!(""));
+    }
+}
+
+/// RAII guard declared *after* `ComGuard` in `main()` and `run_smoke_test()` to guarantee `APP`
+/// (holding D3D11 / DirectWrite / DXGI / Shell COM objects) and the process-wide `SHARED_GPU`
+/// core are always dropped strictly BEFORE `CoUninitialize()` runs on normal exit, early return,
+/// or panic unwind.
 struct AppSlotGuard;
 
 impl Drop for AppSlotGuard {
@@ -247,6 +260,7 @@ impl Drop for AppSlotGuard {
                 *slot = None;
             }
         });
+        macdock_glass::gpu::release_shared_gpu();
     }
 }
 
@@ -4640,7 +4654,11 @@ impl TaskMgrApp {
                         self.set_status("已取消 UAC 提权", true);
                     }
                 }
-                HitId::ActStockTaskMgr => launch_stock_taskmgr(),
+                HitId::ActStockTaskMgr => {
+                    if !launch_stock_taskmgr() {
+                        self.set_status("无法启动原生任务管理器", true);
+                    }
+                }
                 HitId::CtxAction(_) => return,
             }
             self.render();
@@ -5064,6 +5082,7 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
 
 fn run_smoke_test() -> i32 {
     let _com = ComGuard::init_sta();
+    let _app_guard = AppSlotGuard;
     let res = (|| -> Result<(), String> {
         let hwnd = create_main_window(false).map_err(|e| format!("create_main_window: {e}"))?;
         let mut app = match TaskMgrApp::new(hwnd, true, false) {
@@ -5108,6 +5127,7 @@ fn run_smoke_test() -> i32 {
 }
 
 fn main() {
+    harden_dll_search_order();
     let args: Vec<String> = std::env::args().collect();
     if let Some(mode) = args
         .iter()
