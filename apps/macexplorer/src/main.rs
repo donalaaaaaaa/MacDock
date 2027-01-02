@@ -41,13 +41,17 @@ use recycle_bin::{
 use shell_icons::{is_supported_thumbnail_ext, ShellIconCache};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL,
@@ -234,12 +238,393 @@ impl DropTarget {
     }
 }
 
+const CF_UNICODETEXT_FMT: u32 = 13;
+const MAX_TEXT_CLIPBOARD_BYTES: usize = 64 * 1024;
+const ADDRESS_BAR_MAX_CHARS: usize = 260;
+const RENAME_MAX_CHARS: usize = 180;
+const SEARCH_BOX_MAX_CHARS: usize = 48;
+
+/// Combines Windows `WM_CHAR` UTF-16 code units (including high+low surrogate pairs for emoji
+/// and astral-plane Unicode characters) into Rust `char` scalars without dropping or panicking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Utf16SurrogateDecoder {
+    pending_high: Option<u16>,
+}
+
+impl Utf16SurrogateDecoder {
+    fn reset(&mut self) {
+        self.pending_high = None;
+    }
+
+    fn decode_unit(&mut self, unit: u16) -> Option<char> {
+        if (0xD800..=0xDBFF).contains(&unit) {
+            self.pending_high = Some(unit);
+            return None;
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            if let Some(hi) = self.pending_high.take() {
+                let cp = 0x10000 + ((((hi as u32) - 0xD800) << 10) | ((unit as u32) - 0xDC00));
+                return char::from_u32(cp);
+            }
+            return None;
+        }
+        self.pending_high = None;
+        char::from_u32(unit as u32)
+    }
+}
+
+/// Snaps `idx` down to the nearest valid UTF-8 character boundary in `0..=s.len()`.
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Returns the previous valid UTF-8 character boundary strictly before `idx` (or `0`).
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let i = floor_char_boundary(s, idx);
+    s.get(..i)
+        .and_then(|prefix| prefix.char_indices().next_back().map(|(pos, _)| pos))
+        .unwrap_or(0)
+}
+
+/// Returns the next valid UTF-8 character boundary strictly after `idx` (or `s.len()`).
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let i = floor_char_boundary(s, idx);
+    s.get(i..)
+        .and_then(|suffix| suffix.chars().next().map(|ch| i + ch.len_utf8()))
+        .unwrap_or(s.len())
+}
+
+/// Computes the byte index of the end of the selectable filename stem for inline rename.
+/// For regular files with an extension (e.g. `报告🎉.v2.pdf`), returns the byte index of the last `.`
+/// so only the stem is selected. For directories, extensionless files, dotfiles (`.gitignore`),
+/// or names ending with `.` (`foo.`), selects the entire name (`name.len()`).
+fn rename_stem_end_byte(name: &str, is_dir: bool) -> usize {
+    if is_dir || name.is_empty() {
+        return name.len();
+    }
+    if let Some(dot_idx) = name.rfind('.') {
+        if dot_idx > 0 && dot_idx + 1 < name.len() {
+            return dot_idx;
+        }
+    }
+    name.len()
+}
+
+/// Pure-Rust, UTF-8-boundary-safe single-line text editor state for inline rename,
+/// address bar, and search box inputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TextInputState {
+    buf: String,
+    caret: usize,
+    selection_anchor: Option<usize>,
+    max_chars: usize,
+}
+
+impl TextInputState {
+    fn new_at_end(buf: String, max_chars: usize) -> Self {
+        let caret = buf.len();
+        Self {
+            buf,
+            caret,
+            selection_anchor: None,
+            max_chars: max_chars.max(1),
+        }
+    }
+
+    fn new_select_all(buf: String, max_chars: usize) -> Self {
+        let len = buf.len();
+        Self {
+            buf,
+            caret: len,
+            selection_anchor: (len > 0).then_some(0),
+            max_chars: max_chars.max(1),
+        }
+    }
+
+    fn new_rename(name: String, is_dir: bool, max_chars: usize) -> Self {
+        let stem_end = rename_stem_end_byte(&name, is_dir);
+        Self {
+            buf: name,
+            caret: stem_end,
+            selection_anchor: (stem_end > 0).then_some(0),
+            max_chars: max_chars.max(1),
+        }
+    }
+
+    fn clamp_boundaries(&mut self) {
+        self.caret = floor_char_boundary(&self.buf, self.caret);
+        if let Some(anc) = self.selection_anchor {
+            let clamped = floor_char_boundary(&self.buf, anc);
+            self.selection_anchor = (clamped != self.caret).then_some(clamped);
+        }
+    }
+
+    fn selection_range(&self) -> Option<(usize, usize)> {
+        let anc = floor_char_boundary(&self.buf, self.selection_anchor?);
+        let cur = floor_char_boundary(&self.buf, self.caret);
+        if anc == cur {
+            None
+        } else if anc < cur {
+            Some((anc, cur))
+        } else {
+            Some((cur, anc))
+        }
+    }
+
+    fn selected_text(&self) -> Option<&str> {
+        let (lo, hi) = self.selection_range()?;
+        self.buf.get(lo..hi)
+    }
+
+    fn copy_text(&self) -> &str {
+        self.selected_text().unwrap_or(&self.buf)
+    }
+
+    fn delete_selection(&mut self) -> bool {
+        self.clamp_boundaries();
+        if let Some((lo, hi)) = self.selection_range() {
+            self.buf.drain(lo..hi);
+            self.caret = lo;
+            self.selection_anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn select_all(&mut self) {
+        self.caret = self.buf.len();
+        self.selection_anchor = (!self.buf.is_empty()).then_some(0);
+    }
+
+    fn move_left(&mut self, extend_selection: bool) {
+        self.clamp_boundaries();
+        if !extend_selection {
+            if let Some((lo, _)) = self.selection_range() {
+                self.caret = lo;
+                self.selection_anchor = None;
+                return;
+            }
+            self.selection_anchor = None;
+        } else if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(self.caret);
+        }
+        self.caret = prev_char_boundary(&self.buf, self.caret);
+        self.clamp_boundaries();
+    }
+
+    fn move_right(&mut self, extend_selection: bool) {
+        self.clamp_boundaries();
+        if !extend_selection {
+            if let Some((_, hi)) = self.selection_range() {
+                self.caret = hi;
+                self.selection_anchor = None;
+                return;
+            }
+            self.selection_anchor = None;
+        } else if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(self.caret);
+        }
+        self.caret = next_char_boundary(&self.buf, self.caret);
+        self.clamp_boundaries();
+    }
+
+    fn move_home(&mut self, extend_selection: bool) {
+        self.clamp_boundaries();
+        if extend_selection {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.caret);
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+        self.caret = 0;
+        self.clamp_boundaries();
+    }
+
+    fn move_end(&mut self, extend_selection: bool) {
+        self.clamp_boundaries();
+        if extend_selection {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.caret);
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+        self.caret = self.buf.len();
+        self.clamp_boundaries();
+    }
+
+    fn insert_char(&mut self, ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        self.clamp_boundaries();
+        let had_sel = self.delete_selection();
+        if self.buf.chars().count() >= self.max_chars {
+            return had_sel;
+        }
+        self.buf.insert(self.caret, ch);
+        self.caret += ch.len_utf8();
+        self.selection_anchor = None;
+        true
+    }
+
+    fn insert_str(&mut self, raw: &str) -> bool {
+        self.clamp_boundaries();
+        let sanitized: String = raw.chars().filter(|c| !c.is_control()).collect();
+        if sanitized.is_empty() {
+            return false;
+        }
+        let had_sel = self.delete_selection();
+        let remaining = self.max_chars.saturating_sub(self.buf.chars().count());
+        if remaining == 0 {
+            return had_sel;
+        }
+        let to_insert: String = sanitized.chars().take(remaining).collect();
+        if to_insert.is_empty() {
+            return had_sel;
+        }
+        self.buf.insert_str(self.caret, &to_insert);
+        self.caret += to_insert.len();
+        self.selection_anchor = None;
+        true
+    }
+
+    fn backspace(&mut self) -> bool {
+        self.clamp_boundaries();
+        if self.delete_selection() {
+            return true;
+        }
+        if self.caret == 0 {
+            return false;
+        }
+        let prev = prev_char_boundary(&self.buf, self.caret);
+        self.buf.drain(prev..self.caret);
+        self.caret = prev;
+        true
+    }
+
+    fn delete_forward(&mut self) -> bool {
+        self.clamp_boundaries();
+        if self.delete_selection() {
+            return true;
+        }
+        if self.caret >= self.buf.len() {
+            return false;
+        }
+        let next = next_char_boundary(&self.buf, self.caret);
+        self.buf.drain(self.caret..next);
+        true
+    }
+
+    fn cut_text(&mut self) -> Option<String> {
+        self.clamp_boundaries();
+        if let Some(sel) = self.selected_text().map(str::to_string) {
+            self.delete_selection();
+            Some(sel)
+        } else if !self.buf.is_empty() {
+            let all = std::mem::take(&mut self.buf);
+            self.caret = 0;
+            self.selection_anchor = None;
+            Some(all)
+        } else {
+            None
+        }
+    }
+
+    fn display_with_caret(&self, max_chars: usize) -> String {
+        let cur = floor_char_boundary(&self.buf, self.caret);
+        let before = self.buf.get(..cur).unwrap_or("");
+        let after = self.buf.get(cur..).unwrap_or("");
+        let total = self.buf.chars().count();
+        if total <= max_chars {
+            return format!("{before}|{after}");
+        }
+        let budget = max_chars.max(1);
+        let before_count = before.chars().count();
+        let after_count = after.chars().count();
+        let take_before = before_count.min(budget.saturating_mul(2) / 3).max(budget.saturating_sub(after_count));
+        let take_after = budget.saturating_sub(take_before);
+        let skip_before = before_count.saturating_sub(take_before);
+        let vis_before: String = before.chars().skip(skip_before).collect();
+        let vis_after: String = after.chars().take(take_after).collect();
+        let lead = if skip_before > 0 { "…" } else { "" };
+        let trail = if after_count > take_after { "…" } else { "" };
+        format!("{lead}{vis_before}|{vis_after}{trail}")
+    }
+}
+
+fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT_FMT).ok()?;
+            let hglob = HGLOBAL(handle.0);
+            let byte_size = GlobalSize(hglob);
+            if !(2..=MAX_TEXT_CLIPBOARD_BYTES).contains(&byte_size) {
+                return None;
+            }
+            let ptr = GlobalLock(hglob) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let max_u16 = byte_size / 2;
+            let slice = std::slice::from_raw_parts(ptr, max_u16);
+            let nul_pos = slice.iter().position(|&u| u == 0).unwrap_or(slice.len());
+            let text = String::from_utf16_lossy(&slice[..nul_pos]);
+            let _ = GlobalUnlock(hglob);
+            Some(text)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+fn write_clipboard_text(hwnd: HWND, text: &str) -> bool {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let byte_len = wide.len().saturating_mul(2);
+    if byte_len == 0 || byte_len > MAX_TEXT_CLIPBOARD_BYTES {
+        return false;
+    }
+    unsafe {
+        let Ok(hglob) = GlobalAlloc(GMEM_MOVEABLE, byte_len) else {
+            return false;
+        };
+        let ptr = GlobalLock(hglob) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(hglob);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(hglob);
+        if OpenClipboard(hwnd).is_err() {
+            let _ = GlobalFree(hglob);
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = SetClipboardData(CF_UNICODETEXT_FMT, HANDLE(hglob.0)).is_ok();
+        let _ = CloseClipboard();
+        if !ok {
+            let _ = GlobalFree(hglob);
+        }
+        ok
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum InputFocus {
     None,
-    AddressBar { buf: String },
-    SearchBox,
-    Rename { old_path: PathBuf, buf: String },
+    AddressBar { input: TextInputState },
+    SearchBox { input: TextInputState },
+    Rename { old_path: PathBuf, input: TextInputState },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -495,7 +880,11 @@ impl ExplorerTab {
             && !ctrl
             && !shift
             && self.selected_names.len() > 1
-            && self.filtered.get(row).is_some_and(|&idx| self.is_selected(&self.entries[idx]))
+            && self
+                .filtered
+                .get(row)
+                .and_then(|&idx| self.entries.get(idx))
+                .is_some_and(|e| self.is_selected(e))
     }
 
     fn selection_totals(&self) -> (usize, u64) {
@@ -506,7 +895,9 @@ impl ExplorerTab {
             let mut count = 0;
             let mut bytes = 0u64;
             for &idx in &self.filtered {
-                let entry = &self.entries[idx];
+                let Some(entry) = self.entries.get(idx) else {
+                    continue;
+                };
                 if self.is_selected(entry) {
                     count += 1;
                     if !entry.is_dir {
@@ -552,8 +943,9 @@ impl ExplorerTab {
             self.selected_names = self
                 .filtered
                 .iter()
-                .filter(|&&idx| self.is_selected(&self.entries[idx]))
-                .map(|&idx| self.selection_key_for(&self.entries[idx]))
+                .filter_map(|&idx| self.entries.get(idx))
+                .filter(|entry| self.is_selected(entry))
+                .map(|entry| self.selection_key_for(entry))
                 .collect();
         }
         if let Some(cur) = self.cursor_row {
@@ -635,7 +1027,7 @@ impl ExplorerTab {
     fn selected_entries(&self) -> Vec<&FsEntry> {
         self.filtered
             .iter()
-            .map(|&idx| &self.entries[idx])
+            .filter_map(|&idx| self.entries.get(idx))
             .filter(|entry| self.is_selected(entry))
             .collect()
     }
@@ -721,6 +1113,7 @@ struct ExplorerApp {
     clipboard: Option<FileClipboard>,
     clipboard_seq: Option<u32>,
     focus: InputFocus,
+    utf16_decoder: Utf16SurrogateDecoder,
     watcher: Option<DirWatcher>,
     pending_icon_hydrate: bool,
 
@@ -1019,6 +1412,7 @@ impl ExplorerApp {
             clipboard: None,
             clipboard_seq: None,
             focus: InputFocus::None,
+            utf16_decoder: Utf16SurrogateDecoder::default(),
             watcher: None,
             pending_icon_hydrate: false,
             viewport: VirtualViewport::new(0, 32.0 * dpi, 420.0),
@@ -1907,8 +2301,12 @@ impl ExplorerApp {
         }
 
         if let Some(item_idx) = self.hit_test_file_item(x, y) {
-            if let Some(&eidx) = self.tab().filtered.get(item_idx) {
-                let entry = &self.tab().entries[eidx];
+            if let Some(entry) = self
+                .tab()
+                .filtered
+                .get(item_idx)
+                .and_then(|&eidx| self.tab().entries.get(eidx))
+            {
                 if entry.is_dir && self.is_valid_drop_dir(&entry.path, dragged_paths, true) {
                     return Some(DropTarget::Row(item_idx, entry.path.clone()));
                 }
@@ -2194,7 +2592,8 @@ impl ExplorerApp {
             h: nav_btn,
         };
         let search_q = self.tab().search.clone();
-        let search_active = self.focus == InputFocus::SearchBox || !search_q.is_empty();
+        let search_focused = matches!(self.focus, InputFocus::SearchBox { .. });
+        let search_active = search_focused || !search_q.is_empty();
         let s_line_col = if search_active {
             [0.24, 0.72, 1.0, 0.85]
         } else {
@@ -2218,17 +2617,14 @@ impl ExplorerApp {
             if search_active { [88, 198, 255] } else { muted },
             0.9,
         );
-        let (s_txt, s_col) = if search_q.is_empty() {
-            (
-                if self.focus == InputFocus::SearchBox {
-                    "输入关键字筛选|".to_string()
-                } else {
-                    "筛选当前文件夹… (Ctrl+F)".to_string()
-                },
-                muted,
-            )
-        } else if self.focus == InputFocus::SearchBox {
-            (format!("{}|", truncate_str(&search_q, 20)), ink)
+        let (s_txt, s_col) = if let InputFocus::SearchBox { ref input } = self.focus {
+            if input.buf.is_empty() {
+                ("输入关键字筛选|".to_string(), muted)
+            } else {
+                (input.display_with_caret(20), ink)
+            }
+        } else if search_q.is_empty() {
+            ("筛选当前文件夹… (Ctrl+F)".to_string(), muted)
         } else {
             (truncate_str(&search_q, 20), ink)
         };
@@ -2274,8 +2670,8 @@ impl ExplorerApp {
         );
         self.hit_spots.push((HitId::AddressBarBlank, addr_r));
 
-        if let InputFocus::AddressBar { ref buf } = self.focus {
-            let display = format!("{}|", truncate_str(buf, 86));
+        if let InputFocus::AddressBar { ref input } = self.focus {
+            let display = input.display_with_caret(86);
             if let Some(m) = self.text.get_or_rasterize(&display, font_sm, 500) {
                 self.surface.push_text_ct(
                     &m,
@@ -2593,8 +2989,8 @@ impl ExplorerApp {
         let status_left = self.build_status_left();
         self.draw_text(&status_left, font_xs, 400, (pad + (4.0 * dpi).round(), sy + (7.0 * dpi).round()), muted, 0.95);
 
-        if let InputFocus::Rename { ref buf, .. } = self.focus {
-            let prompt = format!("重命名: {buf}|  (Enter 确认 / Esc 取消)");
+        if let InputFocus::Rename { ref input, .. } = self.focus {
+            let prompt = format!("重命名: {}  (Enter 确认 / Esc 取消)", input.display_with_caret(48));
             self.draw_text_right(&prompt, font_xs, 600, (w - pad - (4.0 * dpi).round(), sy + (7.0 * dpi).round()), [96, 185, 255], 1.0);
         } else if let Some((ref msg, _)) = self.status_msg {
             let msg_copy = msg.clone();
@@ -2689,8 +3085,14 @@ impl ExplorerApp {
         let Some(menu) = self.ctx_menu.as_ref() else {
             return;
         };
+        if menu.items.is_empty() {
+            return;
+        }
         let items = menu.items.clone();
         let layout = compute_layout(menu.anchor_x, menu.anchor_y, win_w, win_h, self.dpi, &items);
+        if layout.item_rects.is_empty() || layout.menu_rect.w <= 0.0 || layout.menu_rect.h <= 0.0 {
+            return;
+        }
         let dpi = layout.scale;
         let mr = layout.menu_rect;
 
@@ -2742,7 +3144,9 @@ impl ExplorerApp {
         let ico_px = (12.5 * dpi).round() as u32;
 
         for (idx, r_m) in layout.item_rects {
-            let item = &items[idx];
+            let Some(item) = items.get(idx) else {
+                continue;
+            };
             let r = RectF {
                 x: r_m.x,
                 y: r_m.y,
@@ -3388,7 +3792,7 @@ impl ExplorerApp {
 
         let vis = self.viewport.visible_rows();
         let rename_target = match &self.focus {
-            InputFocus::Rename { old_path, buf } => Some((old_path.clone(), buf.clone())),
+            InputFocus::Rename { old_path, input } => Some((old_path.clone(), input.display_with_caret(42))),
             _ => None,
         };
 
@@ -3396,8 +3800,15 @@ impl ExplorerApp {
         let mut icon_budget = MAX_ICON_EXTRACTIONS_PER_FRAME;
         let mut deferred_icons = false;
         for row_idx in vis.first..vis.end {
-            let Some(&eidx) = self.tab().filtered.get(row_idx) else { continue };
-            let entry = self.tab().entries[eidx].clone();
+            let Some(entry) = self
+                .tab()
+                .filtered
+                .get(row_idx)
+                .and_then(|&eidx| self.tab().entries.get(eidx))
+                .cloned()
+            else {
+                continue;
+            };
             let selected = self.tab().is_selected(&entry);
             let is_drop = matches!(self.drag_drop_target, Some(DropTarget::Row(di, _)) if di == row_idx);
             let hovered = self.hover_row == Some(row_idx);
@@ -3494,8 +3905,7 @@ impl ExplorerApp {
                     0.0,
                     0.0,
                 );
-                let disp = format!("{}|", truncate_str(rbuf, 42));
-                self.draw_text(&disp, font_row, 600, (name_x, ty), [255, 255, 255], 1.0);
+                self.draw_text(rbuf, font_row, 600, (name_x, ty), [255, 255, 255], 1.0);
             } else {
                 let max_c = ((w0 - 34.0 * dpi) / (7.2 * dpi)).max(10.0) as usize;
                 let name_txt = truncate_str(&entry.name, max_c);
@@ -3713,7 +4123,7 @@ impl ExplorerApp {
         let rows = (list_r.h / metrics.row_stride).ceil() as usize + 1;
         self.shell_icons.begin_grid(total_items.min(rows * metrics.cols));
         let rename_target = match &self.focus {
-            InputFocus::Rename { old_path, buf } => Some((old_path.clone(), buf.clone())),
+            InputFocus::Rename { old_path, input } => Some((old_path.clone(), input.clone())),
             _ => None,
         };
 
@@ -3733,7 +4143,9 @@ impl ExplorerApp {
                 let Some(&eidx) = self.tab().filtered.get(item_idx) else {
                     break;
                 };
-                let entry = self.tab().entries[eidx].clone();
+                let Some(entry) = self.tab().entries.get(eidx).cloned() else {
+                    continue;
+                };
                 let selected = self.tab().is_selected(&entry);
                 let is_drop = matches!(self.drag_drop_target, Some(DropTarget::Row(di, _)) if di == item_idx);
                 let hovered = self.hover_row == Some(item_idx);
@@ -3864,7 +4276,7 @@ impl ExplorerApp {
                         0.0,
                         0.0,
                     );
-                    let disp = format!("{}|", truncate_str(rbuf, max_line_chars));
+                    let disp = rbuf.display_with_caret(max_line_chars);
                     if let Some(m) = self.text.get_or_rasterize(&disp, font_lbl, 600) {
                         self.surface.push_text_ct(
                             &m,
@@ -3955,11 +4367,16 @@ impl ExplorerApp {
         if !matches!(self.tab().location, Location::Dir(_)) {
             return;
         }
-        let target = self.tab().selected_entries().first().map(|e| (e.path.clone(), e.name.clone()));
-        if let Some((path, name)) = target {
+        let target = self
+            .tab()
+            .selected_entries()
+            .first()
+            .map(|e| (e.path.clone(), e.name.clone(), e.is_dir));
+        if let Some((path, name, is_dir)) = target {
+            self.utf16_decoder.reset();
             self.focus = InputFocus::Rename {
                 old_path: path,
-                buf: name,
+                input: TextInputState::new_rename(name, is_dir, RENAME_MAX_CHARS),
             };
         } else {
             self.set_status("请先选中一个文件或文件夹");
@@ -3967,10 +4384,11 @@ impl ExplorerApp {
     }
 
     fn commit_rename(&mut self) {
-        let InputFocus::Rename { old_path, buf } = std::mem::replace(&mut self.focus, InputFocus::None) else {
+        let InputFocus::Rename { old_path, input } = std::mem::replace(&mut self.focus, InputFocus::None) else {
             return;
         };
-        match rename_item(&old_path, &buf) {
+        self.utf16_decoder.reset();
+        match rename_item(&old_path, &input.buf) {
             Ok(new_path) => {
                 let new_name = new_path
                     .file_name()
@@ -4000,9 +4418,10 @@ impl ExplorerApp {
                     .to_string();
                 self.tab_mut().pending_select_name = Some(name.clone());
                 self.refresh_current();
+                self.utf16_decoder.reset();
                 self.focus = InputFocus::Rename {
                     old_path: created,
-                    buf: name,
+                    input: TextInputState::new_rename(name, true, RENAME_MAX_CHARS),
                 };
                 self.set_status("已创建新文件夹（可直接输入名称并按 Enter）");
             }
@@ -4487,8 +4906,15 @@ impl ExplorerApp {
     }
 
     fn select_row(&mut self, row: usize, ctrl: bool, shift: bool) {
-        let Some(&eidx) = self.tab().filtered.get(row) else { return };
-        let key = self.tab().selection_key_for(&self.tab().entries[eidx]);
+        let Some(key) = self
+            .tab()
+            .filtered
+            .get(row)
+            .and_then(|&eidx| self.tab().entries.get(eidx))
+            .map(|e| self.tab().selection_key_for(e))
+        else {
+            return;
+        };
         self.disarm_confirm();
         if shift {
             let anchor = self.tab().anchor_row.unwrap_or(row);
@@ -4498,7 +4924,8 @@ impl ExplorerApp {
                     self.tab()
                         .filtered
                         .get(r)
-                        .map(|&i| self.tab().selection_key_for(&self.tab().entries[i]))
+                        .and_then(|&i| self.tab().entries.get(i))
+                        .map(|e| self.tab().selection_key_for(e))
                 })
                 .collect();
             let selection = self.tab_mut().selection_mut();
@@ -4691,10 +5118,17 @@ impl ExplorerApp {
                 }
                 HitId::AddressBarBlank => {
                     let cur = self.tab().location.display_path();
-                    self.focus = InputFocus::AddressBar { buf: cur };
+                    self.utf16_decoder.reset();
+                    self.focus = InputFocus::AddressBar {
+                        input: TextInputState::new_select_all(cur, ADDRESS_BAR_MAX_CHARS),
+                    };
                 }
                 HitId::SearchBox => {
-                    self.focus = InputFocus::SearchBox;
+                    let cur = self.tab().search.clone();
+                    self.utf16_decoder.reset();
+                    self.focus = InputFocus::SearchBox {
+                        input: TextInputState::new_at_end(cur, SEARCH_BOX_MAX_CHARS),
+                    };
                 }
                 HitId::ClearSearch => {
                     self.tab_mut().search.clear();
@@ -4828,8 +5262,13 @@ impl ExplorerApp {
             return;
         }
         if let Some(row) = self.hit_test_file_item(x, y) {
-            if let Some(&eidx) = self.tab().filtered.get(row) {
-                let entry = self.tab().entries[eidx].clone();
+            if let Some(entry) = self
+                .tab()
+                .filtered
+                .get(row)
+                .and_then(|&eidx| self.tab().entries.get(eidx))
+                .cloned()
+            {
                 self.activate_entry(&entry);
                 self.render();
             }
@@ -4851,8 +5290,13 @@ impl ExplorerApp {
         }
         if matches!(self.tab().location, Location::Dir(_)) {
             if let Some(row) = self.hit_test_file_item(x, y) {
-                if let Some(&eidx) = self.tab().filtered.get(row) {
-                    let entry = self.tab().entries[eidx].clone();
+                if let Some(entry) = self
+                    .tab()
+                    .filtered
+                    .get(row)
+                    .and_then(|&eidx| self.tab().entries.get(eidx))
+                    .cloned()
+                {
                     if entry.is_dir {
                         self.open_new_tab(Location::Dir(entry.path));
                         self.render();
@@ -4872,11 +5316,16 @@ impl ExplorerApp {
             return;
         }
         let clicked_entry = self.hit_test_file_item(x, y).and_then(|row| {
-            let &eidx = self.tab().filtered.get(row)?;
-            if !self.tab().is_selected(&self.tab().entries[eidx]) {
+            let entry = self
+                .tab()
+                .filtered
+                .get(row)
+                .and_then(|&eidx| self.tab().entries.get(eidx))
+                .cloned()?;
+            if !self.tab().is_selected(&entry) {
                 self.select_row(row, false, false);
             }
-            Some(self.tab().entries[eidx].clone())
+            Some(entry)
         });
 
         let has_sel = !self.tab().selected_names.is_empty();
@@ -4886,8 +5335,9 @@ impl ExplorerApp {
         } else {
             let has_clip = self.has_any_clipboard_files();
             let sel = self.tab().selected_entries();
-            let single_zip_selected =
-                clicked_entry.is_some() && sel.len() == 1 && !sel[0].is_dir && is_zip_path(&sel[0].path);
+            let single_zip_selected = clicked_entry.is_some()
+                && sel.len() == 1
+                && sel.first().is_some_and(|e| !e.is_dir && is_zip_path(&e.path));
             build_explorer_menu_items(
                 clicked_entry.as_ref().map(|e| e.is_dir),
                 has_sel,
@@ -4990,24 +5440,30 @@ impl ExplorerApp {
         if ch.is_control() {
             return;
         }
+        let in_this_pc = matches!(self.tab().location, Location::ThisPc);
         match &mut self.focus {
-            InputFocus::AddressBar { buf } => {
-                if buf.chars().count() < 260 {
-                    buf.push(ch);
+            InputFocus::AddressBar { input } | InputFocus::Rename { input, .. } => {
+                if input.insert_char(ch) {
                     self.render();
                 }
             }
-            InputFocus::Rename { buf, .. } => {
-                if buf.chars().count() < 180 {
-                    buf.push(ch);
-                    self.render();
-                }
-            }
-            InputFocus::SearchBox | InputFocus::None => {
+            InputFocus::SearchBox { input } => {
                 if !key_down(VK_CONTROL.0)
                     && !key_down(VK_MENU.0)
-                    && !matches!(self.tab().location, Location::ThisPc)
-                    && self.tab().search.chars().count() < 48
+                    && !in_this_pc
+                    && input.insert_char(ch)
+                {
+                    let updated = input.buf.clone();
+                    self.tab_mut().search = updated;
+                    self.apply_search();
+                    self.render();
+                }
+            }
+            InputFocus::None => {
+                if !key_down(VK_CONTROL.0)
+                    && !key_down(VK_MENU.0)
+                    && !in_this_pc
+                    && self.tab().search.chars().count() < SEARCH_BOX_MAX_CHARS
                 {
                     self.tab_mut().search.push(ch);
                     self.apply_search();
@@ -5017,9 +5473,63 @@ impl ExplorerApp {
         }
     }
 
+    fn handle_text_input_keydown(input: &mut TextInputState, vk: u16, ctrl: bool, shift: bool, hwnd: HWND) -> Option<bool> {
+        if ctrl {
+            match vk as u8 as char {
+                'A' => {
+                    input.select_all();
+                    return Some(false);
+                }
+                'C' => {
+                    let text = input.copy_text().to_string();
+                    if !text.is_empty() {
+                        let _ = write_clipboard_text(hwnd, &text);
+                    }
+                    return Some(false);
+                }
+                'X' => {
+                    if let Some(cut) = input.cut_text() {
+                        let _ = write_clipboard_text(hwnd, &cut);
+                        return Some(true);
+                    }
+                    return Some(false);
+                }
+                'V' => {
+                    if let Some(clip) = read_clipboard_text(hwnd) {
+                        return Some(input.insert_str(&clip));
+                    }
+                    return Some(false);
+                }
+                _ => return None,
+            }
+        }
+        match vk {
+            x if x == VK_BACK.0 => Some(input.backspace()),
+            x if x == VK_DELETE.0 => Some(input.delete_forward()),
+            x if x == VK_LEFT.0 => {
+                input.move_left(shift);
+                Some(false)
+            }
+            x if x == VK_RIGHT.0 => {
+                input.move_right(shift);
+                Some(false)
+            }
+            x if x == VK_HOME.0 => {
+                input.move_home(shift);
+                Some(false)
+            }
+            x if x == VK_END.0 => {
+                input.move_end(shift);
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
     /// Handle `WM_KEYDOWN` / `WM_SYSKEYDOWN`. Returns `true` when the key/shortcut was consumed
     /// so `WM_SYSKEYDOWN` returns `LRESULT(0)` instead of falling through to `DefWindowProcW`.
     fn on_keydown(&mut self, vk: u16) -> bool {
+        self.utf16_decoder.reset();
         if self.ctx_menu.is_some() {
             if vk == VK_ESCAPE.0 {
                 self.dismiss_ctx_menu();
@@ -5032,12 +5542,13 @@ impl ExplorerApp {
         let ctrl = key_down(VK_CONTROL.0);
         let shift = key_down(VK_SHIFT.0);
         let alt = key_down(VK_MENU.0);
+        let hwnd = self.hwnd;
 
         // Text-edit focus handling first
         match &mut self.focus {
-            InputFocus::AddressBar { buf } => {
+            InputFocus::AddressBar { input } => {
                 if vk == VK_RETURN.0 {
-                    let raw = buf.clone();
+                    let raw = input.buf.clone();
                     self.focus = InputFocus::None;
                     if let Some(loc) = resolve_user_location(&raw) {
                         self.navigate_current(loc);
@@ -5050,14 +5561,15 @@ impl ExplorerApp {
                     self.focus = InputFocus::None;
                     self.render();
                     return true;
-                } else if vk == VK_BACK.0 {
-                    buf.pop();
+                } else if !alt
+                    && Self::handle_text_input_keydown(input, vk, ctrl, shift, hwnd).is_some()
+                {
                     self.render();
                     return true;
                 }
                 return false;
             }
-            InputFocus::Rename { buf, .. } => {
+            InputFocus::Rename { input, .. } => {
                 if vk == VK_RETURN.0 {
                     self.commit_rename();
                     self.render();
@@ -5067,29 +5579,35 @@ impl ExplorerApp {
                     self.set_status("已取消重命名");
                     self.render();
                     return true;
-                } else if vk == VK_BACK.0 {
-                    buf.pop();
+                } else if !alt
+                    && Self::handle_text_input_keydown(input, vk, ctrl, shift, hwnd).is_some()
+                {
                     self.render();
                     return true;
                 }
                 return false;
             }
-            InputFocus::SearchBox => {
+            InputFocus::SearchBox { input } => {
                 if vk == VK_ESCAPE.0 {
                     self.tab_mut().search.clear();
                     self.apply_search();
                     self.focus = InputFocus::None;
                     self.render();
                     return true;
-                } else if vk == VK_BACK.0 {
-                    self.tab_mut().search.pop();
-                    self.apply_search();
-                    self.render();
-                    return true;
                 } else if vk == VK_RETURN.0 {
                     self.focus = InputFocus::None;
                     self.render();
                     return true;
+                } else if !alt {
+                    if let Some(modified) = Self::handle_text_input_keydown(input, vk, ctrl, shift, hwnd) {
+                        if modified {
+                            let updated = input.buf.clone();
+                            self.tab_mut().search = updated;
+                            self.apply_search();
+                        }
+                        self.render();
+                        return true;
+                    }
                 }
                 if !ctrl && !alt {
                     return false;
@@ -5114,12 +5632,17 @@ impl ExplorerApp {
                 }
                 'L' => {
                     let cur = self.tab().location.display_path();
-                    self.focus = InputFocus::AddressBar { buf: cur };
+                    self.focus = InputFocus::AddressBar {
+                        input: TextInputState::new_select_all(cur, ADDRESS_BAR_MAX_CHARS),
+                    };
                     self.render();
                     return true;
                 }
                 'F' => {
-                    self.focus = InputFocus::SearchBox;
+                    let cur = self.tab().search.clone();
+                    self.focus = InputFocus::SearchBox {
+                        input: TextInputState::new_at_end(cur, SEARCH_BOX_MAX_CHARS),
+                    };
                     self.render();
                     return true;
                 }
@@ -5128,7 +5651,8 @@ impl ExplorerApp {
                         .tab()
                         .filtered
                         .iter()
-                        .map(|&i| self.tab().selection_key_for(&self.tab().entries[i]))
+                        .filter_map(|&i| self.tab().entries.get(i))
+                        .map(|e| self.tab().selection_key_for(e))
                         .collect();
                     let selected = self.tab_mut().selection_mut();
                     selected.clear();
@@ -5206,7 +5730,9 @@ impl ExplorerApp {
             }
             if vk == b'D' as u16 {
                 let cur = self.tab().location.display_path();
-                self.focus = InputFocus::AddressBar { buf: cur };
+                self.focus = InputFocus::AddressBar {
+                    input: TextInputState::new_select_all(cur, ADDRESS_BAR_MAX_CHARS),
+                };
                 self.render();
                 return true;
             }
@@ -5263,7 +5789,7 @@ impl ExplorerApp {
                 true
             }
             x if x == VK_RETURN.0 => {
-                if let Some(entry) = self.tab().selected_entries().first().cloned().cloned() {
+                if let Some(entry) = self.tab().selected_entries().first().copied().cloned() {
                     self.activate_entry(&entry);
                     self.render();
                 }
@@ -5295,11 +5821,11 @@ impl ExplorerApp {
                 let next = if x == VK_LEFT.0 {
                     cur.saturating_sub(1)
                 } else if x == VK_RIGHT.0 {
-                    (cur + 1).min(len - 1)
+                    cur.saturating_add(1).min(len - 1)
                 } else if x == VK_UP.0 {
                     cur.saturating_sub(cols)
                 } else if x == VK_DOWN.0 {
-                    (cur + cols).min(len - 1)
+                    cur.saturating_add(cols).min(len - 1)
                 } else if x == VK_HOME.0 {
                     0
                 } else if x == VK_END.0 {
@@ -5307,7 +5833,7 @@ impl ExplorerApp {
                 } else if x == VK_PRIOR.0 {
                     cur.saturating_sub(page)
                 } else {
-                    (cur + page).min(len - 1)
+                    cur.saturating_add(page).min(len - 1)
                 };
                 self.select_row(next, false, shift);
                 self.viewport.ensure_row_visible(next / cols);
@@ -5742,7 +6268,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
             }
             WM_CHAR => {
-                if let Some(ch) = char::from_u32(wp.0 as u32) {
+                if let Some(ch) = app.utf16_decoder.decode_unit(wp.0 as u16) {
                     app.on_char(ch);
                 }
             }
@@ -5946,18 +6472,21 @@ fn run_smoke_test() -> i32 {
 /// double-quotes without weakening UNC or device-path guards.
 fn sanitize_cli_path_arg(raw: &str) -> String {
     let mut s = raw.trim();
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        s = s[1..s.len() - 1].trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+        s = inner.trim();
     }
 
-    let bytes = s.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && s[2..].chars().all(|c| c == '\\' || c == '/' || c == '"')
-        && s[2..].contains('"')
-    {
-        return format!("{}:\\", bytes[0] as char);
+    let mut chars = s.chars();
+    if let (Some(drive), Some(':')) = (chars.next(), chars.next()) {
+        if drive.is_ascii_alphabetic() {
+            let tail = chars.as_str();
+            if !tail.is_empty()
+                && tail.chars().all(|c| c == '\\' || c == '/' || c == '"')
+                && tail.contains('"')
+            {
+                return format!("{drive}:\\");
+            }
+        }
     }
 
     if let Some(stripped) = s.strip_suffix('"') {
@@ -6452,5 +6981,109 @@ mod tests {
         assert_eq!(tab.cursor_row, None);
         assert_eq!(tab.anchor_row, None);
         assert_eq!(tab.scroll_y, 0.0);
+    }
+
+    #[test]
+    fn rename_stem_selection_handles_unicode_dots_emoji_and_dotfiles() {
+        // Multi-byte Chinese + emoji + multiple dots: select stem before last '.'
+        let name = "年度报告🎉.最终.v2.pdf";
+        let end = rename_stem_end_byte(name, false);
+        assert_eq!(name.get(..end), Some("年度报告🎉.最终.v2"));
+        assert_eq!(name.get(end..), Some(".pdf"));
+
+        // Directories select full name even with dots
+        let dir_name = "发布.v1.0.测试";
+        assert_eq!(rename_stem_end_byte(dir_name, true), dir_name.len());
+
+        // Dotfiles (.gitignore, .env) select full name
+        assert_eq!(rename_stem_end_byte(".gitignore", false), ".gitignore".len());
+        assert_eq!(rename_stem_end_byte(".中文配置", false), ".中文配置".len());
+
+        // Trailing dot or extensionless file selects full name
+        assert_eq!(rename_stem_end_byte("草稿.", false), "草稿.".len());
+        assert_eq!(rename_stem_end_byte("无扩展名🚀", false), "无扩展名🚀".len());
+        assert_eq!(rename_stem_end_byte("", false), 0);
+    }
+
+    #[test]
+    fn text_input_unicode_caret_backspace_delete_and_clipboard_ops() {
+        // Inline rename starts with stem selected; typing replaces stem and preserves extension
+        let mut ren = TextInputState::new_rename("文档🎉.v1.txt".to_string(), false, RENAME_MAX_CHARS);
+        assert_eq!(ren.selected_text(), Some("文档🎉.v1"));
+        assert!(ren.insert_str("新报告🚀"));
+        assert_eq!(ren.buf, "新报告🚀.txt");
+        assert_eq!(ren.selected_text(), None);
+
+        // Move left across multi-byte emoji and Chinese chars without panicking
+        ren.move_left(false); // before 🚀
+        assert!(ren.delete_forward()); // deletes 🚀
+        assert_eq!(ren.buf, "新报告.txt");
+        assert!(ren.backspace()); // deletes 告
+        assert_eq!(ren.buf, "新报.txt");
+
+        // Shift+Right selection across multi-byte + ASCII boundary, then copy/cut/paste
+        ren.move_home(false);
+        ren.move_right(true); // select 新
+        ren.move_right(true); // select 新报
+        assert_eq!(ren.selected_text(), Some("新报"));
+        assert_eq!(ren.copy_text(), "新报");
+        assert_eq!(ren.cut_text(), Some("新报".to_string()));
+        assert_eq!(ren.buf, ".txt");
+
+        // Ctrl+A then paste multi-byte string with control chars stripped
+        ren.select_all();
+        assert_eq!(ren.selected_text(), Some(".txt"));
+        assert!(ren.insert_str("项目\r\n方案🎯.docx"));
+        assert_eq!(ren.buf, "项目方案🎯.docx");
+
+        // Address bar select-all + display_with_caret never panics on narrow char budgets
+        let mut addr = TextInputState::new_select_all(r"C:\用户\中文路径🎉\文档".to_string(), ADDRESS_BAR_MAX_CHARS);
+        assert_eq!(addr.selected_text(), Some(r"C:\用户\中文路径🎉\文档"));
+        addr.move_end(false);
+        addr.move_left(false);
+        addr.move_left(false);
+        let disp = addr.display_with_caret(8);
+        assert!(disp.contains('|'));
+
+        // Defensive clamp on corrupted mid-char byte offsets never panics
+        addr.caret = 1; // valid ASCII
+        addr.buf = "🎉中文".to_string();
+        addr.caret = 2; // inside 4-byte 🎉
+        addr.selection_anchor = Some(5); // inside 3-byte 中
+        addr.clamp_boundaries();
+        assert!(addr.buf.is_char_boundary(addr.caret));
+        assert!(addr.backspace() || addr.delete_forward());
+    }
+
+    #[test]
+    fn utf16_surrogate_decoder_combines_emoji_pairs_and_ignores_lone_surrogates() {
+        let mut dec = Utf16SurrogateDecoder::default();
+        // 🎉 = U+1F389 -> UTF-16: 0xD83C, 0xDF89
+        assert_eq!(dec.decode_unit(0xD83C), None);
+        assert_eq!(dec.decode_unit(0xDF89), Some('🎉'));
+
+        // Lone low surrogate is ignored
+        assert_eq!(dec.decode_unit(0xDF89), None);
+
+        // High surrogate followed by BMP char drops stale high and returns BMP char
+        assert_eq!(dec.decode_unit(0xD83D), None);
+        assert_eq!(dec.decode_unit('中' as u16), Some('中'));
+
+        // Consecutive high surrogates followed by low surrogate uses the latest high surrogate
+        // 🚀 = U+1F680 -> UTF-16: 0xD83D, 0xDE80
+        assert_eq!(dec.decode_unit(0xD83C), None);
+        assert_eq!(dec.decode_unit(0xD83D), None);
+        assert_eq!(dec.decode_unit(0xDE80), Some('🚀'));
+    }
+
+    #[test]
+    fn sanitize_cli_path_arg_handles_unicode_and_drive_quotes_without_panicking() {
+        assert_eq!(sanitize_cli_path_arg(r#""C:\""#), r"C:\");
+        assert_eq!(sanitize_cli_path_arg(r#"C:""#), r"C:\");
+        assert_eq!(sanitize_cli_path_arg(r#""C:\中文🎉\目录""#), r"C:\中文🎉\目录");
+        assert_eq!(sanitize_cli_path_arg(r#"""#), "");
+        assert_eq!(sanitize_cli_path_arg("中"), "中");
+        assert_eq!(sanitize_cli_path_arg("🎉"), "🎉");
+        assert_eq!(sanitize_cli_path_arg(r"C:\测试🎉"), r"C:\测试🎉");
     }
 }

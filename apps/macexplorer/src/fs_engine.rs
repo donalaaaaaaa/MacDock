@@ -501,17 +501,18 @@ pub(crate) fn resolve_user_location(raw: &str) -> Option<Location> {
     if is_unc_or_device_str(trimmed) {
         return None;
     }
-    let expanded = if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+    let expanded = if let Some(rest) = trimmed
+        .strip_prefix('~')
+        .filter(|r| r.is_empty() || r.starts_with('/') || r.starts_with('\\'))
+    {
         let home = std::env::var("USERPROFILE").ok()?;
-        if trimmed.len() == 1 {
+        if rest.is_empty() {
             home
         } else {
-            format!("{home}{}", &trimmed[1..])
+            format!("{home}{rest}")
         }
-    } else if trimmed.starts_with('%') && trimmed.len() > 2 {
-        if let Some(end) = trimmed[1..].find('%') {
-            let var = &trimmed[1..1 + end];
-            let rest = &trimmed[2 + end..];
+    } else if let Some(after_pct) = trimmed.strip_prefix('%').filter(|r| r.len() > 1) {
+        if let Some((var, rest)) = after_pct.split_once('%') {
             let val = std::env::var(var).unwrap_or_default();
             format!("{val}{rest}")
         } else {
@@ -3170,7 +3171,7 @@ mod tests {
         std::fs::write(&f1, b"hello zip world").expect("write f1");
         std::fs::write(&f2, b"# nested markdown").expect("write f2");
 
-        let archive = compress_paths_to_zip(&[f1.clone(), sub.clone()], &dir)
+        let archive = compress_paths_to_zip(&[f1, sub], &dir)
             .expect("compress_paths_to_zip should succeed");
         assert_eq!(archive, dir.join("归档.zip"));
         assert!(archive.is_file());
@@ -3320,7 +3321,7 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_cnt);
 
         // Truncated CD record (name_len larger than remaining CD bytes): must return Err
-        let mut trunc_cd = valid.clone();
+        let mut trunc_cd = valid;
         trunc_cd[cd_off + 28..cd_off + 30].copy_from_slice(&999u16.to_le_bytes());
         let tmp_trunc = std::env::temp_dir().join(format!("macexplorer_zip_trunc_{}.zip", std::process::id()));
         std::fs::write(&tmp_trunc, &trunc_cd).unwrap();
@@ -3611,5 +3612,19 @@ mod tests {
         assert_eq!(format_tar_member_arg("@manifest.txt"), "./@manifest.txt");
         assert_eq!(format_tar_member_arg("-rf"), "./-rf");
         assert_eq!(format_tar_member_arg("file with spaces & (1).txt"), "file with spaces & (1).txt");
+    }
+
+    #[test]
+    fn resolve_user_location_handles_unicode_tilde_and_percent_without_panicking() {
+        assert_eq!(resolve_user_location("此电脑"), Some(Location::ThisPc));
+        assert_eq!(resolve_user_location("回收站"), Some(Location::RecycleBin));
+        // Multi-byte Chinese / emoji after '~' or '%' must never panic on UTF-8 boundaries
+        let _ = resolve_user_location("~中文🎉");
+        let _ = resolve_user_location("~/不存在的中文目录🎉");
+        let _ = resolve_user_location("%中文环境变量%\\子目录🎉");
+        let _ = resolve_user_location("%");
+        let _ = resolve_user_location("%%");
+        let _ = resolve_user_location("%未闭合变量🎉");
+        assert_eq!(resolve_user_location(r"\\attacker\share\中文"), None);
     }
 }
