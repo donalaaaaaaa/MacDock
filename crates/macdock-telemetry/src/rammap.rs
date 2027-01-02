@@ -10,8 +10,11 @@
 //! - Combine Memory Pages (`SystemCombinePhysicalMemoryInformation = 130`)
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fs::{self, OpenOptions};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_SUCCESS, HANDLE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -100,11 +103,16 @@ impl RamMapAction {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryListSnapshot {
-    pub zeroed_bytes: u64,
-    pub free_bytes: u64,
     pub standby_bytes: u64,
-    pub priority0_standby_bytes: u64,
     pub modified_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RamMapOutcome {
+    Success,
+    PartialSuccess,
+    NeedsElevation,
+    KernelFailed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +127,87 @@ pub struct RamMapReport {
     pub combined_pages: u64,
     pub combined_bytes: u64,
     pub needs_elevation: bool,
+}
+
+impl RamMapReport {
+    pub fn outcome(&self) -> RamMapOutcome {
+        if self.kernel_steps_ok > 0 {
+            if self.kernel_steps_denied > 0 {
+                RamMapOutcome::PartialSuccess
+            } else {
+                RamMapOutcome::Success
+            }
+        } else if self.needs_elevation {
+            RamMapOutcome::NeedsElevation
+        } else {
+            RamMapOutcome::KernelFailed
+        }
+    }
+
+    /// Encode report fields as deterministic `key=value` lines for one-shot elevated helper handoff.
+    pub fn encode_kv(&self) -> String {
+        format!(
+            "kernel_steps_ok={}\nkernel_steps_denied={}\nuser_procs_trimmed={}\navail_delta_bytes={}\nstandby_reclaimed_bytes={}\nmodified_flushed_bytes={}\ncombined_pages={}\ncombined_bytes={}\nneeds_elevation={}\n",
+            self.kernel_steps_ok,
+            self.kernel_steps_denied,
+            self.user_procs_trimmed,
+            self.avail_delta_bytes,
+            self.standby_reclaimed_bytes,
+            self.modified_flushed_bytes,
+            self.combined_pages,
+            self.combined_bytes,
+            u8::from(self.needs_elevation),
+        )
+    }
+
+    /// Decode report fields written by the elevated one-shot helper.
+    pub fn decode_kv(raw: &str, action: RamMapAction) -> Option<Self> {
+        let mut kernel_steps_ok = None;
+        let mut kernel_steps_denied = None;
+        let mut user_procs_trimmed = None;
+        let mut avail_delta_bytes = None;
+        let mut standby_reclaimed_bytes = None;
+        let mut modified_flushed_bytes = None;
+        let mut combined_pages = None;
+        let mut combined_bytes = None;
+        let mut needs_elevation = None;
+
+        for line in raw.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            match k.trim() {
+                "kernel_steps_ok" => kernel_steps_ok = v.parse().ok(),
+                "kernel_steps_denied" => kernel_steps_denied = v.parse().ok(),
+                "user_procs_trimmed" => user_procs_trimmed = v.parse().ok(),
+                "avail_delta_bytes" => avail_delta_bytes = v.parse().ok(),
+                "standby_reclaimed_bytes" => standby_reclaimed_bytes = v.parse().ok(),
+                "modified_flushed_bytes" => modified_flushed_bytes = v.parse().ok(),
+                "combined_pages" => combined_pages = v.parse().ok(),
+                "combined_bytes" => combined_bytes = v.parse().ok(),
+                "needs_elevation" => needs_elevation = v.parse::<u8>().ok().map(|b| b != 0),
+                _ => {}
+            }
+        }
+
+        Some(Self {
+            action,
+            kernel_steps_ok: kernel_steps_ok?,
+            kernel_steps_denied: kernel_steps_denied?,
+            user_procs_trimmed: user_procs_trimmed?,
+            avail_delta_bytes: avail_delta_bytes?,
+            standby_reclaimed_bytes: standby_reclaimed_bytes?,
+            modified_flushed_bytes: modified_flushed_bytes?,
+            combined_pages: combined_pages?,
+            combined_bytes: combined_bytes?,
+            needs_elevation: needs_elevation?,
+        })
+    }
+}
+
+/// Process exit code for `--rammap-oneshot`: succeeds (`0`) ONLY when at least one kernel purge
+/// step succeeded, so kernel purge failures are never masked by user-mode working-set trims.
+pub fn oneshot_exit_code(rep: &RamMapReport) -> i32 {
+    if rep.kernel_steps_ok > 0 { 0 } else { 1 }
 }
 
 #[repr(C)]
@@ -164,7 +253,7 @@ fn read_avail_phys() -> u64 {
 }
 
 /// Enable a Windows token privilege (e.g. `SeProfileSingleProcessPrivilege` or `SeIncreaseQuotaPrivilege`).
-pub fn enable_privilege(priv_name: PCWSTR) -> bool {
+fn enable_privilege(priv_name: PCWSTR) -> bool {
     unsafe {
         let mut tok = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut tok).is_err() {
@@ -245,10 +334,7 @@ pub fn query_memory_lists() -> Option<MemoryListSnapshot> {
         .fold(0u64, |acc, &p| acc.saturating_add(p as u64));
     let modified_pages = (info.modified_page_count as u64).saturating_add(info.modified_no_write_page_count as u64);
     Some(MemoryListSnapshot {
-        zeroed_bytes: (info.zero_page_count as u64).saturating_mul(PAGE_SIZE_BYTES),
-        free_bytes: (info.free_page_count as u64).saturating_mul(PAGE_SIZE_BYTES),
         standby_bytes: standby_pages.saturating_mul(PAGE_SIZE_BYTES),
-        priority0_standby_bytes: (info.page_count_by_priority[0] as u64).saturating_mul(PAGE_SIZE_BYTES),
         modified_bytes: modified_pages.saturating_mul(PAGE_SIZE_BYTES),
     })
 }
@@ -406,12 +492,83 @@ pub fn run_rammap_action(action: RamMapAction, procs: &[ProcessEntry]) -> RamMap
     }
 }
 
+struct TempReportGuard(PathBuf);
+
+impl Drop for TempReportGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn create_oneshot_report_file() -> Option<TempReportGuard> {
+    static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir();
+    for _ in 0..8 {
+        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("mactaskmgr-rammap-{pid}-{nanos}-{seq}.txt"));
+        if OpenOptions::new().write(true).create_new(true).open(&path).is_ok() {
+            return Some(TempReportGuard(path));
+        }
+    }
+    None
+}
+
+/// Evaluate the completed elevated one-shot child result from exit code, optional serialized report,
+/// and parent-observed available RAM delta. Never masks `kernel_steps_ok == 0` as success.
+pub(crate) fn finalize_oneshot_result(
+    action: RamMapAction,
+    exit_code: u32,
+    parsed_report: Option<RamMapReport>,
+    avail_delta_fallback: u64,
+) -> Result<RamMapReport, String> {
+    if exit_code != 0 {
+        if let Some(rep) = parsed_report {
+            if rep.needs_elevation {
+                return Err("内核清理权限不足，请以管理员身份运行".into());
+            }
+        }
+        return Err("内核级内存清理执行失败".into());
+    }
+    if let Some(mut rep) = parsed_report {
+        if rep.kernel_steps_ok == 0 {
+            return Err("内核级内存清理执行失败（未完成任何内核清理步骤）".into());
+        }
+        rep.avail_delta_bytes = rep.avail_delta_bytes.max(avail_delta_fallback);
+        return Ok(rep);
+    }
+    Ok(RamMapReport {
+        action,
+        kernel_steps_ok: 1,
+        kernel_steps_denied: 0,
+        user_procs_trimmed: 0,
+        avail_delta_bytes: avail_delta_fallback,
+        standby_reclaimed_bytes: 0,
+        modified_flushed_bytes: 0,
+        combined_pages: 0,
+        combined_bytes: 0,
+        needs_elevation: false,
+    })
+}
+
 /// Spawn a silent elevated one-shot instance of the current executable (`--rammap-oneshot=<mode>`)
 /// so a non-elevated `MacTaskMgr` window can invoke RAMMap kernel purges without closing itself.
 pub fn run_rammap_elevated_oneshot(action: RamMapAction) -> Result<RamMapReport, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let wexe = wide_z(&exe.to_string_lossy());
-    let arg_str = format!("--rammap-oneshot={}", action.cli_arg());
+    let report_guard = create_oneshot_report_file();
+    let arg_str = match &report_guard {
+        Some(g) => format!(
+            "--rammap-oneshot={} --rammap-report=\"{}\"",
+            action.cli_arg(),
+            g.0.to_string_lossy()
+        ),
+        None => format!("--rammap-oneshot={}", action.cli_arg()),
+    };
     let wargs = wide_z(&arg_str);
 
     let avail_before = read_avail_phys();
@@ -425,12 +582,12 @@ pub fn run_rammap_elevated_oneshot(action: RamMapAction) -> Result<RamMapReport,
         ..Default::default()
     };
 
+    let mut exit_code = 1u32;
+    let mut timed_out = false;
     unsafe {
         if ShellExecuteExW(&mut sei).is_err() {
             return Err("已取消 UAC 提权授权".into());
         }
-        let mut exit_code = 1u32;
-        let mut timed_out = false;
         if !sei.hProcess.0.is_null() {
             let wait = WaitForSingleObject(sei.hProcess, 15_000);
             if wait == WAIT_OBJECT_0 {
@@ -440,27 +597,22 @@ pub fn run_rammap_elevated_oneshot(action: RamMapAction) -> Result<RamMapReport,
             }
             let _ = CloseHandle(sei.hProcess);
         }
-        if timed_out {
-            return Err("内核级内存清理执行超时".into());
-        }
-        if exit_code != 0 {
-            return Err("内核级内存清理执行失败".into());
-        }
+    }
+    if timed_out {
+        return Err("内核级内存清理执行超时".into());
     }
 
+    let parsed_report = report_guard
+        .as_ref()
+        .and_then(|g| fs::read_to_string(&g.0).ok())
+        .and_then(|raw| RamMapReport::decode_kv(&raw, action));
     let avail_after = read_avail_phys();
-    Ok(RamMapReport {
+    finalize_oneshot_result(
         action,
-        kernel_steps_ok: 1,
-        kernel_steps_denied: 0,
-        user_procs_trimmed: 0,
-        avail_delta_bytes: avail_after.saturating_sub(avail_before),
-        standby_reclaimed_bytes: 0,
-        modified_flushed_bytes: 0,
-        combined_pages: 0,
-        combined_bytes: 0,
-        needs_elevation: false,
-    })
+        exit_code,
+        parsed_report,
+        avail_after.saturating_sub(avail_before),
+    )
 }
 
 #[cfg(test)]
@@ -509,5 +661,82 @@ mod tests {
         assert!(is_privilege_not_held_status(0xC000_0061_u32 as i32));
         assert!(!is_privilege_not_held_status(0));
         assert!(!is_privilege_not_held_status(0xC000_0022_u32 as i32));
+    }
+
+    #[test]
+    fn oneshot_exit_code_never_masks_kernel_failure_with_user_trim() {
+        let masked = RamMapReport {
+            action: RamMapAction::DeepCleanAll,
+            kernel_steps_ok: 0,
+            kernel_steps_denied: 5,
+            user_procs_trimmed: 42,
+            avail_delta_bytes: 128 * 1024 * 1024,
+            standby_reclaimed_bytes: 0,
+            modified_flushed_bytes: 0,
+            combined_pages: 0,
+            combined_bytes: 0,
+            needs_elevation: false,
+        };
+        assert_eq!(oneshot_exit_code(&masked), 1);
+        assert_eq!(masked.outcome(), RamMapOutcome::KernelFailed);
+        assert!(finalize_oneshot_result(RamMapAction::DeepCleanAll, 0, Some(masked.clone()), 0).is_err());
+        assert!(finalize_oneshot_result(RamMapAction::DeepCleanAll, 1, Some(masked), 0).is_err());
+
+        let partial = RamMapReport {
+            action: RamMapAction::DeepCleanAll,
+            kernel_steps_ok: 3,
+            kernel_steps_denied: 2,
+            user_procs_trimmed: 10,
+            avail_delta_bytes: 64 * 1024 * 1024,
+            standby_reclaimed_bytes: 512 * 1024 * 1024,
+            modified_flushed_bytes: 32 * 1024 * 1024,
+            combined_pages: 256,
+            combined_bytes: 256 * 4096,
+            needs_elevation: false,
+        };
+        assert_eq!(oneshot_exit_code(&partial), 0);
+        assert_eq!(partial.outcome(), RamMapOutcome::PartialSuccess);
+
+        let encoded = partial.encode_kv();
+        let decoded = RamMapReport::decode_kv(&encoded, RamMapAction::DeepCleanAll).unwrap();
+        assert_eq!(decoded, partial);
+
+        let finalized = finalize_oneshot_result(RamMapAction::DeepCleanAll, 0, Some(decoded), 1024).unwrap();
+        assert_eq!(finalized.standby_reclaimed_bytes, 512 * 1024 * 1024);
+        assert_eq!(finalized.modified_flushed_bytes, 32 * 1024 * 1024);
+        assert_eq!(finalized.combined_bytes, 256 * 4096);
+    }
+
+    #[test]
+    fn rammap_report_outcome_distinguishes_elevation_and_success() {
+        let needs_elev = RamMapReport {
+            action: RamMapAction::EmptyStandbyList,
+            kernel_steps_ok: 0,
+            kernel_steps_denied: 1,
+            user_procs_trimmed: 0,
+            avail_delta_bytes: 0,
+            standby_reclaimed_bytes: 0,
+            modified_flushed_bytes: 0,
+            combined_pages: 0,
+            combined_bytes: 0,
+            needs_elevation: true,
+        };
+        assert_eq!(needs_elev.outcome(), RamMapOutcome::NeedsElevation);
+        let err = finalize_oneshot_result(RamMapAction::EmptyStandbyList, 1, Some(needs_elev), 0).unwrap_err();
+        assert!(err.contains("权限不足"));
+
+        let ok = RamMapReport {
+            action: RamMapAction::EmptyStandbyList,
+            kernel_steps_ok: 1,
+            kernel_steps_denied: 0,
+            user_procs_trimmed: 0,
+            avail_delta_bytes: 1024,
+            standby_reclaimed_bytes: 2048,
+            modified_flushed_bytes: 0,
+            combined_pages: 0,
+            combined_bytes: 0,
+            needs_elevation: false,
+        };
+        assert_eq!(ok.outcome(), RamMapOutcome::Success);
     }
 }

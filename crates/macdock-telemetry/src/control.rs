@@ -6,12 +6,13 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
-use windows::core::{w, PCSTR, PCWSTR, PWSTR};
+use windows::core::{w, GUID, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, FILETIME, HANDLE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -34,7 +35,10 @@ use windows::Win32::System::Threading::{
     PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
     PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, REALTIME_PRIORITY_CLASS, STARTUPINFOW,
 };
-use windows::Win32::UI::Shell::{SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
+use windows::Win32::UI::Shell::{
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, SHGetFileInfoW, SHGetKnownFolderPath,
+    ShellExecuteW, KF_FLAG_DEFAULT, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO, SW_SHOWNORMAL};
 
 const CF_UNICODETEXT: u32 = 13;
@@ -270,14 +274,31 @@ fn is_local_drive_abs_path(s: &str) -> bool {
         && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
-fn default_trusted_program_roots() -> Vec<PathBuf> {
+fn resolve_known_folder_path(rfid: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let raw = SHGetKnownFolderPath(rfid, KF_FLAG_DEFAULT, None).ok()?;
+        let path_str = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        let s = path_str?;
+        if is_local_drive_abs_path(&s) {
+            Some(PathBuf::from(s))
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn collect_trusted_program_roots(resolved: impl IntoIterator<Item = Option<PathBuf>>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-        if let Some(v) = std::env::var_os(key) {
-            let s = v.to_string_lossy();
-            if is_local_drive_abs_path(&s) {
-                roots.push(PathBuf::from(v));
-            }
+    let mut seen = HashSet::new();
+    for root in resolved.into_iter().flatten() {
+        let raw = root.to_string_lossy();
+        if !is_local_drive_abs_path(&raw) {
+            continue;
+        }
+        let norm = normalize_windows_path_lower(&root);
+        if !norm.is_empty() && seen.insert(norm) {
+            roots.push(root);
         }
     }
     if roots.is_empty() {
@@ -285,6 +306,14 @@ fn default_trusted_program_roots() -> Vec<PathBuf> {
         roots.push(PathBuf::from(r"C:\Program Files (x86)"));
     }
     roots
+}
+
+fn default_trusted_program_roots() -> Vec<PathBuf> {
+    collect_trusted_program_roots([
+        resolve_known_folder_path(&FOLDERID_ProgramFiles),
+        resolve_known_folder_path(&FOLDERID_ProgramFilesX86),
+        resolve_known_folder_path(&FOLDERID_ProgramFilesX64),
+    ])
 }
 
 fn is_path_under_allowed_roots(norm_path: &str, allowed_roots: &[PathBuf]) -> bool {
@@ -665,12 +694,23 @@ static SET_PROCESS_WORKING_SET_SIZE_EX: LazyLock<Option<SetWsExFn>> = LazyLock::
 /// Safely trim a single process's idle working set pages back to the OS standby list.
 /// Returns `Some(reclaimed_bytes)` on success, or `None` if access denied / exited.
 pub fn trim_process_memory(pid: u32) -> Option<u64> {
+    trim_process_memory_verified(pid, None)
+}
+
+/// Safely trim a single process's idle working set pages back to the OS standby list,
+/// verifying `expected_create_time_100ns` on the same open handle when provided (fails closed on mismatch).
+pub fn trim_process_memory_verified(pid: u32, expected_create_time_100ns: Option<u64>) -> Option<u64> {
     if is_protected_pid(pid) {
         return None;
     }
     let set_ws = (*SET_PROCESS_WORKING_SET_SIZE_EX)?;
     unsafe {
-        let h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let h = open_process_verified(
+            pid,
+            PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+            expected_create_time_100ns,
+        )
+        .ok()?;
         let mut before = PROCESS_MEMORY_COUNTERS::default();
         let has_before = GetProcessMemoryInfo(h, &mut before, std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32)
             .is_ok();
@@ -691,12 +731,13 @@ pub fn trim_process_memory(pid: u32) -> Option<u64> {
     }
 }
 
-/// Trim all processes belonging to an application group; returns `(trimmed_count, reclaimed_bytes)`.
-pub fn trim_group_memory(pids: &[u32]) -> (usize, u64) {
+/// Trim all processes belonging to an application group with creation-time verification;
+/// returns `(trimmed_count, reclaimed_bytes)`.
+pub fn trim_group_memory_verified(targets: &[(u32, Option<u64>)]) -> (usize, u64) {
     let mut count = 0usize;
     let mut total = 0u64;
-    for &pid in pids {
-        if let Some(freed) = trim_process_memory(pid) {
+    for &(pid, expected_ctime) in targets {
+        if let Some(freed) = trim_process_memory_verified(pid, expected_ctime) {
             count += 1;
             total = total.saturating_add(freed);
         }
@@ -725,7 +766,8 @@ pub fn trim_system_memory(procs: &[ProcessEntry]) -> (usize, u64) {
         if p.pid <= 4 || is_windows_system_process(&p.name, p.pid) {
             continue;
         }
-        if let Some(freed) = trim_process_memory(p.pid) {
+        let expected_ctime = (p.create_time > 0).then_some(p.create_time as u64);
+        if let Some(freed) = trim_process_memory_verified(p.pid, expected_ctime) {
             trimmed += 1;
             ws_freed = ws_freed.saturating_add(freed);
         }
@@ -1089,14 +1131,44 @@ fn query_process_create_time(pid: u32) -> Option<u64> {
     }
 }
 
+/// Verify that the root process's observed creation timestamp matches `expected_create_time_100ns`,
+/// failing closed on mismatch or when creation time could not be queried.
+pub(crate) fn verify_root_create_time(
+    actual_root_ctime: Option<u64>,
+    expected_create_time_100ns: Option<u64>,
+) -> Result<(), &'static str> {
+    if create_time_matches(actual_root_ctime, expected_create_time_100ns) {
+        Ok(())
+    } else if actual_root_ctime.is_none() {
+        Err("root process creation time could not be verified")
+    } else {
+        Err("root process creation time mismatch (PID reused)")
+    }
+}
+
 /// Enumerate the descendant process tree of `root_pid` via `CreateToolhelp32Snapshot`, verify parent-child
 /// creation timestamps (`parent_ctime <= child_ctime`) to prevent PID-reuse false kills, and terminate
 /// children bottom-up before `root_pid`. Never touches protected PIDs (`0`, `4`, or self).
 ///
 /// Returns the number of processes successfully terminated.
 pub fn kill_process_tree(root_pid: u32) -> Result<usize, String> {
+    kill_process_tree_verified(root_pid, None)
+}
+
+/// Enumerate and terminate the descendant process tree of `root_pid`, failing closed when
+/// `expected_create_time_100ns` is provided and root creation-time verification fails or mismatches.
+pub fn kill_process_tree_verified(
+    root_pid: u32,
+    expected_create_time_100ns: Option<u64>,
+) -> Result<usize, String> {
     if is_protected_pid(root_pid) {
         return Err(format!("Refusing to terminate protected PID {root_pid}"));
+    }
+
+    if expected_create_time_100ns.is_some() {
+        let actual_root = query_process_create_time(root_pid);
+        verify_root_create_time(actual_root, expected_create_time_100ns)
+            .map_err(|reason| format!("Process {root_pid} {reason}"))?;
     }
 
     let edges = snapshot_process_parent_edges()?;
@@ -1107,6 +1179,10 @@ pub fn kill_process_tree(root_pid: u32) -> Result<usize, String> {
             create_times.insert(pid, ct);
         }
     }
+    if expected_create_time_100ns.is_some() {
+        verify_root_create_time(create_times.get(&root_pid).copied(), expected_create_time_100ns)
+            .map_err(|reason| format!("Process {root_pid} {reason}"))?;
+    }
     let targets = collect_descendants_post_order_verified(root_pid, &edges, &create_times);
 
     let mut terminated = 0usize;
@@ -1116,7 +1192,11 @@ pub fn kill_process_tree(root_pid: u32) -> Result<usize, String> {
         if is_protected_pid(pid) {
             continue;
         }
-        let expected_ctime = create_times.get(&pid).copied();
+        let expected_ctime = if pid == root_pid {
+            expected_create_time_100ns.or_else(|| create_times.get(&pid).copied())
+        } else {
+            create_times.get(&pid).copied()
+        };
         unsafe {
             match open_process_verified(pid, PROCESS_TERMINATE, expected_ctime) {
                 Ok(h) => {
@@ -1228,6 +1308,16 @@ pub fn set_process_priority_verified(
 
 /// Set the processor affinity mask of `pid`. Rejects `mask == 0` and protected PIDs (`0`, `4`, or self).
 pub fn set_process_affinity(pid: u32, mask: usize) -> Result<(), String> {
+    set_process_affinity_verified(pid, mask, None)
+}
+
+/// Set the processor affinity mask of `pid`, verifying `expected_create_time_100ns` on the same
+/// open handle when provided (fails closed on mismatch or verification failure).
+pub fn set_process_affinity_verified(
+    pid: u32,
+    mask: usize,
+    expected_create_time_100ns: Option<u64>,
+) -> Result<(), String> {
     if mask == 0 {
         return Err("Process affinity mask must be non-zero".to_string());
     }
@@ -1235,41 +1325,13 @@ pub fn set_process_affinity(pid: u32, mask: usize) -> Result<(), String> {
         return Err(format!("Refusing to change affinity of protected PID {pid}"));
     }
     unsafe {
-        let h = OpenProcess(PROCESS_SET_INFORMATION, false, pid)
-            .map_err(|e| format!("OpenProcess({pid}, PROCESS_SET_INFORMATION) failed: {e}"))?;
+        let h = open_process_verified(pid, PROCESS_SET_INFORMATION, expected_create_time_100ns).map_err(|res| match res {
+            ActionResult::NotFound => format!("Process {pid} exited or PID reused"),
+            _ => format!("OpenProcess({pid}, PROCESS_SET_INFORMATION) access denied"),
+        })?;
         let res = SetProcessAffinityMask(h, mask);
         let _ = CloseHandle(h);
         res.map_err(|e| format!("SetProcessAffinityMask({pid}, 0x{mask:X}) failed: {e}"))
-    }
-}
-
-/// Launch an executable elevated via UAC (`ShellExecuteW` with `"runas"`) for on-demand elevation handoff.
-pub fn relaunch_elevated_action(exe_path: &Path, args: &str) -> Result<(), String> {
-    let exe_str = exe_path.to_string_lossy();
-    if exe_str.trim().is_empty() {
-        return Err("Executable path must not be empty".to_string());
-    }
-    let wexe = wide_z(&exe_str);
-    let wargs = wide_z(args);
-    let rc = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            PCWSTR(wexe.as_ptr()),
-            if args.is_empty() {
-                PCWSTR::null()
-            } else {
-                PCWSTR(wargs.as_ptr())
-            },
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    let code = rc.0 as isize;
-    if code > 32 {
-        Ok(())
-    } else {
-        Err(format!("ShellExecuteW(\"runas\") failed with code {code}"))
     }
 }
 
@@ -1302,12 +1364,8 @@ mod tests {
     fn affinity_guard_rejects_zero_mask() {
         let non_protected = if std::process::id() == 54321 { 54322 } else { 54321 };
         assert!(set_process_affinity(non_protected, 0).is_err());
+        assert!(set_process_affinity_verified(non_protected, 0, Some(1234)).is_err());
         assert!(set_process_affinity(0, 0).is_err());
-    }
-
-    #[test]
-    fn relaunch_elevated_action_rejects_empty_path() {
-        assert!(relaunch_elevated_action(Path::new(""), "--test").is_err());
     }
 
     #[test]
@@ -1525,5 +1583,51 @@ mod tests {
         assert!(create_time_matches(Some(100), Some(100)));
         assert!(!create_time_matches(Some(200), Some(100)));
         assert!(!create_time_matches(None, Some(100)));
+    }
+
+    #[test]
+    fn verify_root_create_time_fails_closed_on_mismatch_or_missing() {
+        assert!(verify_root_create_time(Some(5000), Some(5000)).is_ok());
+        assert!(verify_root_create_time(None, None).is_ok());
+        assert!(verify_root_create_time(Some(6000), Some(5000)).is_err());
+        assert!(verify_root_create_time(None, Some(5000)).is_err());
+    }
+
+    #[test]
+    fn collect_trusted_program_roots_deduplicates_validates_and_falls_back() {
+        let roots = collect_trusted_program_roots([
+            Some(PathBuf::from(r"C:\Program Files")),
+            Some(PathBuf::from(r"c:\program files\")),
+            Some(PathBuf::from(r"C:\Program Files (x86)")),
+            Some(PathBuf::from(r"\\attacker\share\Program Files")),
+            Some(PathBuf::from(r"relative\Program Files")),
+            None,
+        ]);
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from(r"C:\Program Files"),
+                PathBuf::from(r"C:\Program Files (x86)"),
+            ]
+        );
+
+        let fallback = collect_trusted_program_roots([None, Some(PathBuf::from(r"\\unc\bad"))]);
+        assert_eq!(
+            fallback,
+            vec![
+                PathBuf::from(r"C:\Program Files"),
+                PathBuf::from(r"C:\Program Files (x86)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn known_folder_program_roots_ignore_poisoned_env_vars() {
+        let roots = default_trusted_program_roots();
+        assert!(!roots.is_empty());
+        for root in &roots {
+            let s = root.to_string_lossy();
+            assert!(is_local_drive_abs_path(&s), "expected local drive root, got {s}");
+        }
     }
 }

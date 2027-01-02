@@ -89,11 +89,9 @@ pub(crate) struct ParsedSystemProcess {
     pub io_bytes: u64,
     pub working_set_private_size: i64,
     pub working_set_size: usize,
-    pub private_page_count: usize,
     pub number_of_threads: u32,
     pub handle_count: u32,
     pub session_id: u32,
-    pub base_priority: i32,
 }
 
 /// Safely decode an in-buffer `UNICODE_STRING` without alignment assumptions or out-of-bounds reads.
@@ -176,11 +174,9 @@ pub(crate) fn parse_system_process_buffer(buf: &[u8]) -> Vec<ParsedSystemProcess
             io_bytes,
             working_set_private_size: info.working_set_private_size,
             working_set_size: info.working_set_size,
-            private_page_count: info.private_page_count,
             number_of_threads: info.number_of_threads,
             handle_count: info.handle_count,
             session_id: info.session_id,
-            base_priority: info.base_priority,
         });
 
         if info.next_entry_offset == 0 {
@@ -206,12 +202,10 @@ pub struct ProcessEntry {
     pub create_time: i64,
     pub cpu_pct: f32,
     pub working_set_bytes: u64,
-    pub private_bytes: u64,
     pub io_bytes_per_sec: u64,
     pub threads: u32,
     pub handles: u32,
     pub session_id: u32,
-    pub base_priority: i32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -274,10 +268,6 @@ impl SystemSampler {
             prev_sys: None,
             prev_at: None,
         }
-    }
-
-    pub fn logical_cores(&self) -> u32 {
-        self.logical_cores
     }
 
     /// Release oversized buffer and previous-sample map capacity while parked in standby.
@@ -431,12 +421,10 @@ impl SystemSampler {
                             create_time: info.create_time,
                             cpu_pct: p_cpu,
                             working_set_bytes: priv_ws,
-                            private_bytes: info.private_page_count as u64,
                             io_bytes_per_sec: p_io_bps,
                             threads: info.number_of_threads,
                             handles: info.handle_count,
                             session_id: info.session_id,
-                            base_priority: info.base_priority,
                         });
                     }
                 }

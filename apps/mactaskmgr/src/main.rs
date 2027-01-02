@@ -18,11 +18,11 @@ use macdock_glass::virtual_list::VirtualViewport;
 use macdock_glass::wallpaper;
 use macdock_ipc::pipe::{pipe_path, try_send, IpcCommand, PipeServer};
 use macdock_telemetry::control::{
-    copy_text_to_clipboard, extract_exe_icon_bgra, is_elevated, is_protected_pid, kill_process_tree,
+    copy_text_to_clipboard, extract_exe_icon_bgra, is_elevated, is_protected_pid, kill_process_tree_verified,
     launch_stock_taskmgr, open_process_location, query_process_path, query_process_priority, relaunch_elevated,
     resume_process_verified, set_efficiency_mode_verified, set_process_priority_verified, suspend_process_verified,
-    terminate_process_verified, trim_group_memory, trim_process_memory, trim_system_memory, ActionResult,
-    ProcessPriority,
+    terminate_process_verified, trim_group_memory_verified, trim_process_memory_verified, trim_system_memory,
+    ActionResult, ProcessPriority,
 };
 use macdock_telemetry::gpu::{GpuSampler, GpuTelemetry};
 use macdock_telemetry::network::{NetworkSampler, NetworkTelemetry};
@@ -30,7 +30,8 @@ use macdock_telemetry::process::{
     group_processes, visible_window_pids, ProcessCategory, ProcessEntry, ProcessGroup, SystemSampler, SystemSummary,
 };
 use macdock_telemetry::rammap::{
-    query_memory_lists, run_rammap_action, run_rammap_elevated_oneshot, MemoryListSnapshot, RamMapAction, RamMapReport,
+    oneshot_exit_code, query_memory_lists, run_rammap_action, run_rammap_elevated_oneshot, MemoryListSnapshot,
+    RamMapAction, RamMapOutcome, RamMapReport,
 };
 use macdock_telemetry::services::{list_services, start_service, stop_service, ServiceEntry, ServiceState};
 use macdock_telemetry::startup::{list_startup_items, set_startup_enabled, StartupItem, StartupScope};
@@ -38,7 +39,9 @@ use macdock_telemetry::HistoryRing;
 use tiny_skia::{IntSize, Pixmap};
 
 use windows::core::{w, Owned, PCWSTR};
-use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_TIMEOUT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, STILL_ACTIVE, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
@@ -48,9 +51,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
 };
-use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -62,11 +64,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, CS_DBLCLKS, HMENU, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, ICON_BIG, ICON_SMALL,
     IDC_ARROW, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXIMIZED, SIZE_RESTORED,
-    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE, SW_RESTORE, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE, SW_RESTORE, SW_SHOW, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE,
+    WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const TIMER_TELEMETRY: usize = 1;
@@ -74,6 +76,7 @@ const WM_IPC_ACTIVATE: u32 = WM_APP + 1;
 const WM_IPC_THEME_SYNC: u32 = WM_APP + 2;
 const WM_BACKDROP_READY: u32 = WM_APP + 3;
 const WM_IPC_SHUTDOWN_IF_HIDDEN: u32 = WM_APP + 4;
+const WM_RAMMAP_DONE: u32 = WM_APP + 5;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const DETAIL_META_TTL: Duration = Duration::from_secs(3);
 const MAX_DETAIL_META_ENTRIES: usize = 1024;
@@ -211,43 +214,81 @@ enum ProcRow {
     Child { proc_idx: usize },
 }
 
+enum ProcessPin {
+    /// Verified `PROCESS_QUERY_LIMITED_INFORMATION` handle pinned to the snapshot creation time.
+    Pinned(Owned<HANDLE>),
+    /// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` failed with access denied (e.g. PPL/restricted target).
+    UnpinnedAccessDenied,
+    /// Process does not exist or its creation time mismatched the snapshot (PID reused).
+    Invalid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemberGate {
+    Live,
+    UnpinnedAccessDenied,
+    ExitedOrReused,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ActionableTargets {
+    targets: Vec<(u32, Option<u64>)>,
+    unpinned_denied: usize,
+    stale: usize,
+}
+
 struct SelectedProcess {
     pid: u32,
     name: String,
     create_time: i64,
     parent_pid: u32,
     session_id: u32,
-    handle: Option<Owned<HANDLE>>,
+    pin: ProcessPin,
 }
 
 fn filetime_ticks(time: FILETIME) -> u64 {
     ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64
 }
 
-// Keep the selected instances pinned through the PID-based control calls. A PID
-// already recycled between sampling and the click must not bind to its new owner.
-fn pin_process(pid: u32, sampled_at: u64) -> Option<Owned<HANDLE>> {
+/// Pin a selected process using `PROCESS_QUERY_LIMITED_INFORMATION` only (avoiding `PROCESS_SYNCHRONIZE`,
+/// which fails on elevated targets) and verify against the exact snapshot creation time rather than a
+/// pre-sample wall-clock timestamp.
+fn pin_process(pid: u32, expected_create_time: Option<u64>) -> ProcessPin {
     unsafe {
-        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
-        let handle = Owned::new(OpenProcess(access, false, pid).ok()?);
-        let mut created = FILETIME::default();
-        let mut exit = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
-        GetProcessTimes(*handle, &mut created, &mut exit, &mut kernel, &mut user).ok()?;
-        (filetime_ticks(created) <= sampled_at).then_some(handle)
+        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => Owned::new(h),
+            Err(_) => {
+                return if GetLastError() == ERROR_INVALID_PARAMETER {
+                    ProcessPin::Invalid
+                } else {
+                    ProcessPin::UnpinnedAccessDenied
+                };
+            }
+        };
+        if let Some(expected) = expected_create_time {
+            let mut created = FILETIME::default();
+            let mut exit = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            if GetProcessTimes(*handle, &mut created, &mut exit, &mut kernel, &mut user).is_err()
+                || filetime_ticks(created) != expected
+            {
+                return ProcessPin::Invalid;
+            }
+        }
+        ProcessPin::Pinned(handle)
     }
 }
 
 impl SelectedProcess {
-    fn new(p: &ProcessEntry, handle: Option<Owned<HANDLE>>) -> Self {
+    fn new(p: &ProcessEntry, pin: ProcessPin) -> Self {
         Self {
             pid: p.pid,
             name: p.name.clone(),
             create_time: p.create_time,
             parent_pid: p.parent_pid,
             session_id: p.session_id,
-            handle,
+            pin,
         }
     }
 
@@ -263,8 +304,26 @@ impl SelectedProcess {
         (self.create_time > 0).then_some(self.create_time as u64)
     }
 
+    fn gate(&self) -> MemberGate {
+        match &self.pin {
+            ProcessPin::Pinned(h) => {
+                let mut exit_code = 0u32;
+                let still_active = unsafe { GetExitCodeProcess(**h, &mut exit_code).is_ok() }
+                    && exit_code == STILL_ACTIVE.0 as u32;
+                if still_active {
+                    MemberGate::Live
+                } else {
+                    MemberGate::ExitedOrReused
+                }
+            }
+            ProcessPin::UnpinnedAccessDenied => MemberGate::UnpinnedAccessDenied,
+            ProcessPin::Invalid => MemberGate::ExitedOrReused,
+        }
+    }
+
+    #[cfg(test)]
     fn is_running(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| unsafe { WaitForSingleObject(**h, 0) == WAIT_TIMEOUT })
+        self.gate() == MemberGate::Live
     }
 }
 
@@ -321,12 +380,29 @@ impl Selection {
         Some(members.iter().map(|p| p.pid).collect())
     }
 
-    fn checked_targets(&self, is_running: impl Fn(&SelectedProcess) -> bool) -> Option<Vec<(u32, Option<u64>)>> {
-        let members = self.members();
-        if members.is_empty() || !members.iter().all(is_running) {
-            return None;
+    /// Partition selected members into live actionable targets vs unpinned access-denied vs stale/exited,
+    /// so healthy siblings in a mixed-privilege group are never blocked when one member cannot be pinned.
+    fn actionable_targets(&self, gate_fn: impl Fn(&SelectedProcess) -> MemberGate) -> ActionableTargets {
+        let mut out = ActionableTargets::default();
+        for p in self.members() {
+            match gate_fn(p) {
+                MemberGate::Live => out.targets.push((p.pid, p.expected_create_time())),
+                MemberGate::UnpinnedAccessDenied => out.unpinned_denied += 1,
+                MemberGate::ExitedOrReused => out.stale += 1,
+            }
         }
-        Some(members.iter().map(|p| (p.pid, p.expected_create_time())).collect())
+        out
+    }
+
+    fn primary_gate(&self, gate_fn: impl Fn(&SelectedProcess) -> MemberGate) -> MemberGate {
+        let Some(primary) = self.primary_pid() else {
+            return MemberGate::ExitedOrReused;
+        };
+        self.members()
+            .iter()
+            .find(|p| p.pid == primary)
+            .map(gate_fn)
+            .unwrap_or(MemberGate::ExitedOrReused)
     }
 
     fn primary_expected_create_time(&self) -> Option<u64> {
@@ -410,6 +486,8 @@ struct TaskMgrApp {
     standby: bool,
     fast_first_tick_pending: bool,
     pending_backdrop: Arc<Mutex<Option<(u64, isize, wallpaper::WallpaperStrip)>>>,
+    rammap_in_flight: Arc<AtomicBool>,
+    pending_rammap: Arc<Mutex<Option<Result<RamMapReport, String>>>>,
 
     text: DirectWriteCache,
     icon_cache: IconCache,
@@ -428,7 +506,6 @@ struct TaskMgrApp {
     net_info: NetworkTelemetry,
     mem_lists: Option<MemoryListSnapshot>,
     processes: Vec<ProcessEntry>,
-    process_sample_time: u64,
     groups: Vec<ProcessGroup>,
     rows: Vec<ProcRow>,
     expanded_groups: HashSet<String>,
@@ -966,10 +1043,9 @@ impl TaskMgrApp {
         let init_worker = (!start_in_standby).then(|| {
             std::thread::spawn(|| {
                 let mut sampler = SystemSampler::new();
-                let sample_time = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
                 let (summary, processes) = sampler.sample();
                 let mem_lists = query_memory_lists();
-                (sampler, sample_time, summary, processes, mem_lists)
+                (sampler, summary, processes, mem_lists)
             })
         });
 
@@ -1024,22 +1100,21 @@ impl TaskMgrApp {
             }))
         };
 
-        let (sampler, process_sample_time, summary, processes, mem_lists, groups) =
+        let (sampler, summary, processes, mem_lists, groups) =
             if let Some(worker) = init_worker {
-                let (sampler, ts, summary, processes, mem_lists) = worker.join().unwrap_or_else(|_| {
+                let (sampler, summary, processes, mem_lists) = worker.join().unwrap_or_else(|_| {
                     let mut s = SystemSampler::new();
-                    let ts = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
                     let (sum, procs) = s.sample();
                     let ml = query_memory_lists();
-                    (s, ts, sum, procs, ml)
+                    (s, sum, procs, ml)
                 });
                 let vis_pids = visible_window_pids();
                 let groups = group_processes(&processes, &vis_pids);
-                (sampler, ts, summary, processes, mem_lists, groups)
+                (sampler, summary, processes, mem_lists, groups)
             } else {
                 let mut s = SystemSampler::new();
                 s.shrink_for_standby();
-                (s, 0, SystemSummary::default(), Vec::new(), None, Vec::new())
+                (s, SystemSummary::default(), Vec::new(), None, Vec::new())
             };
 
         let mut app = Self {
@@ -1056,6 +1131,8 @@ impl TaskMgrApp {
             standby: start_in_standby,
             fast_first_tick_pending: !smoke_only && !start_in_standby,
             pending_backdrop: Arc::new(Mutex::new(None)),
+            rammap_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_rammap: Arc::new(Mutex::new(None)),
             text: DirectWriteCache::with_capacity(512),
             icon_cache: HashMap::with_capacity(if start_in_standby { 0 } else { 128 }),
             elevated: is_elevated(),
@@ -1072,7 +1149,6 @@ impl TaskMgrApp {
             net_info: NetworkTelemetry::default(),
             mem_lists,
             processes,
-            process_sample_time,
             groups,
             rows: Vec::new(),
             expanded_groups: HashSet::new(),
@@ -1193,6 +1269,9 @@ impl TaskMgrApp {
         if let Ok(mut guard) = self.pending_backdrop.lock() {
             *guard = None;
         }
+        if let Ok(mut guard) = self.pending_rammap.lock() {
+            *guard = None;
+        }
         if self.scrollbar_dragging {
             self.scrollbar_dragging = false;
             unsafe {
@@ -1243,7 +1322,6 @@ impl TaskMgrApp {
     }
 
     fn sample_telemetry_fast(&mut self) {
-        self.process_sample_time = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
         let (sum, procs) = self.sampler.sample();
         let vis_pids = visible_window_pids();
         self.groups = group_processes(&procs, &vis_pids);
@@ -1286,7 +1364,6 @@ impl TaskMgrApp {
     }
 
     fn sample_telemetry(&mut self) {
-        self.process_sample_time = filetime_ticks(unsafe { GetSystemTimeAsFileTime() });
         let (sum, procs) = self.sampler.sample();
         let vis_pids = visible_window_pids();
         self.groups = group_processes(&procs, &vis_pids);
@@ -1543,7 +1620,10 @@ impl TaskMgrApp {
         self.viewport.set_scroll(self.viewport.scroll_y);
         self.hover_row = self.hover_row.filter(|&r| r < count);
         if let Some(selected) = self.selection.as_deref() {
-            let exited = selected.members().iter().any(|p| p.handle.is_some() && !p.is_running());
+            let exited = selected
+                .members()
+                .iter()
+                .any(|p| matches!(p.pin, ProcessPin::Pinned(_)) && p.gate() != MemberGate::Live);
             if exited || self.selected_row().is_none() {
                 self.clear_selection();
             }
@@ -1603,7 +1683,8 @@ impl TaskMgrApp {
     fn select_row(&mut self, row: usize) -> Option<Rc<Selection>> {
         let process_at = |i: usize| {
             let p = self.processes.get(i)?;
-            Some(SelectedProcess::new(p, pin_process(p.pid, self.process_sample_time)))
+            let expected_ctime = (p.create_time > 0).then_some(p.create_time as u64);
+            Some(SelectedProcess::new(p, pin_process(p.pid, expected_ctime)))
         };
         let selected = match self.tab {
             Tab::Processes => match self.rows.get(row)? {
@@ -3414,27 +3495,90 @@ impl TaskMgrApp {
         self.render();
     }
 
+    fn format_rammap_outcome(res: &Result<RamMapReport, String>) -> (String, bool) {
+        match res {
+            Err(msg) => (msg.clone(), true),
+            Ok(rep) => match rep.outcome() {
+                RamMapOutcome::NeedsElevation => ("内核清理权限不足，请以管理员身份运行".to_string(), true),
+                RamMapOutcome::KernelFailed => (
+                    format!("{}失败（内核清理被拒绝或未生效）", rep.action.display_name()),
+                    true,
+                ),
+                RamMapOutcome::PartialSuccess => (
+                    format!(
+                        "{}（部分成功：{}/{} 项）",
+                        Self::format_rammap_report(rep),
+                        rep.kernel_steps_ok,
+                        rep.kernel_steps_ok + rep.kernel_steps_denied
+                    ),
+                    false,
+                ),
+                RamMapOutcome::Success => (Self::format_rammap_report(rep), false),
+            },
+        }
+    }
+
     fn execute_rammap(&mut self, action: RamMapAction) {
-        if self.elevated {
-            let rep = run_rammap_action(action, &self.processes);
-            self.sample_telemetry();
-            if rep.needs_elevation {
-                self.set_status("内核清理权限不足，请以管理员身份运行", true);
-            } else {
-                self.set_status(Self::format_rammap_report(&rep), false);
-            }
+        if self
+            .rammap_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.set_status("内存清理正在后台执行，请稍候…", false);
             return;
         }
-        // Non-elevated: invoke silent one-shot UAC helper so the window stays open & refreshes live!
-        match run_rammap_elevated_oneshot(action) {
-            Ok(rep) => {
-                self.sample_telemetry();
-                self.set_status(Self::format_rammap_report(&rep), false);
-            }
-            Err(msg) => {
-                self.set_status(msg, true);
+        self.set_status(format!("正在后台执行{}…", action.display_name()), false);
+
+        struct ResetFlagGuard(Arc<AtomicBool>);
+        impl Drop for ResetFlagGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
             }
         }
+
+        let elevated = self.elevated;
+        let procs = if elevated { self.processes.clone() } else { Vec::new() };
+        let in_flight = self.rammap_in_flight.clone();
+        let slot = self.pending_rammap.clone();
+        let alive = self.ipc_alive.clone();
+        let raw_hwnd = self.hwnd.0 as isize;
+
+        std::thread::spawn(move || {
+            let _reset_guard = ResetFlagGuard(in_flight);
+            let result = if elevated {
+                Ok(run_rammap_action(action, &procs))
+            } else {
+                run_rammap_elevated_oneshot(action)
+            };
+            if !alive.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(result);
+            }
+            if alive.load(Ordering::SeqCst) {
+                unsafe {
+                    let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_RAMMAP_DONE, WPARAM(0), LPARAM(0));
+                }
+            }
+        });
+    }
+
+    fn apply_rammap_result(&mut self) -> bool {
+        let Some(result) = self.pending_rammap.lock().ok().and_then(|mut g| g.take()) else {
+            return false;
+        };
+        if self.standby {
+            return false;
+        }
+        if let Ok(ref rep) = result {
+            if rep.kernel_steps_ok > 0 || rep.user_procs_trimmed > 0 {
+                self.sample_telemetry();
+            }
+        }
+        let (msg, is_err) = Self::format_rammap_outcome(&result);
+        self.set_status(msg, is_err);
+        true
     }
 
     fn trigger_clean_ram(&mut self) {
@@ -3453,14 +3597,15 @@ impl TaskMgrApp {
         );
     }
 
-    fn trigger_trim_selected(&mut self, pids: &[u32]) {
-        let (cnt, freed) = if pids.len() == 1 {
-            match trim_process_memory(pids[0]) {
+    fn trigger_trim_selected(&mut self, targets: &[(u32, Option<u64>)]) {
+        let (cnt, freed) = if targets.len() == 1 {
+            let (pid, expected_ctime) = targets[0];
+            match trim_process_memory_verified(pid, expected_ctime) {
                 Some(b) => (1, b),
                 None => (0, 0),
             }
         } else {
-            trim_group_memory(pids)
+            trim_group_memory_verified(targets)
         };
         if cnt > 0 {
             self.sample_telemetry();
@@ -3495,11 +3640,11 @@ impl TaskMgrApp {
         }
     }
 
-    fn trigger_kill_tree_selected(&mut self, pids: &[u32]) {
+    fn trigger_kill_tree_selected(&mut self, targets: &[(u32, Option<u64>)]) {
         let mut total_killed = 0usize;
         let mut last_err: Option<String> = None;
-        for &pid in pids {
-            match kill_process_tree(pid) {
+        for &(pid, expected_ctime) in targets {
+            match kill_process_tree_verified(pid, expected_ctime) {
                 Ok(n) => total_killed = total_killed.saturating_add(n),
                 Err(e) => last_err = Some(e),
             }
@@ -3620,36 +3765,89 @@ impl TaskMgrApp {
         }
 
         let Some(pid) = target.primary_pid() else { return };
-        let primary_ctime = target.primary_expected_create_time();
-        if matches!(target, Selection::Group { .. }) {
-            // A new member can join between timer ticks without invalidating any held handle.
-            let (_, processes) = SystemSampler::new().sample();
-            let groups = group_processes(&processes, &visible_window_pids());
-            if !groups.iter().any(|g| target.matches_group(g, &processes)) {
-                self.clear_selection();
-                self.set_status("进程组已变更，请重新选择", true);
+        // Read-only inspection actions must never be blocked by process pinning or mixed-privilege group gates.
+        match cmd {
+            CtxCmd::CopyProcessPath => {
+                if let Some(pth) = query_process_path(pid) {
+                    if copy_text_to_clipboard(&pth) {
+                        self.set_status(format!("已复制映像路径：{}", truncate_str(&pth, 42)), false);
+                    } else {
+                        self.set_status("复制到剪贴板失败，请重试", true);
+                    }
+                } else {
+                    self.set_status("权限不足：无法读取映像路径，请点击「管理员提权」后重试", true);
+                }
                 return;
             }
+            CtxCmd::OpenLocation => {
+                if open_process_location(pid) != ActionResult::Ok {
+                    self.set_status("无法读取该系统进程路径（可能需要管理员权限）", true);
+                }
+                return;
+            }
+            _ => {}
         }
-        let Some(targets) = target.checked_targets(SelectedProcess::is_running) else {
-            self.clear_selection();
-            self.set_status("进程已退出或无法核实进程身份，请重新选择", true);
-            return;
-        };
-        let pids: Vec<u32> = targets.iter().map(|&(p, _)| p).collect();
-        match cmd {
-            CtxCmd::TrimSel => self.trigger_trim_selected(&pids),
-            CtxCmd::EcoMode => {
-                let ok = targets
-                    .iter()
-                    .filter(|&&(p, ct)| set_efficiency_mode_verified(p, true, ct) == ActionResult::Ok)
-                    .count();
-                if ok > 0 {
-                    self.set_status(format!("已为 {ok} 个进程开启效能模式 (EcoQoS)"), false);
-                } else {
+
+        let primary_ctime = target.primary_expected_create_time();
+        if matches!(
+            cmd,
+            CtxCmd::SetPriority(_) | CtxCmd::SuspendProcess | CtxCmd::ResumeProcess
+        ) {
+            match target.primary_gate(SelectedProcess::gate) {
+                MemberGate::Live => {}
+                MemberGate::UnpinnedAccessDenied => {
                     self.set_status("权限不足：请点击「管理员提权」后重试", true);
+                    return;
+                }
+                MemberGate::ExitedOrReused => {
+                    self.clear_selection();
+                    self.set_status("进程已退出或无法核实进程身份，请重新选择", true);
+                    return;
                 }
             }
+        } else {
+            if matches!(target, Selection::Group { .. }) {
+                // A new member can join between timer ticks without invalidating any held handle.
+                let (_, processes) = SystemSampler::new().sample();
+                let groups = group_processes(&processes, &visible_window_pids());
+                if !groups.iter().any(|g| target.matches_group(g, &processes)) {
+                    self.clear_selection();
+                    self.set_status("进程组已变更，请重新选择", true);
+                    return;
+                }
+            }
+            let gated = target.actionable_targets(SelectedProcess::gate);
+            if gated.targets.is_empty() {
+                if gated.unpinned_denied > 0 {
+                    self.set_status("权限不足：请点击「管理员提权」后重试", true);
+                } else {
+                    self.clear_selection();
+                    self.set_status("进程已退出或无法核实进程身份，请重新选择", true);
+                }
+                return;
+            }
+            let targets = gated.targets;
+            match cmd {
+                CtxCmd::TrimSel => self.trigger_trim_selected(&targets),
+                CtxCmd::EcoMode => {
+                    let ok = targets
+                        .iter()
+                        .filter(|&&(p, ct)| set_efficiency_mode_verified(p, true, ct) == ActionResult::Ok)
+                        .count();
+                    if ok > 0 {
+                        self.set_status(format!("已为 {ok} 个进程开启效能模式 (EcoQoS)"), false);
+                    } else {
+                        self.set_status("权限不足：请点击「管理员提权」后重试", true);
+                    }
+                }
+                CtxCmd::KillTask => self.trigger_kill_selected(&targets),
+                CtxCmd::KillTree => self.trigger_kill_tree_selected(&targets),
+                _ => {}
+            }
+            return;
+        }
+
+        match cmd {
             CtxCmd::SetPriority(prio) => {
                 if is_protected_pid(pid) {
                     self.set_status(format!("受保护的系统或自身进程 (PID {pid})，禁止修改优先级"), true);
@@ -3693,24 +3891,6 @@ impl TaskMgrApp {
                     }
                 }
             }
-            CtxCmd::CopyProcessPath => {
-                if let Some(pth) = query_process_path(pid) {
-                    if copy_text_to_clipboard(&pth) {
-                        self.set_status(format!("已复制映像路径：{}", truncate_str(&pth, 42)), false);
-                    } else {
-                        self.set_status("复制到剪贴板失败，请重试", true);
-                    }
-                } else {
-                    self.set_status("权限不足：无法读取映像路径，请点击「管理员提权」后重试", true);
-                }
-            }
-            CtxCmd::OpenLocation => {
-                if open_process_location(pid) != ActionResult::Ok {
-                    self.set_status("无法读取该系统进程路径（可能需要管理员权限）", true);
-                }
-            }
-            CtxCmd::KillTask => self.trigger_kill_selected(&targets),
-            CtxCmd::KillTree => self.trigger_kill_tree_selected(&pids),
             _ => {}
         }
     }
@@ -4208,6 +4388,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.render();
                 }
             }
+            WM_RAMMAP_DONE => {
+                if app.apply_rammap_result() {
+                    app.render();
+                }
+            }
             WM_MOVE => {
                 app.sync_window_origin();
                 if !app.standby {
@@ -4275,6 +4460,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_LBUTTONUP => {
                 app.on_left_up();
+            }
+            WM_CAPTURECHANGED => {
+                if app.scrollbar_dragging {
+                    app.scrollbar_dragging = false;
+                    app.render();
+                }
+            }
+            WM_CANCELMODE => {
+                let was_dragging = app.scrollbar_dragging;
+                if was_dragging {
+                    app.scrollbar_dragging = false;
+                    let _ = ReleaseCapture();
+                }
+                let had_menu = app.ctx_menu.take().is_some();
+                if was_dragging || had_menu {
+                    app.render();
+                }
             }
             WM_RBUTTONUP => {
                 let (x, y) = lparam_xy(lp);
@@ -4463,7 +4665,15 @@ fn main() {
         let mut sampler = SystemSampler::new();
         let (_, procs) = sampler.sample();
         let rep = run_rammap_action(action, &procs);
-        std::process::exit(if rep.kernel_steps_ok > 0 || rep.user_procs_trimmed > 0 { 0 } else { 1 });
+        if let Some(report_path) = args
+            .iter()
+            .find_map(|a| a.strip_prefix("--rammap-report="))
+            .map(|p| p.trim_matches('"'))
+            .filter(|p| !p.is_empty())
+        {
+            let _ = std::fs::write(report_path, rep.encode_kv());
+        }
+        std::process::exit(oneshot_exit_code(&rep));
     }
     if args.iter().any(|a| a == "--smoke-test") {
         std::process::exit(run_smoke_test());
@@ -4523,7 +4733,7 @@ fn main() {
 
     let mut msg = MSG::default();
     unsafe {
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -4655,12 +4865,10 @@ mod tests {
             create_time: pid as i64 * 1000,
             cpu_pct,
             working_set_bytes: mem_mb * 1024 * 1024,
-            private_bytes: mem_mb * 1024 * 1024,
             io_bytes_per_sec: 0,
             threads,
             handles: 100,
             session_id: 1,
-            base_priority: 8,
         }
     }
 
@@ -4688,7 +4896,7 @@ mod tests {
         ];
         let mut groups = group_processes(&procs, &HashSet::new());
         let rows = [ProcRow::Group { group_idx: 0 }];
-        let target = Selection::group(&groups[0], |i| Some(SelectedProcess::new(&procs[i], None))).unwrap();
+        let target = Selection::group(&groups[0], |i| Some(SelectedProcess::new(&procs[i], ProcessPin::Invalid))).unwrap();
         assert_eq!(target.process_row(Tab::Processes, &rows, &[], &groups, &procs), Some(0));
         assert_eq!(target.checked_pids(|_| true), Some(vec![500001, 500003]));
         assert_eq!(target.checked_pids(|p| p.pid != 500003), None);
@@ -4715,7 +4923,7 @@ mod tests {
             sample_proc(500001, "worker.exe", 1.0, 2, 1),
             sample_proc(500015, "worker.exe", 0.0, 1, 1),
         ];
-        let target = Selection::Pid(SelectedProcess::new(&procs[0], None));
+        let target = Selection::Pid(SelectedProcess::new(&procs[0], ProcessPin::Invalid));
         let rows = [ProcRow::Group { group_idx: 0 }, ProcRow::Child { proc_idx: 0 }];
         assert_eq!(target.process_row(Tab::Processes, &rows, &[], &[], &procs), Some(1));
         assert_eq!(target.process_row(Tab::Processes, &rows[..1], &[], &[], &procs), None);
@@ -4741,14 +4949,14 @@ mod tests {
     #[test]
     fn menu_is_bound_to_the_original_selection_even_if_a_pid_is_reselected() {
         let p = sample_proc(500001, "launch.exe", 0.0, 1, 1);
-        let selected = Rc::new(Selection::Pid(SelectedProcess::new(&p, None)));
+        let selected = Rc::new(Selection::Pid(SelectedProcess::new(&p, ProcessPin::Invalid)));
         let menu = ContextMenuState { x: 0.0, y: 0.0, items: vec![], target: Some(selected.clone()) };
         assert!(menu.matches_selection(Some(&selected)));
         assert!(!menu.matches_selection(None));
-        let replacement = Rc::new(Selection::Pid(SelectedProcess::new(&p, None)));
+        let replacement = Rc::new(Selection::Pid(SelectedProcess::new(&p, ProcessPin::Invalid)));
         assert!(!menu.matches_selection(Some(&replacement)));
         let next = sample_proc(500003, "launch.exe", 0.0, 1, 1);
-        let other = Rc::new(Selection::Pid(SelectedProcess::new(&next, None)));
+        let other = Rc::new(Selection::Pid(SelectedProcess::new(&next, ProcessPin::Invalid)));
         assert!(!menu.matches_selection(Some(&other)));
     }
 
@@ -5032,5 +5240,79 @@ mod tests {
         assert!(unelev.contains("管理员权限"));
         assert!(!elev.contains("管理员权限"));
         assert!(elev.contains("停止服务失败"));
+    }
+
+    #[test]
+    fn mixed_privilege_group_keeps_healthy_siblings_actionable() {
+        let procs = vec![
+            sample_proc(1001, "mixed.exe", 1.0, 16, 4),
+            sample_proc(1002, "mixed.exe", 2.0, 32, 4),
+            sample_proc(1003, "mixed.exe", 0.5, 8, 2),
+        ];
+        let groups = group_processes(&procs, &HashSet::new());
+        let sel = Selection::group(&groups[0], |i| {
+            let pin = match procs[i].pid {
+                1002 => ProcessPin::UnpinnedAccessDenied,
+                _ => ProcessPin::Invalid,
+            };
+            Some(SelectedProcess::new(&procs[i], pin))
+        })
+        .unwrap();
+
+        // Simulate 1001 live, 1002 elevated/unpinned, 1003 exited/reused.
+        let gated = sel.actionable_targets(|p| match p.pid {
+            1001 => MemberGate::Live,
+            1002 => MemberGate::UnpinnedAccessDenied,
+            _ => MemberGate::ExitedOrReused,
+        });
+        assert_eq!(gated.targets, vec![(1001, Some(1001 * 1000))]);
+        assert_eq!(gated.unpinned_denied, 1);
+        assert_eq!(gated.stale, 1);
+
+        // When all members are access-denied, targets is empty but unpinned_denied > 0
+        // so UI reports elevation required rather than falsely claiming process exited.
+        let all_denied = sel.actionable_targets(|_| MemberGate::UnpinnedAccessDenied);
+        assert!(all_denied.targets.is_empty());
+        assert_eq!(all_denied.unpinned_denied, 3);
+        assert_eq!(all_denied.stale, 0);
+    }
+
+    #[test]
+    fn rammap_outcome_formatting_reports_failures_partial_and_success_honestly() {
+        let failed = RamMapReport {
+            action: RamMapAction::DeepCleanAll,
+            kernel_steps_ok: 0,
+            kernel_steps_denied: 5,
+            user_procs_trimmed: 25,
+            avail_delta_bytes: 50 * 1024 * 1024,
+            standby_reclaimed_bytes: 0,
+            modified_flushed_bytes: 0,
+            combined_pages: 0,
+            combined_bytes: 0,
+            needs_elevation: false,
+        };
+        let (msg, is_err) = TaskMgrApp::format_rammap_outcome(&Ok(failed));
+        assert!(is_err);
+        assert!(msg.contains("失败"));
+
+        let partial = RamMapReport {
+            action: RamMapAction::DeepCleanAll,
+            kernel_steps_ok: 3,
+            kernel_steps_denied: 2,
+            user_procs_trimmed: 5,
+            avail_delta_bytes: 16 * 1024 * 1024,
+            standby_reclaimed_bytes: 128 * 1024 * 1024,
+            modified_flushed_bytes: 0,
+            combined_pages: 0,
+            combined_bytes: 0,
+            needs_elevation: false,
+        };
+        let (msg, is_err) = TaskMgrApp::format_rammap_outcome(&Ok(partial));
+        assert!(!is_err);
+        assert!(msg.contains("3/5"));
+
+        let (err_msg, is_err) = TaskMgrApp::format_rammap_outcome(&Err("已取消 UAC 提权授权".to_string()));
+        assert!(is_err);
+        assert_eq!(err_msg, "已取消 UAC 提权授权");
     }
 }
