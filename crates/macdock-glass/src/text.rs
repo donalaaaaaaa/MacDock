@@ -20,6 +20,19 @@ use windows::Win32::Graphics::DirectWrite::{
 const MAX_GLYPH_MASK_DIM: usize = 4096;
 const MAX_GLYPH_MASK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FONT_PX: u32 = 256;
+const MAX_TEXT_BYTES: usize = 1024;
+
+/// Truncate `s` to at most `max_bytes` on a valid UTF-8 char boundary without panicking.
+fn truncate_utf8_safe(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or("")
+}
 
 fn checked_rect_wh(r: RECT) -> Option<(usize, usize)> {
     let w = (r.right as i64).checked_sub(r.left as i64)?;
@@ -374,6 +387,7 @@ impl DirectWriteCache {
         weight: i32,
         grayscale_only: bool,
     ) -> Option<GlyphMask> {
+        let text = truncate_utf8_safe(text, MAX_TEXT_BYTES);
         if text.is_empty() {
             return None;
         }
@@ -439,9 +453,16 @@ fn rasterize_uncached(face: &str, text: &str, px: u32, weight: i32, grayscale_on
     unsafe { layout.GetMetrics(&mut metrics).ok()? };
     let overhang = unsafe { layout.GetOverhangMetrics() }.unwrap_or_default();
 
-    let pad_l = (overhang.left.max(0.0).ceil() as i32 + 1).clamp(0, 4);
-    let pad_r = (overhang.right.max(0.0).ceil() as i32 + 1).clamp(0, 4);
-    let pad_y = (overhang.top.max(overhang.bottom).max(0.0).ceil() as i32 + 1).clamp(0, 4);
+    let safe_pad = |v: f32| -> i32 {
+        if v.is_finite() {
+            (v.clamp(0.0, 4.0).ceil() as i32).saturating_add(1).clamp(0, 4)
+        } else {
+            1
+        }
+    };
+    let pad_l = safe_pad(overhang.left);
+    let pad_r = safe_pad(overhang.right);
+    let pad_y = safe_pad(overhang.top.max(overhang.bottom));
 
     let raw_w = metrics.widthIncludingTrailingWhitespace.max(metrics.width);
     let raw_h = metrics.height;
@@ -522,5 +543,47 @@ mod tests {
         assert!(checked_rect_wh(RECT { left: 0, top: 0, right: MAX_GLYPH_MASK_DIM as i32 + 1, bottom: 1 }).is_none());
         assert_eq!(checked_rect_wh(RECT { left: 0, top: 0, right: 1, bottom: 1 }), Some((1, 1)));
         assert_eq!(checked_rect_wh(RECT { left: -4, top: -2, right: 12, bottom: 14 }), Some((16, 16)));
+    }
+
+    #[test]
+    fn truncate_utf8_safe_handles_multibyte_chinese_emoji_and_huge_strings() {
+        assert_eq!(truncate_utf8_safe("", 10), "");
+        assert_eq!(truncate_utf8_safe("中文🚀测试", 0), "");
+        assert_eq!(truncate_utf8_safe("中文🚀测试", 2), "");
+        assert_eq!(truncate_utf8_safe("中文🚀测试", 3), "中");
+        assert_eq!(truncate_utf8_safe("中文🚀测试", 9), "中文");
+        assert_eq!(truncate_utf8_safe("中文🚀测试", 10), "中文🚀");
+        let huge = "中🚀".repeat(500);
+        let capped = truncate_utf8_safe(&huge, MAX_TEXT_BYTES);
+        assert!(capped.len() <= MAX_TEXT_BYTES);
+        assert!(capped.len() >= MAX_TEXT_BYTES - 4);
+    }
+
+    #[test]
+    fn cache_trim_to_enforces_bounds_deterministically() {
+        let mut cache = DirectWriteCache::with_capacity(40);
+        for i in 0..50u64 {
+            let mask = GlyphMask {
+                key: i,
+                w: 4,
+                h: 4,
+                bgra: Arc::new(vec![0u8; 64]),
+            };
+            cache.buckets.entry(i).or_default().push(TextCacheEntry {
+                face: "Segoe UI".to_string(),
+                text: format!("entry_{i}"),
+                px: 12,
+                weight: 400,
+                grayscale_only: false,
+                mask,
+                last_tick: i + 1,
+            });
+            cache.count += 1;
+        }
+        cache.trim_to(10);
+        assert_eq!(cache.count, 10);
+        cache.trim_to(0);
+        assert_eq!(cache.count, 0);
+        assert!(cache.buckets.is_empty());
     }
 }

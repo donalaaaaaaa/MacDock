@@ -1134,6 +1134,17 @@ fn extract_icon_hi_res(parsing: &str, ask_px: u32) -> Option<Pixmap> {
     }
 }
 
+fn extract_png_resource_base(loc: &str) -> Option<&str> {
+    let lower = loc.to_ascii_lowercase();
+    let cut = lower.rfind(".png")?;
+    loc.get(..cut + 4)
+}
+
+fn parse_mrt_qualifier_num(quals: &str, key: &str) -> Option<u32> {
+    let (_, tail) = quals.split_once(key)?;
+    tail.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
+}
+
 unsafe fn resource_icon(item: &IShellItem, parsing: &str, max_px: u32) -> ResourceIconResult {
     let Ok(x) = item.BindToHandler::<_, IExtractIconW>(None, &BHID_SFUIObject) else {
         return ResourceIconResult::NotFound;
@@ -1148,8 +1159,7 @@ unsafe fn resource_icon(item: &IShellItem, parsing: &str, max_px: u32) -> Resour
         return ResourceIconResult::BlockedUnc;
     }
     let lower = loc.to_ascii_lowercase();
-    if let Some(cut) = lower.rfind(".png") {
-        let base = &loc[..cut + 4];
+    if let Some(base) = extract_png_resource_base(&loc) {
         if let Some(best) = best_mrt_png(base, max_px).or_else(|| std::path::Path::new(base).is_file().then(|| base.to_string())) {
             return match decode_image_file(&best, max_px) {
                 Some(pm) => ResourceIconResult::Found(pm),
@@ -1198,12 +1208,13 @@ fn best_mrt_png(png: &str, want: u32) -> Option<String> {
         if !n.ends_with(".png") || !n.starts_with(&format!("{stem}.")) || n.contains("contrast") || n.contains("lightunplated") {
             continue;
         }
-        let quals = n.get(stem.len() + 1..n.len() - 4).unwrap_or("");
-        let parse_num = |key: &str| -> Option<u32> {
-            let i = quals.find(key)? + key.len();
-            quals[i..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
-        };
-        let sz = parse_num("targetsize-").or_else(|| parse_num("scale-").map(|s| 44 * s / 100)).unwrap_or(44);
+        let quals = n
+            .strip_prefix(&format!("{stem}."))
+            .and_then(|s| s.strip_suffix(".png"))
+            .unwrap_or("");
+        let sz = parse_mrt_qualifier_num(quals, "targetsize-")
+            .or_else(|| parse_mrt_qualifier_num(quals, "scale-").map(|s| 44 * s / 100))
+            .unwrap_or(44);
         let unplated = quals.contains("unplated") && sz >= 32;
         let cand = (unplated, sz >= want, sz, e.path().to_string_lossy().to_string());
         let better = match &best {
@@ -1750,5 +1761,17 @@ mod tests {
         bad_fav.extend_from_slice(&u32::MAX.to_le_bytes());
         bad_fav.extend_from_slice(&[0u8; 8]);
         assert!(parse_taskband_favorites_blobs(&bad_fav).is_empty());
+    }
+
+    #[test]
+    fn mrt_and_resource_png_helpers_handle_multibyte_unicode_paths() {
+        assert_eq!(
+            extract_png_resource_base(r"C:\程序\图标🚀\AppLogo.PNG,0"),
+            Some(r"C:\程序\图标🚀\AppLogo.PNG")
+        );
+        assert_eq!(extract_png_resource_base(r"C:\程序\无后缀中文"), None);
+        assert_eq!(parse_mrt_qualifier_num("中文.targetsize-48_altform-unplated", "targetsize-"), Some(48));
+        assert_eq!(parse_mrt_qualifier_num("图标🚀.scale-200", "scale-"), Some(200));
+        assert_eq!(parse_mrt_qualifier_num("targetsize-中文", "targetsize-"), None);
     }
 }

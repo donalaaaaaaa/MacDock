@@ -19,6 +19,7 @@ use windows::Win32::System::Registry::{
 
 const CONFIG_VERSION: u64 = 2;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024; // 1 MiB cap against huge-file OOM
+const MAX_PINNED_APPS: usize = 64;
 const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_VALUE: PCWSTR = w!("MacDock");
 
@@ -155,7 +156,7 @@ pub fn is_safe_pinned_target(target: &str) -> bool {
             && b[0].is_ascii_alphabetic()
             && b[1] == b':'
             && (b[2] == b'\\' || b[2] == b'/');
-        if !is_drive || t[2..].contains(':') {
+        if !is_drive || t.get(2..).is_none_or(|rest| rest.contains(':')) {
             return false;
         }
     }
@@ -287,6 +288,30 @@ fn backup_corrupt_config(path: &Path) {
     }
 }
 
+/// Trim, validate, case-insensitively deduplicate (preserving first-seen order), and cap
+/// pinned dock targets to `MAX_PINNED_APPS`.
+fn sanitize_pinned_list<I>(items: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in items {
+        let trimmed = raw.trim();
+        if !is_safe_pinned_target(trimmed) {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_PINNED_APPS {
+                break;
+            }
+        }
+    }
+    out
+}
+
 impl Config {
     fn path() -> Option<PathBuf> {
         Some(data_dir()?.join("config.json"))
@@ -297,10 +322,7 @@ impl Config {
             Self::load_from_path(&p, default_pinned)
         } else {
             Self {
-                pinned: default_pinned()
-                    .into_iter()
-                    .filter(|s| is_safe_pinned_target(s))
-                    .collect(),
+                pinned: sanitize_pinned_list(default_pinned()),
             }
         }
     }
@@ -313,11 +335,9 @@ impl Config {
                 let ver = val.get("version").and_then(|v| v.as_u64()).unwrap_or(1);
                 if ver >= CONFIG_VERSION {
                     if let Some(arr) = val.get("pinned").and_then(|v| v.as_array()) {
-                        let list: Vec<String> = arr
-                            .iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .filter(|s| is_safe_pinned_target(s))
-                            .collect();
+                        let list = sanitize_pinned_list(
+                            arr.iter().filter_map(|v| v.as_str().map(str::to_string)),
+                        );
                         // An explicit [] means the user unpinned every app.
                         if arr.is_empty() || !list.is_empty() {
                             return Self { pinned: list };
@@ -340,10 +360,7 @@ impl Config {
 
         // First run, corrupt recovery (after preserving backup), or one-time v1 -> v2 migration.
         let cfg = Self {
-            pinned: default_pinned()
-                .into_iter()
-                .filter(|s| is_safe_pinned_target(s))
-                .collect(),
+            pinned: sanitize_pinned_list(default_pinned()),
         };
         cfg.save_to_path(path);
         cfg
@@ -355,7 +372,7 @@ impl Config {
     }
 
     fn save_to_path(&self, path: &Path) {
-        let safe_pinned: Vec<&String> = self.pinned.iter().filter(|s| is_safe_pinned_target(s)).collect();
+        let safe_pinned = sanitize_pinned_list(self.pinned.iter().cloned());
         let val = serde_json::json!({
             "version": CONFIG_VERSION,
             "pinned": safe_pinned,
@@ -468,6 +485,48 @@ mod tests {
         let bak_path = cfg_path.with_extension("json.corrupt");
         assert!(bak_path.is_file());
         assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), "{broken json");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_target_handles_multibyte_unicode_and_emoji_without_panic() {
+        assert!(is_safe_pinned_target(r"C:\程序\微信🚀\WeChat.exe"));
+        assert!(is_safe_pinned_target("C:/用户/桌面/笔记✨.lnk"));
+        assert!(!is_safe_pinned_target("中文:scheme"));
+        assert!(!is_safe_pinned_target("🚀:payload"));
+        assert!(!is_safe_pinned_target(r"C:\程序\微信🚀.exe:ads"));
+    }
+
+    #[test]
+    fn config_caps_dedups_and_rejects_oversized_files() {
+        let dir = std::env::temp_dir().join(format!("macdock_cfg_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // Deduplicates case-insensitively and caps at MAX_PINNED_APPS
+        let mut many: Vec<String> = vec![
+            r"C:\Apps\Demo.exe".into(),
+            r"c:\apps\demo.exe".into(),
+            r"  C:\Apps\Demo.exe  ".into(),
+        ];
+        for i in 0..(MAX_PINNED_APPS + 20) {
+            many.push(format!(r"C:\程序\应用_{i}.exe"));
+        }
+        let cfg = Config { pinned: many };
+        cfg.save_to_path(&cfg_path);
+        let loaded = Config::load_from_path(&cfg_path, || vec![r"C:\Windows\explorer.exe".into()]);
+        assert_eq!(loaded.pinned.len(), MAX_PINNED_APPS);
+        assert_eq!(loaded.pinned[0], r"C:\Apps\Demo.exe");
+        assert_eq!(loaded.pinned[1], r"C:\程序\应用_0.exe");
+
+        // Oversized file (> MAX_CONFIG_BYTES) falls back to defaults without OOM or copying huge backup
+        let oversized = vec![b' '; (MAX_CONFIG_BYTES as usize) + 64];
+        std::fs::write(&cfg_path, oversized).unwrap();
+        let recovered = Config::load_from_path(&cfg_path, || vec![r"C:\Windows\explorer.exe".into()]);
+        assert_eq!(recovered.pinned, vec![r"C:\Windows\explorer.exe"]);
+        assert!(!cfg_path.with_extension("json.corrupt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

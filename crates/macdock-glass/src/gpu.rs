@@ -460,6 +460,41 @@ pub struct PlateParams {
     pub _plate_pad: [f32; 2],
 }
 
+#[inline]
+fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+/// Sanitize `PlateParams` before GPU upload so degenerate/NaN/Inf values never reach `glass.hlsl`.
+fn sanitize_plate_params(mut p: PlateParams) -> PlateParams {
+    p.win_size = [finite_or(p.win_size[0], 0.0).max(0.0), finite_or(p.win_size[1], 0.0).max(0.0)];
+    p.plate_pos = [finite_or(p.plate_pos[0], 0.0), finite_or(p.plate_pos[1], 0.0)];
+    p.plate_size = [finite_or(p.plate_size[0], 0.0).max(0.0), finite_or(p.plate_size[1], 0.0).max(0.0)];
+    let max_r = (p.plate_size[0].min(p.plate_size[1]) * 0.5).max(0.0);
+    p.plate_radius = finite_or(p.plate_radius, 0.0).clamp(0.0, max_r);
+    p.dpi = finite_or(p.dpi, 1.0).clamp(1.0, 8.0);
+    for c in &mut p.tint_rgba {
+        *c = finite_or(*c, 0.0).clamp(0.0, 1.0);
+    }
+    p.lens_pos = [finite_or(p.lens_pos[0], 0.0), finite_or(p.lens_pos[1], 0.0)];
+    p.lens_power = finite_or(p.lens_power, 0.0).clamp(0.0, 1.0);
+    p.plate_alpha = finite_or(p.plate_alpha, 0.0).clamp(0.0, 1.0);
+    p.bd_xform = [
+        finite_or(p.bd_xform[0], 0.0),
+        finite_or(p.bd_xform[1], 0.0),
+        finite_or(p.bd_xform[2], 0.0).max(0.0),
+        finite_or(p.bd_xform[3], 0.0).max(0.0),
+    ];
+    p.has_backdrop = finite_or(p.has_backdrop, 0.0).clamp(0.0, 1.0);
+    p.dark_mode = finite_or(p.dark_mode, 0.0).clamp(0.0, 1.0);
+    p.frost_strength = finite_or(p.frost_strength, 0.0).clamp(0.0, 1.0);
+    p.bevel_scale = finite_or(p.bevel_scale, 1.0).clamp(0.35, 3.0);
+    p.shadow_scale = finite_or(p.shadow_scale, 1.0).clamp(0.0, 4.0);
+    p.shadow_alpha = finite_or(p.shadow_alpha, 1.0).clamp(0.0, 4.0);
+    p._plate_pad = [0.0, 0.0];
+    p
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct SpriteCB {
@@ -1067,16 +1102,25 @@ impl GlassSurface {
         stroke: [f32; 4],
         fill: Option<[f32; 4]>,
     ) {
-        if samples.len() < 2 || w <= 2.0 || h <= 2.0 {
+        if samples.len() < 2
+            || !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || !thickness.is_finite()
+            || w <= 2.0
+            || h <= 2.0
+        {
             return;
         }
-        let denom = max_val.max(1e-5);
+        let denom = if max_val.is_finite() { max_val.max(1e-5) } else { 1.0 };
+        let norm = |s: f32| if s.is_finite() { (s / denom).clamp(0.0, 1.0) } else { 0.0 };
         let step_x = w / (samples.len() - 1) as f32;
         self.push_scissor(x, y, w, h);
         if let Some(fill_col) = fill {
             for i in 0..(samples.len() - 1) {
-                let f0 = (samples[i] / denom).clamp(0.0, 1.0);
-                let f1 = (samples[i + 1] / denom).clamp(0.0, 1.0);
+                let f0 = norm(samples[i]);
+                let f1 = norm(samples[i + 1]);
                 let avg = (f0 + f1) * 0.5;
                 let bar_h = avg * h;
                 if bar_h > 0.5 {
@@ -1095,9 +1139,9 @@ impl GlassSurface {
         }
         for i in 0..(samples.len() - 1) {
             let x0 = x + i as f32 * step_x;
-            let y0 = y + h * (1.0 - (samples[i] / denom).clamp(0.0, 1.0));
+            let y0 = y + h * (1.0 - norm(samples[i]));
             let x1 = x + (i + 1) as f32 * step_x;
-            let y1 = y + h * (1.0 - (samples[i + 1] / denom).clamp(0.0, 1.0));
+            let y1 = y + h * (1.0 - norm(samples[i + 1]));
             self.push_line(x0, y0, x1, y1, thickness, stroke);
         }
         self.pop_scissor();
@@ -1365,7 +1409,7 @@ impl GlassSurface {
             ctx.PSSetShaderResources(0, Some(&bd_srv));
 
             for plate in plates {
-                let mut plate_copy = *plate;
+                let mut plate_copy = sanitize_plate_params(*plate);
                 if valid_backdrop.is_none() {
                     plate_copy.has_backdrop = 0.0;
                 }
@@ -1586,6 +1630,40 @@ mod tests {
         assert_eq!(resolve_tdr_target_size((0, 0), Some((MAX_TEX_DIM + 100, 1))), (MAX_TEX_DIM, 1));
         assert_eq!(resolve_tdr_target_size((MAX_TEX_DIM + 50, 200), None), (MAX_TEX_DIM, 200));
         assert_eq!(resolve_tdr_target_size((0, 0), Some((0, 0))), (0, 0));
+    }
+
+    #[test]
+    fn sanitize_plate_params_clamps_degenerate_and_non_finite_values() {
+        let dirty = PlateParams {
+            win_size: [f32::NAN, -10.0],
+            plate_pos: [f32::INFINITY, f32::NEG_INFINITY],
+            plate_size: [-5.0, f32::NAN],
+            plate_radius: 999.0,
+            dpi: f32::NAN,
+            tint_rgba: [f32::NAN, -1.0, 5.0, f32::INFINITY],
+            lens_pos: [f32::NAN, 10.0],
+            lens_power: 42.0,
+            plate_alpha: f32::NAN,
+            bd_xform: [f32::NAN, 1.0, -2.0, f32::INFINITY],
+            has_backdrop: 2.0,
+            dark_mode: -1.0,
+            frost_strength: -3.0,
+            bevel_scale: 99.0,
+            shadow_scale: f32::INFINITY,
+            shadow_alpha: -5.0,
+            _plate_pad: [f32::NAN, f32::INFINITY],
+        };
+        let clean = sanitize_plate_params(dirty);
+        assert_eq!(clean.plate_size, [0.0, 0.0]);
+        assert_eq!(clean.plate_radius, 0.0);
+        assert_eq!(clean.dpi, 1.0);
+        assert_eq!(clean.plate_alpha, 0.0);
+        assert_eq!(clean.lens_power, 1.0);
+        assert_eq!(clean.frost_strength, 0.0);
+        assert_eq!(clean.bevel_scale, 3.0);
+        assert_eq!(clean.shadow_scale, 1.0);
+        assert_eq!(clean.shadow_alpha, 0.0);
+        assert!(clean.tint_rgba.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
     }
 
     #[test]
