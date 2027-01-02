@@ -9,7 +9,8 @@
 
 use std::ffi::c_void;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{E_UNEXPECTED, FILETIME, HWND, SYSTEMTIME};
@@ -123,8 +124,8 @@ pub fn parse_recycle_i_bytes(bytes: &[u8]) -> Option<ParsedRecycleMeta> {
             }
             let path_bytes = &bytes[24..RECYCLE_V1_RECORD_BYTES];
             let mut out = Vec::with_capacity(260);
-            for chunk in path_bytes.chunks_exact(2) {
-                let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+            for chunk in path_bytes.as_chunks::<2>().0 {
+                let u = u16::from_le_bytes(*chunk);
                 if u == 0 {
                     break;
                 }
@@ -147,8 +148,8 @@ pub fn parse_recycle_i_bytes(bytes: &[u8]) -> Option<ParsedRecycleMeta> {
             }
             let path_bytes = &bytes[28..path_end];
             let mut out = Vec::with_capacity(path_char_len.min((MAX_RECYCLE_I_BYTES - 28) / 2));
-            for chunk in path_bytes.chunks_exact(2) {
-                let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+            for chunk in path_bytes.as_chunks::<2>().0 {
+                let u = u16::from_le_bytes(*chunk);
                 if u == 0 {
                     break;
                 }
@@ -380,29 +381,46 @@ fn validate_restore_target(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("回收站元数据缺少原始路径".to_string());
     }
-    if path.to_string_lossy().chars().any(|c| c.is_control()) {
+    let raw = path.to_string_lossy();
+    if raw.chars().any(|c| c.is_control()) {
         return Err("已阻止包含非法控制字符的还原路径".to_string());
     }
     if is_unc_or_device_path(path) {
         return Err("已阻止还原到远程 UNC 或设备路径".to_string());
     }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err("已阻止包含上级目录遍历 (..) 的不安全还原路径".to_string());
+    if raw.split(['/', '\\']).any(|seg| seg == ".." || seg == ".") {
+        return Err("已阻止包含相对目录遍历 (. / ..) 的不安全还原路径".to_string());
     }
-    for comp in path.components() {
-        if let Component::Normal(seg) = comp {
-            let s = seg.to_string_lossy();
-            if s.ends_with('.') || s.ends_with(' ') {
-                return Err("已阻止包含非法结尾字符的还原路径".to_string());
+    let mut comps = path.components();
+    match comps.next() {
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)) => {}
+        _ => return Err("已阻止还原到非本地盘符路径".to_string()),
+    }
+    if !matches!(comps.next(), Some(Component::RootDir)) {
+        return Err("已阻止还原到非绝对路径".to_string());
+    }
+    for comp in comps {
+        match comp {
+            Component::ParentDir | Component::CurDir => {
+                return Err("已阻止包含上级目录遍历 (..) 的不安全还原路径".to_string());
             }
-            if s.chars()
-                .any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-            {
-                return Err("已阻止包含非法文件名或 ADS 字符的还原路径".to_string());
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.ends_with('.') || s.ends_with(' ') {
+                    return Err("已阻止包含非法结尾字符的还原路径".to_string());
+                }
+                if s.chars()
+                    .any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+                {
+                    return Err("已阻止包含非法文件名或 ADS 字符的还原路径".to_string());
+                }
+                let stem = s.split('.').next().unwrap_or(&s).trim_end();
+                if is_reserved_windows_device_name(stem) {
+                    return Err("已阻止还原到 Windows 保留设备名路径".to_string());
+                }
             }
-            let stem = s.split('.').next().unwrap_or(&s).trim_end();
-            if is_reserved_windows_device_name(stem) {
-                return Err("已阻止还原到 Windows 保留设备名路径".to_string());
+            Component::Prefix(_) | Component::RootDir => {
+                return Err("原始还原路径无效".to_string());
             }
         }
     }
@@ -411,6 +429,67 @@ fn validate_restore_target(path: &Path) -> Result<(), String> {
     }
     if path.file_name().is_none() || path.parent().is_none() {
         return Err("原始还原路径无效".to_string());
+    }
+    Ok(())
+}
+
+/// Walk each directory component from the drive root down to `parent`, rejecting any existing
+/// symlink/junction (`FILE_ATTRIBUTE_REPARSE_POINT`) or non-directory ancestor, and creating
+/// missing subdirectories one component at a time so restore never traverses through a reparse point.
+fn ensure_safe_restore_parent(parent: &Path) -> Result<(), String> {
+    if is_unc_or_device_path(parent) {
+        return Err("已阻止还原到远程 UNC 或设备路径".to_string());
+    }
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        match comp {
+            Component::Prefix(p) => {
+                if !matches!(p.kind(), Prefix::Disk(_)) {
+                    return Err("已阻止还原到非本地盘符路径".to_string());
+                }
+                cur.push(comp.as_os_str());
+            }
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                            || meta.file_type().is_symlink()
+                        {
+                            return Err("已阻止还原到包含符号链接或重解析点的路径".to_string());
+                        }
+                        if !meta.is_dir() {
+                            return Err("原父路径不是有效目录".to_string());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        match fs::create_dir(&cur) {
+                            Ok(()) => {}
+                            Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                                let meta = fs::symlink_metadata(&cur)
+                                    .map_err(|me| format!("无法校验重建的父目录: {me}"))?;
+                                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+                                    || meta.file_type().is_symlink()
+                                {
+                                    return Err("已阻止还原到包含符号链接或重解析点的路径".to_string());
+                                }
+                                if !meta.is_dir() {
+                                    return Err("原父路径不是有效目录".to_string());
+                                }
+                            }
+                            Err(ce) => return Err(format!("无法重建原目录: {ce}")),
+                        }
+                    }
+                    Err(e) => return Err(format!("无法访问原父目录: {e}")),
+                }
+            }
+            Component::ParentDir | Component::CurDir => {
+                return Err("已阻止包含相对目录遍历 (. / ..) 的不安全还原路径".to_string());
+            }
+        }
     }
     Ok(())
 }
@@ -461,12 +540,7 @@ pub fn restore_entry(entry: &RecycleEntry) -> Result<PathBuf, String> {
         .original_path
         .parent()
         .ok_or_else(|| "无法确定原父目录".to_string())?;
-    if is_unc_or_device_path(parent) {
-        return Err("已阻止还原到远程 UNC 或设备路径".to_string());
-    }
-    if !parent.exists() {
-        fs::create_dir_all(parent).map_err(|e| format!("无法重建原目录: {e}"))?;
-    }
+    ensure_safe_restore_parent(parent)?;
 
     let dest = resolve_non_colliding_path(&entry.original_path, entry.is_dir);
     let wsrc = win32_long_path_wide_z(&entry.r_path.to_string_lossy());
@@ -557,9 +631,7 @@ mod tests {
 
     fn make_v2_i_bytes(size: i64, ft: u64, path: &str, trailing_nuls: usize) -> Vec<u8> {
         let mut wide: Vec<u16> = path.encode_utf16().collect();
-        for _ in 0..trailing_nuls {
-            wide.push(0);
-        }
+        wide.resize(wide.len() + trailing_nuls, 0);
         let mut buf = Vec::with_capacity(28 + wide.len() * 2);
         buf.extend_from_slice(&2u64.to_le_bytes());
         buf.extend_from_slice(&size.to_le_bytes());
@@ -807,12 +879,21 @@ mod tests {
             "",
             r"relative\path.txt",
             r"\\evil\share\file.txt",
+            r"//evil/share/file.txt",
             r"\\?\C:\Windows\win.ini",
+            r"\\?\UNC\evil\share\file.txt",
+            r"\\.\PhysicalDrive0",
+            r"\??\C:\Windows\win.ini",
             r"C:\Users\Demo\..\escape.txt",
+            r"C:/Users/Demo/../escape.txt",
+            r"C:\Users\Demo\.\file.txt",
+            r"C:drive_relative.txt",
+            r"\rooted_without_drive.txt",
             "C:\\Users\\Demo\\bad\nname.txt",
             r"C:\Users\Demo\CON.txt",
             r"C:\Users\NUL\file.txt",
             r"C:\Users\Demo\COM1",
+            r"C:\Users\Demo\LPT9.log",
             r"C:\",
             r"C:\Users\Demo\file.txt:evil.exe",
             r"C:\Users\Demo\bad<name>.txt",
@@ -824,6 +905,33 @@ mod tests {
                 "expected restore target rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn ensure_safe_restore_parent_rejects_unc_traversal_and_file_ancestor() {
+        let root = std::env::temp_dir().join(format!(
+            "macexplorer_rb_safe_parent_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // Reject UNC and traversal paths before touching disk
+        assert!(ensure_safe_restore_parent(Path::new(r"\\evil\share\dir")).is_err());
+        assert!(ensure_safe_restore_parent(Path::new(r"C:\Users\Demo\..\Escape")).is_err());
+        assert!(ensure_safe_restore_parent(Path::new(r"C:\Users\Demo\.\Sub")).is_err());
+
+        // Reject when an ancestor segment is a regular file instead of a directory
+        let blocking_file = root.join("not_a_dir");
+        fs::write(&blocking_file, b"x").unwrap();
+        assert!(ensure_safe_restore_parent(&blocking_file.join("child")).is_err());
+
+        // Creates missing nested directories safely when all ancestors are real dirs
+        let nested = root.join("a").join("b");
+        assert!(ensure_safe_restore_parent(&nested).is_ok());
+        assert!(nested.is_dir());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

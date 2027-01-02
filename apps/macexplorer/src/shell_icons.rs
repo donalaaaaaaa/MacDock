@@ -244,10 +244,15 @@ impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
 /// Convert raw top-down 32bpp BGRA DIB bytes (plus optional 32bpp mask bytes when alpha is absent)
 /// into premultiplied BGRA bytes suitable for `tiny_skia::Pixmap` + `DXGI_FORMAT_B8G8R8A8_UNORM`.
 pub fn finalize_icon_bgra(bgra: &mut [u8], mask_bgra: Option<&[u8]>) {
-    let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
+    let has_alpha = bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
     if !has_alpha {
         if let Some(mask) = mask_bgra.filter(|m| m.len() == bgra.len()) {
-            for (p, m) in bgra.chunks_exact_mut(4).zip(mask.chunks_exact(4)) {
+            for (p, m) in bgra
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(mask.as_chunks::<4>().0)
+            {
                 // In Win32 AND mask, white (255) = transparent, black (0) = opaque
                 let a = if m[0] > 127 && m[1] > 127 && m[2] > 127 { 0u8 } else { 255u8 };
                 p[3] = a;
@@ -258,12 +263,12 @@ pub fn finalize_icon_bgra(bgra: &mut [u8], mask_bgra: Option<&[u8]>) {
                 }
             }
         } else {
-            for p in bgra.chunks_exact_mut(4) {
+            for p in bgra.as_chunks_mut::<4>().0 {
                 p[3] = 255;
             }
         }
     } else {
-        for p in bgra.chunks_exact_mut(4) {
+        for p in bgra.as_chunks_mut::<4>().0 {
             let a = p[3] as u32;
             p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
             p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
@@ -409,7 +414,7 @@ mod win_extract {
                 return None;
             }
 
-            let has_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
+            let has_alpha = bgra.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
             let mask_bytes = if !has_alpha && !ii.hbmMask.0.is_null() {
                 let mut mbm = BITMAP::default();
                 let mgot = GetObjectW(
