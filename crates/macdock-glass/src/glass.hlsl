@@ -82,11 +82,13 @@ float3 sample_balanced_glass(float2 uv, float2 disp_uv, float disp_factor, float
 }
 
 float4 ps_plate(PlateVOut i) : SV_TARGET {
-    if (plate_alpha <= 0.001 || plate_size.x <= 1.0 || plate_size.y <= 1.0) {
+    // Negated positive comparisons also reject NaN inputs without propagating NaNs downstream.
+    if (!(plate_alpha > 0.001) || !(plate_size.x > 1.0) || !(plate_size.y > 1.0)) {
         return float4(0.0, 0.0, 0.0, 0.0);
     }
 
-    float d_scale = max(dpi, 1.0);
+    float p_alpha = saturate(plate_alpha);
+    float d_scale = clamp(dpi, 1.0, 8.0);
     float2 center = plate_pos + plate_size * 0.5;
     float2 half_sz = plate_size * 0.5;
     float2 p = i.px - center;
@@ -94,8 +96,8 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
     float d = sd_rrect(p, half_sz, r);
 
     // 1. Soft grounded ambient shadow outside the capsule
-    float sh_sc = max(shadow_scale, 0.0);
-    float sh_op = max(shadow_alpha, 0.0);
+    float sh_sc = clamp(shadow_scale, 0.0, 4.0);
+    float sh_op = clamp(shadow_alpha, 0.0, 4.0);
     float sh_max_d = 30.0 * d_scale * sh_sc;
     float sh_cutoff = max(sh_max_d + d_scale, 2.0 * d_scale);
 
@@ -107,10 +109,12 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
     if (sh_sc > 0.001 && sh_op > 0.001) {
         float2 sp = p - float2(0.0, 4.0 * d_scale * sh_sc);
         float ds = sd_rrect(sp, half_sz, r);
-        float sh_far  = exp(-max(ds, 0.0) / (10.0 * d_scale * sh_sc)) * (dark_mode > 0.5 ? 0.36 : 0.22);
-        float sh_near = exp(-max(d,  0.0) / (2.6  * d_scale * sh_sc)) * (dark_mode > 0.5 ? 0.24 : 0.14);
-        float sh_fade = 1.0 - smoothstep(10.0 * d_scale * sh_sc, sh_max_d, d);
-        shadow_a = saturate(sh_far + sh_near) * sh_fade * plate_alpha * sh_op;
+        float sh_far  = exp(-max(ds, 0.0) / max(10.0 * d_scale * sh_sc, 1e-4)) * (dark_mode > 0.5 ? 0.36 : 0.22);
+        float sh_near = exp(-max(d,  0.0) / max(2.6  * d_scale * sh_sc, 1e-4)) * (dark_mode > 0.5 ? 0.24 : 0.14);
+        float sh_lo = 10.0 * d_scale * sh_sc;
+        float sh_hi = max(sh_max_d, sh_lo + 1e-3);
+        float sh_fade = 1.0 - smoothstep(sh_lo, sh_hi, d);
+        shadow_a = saturate(sh_far + sh_near) * sh_fade * p_alpha * sh_op;
     }
 
     float aa = max(fwidth(d), 0.75);
@@ -120,7 +124,8 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
     }
 
     // 2. Monotonic Liquid Glass rolled-edge bevel refraction (strictly non-folding so sharp text never barcodes)
-    float band = clamp(min(plate_size.x, plate_size.y) * 0.22, 8.5 * d_scale, 15.0 * d_scale) * max(bevel_scale, 0.35);
+    float bevel = clamp(bevel_scale, 0.35, 3.0);
+    float band = max(clamp(min(plate_size.x, plate_size.y) * 0.22, 8.5 * d_scale, 15.0 * d_scale) * bevel, 1e-3);
     float depth_in = max(-d, 0.0);
     float e = saturate(1.0 - depth_in / band);
     float e2 = e * e;
@@ -131,7 +136,7 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
         : (q.x > q.y ? float2(sign(p.x), 0.0) : float2(0.0, sign(p.y)));
 
     // Keep |d(pull)/d(depth)| < 0.55 everywhere so UV never folds or mirrors pixels into vertical streaks
-    float refr_gain = lerp(0.24, 0.42, saturate((bevel_scale - 0.5) * 1.6));
+    float refr_gain = lerp(0.24, 0.42, saturate((bevel - 0.5) * 1.6));
     float pull = band * refr_gain * e2 * (1.0 - 0.22 * e);
     float2 base_uv = (i.px + bd_xform.xy) * bd_xform.zw;
     float2 refr_px = -n_grad * pull;
@@ -139,17 +144,18 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
     // 3. Interactive cursor liquid lens
     float lens_fall = 0.0;
     float2 lens_shift = float2(0.0, 0.0);
-    if (lens_power > 0.001) {
-        float rad = 115.0 * d_scale;
+    float lp = saturate(lens_power);
+    if (lp > 0.001) {
+        float rad = max(115.0 * d_scale, 1.0);
         float2 ld = i.px - lens_pos;
         float u2 = dot(ld, ld) / (rad * rad);
-        lens_fall = sq(saturate(1.0 - u2)) * lens_power;
+        lens_fall = sq(saturate(1.0 - u2)) * lp;
         lens_shift = -ld * float2(0.06, 0.09) * lens_fall;
     }
 
     float2 sample_uv = base_uv + (refr_px + lens_shift) * bd_xform.zw;
     // Gentle chromatic dispersion on Dock/Tray; near-zero on bright text flyouts to prevent green/red fringes
-    float disp_scale = (bevel_scale > 0.85) ? 0.11 : 0.025;
+    float disp_scale = (bevel > 0.85) ? 0.11 : 0.025;
     float disp_px = clamp(band * disp_scale, 0.35 * d_scale, 1.8 * d_scale) * (e2 * e);
     float2 disp_uv = n_grad * disp_px * bd_xform.zw;
 
@@ -170,8 +176,8 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
     float gain = saturate(1.0 - shine - ret_light - extinction);
     float spec = shine + ret_light * 0.92;
 
-    float v = saturate((i.px.y - plate_pos.y) / plate_size.y);
-    float u = saturate((i.px.x - plate_pos.x) / plate_size.x);
+    float v = saturate((i.px.y - plate_pos.y) / max(plate_size.y, 1.0));
+    float u = saturate((i.px.x - plate_pos.x) / max(plate_size.x, 1.0));
     float edge_ring = exp(-sq((d + 0.65) / 0.56));
     float u_edge = abs(u * 2.0 - 1.0);
     float end_boost = 0.48 + 0.52 * (u_edge > 1e-6 ? pow(max(u_edge, 1e-6), 2.2) : 0.0);
@@ -182,12 +188,13 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
 
     float top_kiss = sq(saturate(1.0 - v * 5.0)) * (dark_mode > 0.5 ? 0.08 : 0.12);
     float outer_line = exp(-sq((d - 0.45) / 0.60)) * (dark_mode > 0.5 ? 0.18 : 0.32);
+    float frost = saturate(frost_strength);
 
     if (has_backdrop > 0.5) {
-        // When flyout backdrop is pre-smoothed (frost_strength <= 0.20), single smooth bilinear sample = zero ghosting
-        float frost_px = (frost_strength <= 0.20)
-            ? (frost_strength * 1.2 * d_scale)
-            : lerp(0.35, 3.2, saturate(frost_strength)) * d_scale;
+        // When flyout backdrop is pre-smoothed (frost <= 0.20), single smooth bilinear sample = zero ghosting
+        float frost_px = (frost <= 0.20)
+            ? (frost * 1.2 * d_scale)
+            : lerp(0.35, 3.2, frost) * d_scale;
         float3 bg = sample_balanced_glass(sample_uv, disp_uv, e, frost_px);
 
         float lum = dot(bg, float3(0.2126, 0.7152, 0.0722));
@@ -196,10 +203,10 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
         // Ultra-clear glass veil: keeps real behind-window tones glowing through cleanly
         float3 veil_rgb = dark_mode > 0.5 ? float3(0.06, 0.08, 0.14) : float3(0.99, 0.995, 1.0);
         float veil_a = dark_mode > 0.5
-            ? lerp(0.10, 0.34, saturate(frost_strength))
-            : lerp(0.12, 0.34, saturate(frost_strength));
+            ? lerp(0.10, 0.34, frost)
+            : lerp(0.12, 0.34, frost);
         bg = lerp(bg, veil_rgb, veil_a);
-        bg = lerp(bg, tint_rgba.rgb, tint_rgba.a);
+        bg = lerp(bg, tint_rgba.rgb, saturate(tint_rgba.a));
 
         // Subtle refractive glass contour darkening right on the outer edge for clear separation on white windows
         float light_edge_cut = (dark_mode <= 0.5)
@@ -210,12 +217,12 @@ float4 ps_plate(PlateVOut i) : SV_TARGET {
         float3 glass_rgb = saturate(bg * gain + float3(spec, spec * 0.996, spec * 0.988) - shoulder);
         glass_rgb = saturate(glass_rgb + float3(1.0, 0.995, 0.99) * (rim_spec * 1.12 + top_kiss) - light_edge_cut);
 
-        float final_a = inside * plate_alpha + (1.0 - inside) * shadow_a;
-        float3 premul = glass_rgb * (inside * plate_alpha) * (1.0 - outer_line * 0.36);
+        float final_a = inside * p_alpha + (1.0 - inside) * shadow_a;
+        float3 premul = glass_rgb * (inside * p_alpha) * (1.0 - outer_line * 0.36);
         return float4(premul, final_a);
     } else {
         float3 fallback_rgb = dark_mode > 0.5 ? float3(0.14, 0.17, 0.24) : float3(0.94, 0.95, 0.97);
-        float fill_a = lerp(0.58, 0.84, saturate(frost_strength)) * plate_alpha;
+        float fill_a = lerp(0.58, 0.84, frost) * p_alpha;
         float3 rgb = saturate(fallback_rgb + float3(1.0, 1.0, 1.0) * (rim_spec * 0.8 + top_kiss));
         float final_a = inside * fill_a + (1.0 - inside) * shadow_a;
         return float4(rgb * (inside * fill_a), final_a);
@@ -279,7 +286,10 @@ float4 ps_sprite(SpriteVOut i) : SV_TARGET {
         return float4(i.color.rgb * a, a);
     }
     // Mode 0: Analytical SDF rounded rect / pill / circle with optional hairline border
-    float2 sz = max(i.params.xy, float2(0.0, 0.0));
+    if (!(i.params.x > 0.0) || !(i.params.y > 0.0)) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float2 sz = i.params.xy;
     float2 half_sz = sz * 0.5;
     float2 p = (i.uv - 0.5) * sz;
     float r = clamp(i.params.z, 0.0, min(half_sz.x, half_sz.y));

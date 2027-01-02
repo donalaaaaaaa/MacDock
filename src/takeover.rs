@@ -1527,7 +1527,7 @@ mod tests {
 
         let pf_shim = pf_dir.join(SHIM_EXE_NAME);
         fs::write(&pf_shim, b"pf").unwrap();
-        assert_eq!(find_ifeo_shim_exe_in(&dock_dir, None, &pf_dir), Some(pf_shim.clone()));
+        assert_eq!(find_ifeo_shim_exe_in(&dock_dir, None, &pf_dir), Some(pf_shim));
 
         let colocated = dock_dir.join(SHIM_EXE_NAME);
         fs::write(&colocated, b"local").unwrap();

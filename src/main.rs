@@ -456,14 +456,11 @@ fn reorder_vec<T>(v: &mut Vec<T>, from: usize, to: usize) {
 
 /// Pure helper: pick which window to activate when clicking a multi-window app icon.
 fn pick_cycle_window(windows: &[WindowEntry]) -> Option<HWND> {
-    if windows.is_empty() {
-        return None;
-    }
     if let Some(active_idx) = windows.iter().position(|w| w.active) {
         let next = (active_idx + 1) % windows.len();
-        Some(windows[next].hwnd)
+        windows.get(next).map(|w| w.hwnd)
     } else {
-        Some(windows[0].hwnd)
+        windows.first().map(|w| w.hwnd)
     }
 }
 
@@ -995,7 +992,7 @@ impl App {
         }
     }
 
-    fn tray_width_dip(&self) -> f32 {
+    fn tray_width_dip() -> f32 {
         204.0
     }
 
@@ -1019,7 +1016,7 @@ impl App {
     fn relayout(&mut self, show_windows: bool) {
         let dpi = self.display.scale;
         let prev_icon_dip = self.geom.icon_dip;
-        self.geom = compute_bar_geometry(self.display.rect, dpi, self.items.len(), self.tray_width_dip());
+        self.geom = compute_bar_geometry(self.display.rect, dpi, self.items.len(), Self::tray_width_dip());
         self.first_dock_app = self.first_dock_app.min(self.items.len().saturating_sub(self.geom.visible_apps));
         self.ensure_start_logo_size();
 
@@ -1029,8 +1026,10 @@ impl App {
             let targets: Vec<String> = self.items.iter().map(|it| it.target.clone()).collect();
             for (i, t) in targets.iter().enumerate() {
                 let pm = self.cached_icon(t, base_px);
-                self.items[i].icon_crisp = pm;
-                self.items[i].icon_crisp_hash = draw::hash_key("dock_ic_1x", &[str_hash(t), base_px as u64]);
+                if let Some(it) = self.items.get_mut(i) {
+                    it.icon_crisp = pm;
+                    it.icon_crisp_hash = draw::hash_key("dock_ic_1x", &[str_hash(t), base_px as u64]);
+                }
             }
         }
 
@@ -2114,7 +2113,11 @@ impl App {
         if !self.dock_dragging && !self.dock_tooltip_suppressed && self.open_flyout == OpenFlyout::None {
             if let Some(hidx) = self.dock_hover_idx {
                 let elapsed_ms = now.duration_since(self.dock_hover_since).as_millis() as u64;
-                if hidx >= 0 && (hidx as usize) < self.items.len() && self.items[hidx as usize].windows.len() >= 2 {
+                if usize::try_from(hidx)
+                    .ok()
+                    .and_then(|i| self.items.get(i))
+                    .is_some_and(|it| it.windows.len() >= 2)
+                {
                     if elapsed_ms >= WINLIST_DELAY_MS {
                         if self.winlist_item_idx != Some(hidx as usize) {
                             self.winlist_item_idx = Some(hidx as usize);
@@ -3686,7 +3689,9 @@ impl App {
                 // 2x4 compact glass tool card
                 self.startmenu_gpu
                     .push_rrect(pad + rr.x, pad + rr.y, rr.w, rr.h, 10.0 * dpi, card_bg(hovered), 1.0, card_border);
-                let (glyph, label, _) = START_MENU_ROWS[id as usize];
+                let Some(&(glyph, label, _)) = START_MENU_ROWS.get(id as usize) else {
+                    continue;
+                };
                 if let Some(gm) = self.text_cache.get_fluent_icon(glyph, ic_px) {
                     self.startmenu_gpu.push_text_ct(
                         &gm,
@@ -4178,7 +4183,9 @@ impl App {
             let visible_count = (self.notices.len() - self.notice_scroll).min(3);
             for slot in 0..visible_count {
                 let nidx = self.notice_scroll + slot;
-                let item = self.notices[nidx].clone();
+                let Some(item) = self.notices.get(nidx).cloned() else {
+                    break;
+                };
                 let cy = list_y0 + slot as f32 * (card_h + card_gap);
                 let cr = RectF { x: tx0 + px, y: cy, w: card_w, h: card_h };
                 let close_r = RectF {
@@ -4710,9 +4717,9 @@ impl App {
     // ------------------------------------------------------------------------
     // Mouse, Drag-Reorder & Drop-Pin Handlers
     // ------------------------------------------------------------------------
-    fn dock_hit_index(&self, lx: f32) -> Option<isize> {
-        let hit = dock_hit_index_for_geom(&self.geom, self.display.scale, self.items.len(), lx)?;
-        Some(if hit < 0 { hit } else { hit + self.first_dock_app as isize })
+    fn dock_hit_index(&self, lx: f32) -> isize {
+        let hit = dock_hit_index_for_geom(&self.geom, self.display.scale, self.items.len(), lx);
+        if hit < 0 { hit } else { hit + self.first_dock_app as isize }
     }
 
     fn change_dock_page(&mut self, forward: bool) {
@@ -4729,7 +4736,7 @@ impl App {
             (false, 0) => last,
             (false, start) => start.saturating_sub(visible),
         };
-        self.dock_hover_idx = self.dock_cursor.and_then(|(x, _)| self.dock_hit_index(x));
+        self.dock_hover_idx = self.dock_cursor.map(|(x, _)| self.dock_hit_index(x));
         self.dock_hover_since = Instant::now();
         self.dock_dirty = true;
         self.ensure_anim_timer();
@@ -4774,7 +4781,7 @@ impl App {
             }
         }
 
-        let idx = self.dock_hit_index(x);
+        let idx = Some(self.dock_hit_index(x));
         if idx != self.dock_hover_idx {
             self.dock_hover_idx = idx;
             self.dock_hover_since = Instant::now();
@@ -4813,7 +4820,7 @@ impl App {
     }
 
     fn on_dock_left_down(&mut self, x: f32) {
-        self.dock_pressed_idx = self.dock_hit_index(x);
+        self.dock_pressed_idx = Some(self.dock_hit_index(x));
         self.dock_press_x = x;
         self.dock_dragging = false;
         unsafe {
@@ -4849,7 +4856,9 @@ impl App {
             let to = self.drag_target_idx;
             if from < self.items.len() && to < self.items.len() {
                 // Dragging an unpinned running app automatically pins it at the new position
-                self.items[from].pinned = true;
+                if let Some(it) = self.items.get_mut(from) {
+                    it.pinned = true;
+                }
                 reorder_vec(&mut self.items, from, to);
                 self.persist_pinned_order();
             }
@@ -4868,24 +4877,24 @@ impl App {
 
         self.close_flyout();
         self.close_winlist();
-        let target_idx = pressed.or_else(|| self.dock_hit_index(x));
+        let target_idx = pressed.unwrap_or_else(|| self.dock_hit_index(x));
         match target_idx {
-            Some(DOCK_IDX_START) => shell::open_native_start_menu(),
-            Some(DOCK_IDX_TRASH) => launch_macexplorer_recycle_bin(),
-            Some(DOCK_IDX_MORE) => self.change_dock_page(true),
-            Some(i) if i >= 0 && (i as usize) < self.items.len() => {
-                let it = &self.items[i as usize];
-                if it.windows.len() >= 2 {
-                    if let Some(h) = pick_cycle_window(&it.windows) {
-                        shell::focus_window_reliable(h);
+            DOCK_IDX_START => shell::open_native_start_menu(),
+            DOCK_IDX_TRASH => launch_macexplorer_recycle_bin(),
+            DOCK_IDX_MORE => self.change_dock_page(true),
+            i => {
+                if let Some(it) = usize::try_from(i).ok().and_then(|idx| self.items.get(idx)) {
+                    if it.windows.len() >= 2 {
+                        if let Some(h) = pick_cycle_window(&it.windows) {
+                            shell::focus_window_reliable(h);
+                        }
+                    } else if let Some(h) = it.primary_hwnd() {
+                        shell::focus_or_toggle_minimize(h);
+                    } else {
+                        launch_dock_target(&it.target);
                     }
-                } else if let Some(h) = it.primary_hwnd() {
-                    shell::focus_or_toggle_minimize(h);
-                } else {
-                    launch_dock_target(&it.target);
                 }
             }
-            _ => {}
         }
 
         // Immediately check if cursor has already left or re-arm hover guard so nothing can ever stick
@@ -4929,7 +4938,7 @@ impl App {
         }
 
         // Dropped directly onto the rightmost Recycle Bin icon -> move files/folders to Recycle Bin.
-        if has_pt && self.dock_hit_index(pt.x as f32) == Some(DOCK_IDX_TRASH) {
+        if has_pt && self.dock_hit_index(pt.x as f32) == DOCK_IDX_TRASH {
             if let Err(message) = shell::move_paths_to_recycle_bin(self.ctrl_hwnd, &dropped_paths) {
                 takeover::show_error_dialog("回收站", &message);
             }
@@ -4982,7 +4991,7 @@ impl App {
 
     fn on_dock_right_click(&mut self, x: f32) {
         self.close_winlist();
-        let idx = self.dock_hit_index(x);
+        let idx = Some(self.dock_hit_index(x));
         // Right-click on Start button -> open matching Liquid Glass Start Menu!
         if idx == Some(DOCK_IDX_START) {
             self.toggle_flyout(OpenFlyout::StartMenu);
@@ -5003,8 +5012,7 @@ impl App {
                 let _ = AppendMenuW(menu, empty_flags, CMD_TRASH_EMPTY as usize, w!("清空回收站"));
                 let _ = AppendMenuW(menu, MF_STRING, CMD_TRASH_NATIVE as usize, w!("打开原生回收站"));
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            } else if let Some(i) = idx.filter(|&i| i >= 0 && (i as usize) < self.items.len()) {
-                let it = &self.items[i as usize];
+            } else if let Some(it) = idx.and_then(|i| usize::try_from(i).ok()).and_then(|i| self.items.get(i)) {
                 let _ = AppendMenuW(menu, MF_STRING, CMD_LAUNCH_NEW as usize, w!("打开新窗口"));
                 let pin_lbl = if it.pinned { w!("从 Dock 取消固定") } else { w!("固定到 Dock") };
                 let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_PIN as usize, pin_lbl);
@@ -5041,15 +5049,16 @@ impl App {
 
             match cmd {
                 CMD_LAUNCH_NEW => {
-                    if let Some(i) = idx.filter(|&i| i >= 0 && (i as usize) < self.items.len()) {
-                        launch_dock_target(&self.items[i as usize].target);
+                    if let Some(it) = idx.and_then(|i| usize::try_from(i).ok()).and_then(|i| self.items.get(i)) {
+                        launch_dock_target(&it.target);
                     }
                 }
                 CMD_TOGGLE_PIN => {
-                    if let Some(i) = idx.filter(|&i| i >= 0 && (i as usize) < self.items.len()) {
-                        let key = self.items[i as usize].key.clone();
-                        let target = self.items[i as usize].target.clone();
-                        if self.items[i as usize].pinned {
+                    if let Some(it) = idx.and_then(|i| usize::try_from(i).ok()).and_then(|i| self.items.get(i)) {
+                        let key = it.key.clone();
+                        let target = it.target.clone();
+                        let was_pinned = it.pinned;
+                        if was_pinned {
                             self.cfg.pinned.retain(|p| shell::app_identity_key(p) != key);
                         } else {
                             self.cfg.pinned.push(target);
@@ -5060,8 +5069,8 @@ impl App {
                     }
                 }
                 CMD_CLOSE_WIN => {
-                    if let Some(i) = idx.filter(|&i| i >= 0 && (i as usize) < self.items.len()) {
-                        let hwnds: Vec<HWND> = self.items[i as usize].windows.iter().map(|w| w.hwnd).collect();
+                    if let Some(it) = idx.and_then(|i| usize::try_from(i).ok()).and_then(|i| self.items.get(i)) {
+                        let hwnds: Vec<HWND> = it.windows.iter().map(|w| w.hwnd).collect();
                         for h in hwnds {
                             shell::close_window(h);
                         }
@@ -7017,21 +7026,24 @@ fn find_macexplorer_exe() -> Option<std::path::PathBuf> {
     )
 }
 
-fn dock_hit_index_for_geom(geom: &BarGeometry, dpi: f32, item_count: usize, lx: f32) -> Option<isize> {
+fn dock_hit_index_for_geom(geom: &BarGeometry, dpi: f32, item_count: usize, lx: f32) -> isize {
     let pad_x = geom.pad_x_dip * dpi;
     let stride = (geom.slot_dip + geom.gap_dip) * dpi;
+    if !stride.is_finite() || stride <= 0.0 || !lx.is_finite() {
+        return DOCK_IDX_START;
+    }
     let has_more = item_count > geom.visible_apps;
     let total = 2 + geom.visible_apps + usize::from(has_more);
     let raw = ((lx - pad_x + geom.gap_dip * dpi * 0.5) / stride).floor() as isize;
     let slot = raw.clamp(0, total as isize - 1);
     if slot == 0 {
-        Some(DOCK_IDX_START)
+        DOCK_IDX_START
     } else if slot == total as isize - 1 {
-        Some(DOCK_IDX_TRASH)
+        DOCK_IDX_TRASH
     } else if has_more && slot == total as isize - 2 {
-        Some(DOCK_IDX_MORE)
+        DOCK_IDX_MORE
     } else {
-        Some(slot - 1)
+        slot - 1
     }
 }
 
@@ -7218,8 +7230,9 @@ fn main() {
         .iter()
         .position(|a| a == "--generate-ifeo-recovery" || a.starts_with("--generate-ifeo-recovery="))
     {
-        let custom_out = args[pos]
-            .strip_prefix("--generate-ifeo-recovery=")
+        let custom_out = args
+            .get(pos)
+            .and_then(|a| a.strip_prefix("--generate-ifeo-recovery="))
             .map(std::path::PathBuf::from)
             .or_else(|| {
                 args.get(pos + 1)
@@ -7395,7 +7408,7 @@ mod tests {
         std::fs::write(&colocated, b"old").unwrap();
         assert_eq!(
             find_companion_exe_in(&dock_dir, None, "MacExplorer", &["MacExplorer.exe"]),
-            Some(colocated.clone())
+            Some(colocated)
         );
 
         // Standalone sibling dir takes precedence so Explorer can update independently of MacDock.
@@ -7435,13 +7448,13 @@ mod tests {
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         let g = compute_bar_geometry(mon, 1.0, 4, 204.0);
         let stride = g.slot_dip + g.gap_dip;
-        assert_eq!(dock_hit_index_for_geom(&g, 1.0, 4, g.pad_x_dip + g.slot_dip * 0.5), Some(DOCK_IDX_START));
+        assert_eq!(dock_hit_index_for_geom(&g, 1.0, 4, g.pad_x_dip + g.slot_dip * 0.5), DOCK_IDX_START);
         for i in 0..4isize {
             let cx = g.pad_x_dip + (i + 1) as f32 * stride + g.slot_dip * 0.5;
-            assert_eq!(dock_hit_index_for_geom(&g, 1.0, 4, cx), Some(i));
+            assert_eq!(dock_hit_index_for_geom(&g, 1.0, 4, cx), i);
         }
         let trash_cx = g.pad_x_dip + 5.0 * stride + g.slot_dip * 0.5;
-        assert_eq!(dock_hit_index_for_geom(&g, 1.0, 4, trash_cx), Some(DOCK_IDX_TRASH));
+        assert_eq!(dock_hit_index_for_geom(&g, 1.0, 4, trash_cx), DOCK_IDX_TRASH);
     }
 
     #[test]
@@ -7479,8 +7492,8 @@ mod tests {
             let more = center(g.visible_apps + 1);
             let trash = center(g.visible_apps + 2);
             assert!(trash < (g.dock_rect.right - g.dock_rect.left) as f32);
-            assert_eq!(dock_hit_index_for_geom(&g, scale, count, more), Some(DOCK_IDX_MORE));
-            assert_eq!(dock_hit_index_for_geom(&g, scale, count, trash), Some(DOCK_IDX_TRASH));
+            assert_eq!(dock_hit_index_for_geom(&g, scale, count, more), DOCK_IDX_MORE);
+            assert_eq!(dock_hit_index_for_geom(&g, scale, count, trash), DOCK_IDX_TRASH);
         }
     }
 

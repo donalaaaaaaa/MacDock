@@ -665,11 +665,10 @@ fn classify_bt_device(name: &str, id: &str) -> BtCategory {
 fn extract_bt_mac_hex(s: &str) -> Option<String> {
     let lower = s.to_ascii_lowercase();
     // Match `dev_f17cb14bab40` or 12 consecutive hex digits (e.g. `f1:7c:b1:4b:ab:40` stripped)
-    if let Some(pos) = lower.find("dev_") {
-        let rest = &lower[pos + 4..];
-        let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
-        if hex.len() >= 12 {
-            return Some(hex[..12].to_string());
+    if let Some((_, rest)) = lower.split_once("dev_") {
+        let hex: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).take(12).collect();
+        if hex.len() == 12 {
+            return Some(hex);
         }
     }
     // Match colon-separated MAC like `f1:7c:b1:4b:ab:40` in WinRT DeviceInformation.Id
@@ -1353,8 +1352,14 @@ mod tests {
             extract_bt_mac_hex("BluetoothLE#BluetoothLEa0:b1:c2:d3:e4:f5-f1:7c:b1:4b:ab:40"),
             Some("f17cb14bab40".to_string())
         );
-        // Must never panic on multibyte UTF-8 characters adjacent to colons
+        // Must never panic on multibyte UTF-8 characters adjacent to colons or dev_
         assert_eq!(extract_bt_mac_hex("蓝牙:耳机:测试:中文:设备:名称"), None);
+        assert_eq!(extract_bt_mac_hex("蓝牙_DEV_中文🚀耳机"), None);
+        assert_eq!(extract_bt_mac_hex("蓝牙_dev_a1b2c3"), None);
+        assert_eq!(
+            extract_bt_mac_hex("蓝牙🚀_DEV_F17CB14BAB40Extra99_耳机"),
+            Some("f17cb14bab40".to_string())
+        );
         assert_eq!(
             extract_bt_mac_hex("蓝牙-f1:7c:b1:4b:ab:40-耳机"),
             Some("f17cb14bab40".to_string())

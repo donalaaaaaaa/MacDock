@@ -62,11 +62,26 @@ impl VirtualViewport {
     }
 
     fn content_height(&self) -> f32 {
-        self.total_rows as f32 * self.safe_row_height()
+        let h = (self.total_rows as f64) * (self.safe_row_height() as f64);
+        if h.is_finite() {
+            h.clamp(0.0, f32::MAX as f64) as f32
+        } else {
+            f32::MAX
+        }
     }
 
     pub fn max_scroll(&self) -> f32 {
-        (self.content_height() - self.safe_viewport_height()).max(0.0)
+        ((self.content_height() as f64) - (self.safe_viewport_height() as f64))
+            .clamp(0.0, f32::MAX as f64) as f32
+    }
+
+    #[inline]
+    fn clamped_scroll(&self) -> f32 {
+        if self.scroll_y.is_finite() {
+            self.scroll_y.clamp(0.0, self.max_scroll())
+        } else {
+            0.0
+        }
     }
 
     pub fn set_scroll(&mut self, y: f32) {
@@ -78,46 +93,45 @@ impl VirtualViewport {
         if !delta_y.is_finite() {
             return;
         }
-        let cur = if self.scroll_y.is_finite() { self.scroll_y } else { 0.0 };
-        self.set_scroll(cur + delta_y);
+        let next = (self.clamped_scroll() as f64) + (delta_y as f64);
+        self.set_scroll(next.clamp(0.0, f32::MAX as f64) as f32);
     }
 
     pub fn ensure_row_visible(&mut self, row: usize) {
         if row >= self.total_rows {
             return;
         }
-        let rh = self.safe_row_height();
-        let vh = self.safe_viewport_height();
-        let top = row as f32 * rh;
+        let rh = self.safe_row_height() as f64;
+        let vh = self.safe_viewport_height() as f64;
+        let top = (row as f64) * rh;
         let bottom = top + rh;
-        let cur = if self.scroll_y.is_finite() { self.scroll_y } else { 0.0 };
+        let cur = self.clamped_scroll() as f64;
         if top < cur {
-            self.set_scroll(top);
+            self.set_scroll(top.clamp(0.0, f32::MAX as f64) as f32);
         } else if bottom > cur + vh {
-            self.set_scroll(bottom - vh);
+            self.set_scroll((bottom - vh).clamp(0.0, f32::MAX as f64) as f32);
         }
     }
 
     /// Compute the half-open `[first, end)` slice of rows that intersect the viewport (+ overscan).
     pub fn visible_rows(&self) -> VisibleRows {
-        let vh = self.safe_viewport_height();
+        let vh = self.safe_viewport_height() as f64;
         if self.total_rows == 0 || vh <= 0.0 {
             return VisibleRows { first: 0, end: 0 };
         }
-        let rh = self.safe_row_height();
-        let raw_scroll = if self.scroll_y.is_finite() { self.scroll_y } else { 0.0 };
-        let clamped_scroll = raw_scroll.clamp(0.0, self.max_scroll());
-        let first_raw = (clamped_scroll / rh).floor().max(0.0) as usize;
-        let last_raw = ((clamped_scroll + vh) / rh).ceil().max(0.0) as usize;
-        let first = first_raw.saturating_sub(self.overscan_rows).min(self.total_rows);
+        let rh = self.safe_row_height() as f64;
+        let clamped_scroll = self.clamped_scroll() as f64;
+        let first_raw = (clamped_scroll / rh).floor().clamp(0.0, self.total_rows as f64) as usize;
+        let last_raw = ((clamped_scroll + vh) / rh).ceil().clamp(0.0, self.total_rows as f64) as usize;
         let end = last_raw.saturating_add(self.overscan_rows).min(self.total_rows);
+        let first = first_raw.saturating_sub(self.overscan_rows).min(end);
         VisibleRows { first, end }
     }
 
     /// Local Y pixel coordinate (relative to viewport top) of `row`.
     pub fn row_y(&self, row: usize) -> f32 {
-        let cur = if self.scroll_y.is_finite() { self.scroll_y } else { 0.0 };
-        row as f32 * self.safe_row_height() - cur
+        let cur = self.clamped_scroll() as f64;
+        ((row as f64) * (self.safe_row_height() as f64) - cur).clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
     }
 
     /// Map a viewport-local Y coordinate in `[0, viewport_height)` to a row index.
@@ -126,12 +140,15 @@ impl VirtualViewport {
         if !local_y.is_finite() || local_y < 0.0 || local_y >= vh || self.total_rows == 0 {
             return None;
         }
-        let raw_scroll = if self.scroll_y.is_finite() { self.scroll_y } else { 0.0 };
-        let abs_y = local_y + raw_scroll.clamp(0.0, self.max_scroll());
+        let abs_y = (local_y as f64) + (self.clamped_scroll() as f64);
         if !abs_y.is_finite() || abs_y < 0.0 {
             return None;
         }
-        let idx = (abs_y / self.safe_row_height()).floor() as usize;
+        let idx = (abs_y / (self.safe_row_height() as f64)).floor();
+        if !idx.is_finite() || idx < 0.0 || idx >= self.total_rows as f64 {
+            return None;
+        }
+        let idx = idx as usize;
         (idx < self.total_rows).then_some(idx)
     }
 
@@ -143,15 +160,15 @@ impl VirtualViewport {
             return None;
         }
         let ratio = (vh / content).clamp(0.0, 1.0);
-        let thumb_h = (track_height * ratio).max(min_thumb_h.max(0.0).min(track_height));
+        let thumb_h = (track_height * ratio).max(min_thumb_h.clamp(0.0, track_height));
         let max_s = self.max_scroll();
-        let raw_scroll = if self.scroll_y.is_finite() { self.scroll_y } else { 0.0 };
+        let cur = self.clamped_scroll();
         let frac = if max_s > 0.0 {
-            (raw_scroll / max_s).clamp(0.0, 1.0)
+            (cur / max_s).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let thumb_y = frac * (track_height - thumb_h);
+        let thumb_y = (frac * (track_height - thumb_h).max(0.0)).max(0.0);
         Some((thumb_y, thumb_h))
     }
 }
@@ -211,5 +228,35 @@ mod tests {
         assert_eq!(vp.scroll_y, 0.0);
         assert!(vp.visible_rows().is_empty());
         assert!(vp.hit_test(10.0).is_none());
+    }
+
+    #[test]
+    fn viewport_handles_negative_scroll_infinity_and_usize_overflow_bounds() {
+        let mut vp = VirtualViewport::new(usize::MAX, 1e30, 500.0);
+        vp.overscan_rows = usize::MAX;
+        assert!(vp.max_scroll().is_finite());
+        let vis = vp.visible_rows();
+        assert!(vis.first <= vis.end && vis.end <= vp.total_rows);
+
+        // Negative and non-finite direct scroll_y mutations are clamped cleanly
+        let mut vp2 = VirtualViewport::new(50, -10.0, 100.0);
+        vp2.scroll_y = -250.0;
+        assert_eq!(vp2.row_y(0), 0.0);
+        assert_eq!(vp2.hit_test(0.0), Some(0));
+        vp2.scroll_by(f32::INFINITY);
+        assert_eq!(vp2.scroll_y, -250.0); // non-finite delta is ignored
+        vp2.scroll_by(10.0);
+        assert!(vp2.scroll_y.is_finite() && vp2.scroll_y >= 0.0);
+
+        vp2.scroll_y = f32::NEG_INFINITY;
+        vp2.ensure_row_visible(0);
+        assert_eq!(vp2.visible_rows().first, 0);
+        let thumb = vp2.scrollbar_thumb(100.0, 200.0);
+        assert!(thumb.is_none() || thumb.is_some_and(|(y, h)| y.is_finite() && y >= 0.0 && h <= 100.0));
+
+        // Zero / negative / infinite viewport_height
+        let vp3 = VirtualViewport::new(100, 24.0, f32::INFINITY);
+        assert!(vp3.visible_rows().is_empty());
+        assert_eq!(vp3.hit_test(10.0), None);
     }
 }

@@ -395,35 +395,45 @@ fn is_safe_xml_char(ch: char) -> bool {
 fn decode_xml_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len().min(MAX_TOAST_XML_BYTES));
     let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
+    while let Some((before, after)) = rest.split_once('&') {
+        out.push_str(before);
         // Bound `;` search to MAX_XML_ENTITY_BYTES to prevent O(N^2) DoS on `&`-flooded payloads.
         // Searching raw bytes for ASCII `;` always yields a valid UTF-8 char boundary.
-        if let Some(semi) = after.as_bytes().iter().take(MAX_XML_ENTITY_BYTES).position(|&b| b == b';') {
-            let ent = &after[..semi];
+        let bounded_semi = after
+            .as_bytes()
+            .iter()
+            .take(MAX_XML_ENTITY_BYTES)
+            .position(|&b| b == b';');
+        if let Some((ent, tail)) = bounded_semi.and_then(|semi| {
+            let ent = after.get(..semi)?;
+            let tail = after.get(semi + 1..)?;
+            Some((ent, tail))
+        }) {
             let decoded_char = match ent {
                 "lt" => Some('<'),
                 "gt" => Some('>'),
                 "quot" => Some('"'),
                 "apos" => Some('\''),
                 "amp" => Some('&'),
-                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    u32::from_str_radix(&ent[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                        .filter(|&c| is_safe_xml_char(c))
+                _ => {
+                    if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                        u32::from_str_radix(hex, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .filter(|&c| is_safe_xml_char(c))
+                    } else if let Some(dec) = ent.strip_prefix('#') {
+                        dec.parse::<u32>()
+                            .ok()
+                            .and_then(char::from_u32)
+                            .filter(|&c| is_safe_xml_char(c))
+                    } else {
+                        None
+                    }
                 }
-                _ if ent.starts_with('#') => ent[1..]
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32)
-                    .filter(|&c| is_safe_xml_char(c)),
-                _ => None,
             };
             if let Some(ch) = decoded_char {
                 out.push(ch);
-                rest = &after[semi + 1..];
+                rest = tail;
                 continue;
             }
         }
@@ -470,7 +480,7 @@ fn cap_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    &s[..end]
+    s.get(..end).unwrap_or("")
 }
 
 fn parse_toast_text_nodes(xml: &str) -> Vec<String> {
@@ -489,7 +499,9 @@ fn parse_toast_text_nodes(xml: &str) -> Vec<String> {
         let Some((gt_idx, self_closing)) = find_tag_close(part) else {
             break;
         };
-        let after_open = &part[gt_idx + 1..];
+        let Some(after_open) = part.get(gt_idx + 1..) else {
+            break;
+        };
         if self_closing {
             rest = after_open;
             continue;
@@ -1047,5 +1059,28 @@ mod tests {
         // build_month_grid clamps invalid month without underflow panic
         let grid = build_month_grid(2026, 0, 2026, 1, 1);
         assert_eq!(grid.len(), 42);
+    }
+
+    #[test]
+    fn xml_entities_and_prefix_cap_handle_multibyte_chinese_and_emoji() {
+        // Multi-byte Chinese + emoji with named, hex, and decimal entities
+        assert_eq!(
+            decode_xml_entities("你好&amp;世界 &#x1F680; &#20013;&lt;测试&gt;&quot;🎉&quot;"),
+            "你好&世界 🚀 中<测试>\"🎉\""
+        );
+        // Unterminated / unknown entities adjacent to multi-byte UTF-8
+        assert_eq!(decode_xml_entities("前&中文;后&未闭合🚀"), "前&中文;后&未闭合🚀");
+        // cap_utf8_prefix cuts cleanly before mid-character boundaries
+        assert_eq!(cap_utf8_prefix("中文🚀测试", 0), "");
+        assert_eq!(cap_utf8_prefix("中文🚀测试", 2), "");
+        assert_eq!(cap_utf8_prefix("中文🚀测试", 3), "中");
+        assert_eq!(cap_utf8_prefix("中文🚀测试", 7), "中文");
+        assert_eq!(cap_utf8_prefix("中文🚀测试", 10), "中文🚀");
+        // Toast XML with multi-byte attribute values and emoji text
+        let xml = r#"<toast><visual><binding><text hint="中文>测试">新消息 🎉 &amp; 提醒</text><text><![CDATA[原生<中文>🚀]]></text></binding></visual></toast>"#;
+        assert_eq!(
+            parse_toast_text_nodes(xml),
+            vec!["新消息 🎉 & 提醒", "原生<中文>🚀"]
+        );
     }
 }
