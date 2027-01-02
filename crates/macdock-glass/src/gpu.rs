@@ -155,7 +155,7 @@ fn shared_core() -> windows::core::Result<GpuCore> {
     Ok(core)
 }
 
-pub fn shared_d3d() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
+fn shared_d3d() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let core = shared_core()?;
     Ok((core.dev, core.ctx))
 }
@@ -521,7 +521,7 @@ impl SharedBackdrop {
         })
     }
 
-    pub fn matches_device(&self, dev: &ID3D11Device) -> bool {
+    fn matches_device(&self, dev: &ID3D11Device) -> bool {
         self.dev == *dev
     }
 
@@ -904,7 +904,7 @@ impl GlassSurface {
     }
 
     /// Draw an analytically anti-aliased rounded-cap line segment at any angle (zero extra shaders).
-    pub fn push_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4]) {
+    fn push_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: [f32; 4]) {
         if !x0.is_finite()
             || !y0.is_finite()
             || !x1.is_finite()
@@ -967,13 +967,6 @@ impl GlassSurface {
                 count: 6,
                 scissor: cur_scissor,
             }),
-        }
-    }
-
-    /// Draw a multi-segment anti-aliased polyline (for real-time Task Manager telemetry graphs).
-    pub fn push_polyline(&mut self, pts: &[(f32, f32)], thickness: f32, color: [f32; 4]) {
-        for pair in pts.windows(2) {
-            self.push_line(pair[0].0, pair[0].1, pair[1].0, pair[1].1, thickness, color);
         }
     }
 

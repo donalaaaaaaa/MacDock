@@ -259,7 +259,7 @@ fn primary_monitor_info(mon: RECT) -> Option<(HMONITOR, RECT)> {
     }
 }
 
-pub fn primary_work_area(mon: RECT) -> Option<RECT> {
+fn primary_work_area(mon: RECT) -> Option<RECT> {
     primary_monitor_info(mon).map(|(_, work)| work)
 }
 

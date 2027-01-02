@@ -172,7 +172,7 @@ pub fn clear_audio_cache() {
     });
 }
 
-pub fn read_volume() -> (f32, bool) {
+fn read_volume() -> (f32, bool) {
     let try_read = |force| {
         with_audio_endpoint(force, |ep| unsafe {
             let vol = ep.GetMasterVolumeLevelScalar().ok()?.clamp(0.0, 1.0);
@@ -220,7 +220,7 @@ pub fn toggle_mute() -> (f32, bool) {
 
 // ---- Power & Battery
 
-pub fn read_battery() -> (Option<u8>, bool) {
+fn read_battery() -> (Option<u8>, bool) {
     let mut ps = SYSTEM_POWER_STATUS::default();
     if unsafe { GetSystemPowerStatus(&mut ps) }.is_err() {
         return (None, false);
@@ -290,7 +290,7 @@ impl Drop for WlanNotifGuard {
     }
 }
 
-pub fn read_wifi_connection() -> (bool, String) {
+fn read_wifi_connection() -> (bool, String) {
     let Some(client) = WlanHandleGuard::open() else {
         return (false, "未连接".to_string());
     };
@@ -587,7 +587,7 @@ fn find_radio(kind: RadioKind) -> Option<Radio> {
         .find(|r| r.Kind().is_ok_and(|k| k == kind))
 }
 
-pub fn read_radio_on(kind: RadioKind) -> Option<bool> {
+fn read_radio_on(kind: RadioKind) -> Option<bool> {
     let r = find_radio(kind)?;
     Some(r.State().ok() == Some(RadioState::On))
 }
@@ -1133,7 +1133,7 @@ static POWRPROF_FNS: LazyLock<(Option<GetOverlayFn>, Option<SetOverlayFn>)> = La
     (get_fn, set_fn)
 });
 
-pub fn read_power_saver() -> bool {
+fn read_power_saver() -> bool {
     let Some(get_fn) = POWRPROF_FNS.0 else {
         return false;
     };
@@ -1157,7 +1157,7 @@ pub fn set_power_saver(on: bool) {
 
 const THEME_KEY: windows::core::PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
 
-pub fn read_dark_mode() -> bool {
+fn read_dark_mode() -> bool {
     unsafe {
         let mut hk = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, THEME_KEY, 0, KEY_READ, &mut hk).is_err() {

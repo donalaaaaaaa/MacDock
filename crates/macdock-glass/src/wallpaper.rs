@@ -473,7 +473,7 @@ fn downsample_pixmap_box(src: &Pixmap, tw: u32, th: u32) -> Option<Pixmap> {
 
 /// Fast O(1)-per-pixel 3-pass separable box blur (approximates true Gaussian blur cleanly)
 /// so sharp behind-window text refracts smoothly through Liquid Glass with zero ghosting or banding.
-pub fn blur_pixmap_separable(pm: &mut Pixmap, radius: usize) {
+fn blur_pixmap_separable(pm: &mut Pixmap, radius: usize) {
     let w = pm.width() as usize;
     let h = pm.height() as usize;
     if radius == 0 || w < 2 || h < 2 {
@@ -545,7 +545,7 @@ pub fn blur_pixmap_separable(pm: &mut Pixmap, radius: usize) {
 
 /// Desaturate a `Pixmap` toward neutral Rec.709 luminance by `amount` (`0.0` = unchanged, `1.0` = grayscale).
 /// Preserves alpha and luminance so large frosted-glass windows stay visually clean over colorful wallpapers.
-pub fn desaturate_pixmap(pm: &mut Pixmap, amount: f32) {
+fn desaturate_pixmap(pm: &mut Pixmap, amount: f32) {
     let amt = amount.clamp(0.0, 1.0);
     if amt <= 0.0 {
         return;

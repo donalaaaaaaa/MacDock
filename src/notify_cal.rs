@@ -105,7 +105,7 @@ impl DismissStore {
 
 static DISMISSED: LazyLock<Mutex<DismissStore>> = LazyLock::new(|| Mutex::new(DismissStore::load()));
 
-pub fn now_filetime() -> i64 {
+fn now_filetime() -> i64 {
     let ft = unsafe { GetSystemTimeAsFileTime() };
     ((ft.dwHighDateTime as i64) << 32) | (ft.dwLowDateTime as u32 as i64)
 }
@@ -385,7 +385,7 @@ fn find_tag_close(s: &str) -> Option<(usize, bool)> {
     None
 }
 
-pub fn parse_toast_text_nodes(xml: &str) -> Vec<String> {
+fn parse_toast_text_nodes(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = xml;
     while let Some((_, part)) = rest.split_once("<text") {
@@ -655,11 +655,11 @@ pub fn weekday_zh(dow: u16) -> &'static str {
     }
 }
 
-pub fn is_leap_year(y: i32) -> bool {
+fn is_leap_year(y: i32) -> bool {
     (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
 }
 
-pub fn days_in_month(y: i32, m: u32) -> u32 {
+fn days_in_month(y: i32, m: u32) -> u32 {
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
@@ -669,7 +669,7 @@ pub fn days_in_month(y: i32, m: u32) -> u32 {
 }
 
 /// Sakamoto's algorithm: returns 0 = Monday .. 6 = Sunday.
-pub fn weekday_mon0(y: i32, m: u32, d: u32) -> u32 {
+fn weekday_mon0(y: i32, m: u32, d: u32) -> u32 {
     const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
     let y = if m < 3 { y - 1 } else { y };
     let sun0 = (y + y / 4 - y / 100 + y / 400 + T[(m.clamp(1, 12) - 1) as usize] + d as i32).rem_euclid(7);
