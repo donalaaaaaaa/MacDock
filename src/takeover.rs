@@ -383,8 +383,10 @@ fn run_elevated_self(params: &str) -> Result<(), String> {
     };
 
     unsafe {
-        if ShellExecuteExW(&mut sei).is_err() {
-            let err = GetLastError().0;
+        if let Err(e) = ShellExecuteExW(&mut sei) {
+            let err = windows::Win32::Foundation::WIN32_ERROR::from_error(&e)
+                .map(|w| w.0)
+                .unwrap_or_else(|| GetLastError().0);
             if err == ERROR_CANCELLED {
                 return Err("已取消管理员授权 (UAC)".into());
             }
@@ -1275,50 +1277,65 @@ pub fn handle_menu_cmd(cmd: u32) -> bool {
             };
             let currently_on = macdock_ipc::ifeo::is_taskmgr_ifeo_enabled();
             // Run on a worker thread so the Dock message loop never freezes while UAC is displayed.
-            std::thread::spawn(move || {
-                let _guard = guard;
-                let res = if currently_on {
-                    disable_ifeo_flow(None, true).map(|_| ())
-                } else {
-                    enable_ifeo_flow(None, None, None, true)
-                };
-                if let Err(e) = res {
-                    show_error_dialog("任务管理器 L2 接管", &e);
-                }
-            });
+            if let Err(e) = std::thread::Builder::new()
+                .name("winbar-takeover-ifeo".into())
+                .spawn(move || {
+                    let _guard = guard;
+                    let res = if currently_on {
+                        disable_ifeo_flow(None, true).map(|_| ())
+                    } else {
+                        enable_ifeo_flow(None, None, None, true)
+                    };
+                    if let Err(e) = res {
+                        show_error_dialog("任务管理器 L2 接管", &e);
+                    }
+                })
+            {
+                show_error_dialog("任务管理器 L2 接管", &format!("无法启动后台线程: {e}"));
+            }
             true
         }
         CMD_SYNC_IFEO_FILES => {
             let Some(guard) = try_begin_takeover_op() else {
                 return true;
             };
-            std::thread::spawn(move || {
-                let _guard = guard;
-                if let Err(e) = enable_ifeo_flow(None, None, None, true) {
-                    show_error_dialog("同步任务管理器 IFEO 副本", &e);
-                }
-            });
+            if let Err(e) = std::thread::Builder::new()
+                .name("winbar-sync-ifeo".into())
+                .spawn(move || {
+                    let _guard = guard;
+                    if let Err(e) = enable_ifeo_flow(None, None, None, true) {
+                        show_error_dialog("同步任务管理器 IFEO 副本", &e);
+                    }
+                })
+            {
+                show_error_dialog("同步任务管理器 IFEO 副本", &format!("无法启动后台线程: {e}"));
+            }
             true
         }
         CMD_SYNC_NILESOFT => {
             let Some(guard) = try_begin_takeover_op() else {
                 return true;
             };
-            std::thread::spawn(move || {
-                let _guard = guard;
-                match sync_nilesoft_presets_flow(None, None, true) {
-                    Ok(dir) => {
-                        show_info_dialog(
-                            "Nilesoft 右键暗玻璃预设",
-                            &format!(
-                                "已同步暗玻璃右键预设到：\n{}\n\n原配置已备份为 *.nss.macdock.bak；如菜单未立即刷新，请按 Ctrl + 右键重载。",
-                                dir.display()
-                            ),
-                        );
+            if let Err(e) = std::thread::Builder::new()
+                .name("winbar-sync-nilesoft".into())
+                .spawn(move || {
+                    let _guard = guard;
+                    match sync_nilesoft_presets_flow(None, None, true) {
+                        Ok(dir) => {
+                            show_info_dialog(
+                                "Nilesoft 右键暗玻璃预设",
+                                &format!(
+                                    "已同步暗玻璃右键预设到：\n{}\n\n原配置已备份为 *.nss.macdock.bak；如菜单未立即刷新，请按 Ctrl + 右键重载。",
+                                    dir.display()
+                                ),
+                            );
+                        }
+                        Err(e) => show_error_dialog("同步 Nilesoft 右键预设", &e),
                     }
-                    Err(e) => show_error_dialog("同步 Nilesoft 右键预设", &e),
-                }
-            });
+                })
+            {
+                show_error_dialog("同步 Nilesoft 右键预设", &format!("无法启动后台线程: {e}"));
+            }
             true
         }
         CMD_TOGGLE_EXPLORER_L2 => {

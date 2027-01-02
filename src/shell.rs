@@ -1619,7 +1619,7 @@ mod tests {
 
     #[test]
     fn explorer_shortcuts_keep_their_specific_target_even_with_an_explorer_aumid() {
-        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, IPersistFile, COINIT_APARTMENTTHREADED};
+        use windows::Win32::System::Com::IPersistFile;
         use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
         let dir = std::env::temp_dir().join(format!("macdock_links_{}", std::process::id()));
@@ -1627,7 +1627,7 @@ mod tests {
         let explorer = system_root_exe("explorer.exe");
         let other = dir.join("explorer.exe");
         std::fs::write(&other, []).unwrap();
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let _com = crate::sysctl::ComGuard::init_sta();
         assert!(!is_windows_explorer_target(dir.join("missing.lnk").to_str().unwrap()));
         for (name, target, args, expected) in [
             ("plain.lnk", explorer.as_str(), "", true),
@@ -1655,7 +1655,7 @@ mod tests {
                 assert_eq!(normalize_shortcut_target(path), path);
             }
         }
-        unsafe { CoUninitialize() };
+        drop(_com);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

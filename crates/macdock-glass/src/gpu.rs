@@ -150,10 +150,8 @@ fn evict_stale_for_insert<T>(
 
 #[derive(Clone)]
 struct GpuCore {
-    dev: ID3D11Device,
-    ctx: ID3D11DeviceContext,
-    factory: IDXGIFactory2,
-    dcomp: IDCompositionDevice,
+    // Child resources declared before ctx/dev/factory/dcomp so Rust's top-down field
+    // drop order releases child COM objects before the owning D3D11 device & DirectComposition device.
     vs_plate: ID3D11VertexShader,
     ps_plate: ID3D11PixelShader,
     vs_sprite: ID3D11VertexShader,
@@ -168,6 +166,10 @@ struct GpuCore {
     raster: ID3D11RasterizerState,
     blend: ID3D11BlendState,
     blend_ct: ID3D11BlendState,
+    dcomp: IDCompositionDevice,
+    factory: IDXGIFactory2,
+    ctx: ID3D11DeviceContext,
+    dev: ID3D11Device,
 }
 
 // D3D11 immediate context has SetMultithreadProtected(true) and IDCompositionDevice is free-threaded.
@@ -213,6 +215,23 @@ fn shared_core() -> windows::core::Result<GpuCore> {
 fn shared_d3d() -> windows::core::Result<(ID3D11Device, ID3D11DeviceContext)> {
     let core = shared_core()?;
     Ok((core.dev, core.ctx))
+}
+
+/// Release the process-wide cached D3D11/DXGI/DirectComposition core.
+/// Call during process shutdown AFTER all `GlassSurface` instances have been dropped and
+/// BEFORE `CoUninitialize()` so COM teardown never races live D3D/DComp interfaces.
+pub fn release_shared_gpu() {
+    let core = {
+        let mut slot = SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    };
+    if let Some(core) = core {
+        unsafe {
+            core.ctx.ClearState();
+            core.ctx.Flush();
+        }
+        drop(core);
+    }
 }
 
 /// Hint the DXGI / D3D11 driver to reclaim idle temporary allocations and staging memory.
