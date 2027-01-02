@@ -305,7 +305,7 @@ impl Config {
         }
     }
 
-    pub fn load_from_path(path: &Path, default_pinned: impl FnOnce() -> Vec<String>) -> Self {
+    fn load_from_path(path: &Path, default_pinned: impl FnOnce() -> Vec<String>) -> Self {
         let mut corrupt_existing = false;
         if let Ok(raw) = read_file_to_string_capped(path, MAX_CONFIG_BYTES) {
             let cleaned = raw.trim_start_matches('\u{feff}');
@@ -354,7 +354,7 @@ impl Config {
         self.save_to_path(&p);
     }
 
-    pub fn save_to_path(&self, path: &Path) {
+    fn save_to_path(&self, path: &Path) {
         let safe_pinned: Vec<&String> = self.pinned.iter().filter(|s| is_safe_pinned_target(s)).collect();
         let val = serde_json::json!({
             "version": CONFIG_VERSION,

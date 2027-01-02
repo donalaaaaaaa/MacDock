@@ -365,7 +365,7 @@ pub fn start(ctrl_hwnd: HWND) {
                 let _ = UnhookWindowsHookEx(hook);
                 return;
             }
-            while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
                 if msg.message == WM_MASK_WIN {
                     send_mask_key();
                     continue;

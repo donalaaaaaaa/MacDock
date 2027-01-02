@@ -6,20 +6,26 @@
 //!   `MacExplorer.exe` via `macdock_ipc::explorer_l2`.
 //! - Right-click submenu (`系统接管`), CLI commands, and emergency full restore.
 
+use std::ffi::c_void;
 use std::fs;
 use std::io::Read;
 use std::mem::size_of;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HWND, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
     GetFileAttributesW, MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
     MOVEFILE_DELAY_UNTIL_REBOOT, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
-use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::Shell::{
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, MessageBoxW, HMENU, MB_ICONERROR, MB_ICONINFORMATION,
     MB_OK, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SW_HIDE,
@@ -27,10 +33,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::{config, find_companion_exe_in, find_macexplorer_exe, find_mactaskmgr_exe};
 
-pub const CMD_TOGGLE_IFEO_L2: u32 = 210;
-pub const CMD_TOGGLE_EXPLORER_L2: u32 = 211;
-pub const CMD_SYNC_IFEO_FILES: u32 = 212;
-pub const CMD_SYNC_NILESOFT: u32 = 213;
+const CMD_TOGGLE_IFEO_L2: u32 = 210;
+const CMD_TOGGLE_EXPLORER_L2: u32 = 211;
+const CMD_SYNC_IFEO_FILES: u32 = 212;
+const CMD_SYNC_NILESOFT: u32 = 213;
 
 const ERROR_CANCELLED: u32 = 1223;
 const IFEO_SUBDIR_NAME: &str = "MacDock";
@@ -62,12 +68,27 @@ extern "system" {
     fn IsUserAnAdmin() -> i32;
 }
 
-pub fn is_elevated() -> bool {
+fn is_elevated() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
 }
 
 fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn strip_verbatim_drive_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 fn is_reparse_point(path: &Path) -> bool {
@@ -76,12 +97,63 @@ fn is_reparse_point(path: &Path) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
 }
 
-pub fn program_files_install_dir() -> PathBuf {
-    let base = std::env::var_os("ProgramW6432")
-        .or_else(|| std::env::var_os("ProgramFiles"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+/// Walk `path` and every ancestor directory above the volume root, returning true if `pred`
+/// matches any component. Used to reject symlinks/junctions anywhere in an ancestor chain.
+fn any_ancestor_matches(path: &Path, mut pred: impl FnMut(&Path) -> bool) -> bool {
+    for anc in path.ancestors() {
+        if anc.file_name().is_none() {
+            break;
+        }
+        if pred(anc) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_reparse_point_ancestor(path: &Path) -> bool {
+    let clean = strip_verbatim_drive_prefix(path);
+    any_ancestor_matches(&clean, is_reparse_point)
+}
+
+fn extract_drive_root(path_str: &str) -> Option<String> {
+    let trimmed = path_str.trim();
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let b = stripped.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Some(format!("{}:\\", (b[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        let path_str = s.filter(|s| !s.is_empty() && !config::is_unc_or_device_path(s))?;
+        let pb = PathBuf::from(path_str);
+        pb.is_absolute().then_some(pb)
+    }
+}
+
+/// Kernel-backed fallback to `<SystemDrive>:\Program Files` without trusting caller-mutable env vars.
+fn system_drive_program_files_fallback() -> PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if n >= 2 && n < buf.len() {
+        let win_dir = String::from_utf16_lossy(&buf[..n]);
+        if let Some(drive) = extract_drive_root(&win_dir) {
+            return PathBuf::from(format!("{drive}Program Files"));
+        }
+    }
+    PathBuf::from(r"C:\Program Files")
+}
+
+fn program_files_install_dir() -> PathBuf {
+    let base = known_folder_path(&FOLDERID_ProgramFiles)
+        .unwrap_or_else(system_drive_program_files_fallback);
     base.join(IFEO_SUBDIR_NAME)
 }
 
@@ -111,13 +183,67 @@ fn find_ifeo_shim_exe_in(
     None
 }
 
-pub fn find_ifeo_shim_exe() -> Option<PathBuf> {
+fn find_ifeo_shim_exe() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let env_ov = std::env::var("MACDOCK_IFEO_SHIM_EXE").ok();
     find_ifeo_shim_exe_in(&dir, env_ov.as_deref(), &program_files_install_dir())
 }
 
-pub fn validate_local_source_exe(path: &Path, expected_file_name: &str) -> Result<PathBuf, String> {
+fn has_pe_mz_header(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && magic == *b"MZ"
+}
+
+fn is_untrusted_shared_dir(parts: &[String]) -> bool {
+    if parts.len() >= 3 && parts[1] == "users" && parts[2] == "public" {
+        return true;
+    }
+    if parts.len() >= 3 && parts[1] == "windows" && parts[2] == "temp" {
+        return true;
+    }
+    parts.iter().skip(1).any(|seg| seg == "temp" || seg == "tmp")
+}
+
+/// Verify that a canonicalized source executable for elevated IFEO promotion resides in a trusted
+/// location: either inside an OS Program Files root or directly co-located with the running
+/// MacDock binary (`<exe_dir>` or `<exe_dir>\MacTaskMgr`) outside shared/temp directories.
+fn is_trusted_ifeo_source_path(
+    canonical_src: &Path,
+    pf_roots: &[PathBuf],
+    trusted_exe_dir: Option<&Path>,
+) -> bool {
+    let Some(src_parts) = normalized_path_components(canonical_src) else {
+        return false;
+    };
+    if is_under_program_files_roots(canonical_src, pf_roots) {
+        return true;
+    }
+    let Some(exe_dir) = trusted_exe_dir else {
+        return false;
+    };
+    let Some(exe_parts) = normalized_path_components(exe_dir) else {
+        return false;
+    };
+    if is_untrusted_shared_dir(&exe_parts) || is_untrusted_shared_dir(&src_parts) {
+        return false;
+    }
+    let parent_parts = &src_parts[..src_parts.len().saturating_sub(1)];
+    if parent_parts == exe_parts.as_slice() {
+        return true;
+    }
+    if parent_parts.len() == exe_parts.len() + 1
+        && parent_parts[..exe_parts.len()] == exe_parts[..]
+        && parent_parts[exe_parts.len()] == "mactaskmgr"
+    {
+        return true;
+    }
+    false
+}
+
+fn validate_local_source_exe(path: &Path, expected_file_name: &str) -> Result<PathBuf, String> {
     let raw = path.to_string_lossy();
     if raw.is_empty() {
         return Err(format!("缺少 {expected_file_name} 路径"));
@@ -147,15 +273,39 @@ pub fn validate_local_source_exe(path: &Path, expected_file_name: &str) -> Resul
     if !path.is_file() {
         return Err(format!("找不到文件：{}", path.display()));
     }
-    if is_reparse_point(path) {
-        return Err(format!("拒绝从符号链接/重解析点部署：{}", path.display()));
-    }
-    if let Some(parent) = path.parent() {
-        if is_reparse_point(parent) {
-            return Err(format!("拒绝从重解析点目录部署：{}", parent.display()));
-        }
+    if has_reparse_point_ancestor(path) {
+        return Err(format!("拒绝从符号链接/重解析点路径部署：{}", path.display()));
     }
     Ok(path.to_path_buf())
+}
+
+fn validate_trusted_ifeo_source(
+    path: &Path,
+    expected_file_name: &str,
+    pf_roots: &[PathBuf],
+    trusted_exe_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let validated = validate_local_source_exe(path, expected_file_name)?;
+    let canonical = fs::canonicalize(&validated)
+        .map_err(|e| format!("解析 {expected_file_name} 真实路径失败：{e}"))?;
+    let clean = strip_verbatim_drive_prefix(&canonical);
+    if has_reparse_point_ancestor(&clean) {
+        return Err(format!("拒绝从重解析点路径部署：{}", clean.display()));
+    }
+    let cname = clean.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if !cname.eq_ignore_ascii_case(expected_file_name) {
+        return Err(format!("解析后的源文件名不匹配 {expected_file_name}：{}", clean.display()));
+    }
+    if !is_trusted_ifeo_source_path(&clean, pf_roots, trusted_exe_dir) {
+        return Err(format!(
+            "安全策略拒绝从未受信任位置部署 {expected_file_name}：{}",
+            clean.display()
+        ));
+    }
+    if !has_pe_mz_header(&clean) {
+        return Err(format!("源文件不是有效的 Windows 可执行文件：{}", clean.display()));
+    }
+    Ok(clean)
 }
 
 fn validate_safe_dir_arg(path: &Path) -> Result<PathBuf, String> {
@@ -168,8 +318,8 @@ fn validate_safe_dir_arg(path: &Path) -> Result<PathBuf, String> {
     {
         return Err(format!("无效的目录路径：{}", path.display()));
     }
-    if path.exists() && is_reparse_point(path) {
-        return Err(format!("目录不能是符号链接或联接点：{}", path.display()));
+    if has_reparse_point_ancestor(path) {
+        return Err(format!("目录或祖先路径包含符号链接或联接点：{}", path.display()));
     }
     Ok(path.to_path_buf())
 }
@@ -190,7 +340,7 @@ fn quote_cli_arg(value: &str) -> Result<String, String> {
     Ok(out)
 }
 
-pub fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
+fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
     let prefix = format!("{flag}=");
     for (idx, arg) in args.iter().enumerate() {
         if let Some(rest) = arg.strip_prefix(&prefix) {
@@ -285,7 +435,7 @@ fn deploy_exe_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     let parent = dst
         .parent()
         .ok_or_else(|| format!("目标路径缺少父目录：{}", dst.display()))?;
-    if is_reparse_point(parent) {
+    if has_reparse_point_ancestor(parent) {
         return Err(format!("拒绝写入重解析点目录：{}", parent.display()));
     }
     if dst.exists() && is_reparse_point(dst) {
@@ -339,6 +489,17 @@ fn deploy_exe_atomic(src: &Path, dst: &Path) -> Result<(), String> {
     Err(format!("原子更新 {} 失败（文件可能被占用或权限不足）", dst.display()))
 }
 
+fn current_trusted_exe_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let canon = fs::canonicalize(exe).ok()?;
+    let clean = strip_verbatim_drive_prefix(&canon);
+    let dir = clean.parent()?.to_path_buf();
+    if has_reparse_point_ancestor(&dir) {
+        return None;
+    }
+    Some(dir)
+}
+
 fn enable_ifeo_elevated(
     manifest_dir: &Path,
     shim_src: &Path,
@@ -348,23 +509,29 @@ fn enable_ifeo_elevated(
         return Err("修改 HKLM IFEO 需要管理员权限".into());
     }
 
+    let pf_roots = program_files_roots();
+    let exe_dir = current_trusted_exe_dir();
+
     let manifest_dir = validate_safe_dir_arg(manifest_dir)?;
-    let shim_src = validate_local_source_exe(shim_src, SHIM_EXE_NAME)?;
-    let taskmgr_src = validate_local_source_exe(taskmgr_src, TASKMGR_EXE_NAME)?;
+    let shim_src = validate_trusted_ifeo_source(shim_src, SHIM_EXE_NAME, &pf_roots, exe_dir.as_deref())?;
+    let taskmgr_src = validate_trusted_ifeo_source(taskmgr_src, TASKMGR_EXE_NAME, &pf_roots, exe_dir.as_deref())?;
 
     let install_dir = program_files_install_dir();
-    if let Some(pf_root) = install_dir.parent() {
-        if is_reparse_point(pf_root) {
-            return Err(format!("Program Files 根目录异常（重解析点）：{}", pf_root.display()));
-        }
-    }
-    if install_dir.exists() && is_reparse_point(&install_dir) {
-        return Err(format!("目标安装目录不能是符号链接：{}", install_dir.display()));
+    if has_reparse_point_ancestor(&install_dir) {
+        return Err(format!("目标安装路径包含符号链接或联接点：{}", install_dir.display()));
     }
     fs::create_dir_all(&install_dir)
         .map_err(|e| format!("创建 {} 失败：{e}", install_dir.display()))?;
-    if is_reparse_point(&install_dir) {
-        return Err(format!("目标安装目录不能是符号链接：{}", install_dir.display()));
+    let canon_install = fs::canonicalize(&install_dir)
+        .map_err(|e| format!("解析目标安装目录 {} 失败：{e}", install_dir.display()))?;
+    let install_dir = strip_verbatim_drive_prefix(&canon_install);
+    if has_reparse_point_ancestor(&install_dir)
+        || !is_under_program_files_roots(&install_dir, &pf_roots)
+    {
+        return Err(format!(
+            "目标安装目录不在受信任 Program Files 边界内：{}",
+            install_dir.display()
+        ));
     }
 
     let dst_shim = install_dir.join(SHIM_EXE_NAME);
@@ -383,7 +550,7 @@ fn enable_ifeo_elevated(
     Ok(dst_shim)
 }
 
-pub fn enable_ifeo_flow(
+fn enable_ifeo_flow(
     manifest_dir_override: Option<PathBuf>,
     shim_src_override: Option<PathBuf>,
     taskmgr_src_override: Option<PathBuf>,
@@ -403,9 +570,11 @@ pub fn enable_ifeo_flow(
             format!("未找到 {TASKMGR_EXE_NAME}，请先构建或将其放在 dist\\MacTaskMgr\\ 目录")
         })?;
 
+    let pf_roots = program_files_roots();
+    let exe_dir = current_trusted_exe_dir();
     let manifest_dir = validate_safe_dir_arg(&manifest_dir)?;
-    let shim_src = validate_local_source_exe(&shim_src, SHIM_EXE_NAME)?;
-    let taskmgr_src = validate_local_source_exe(&taskmgr_src, TASKMGR_EXE_NAME)?;
+    let shim_src = validate_trusted_ifeo_source(&shim_src, SHIM_EXE_NAME, &pf_roots, exe_dir.as_deref())?;
+    let taskmgr_src = validate_trusted_ifeo_source(&taskmgr_src, TASKMGR_EXE_NAME, &pf_roots, exe_dir.as_deref())?;
 
     if is_elevated() {
         let _ = enable_ifeo_elevated(&manifest_dir, &shim_src, &taskmgr_src)?;
@@ -426,7 +595,7 @@ pub fn enable_ifeo_flow(
     run_elevated_self(&parts.join(" "))
 }
 
-pub fn disable_ifeo_flow(
+fn disable_ifeo_flow(
     manifest_dir_override: Option<PathBuf>,
     allow_elevate: bool,
 ) -> Result<macdock_ipc::ifeo::IfeoDisableReport, String> {
@@ -486,7 +655,7 @@ pub fn disable_ifeo_flow(
     })
 }
 
-pub fn enable_explorer_l2_flow(
+fn enable_explorer_l2_flow(
     manifest_dir_override: Option<PathBuf>,
     explorer_src_override: Option<PathBuf>,
 ) -> Result<PathBuf, String> {
@@ -515,7 +684,7 @@ pub fn enable_explorer_l2_flow(
     Ok(exe)
 }
 
-pub fn disable_explorer_l2_flow(
+fn disable_explorer_l2_flow(
     manifest_dir_override: Option<PathBuf>,
 ) -> Result<macdock_ipc::explorer_l2::ExplorerL2DisableReport, String> {
     let manifest_dir = manifest_dir_override
@@ -580,21 +749,38 @@ fn find_nilesoft_install_dir_in(roots: &[PathBuf]) -> Option<PathBuf> {
 
 fn program_files_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
-        if let Some(v) = std::env::var_os(key).filter(|s| !s.is_empty()) {
-            roots.push(PathBuf::from(v));
+    for id in [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86] {
+        if let Some(p) = known_folder_path(id) {
+            if !roots
+                .iter()
+                .any(|existing: &PathBuf| existing.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy()))
+            {
+                roots.push(p);
+            }
         }
     }
     if roots.is_empty() {
-        roots.push(PathBuf::from(r"C:\Program Files"));
+        roots.push(system_drive_program_files_fallback());
     }
     roots
 }
 
 fn normalized_path_components(path: &Path) -> Option<Vec<String>> {
     let raw = path.to_string_lossy();
+    let lower_raw = raw.to_ascii_lowercase();
+    if lower_raw.starts_with(r"\\?\unc\") || lower_raw.starts_with(r"\\.\") {
+        return None;
+    }
     let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
     if stripped.is_empty() || config::is_unc_or_device_path(stripped) {
+        return None;
+    }
+    let bytes = stripped.as_bytes();
+    let has_drive_prefix = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if !has_drive_prefix {
         return None;
     }
     let mut parts = Vec::new();
@@ -635,7 +821,7 @@ fn read_bounded_bytes(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-pub fn find_nilesoft_install_dir() -> Option<PathBuf> {
+fn find_nilesoft_install_dir() -> Option<PathBuf> {
     find_nilesoft_install_dir_in(&program_files_roots())
 }
 
@@ -649,10 +835,10 @@ fn find_nilesoft_preset_dir_in(exe_dir: &Path) -> Option<PathBuf> {
     }
     cands
         .into_iter()
-        .find(|d| d.is_dir() && !is_reparse_point(d) && d.join("shell.nss").is_file())
+        .find(|d| d.is_dir() && !has_reparse_point_ancestor(d) && d.join("shell.nss").is_file())
 }
 
-pub fn find_nilesoft_preset_dir() -> Option<PathBuf> {
+fn find_nilesoft_preset_dir() -> Option<PathBuf> {
     let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     find_nilesoft_preset_dir_in(&dir)
 }
@@ -665,6 +851,9 @@ struct NilesoftPreset {
 
 fn backup_nilesoft_original(dst: &Path, original: &[u8]) -> Result<(), String> {
     let backup = dst.with_extension("nss.macdock.bak");
+    if has_reparse_point_ancestor(&backup) {
+        return Err(format!("备份路径包含符号链接或联接点：{}", backup.display()));
+    }
     match fs::symlink_metadata(&backup) {
         Ok(meta) if meta.is_file() && !is_reparse_point(&backup) => Ok(()),
         Ok(_) => Err(format!("备份路径不是普通文件：{}", backup.display())),
@@ -676,25 +865,73 @@ fn backup_nilesoft_original(dst: &Path, original: &[u8]) -> Result<(), String> {
     }
 }
 
+fn verify_nilesoft_shell_exe(canon_dst: &Path, trusted_roots: &[PathBuf]) -> Option<PathBuf> {
+    let shell_exe = canon_dst.join("shell.exe");
+    if !shell_exe.is_file() || has_reparse_point_ancestor(&shell_exe) {
+        return None;
+    }
+    let canon_shell = fs::canonicalize(&shell_exe).ok()?;
+    let clean_shell = strip_verbatim_drive_prefix(&canon_shell);
+    if has_reparse_point_ancestor(&clean_shell) {
+        return None;
+    }
+    let same_parent = clean_shell
+        .parent()
+        .and_then(normalized_path_components)
+        .zip(normalized_path_components(canon_dst))
+        .is_some_and(|(a, b)| a == b);
+    let valid_name = clean_shell
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("shell.exe"));
+    if same_parent && valid_name && is_under_program_files_roots(&clean_shell, trusted_roots) {
+        Some(clean_shell)
+    } else {
+        None
+    }
+}
+
 fn sync_nilesoft_presets_direct(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    let pf_roots = program_files_roots();
+    sync_nilesoft_presets_direct_in(src_dir, dst_dir, &pf_roots)
+}
+
+fn sync_nilesoft_presets_direct_in(
+    src_dir: &Path,
+    dst_dir: &Path,
+    trusted_roots: &[PathBuf],
+) -> Result<(), String> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
 
     let src_dir = validate_safe_dir_arg(src_dir)?;
     let dst_dir = validate_safe_dir_arg(dst_dir)?;
-    let imports_dst = dst_dir.join("imports");
-    if is_reparse_point(&imports_dst) {
-        return Err(format!("Nilesoft imports 目录是重解析点：{}", imports_dst.display()));
+    // Canonicalize and enforce trusted Program Files boundary BEFORE any target directory/file mutation.
+    let canon_dst_raw = fs::canonicalize(&dst_dir)
+        .map_err(|e| format!("解析 Nilesoft 目标目录 {} 失败：{e}", dst_dir.display()))?;
+    let canon_dst = strip_verbatim_drive_prefix(&canon_dst_raw);
+    if has_reparse_point_ancestor(&canon_dst)
+        || !is_under_program_files_roots(&canon_dst, trusted_roots)
+    {
+        return Err(format!(
+            "安全策略拒绝写入受信任 Program Files 之外的 Nilesoft 目录：{}",
+            canon_dst.display()
+        ));
+    }
+
+    let imports_dst = canon_dst.join("imports");
+    if has_reparse_point_ancestor(&imports_dst) {
+        return Err(format!("Nilesoft imports 目录包含重解析点：{}", imports_dst.display()));
     }
     let mut files = Vec::new();
     for &name in NILESOFT_PRESET_FILES {
         let src = src_dir.join(name);
-        if is_reparse_point(&src) {
+        if has_reparse_point_ancestor(&src) {
             return Err(format!("拒绝读取符号链接：{}", src.display()));
         }
         let data = read_bounded_bytes(&src, MAX_NILESOFT_PRESET_BYTES)
             .map_err(|e| format!("读取 {} 失败：{e}", src.display()))?;
-        let parent = if name == "shell.nss" { &dst_dir } else { &imports_dst };
+        let parent = if name == "shell.nss" { &canon_dst } else { &imports_dst };
         files.push(NilesoftPreset {
             dst: parent.join(name),
             data,
@@ -704,18 +941,31 @@ fn sync_nilesoft_presets_direct(src_dir: &Path, dst_dir: &Path) -> Result<(), St
 
     fs::create_dir_all(&imports_dst)
         .map_err(|e| format!("创建目录 {} 失败：{e}", imports_dst.display()))?;
+    let canon_imports = fs::canonicalize(&imports_dst)
+        .map_err(|e| format!("解析目录 {} 失败：{e}", imports_dst.display()))?;
+    let canon_imports = strip_verbatim_drive_prefix(&canon_imports);
+    if has_reparse_point_ancestor(&canon_imports)
+        || !is_under_program_files_roots(&canon_imports, trusted_roots)
+    {
+        return Err(format!("Nilesoft imports 目录不在受信任边界内：{}", canon_imports.display()));
+    }
+
     // Concurrent menu and CLI syncs must not roll back each other's writes.
+    let lock_path = canon_dst.join(".macdock-nilesoft.lock");
+    if has_reparse_point_ancestor(&lock_path) {
+        return Err(format!("锁文件路径包含重解析点：{}", lock_path.display()));
+    }
     let _sync_lock = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
-        .open(dst_dir.join(".macdock-nilesoft.lock"))
-        .map_err(|e| format!("锁定 Nilesoft 配置目录 {} 失败：{e}", dst_dir.display()))?;
+        .open(&lock_path)
+        .map_err(|e| format!("锁定 Nilesoft 配置目录 {} 失败：{e}", canon_dst.display()))?;
 
     // The permanent backup may predate user edits. Keep a separate pre-sync image.
     for file in &mut files {
-        if is_reparse_point(&file.dst) {
-            return Err(format!("拒绝覆盖符号链接：{}", file.dst.display()));
+        if has_reparse_point_ancestor(&file.dst) {
+            return Err(format!("拒绝覆盖符号链接或联接点路径：{}", file.dst.display()));
         }
         file.previous = match read_bounded_bytes(&file.dst, MAX_NILESOFT_PRESET_BYTES) {
             Ok(data) => Some(data),
@@ -729,9 +979,16 @@ fn sync_nilesoft_presets_direct(src_dir: &Path, dst_dir: &Path) -> Result<(), St
         }
     }
     for (index, file) in files.iter().enumerate() {
+        if has_reparse_point_ancestor(&file.dst) {
+            return Err(format!("拒绝写入符号链接或联接点路径：{}", file.dst.display()));
+        }
         if let Err(e) = config::atomic_write_file(&file.dst, &file.data) {
             let mut error = format!("写入 {} 失败：{e}", file.dst.display());
             for changed in files[..index].iter().rev() {
+                if has_reparse_point_ancestor(&changed.dst) {
+                    error.push_str(&format!("\n跳过重解析点回滚：{}", changed.dst.display()));
+                    continue;
+                }
                 let result = match &changed.previous {
                     Some(original) => config::atomic_write_file(&changed.dst, original),
                     None => fs::remove_file(&changed.dst),
@@ -743,16 +1000,12 @@ fn sync_nilesoft_presets_direct(src_dir: &Path, dst_dir: &Path) -> Result<(), St
             return Err(error);
         }
     }
-    // Reload Nilesoft Shell silently only when dst_dir is under ACL-protected Program Files,
-    // preventing arbitrary elevated execution via a user-writable `--nilesoft-dst` override.
-    let shell_exe = dst_dir.join("shell.exe");
-    if is_under_program_files_roots(&dst_dir, &program_files_roots())
-        && shell_exe.is_file()
-        && !is_reparse_point(&shell_exe)
-    {
+    // Reload Nilesoft Shell silently only after canonicalizing shell.exe and confirming it lives
+    // directly inside the canonical ACL-protected Program Files target directory.
+    if let Some(canon_shell) = verify_nilesoft_shell_exe(&canon_dst, trusted_roots) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new(&shell_exe)
+        let _ = std::process::Command::new(&canon_shell)
             .arg("-r")
             .creation_flags(CREATE_NO_WINDOW)
             .status();
@@ -760,7 +1013,7 @@ fn sync_nilesoft_presets_direct(src_dir: &Path, dst_dir: &Path) -> Result<(), St
     Ok(())
 }
 
-pub fn sync_nilesoft_presets_flow(
+fn sync_nilesoft_presets_flow(
     src_override: Option<PathBuf>,
     dst_override: Option<PathBuf>,
     allow_elevate: bool,
@@ -776,13 +1029,25 @@ pub fn sync_nilesoft_presets_flow(
 
     let src_dir = validate_safe_dir_arg(&src_dir)?;
     let dst_dir = validate_safe_dir_arg(&dst_dir)?;
+    let pf_roots = program_files_roots();
+    let canon_dst = fs::canonicalize(&dst_dir)
+        .map_err(|e| format!("解析 Nilesoft 目标目录 {} 失败：{e}", dst_dir.display()))?;
+    let canon_dst = strip_verbatim_drive_prefix(&canon_dst);
+    if has_reparse_point_ancestor(&canon_dst)
+        || !is_under_program_files_roots(&canon_dst, &pf_roots)
+    {
+        return Err(format!(
+            "安全策略拒绝同步到受信任 Program Files 之外的目录：{}",
+            canon_dst.display()
+        ));
+    }
 
     if is_elevated() {
-        sync_nilesoft_presets_direct(&src_dir, &dst_dir)?;
-        return Ok(dst_dir);
+        sync_nilesoft_presets_direct(&src_dir, &canon_dst)?;
+        return Ok(canon_dst);
     }
     if !allow_elevate {
-        return Err(format!("写入 {} 需要管理员权限", dst_dir.display()));
+        return Err(format!("写入 {} 需要管理员权限", canon_dst.display()));
     }
 
     let mut parts = vec!["--sync-nilesoft".to_string(), "--no-elevate".to_string()];
@@ -790,13 +1055,13 @@ pub fn sync_nilesoft_presets_flow(
         parts.push("--portable".to_string());
     }
     parts.push(format!("--nilesoft-src={}", quote_cli_arg(&src_dir.to_string_lossy())?));
-    parts.push(format!("--nilesoft-dst={}", quote_cli_arg(&dst_dir.to_string_lossy())?));
+    parts.push(format!("--nilesoft-dst={}", quote_cli_arg(&canon_dst.to_string_lossy())?));
 
     run_elevated_self(&parts.join(" "))?;
-    Ok(dst_dir)
+    Ok(canon_dst)
 }
 
-pub fn print_takeover_status() {
+fn print_takeover_status() {
     let ifeo = macdock_ipc::ifeo::read_taskmgr_ifeo_status();
     let exp = macdock_ipc::explorer_l2::read_explorer_l2_status();
     let pf_dir = program_files_install_dir();
@@ -1103,6 +1368,81 @@ mod tests {
             Path::new(r"\\attacker\share\Nilesoft Shell"),
             &roots
         ));
+        assert!(!is_under_program_files_roots(
+            Path::new(r"\\?\UNC\attacker\share\Program Files\Nilesoft Shell"),
+            &roots
+        ));
+    }
+
+    #[test]
+    fn extract_drive_root_and_ancestor_reparse_checks_handle_edge_cases() {
+        assert_eq!(extract_drive_root(r"C:\Windows"), Some(r"C:\".to_string()));
+        assert_eq!(extract_drive_root(r"d:\Windows"), Some(r"D:\".to_string()));
+        assert_eq!(extract_drive_root(r"\\?\E:\Windows"), Some(r"E:\".to_string()));
+        assert_eq!(extract_drive_root(r"\\server\share"), None);
+        assert_eq!(extract_drive_root(""), None);
+
+        let deep = Path::new(r"C:\Program Files\MacDock\sub\macdock-ifeo-shim.exe");
+        assert!(any_ancestor_matches(deep, |p| p == Path::new(r"C:\Program Files\MacDock")));
+        assert!(any_ancestor_matches(deep, |p| p == Path::new(r"C:\Program Files")));
+        assert!(!any_ancestor_matches(deep, |p| p == Path::new(r"C:\")));
+    }
+
+    #[test]
+    fn trusted_ifeo_source_guard_blocks_untrusted_and_temp_paths() {
+        let pf_roots = vec![
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files (x86)"),
+        ];
+        let portable_dir = Path::new(r"D:\Apps\MacDock");
+        let temp_dir = Path::new(r"C:\Users\alice\AppData\Local\Temp\MacDock");
+
+        // Program Files sources are always trusted
+        assert!(is_trusted_ifeo_source_path(
+            Path::new(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe"),
+            &pf_roots,
+            Some(portable_dir),
+        ));
+        // Co-located exe_dir and exe_dir\MacTaskMgr are trusted outside temp/public
+        assert!(is_trusted_ifeo_source_path(
+            Path::new(r"D:\Apps\MacDock\macdock-ifeo-shim.exe"),
+            &pf_roots,
+            Some(portable_dir),
+        ));
+        assert!(is_trusted_ifeo_source_path(
+            Path::new(r"D:\Apps\MacDock\MacTaskMgr\MacTaskMgr.exe"),
+            &pf_roots,
+            Some(portable_dir),
+        ));
+        // Arbitrary user-supplied path outside exe_dir / Program Files is rejected
+        assert!(!is_trusted_ifeo_source_path(
+            Path::new(r"C:\Users\attacker\Downloads\macdock-ifeo-shim.exe"),
+            &pf_roots,
+            Some(portable_dir),
+        ));
+        // Nested arbitrary subdir under exe_dir is rejected
+        assert!(!is_trusted_ifeo_source_path(
+            Path::new(r"D:\Apps\MacDock\untrusted\macdock-ifeo-shim.exe"),
+            &pf_roots,
+            Some(portable_dir),
+        ));
+        // Temp and Public directories are rejected even if exe_dir is there
+        assert!(!is_trusted_ifeo_source_path(
+            Path::new(r"C:\Users\alice\AppData\Local\Temp\MacDock\macdock-ifeo-shim.exe"),
+            &pf_roots,
+            Some(temp_dir),
+        ));
+        assert!(!is_trusted_ifeo_source_path(
+            Path::new(r"C:\Users\Public\MacDock\macdock-ifeo-shim.exe"),
+            &pf_roots,
+            Some(Path::new(r"C:\Users\Public\MacDock")),
+        ));
+        // UNC / verbatim UNC rejected
+        assert!(!is_trusted_ifeo_source_path(
+            Path::new(r"\\?\UNC\evil\share\macdock-ifeo-shim.exe"),
+            &pf_roots,
+            Some(portable_dir),
+        ));
     }
 
     #[test]
@@ -1215,9 +1555,28 @@ mod tests {
     }
 
     #[test]
+    fn sync_nilesoft_presets_direct_rejects_untrusted_target_before_any_mutation() {
+        let root = std::env::temp_dir().join(format!("macdock_nilesoft_untrusted_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src_nilesoft");
+        let dst = root.join("untrusted_dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        for name in NILESOFT_PRESET_FILES {
+            fs::write(src.join(name), b"preset").unwrap();
+        }
+        let err = sync_nilesoft_presets_direct(&src, &dst).unwrap_err();
+        assert!(err.contains("Program Files"), "unexpected error: {err}");
+        assert!(!dst.join("imports").exists(), "imports dir must not be created on rejected dst");
+        assert!(!dst.join(".macdock-nilesoft.lock").exists(), "lock file must not be created");
+        assert!(!dst.join("shell.nss").exists(), "shell.nss must not be written");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn sync_nilesoft_presets_direct_writes_files_and_backs_up_originals_once() {
         let (root, src, dst) = nilesoft_test_dirs("success");
-        sync_nilesoft_presets_direct(&src, &dst).unwrap();
+        sync_nilesoft_presets_direct_in(&src, &dst, std::slice::from_ref(&root)).unwrap();
         assert_eq!(fs::read(dst.join("shell.nss")).unwrap(), b"new_shell");
         assert_eq!(fs::read(dst.join("shell.nss.macdock.bak")).unwrap(), b"orig_shell");
         assert_eq!(fs::read(dst.join("imports").join("theme.nss")).unwrap(), b"new_theme");
@@ -1230,7 +1589,7 @@ mod tests {
 
         // Second sync must NOT overwrite the first original backup.
         fs::write(src.join("shell.nss"), b"newer_shell").unwrap();
-        sync_nilesoft_presets_direct(&src, &dst).unwrap();
+        sync_nilesoft_presets_direct_in(&src, &dst, std::slice::from_ref(&root)).unwrap();
         assert_eq!(fs::read(dst.join("shell.nss")).unwrap(), b"newer_shell");
         assert_eq!(fs::read(dst.join("shell.nss.macdock.bak")).unwrap(), b"orig_shell");
 
@@ -1251,14 +1610,14 @@ mod tests {
             .share_mode((FILE_SHARE_DELETE | FILE_SHARE_WRITE).0)
             .open(&shell)
             .unwrap();
-        let result = sync_nilesoft_presets_direct(&src, &dst);
+        let result = sync_nilesoft_presets_direct_in(&src, &dst, std::slice::from_ref(&root));
         drop(lock);
         assert!(result.unwrap_err().contains("shell.nss"));
         assert!(!backup.exists());
         assert_eq!(fs::read(&shell).unwrap(), b"orig_shell");
 
         fs::create_dir(&backup).unwrap();
-        let err = sync_nilesoft_presets_direct(&src, &dst).unwrap_err();
+        let err = sync_nilesoft_presets_direct_in(&src, &dst, std::slice::from_ref(&root)).unwrap_err();
         assert!(err.contains("shell.nss.macdock.bak"));
         assert_eq!(fs::read(&shell).unwrap(), b"orig_shell");
         assert_eq!(fs::read(dst.join("imports/theme.nss")).unwrap(), b"orig_theme");
@@ -1270,14 +1629,14 @@ mod tests {
     fn sync_nilesoft_checks_all_sources_and_imports_before_replacing_shell() {
         let (root, src, dst) = nilesoft_test_dirs("preflight");
         fs::remove_file(src.join("archive.nss")).unwrap();
-        assert!(sync_nilesoft_presets_direct(&src, &dst).is_err());
+        assert!(sync_nilesoft_presets_direct_in(&src, &dst, std::slice::from_ref(&root)).is_err());
         assert_eq!(fs::read(dst.join("shell.nss")).unwrap(), b"orig_shell");
         assert_eq!(fs::read(dst.join("imports/theme.nss")).unwrap(), b"orig_theme");
 
         fs::write(src.join("archive.nss"), b"new_archive").unwrap();
         fs::rename(dst.join("imports"), root.join("old_imports")).unwrap();
         fs::write(dst.join("imports"), b"file").unwrap();
-        assert!(sync_nilesoft_presets_direct(&src, &dst).is_err());
+        assert!(sync_nilesoft_presets_direct_in(&src, &dst, std::slice::from_ref(&root)).is_err());
         assert_eq!(fs::read(dst.join("shell.nss")).unwrap(), b"orig_shell");
         let _ = fs::remove_dir_all(&root);
     }
@@ -1300,7 +1659,7 @@ mod tests {
                 .share_mode(FILE_SHARE_READ.0)
                 .open(&target)
                 .unwrap();
-            let result = sync_nilesoft_presets_direct(&src, &dst);
+            let result = sync_nilesoft_presets_direct_in(&src, &dst, std::slice::from_ref(&root));
             drop(lock);
             assert!(result.unwrap_err().starts_with(&format!("写入 {} 失败", target.display())));
             assert_eq!(fs::read(dst.join("shell.nss")).unwrap(), b"orig_shell");
@@ -1309,7 +1668,7 @@ mod tests {
             assert!(!imports.join("modify.nss").exists());
             assert_eq!(fs::read(imports.join("archive.nss")).unwrap(), b"orig_archive");
         }
-        sync_nilesoft_presets_direct(&src, &dst).unwrap();
+        sync_nilesoft_presets_direct_in(&src, &dst, std::slice::from_ref(&root)).unwrap();
         assert_eq!(fs::read(dst.join("shell.nss")).unwrap(), b"new_shell");
         assert_eq!(fs::read(&first_backup).unwrap(), b"first_theme");
         let _ = fs::remove_dir_all(&root);

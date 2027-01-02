@@ -19,7 +19,9 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+};
 use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE,
@@ -36,11 +38,11 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow, PROPERTYKEY};
 use windows::Win32::UI::Shell::{
     BHID_PropertyStore, BHID_SFUIObject, IExtractIconW, IShellItem, IShellItemImageFactory,
-    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHDefExtractIconW, SHEmptyRecycleBinW,
-    SHFileOperationW, SHQueryRecycleBinW, ShellExecuteW, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING,
-    FO_DELETE, GIL_NOTFILENAME, SHFILEOPSTRUCTW, SHQUERYRBINFO,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_ICONONLY,
+    IShellLinkW, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHDefExtractIconW,
+    SHEmptyRecycleBinW, SHFileOperationW, SHQueryRecycleBinW, ShellExecuteW, ShellLink,
+    FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FO_DELETE, GIL_NOTFILENAME, SHFILEOPSTRUCTW,
+    SHQUERYRBINFO, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, DestroyIcon, DrawIconEx, EnumChildWindows, EnumWindows, GetClassNameW,
@@ -69,12 +71,12 @@ pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-pub fn from_wide(b: &[u16]) -> String {
+fn from_wide(b: &[u16]) -> String {
     let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf16_lossy(&b[..n])
 }
 
-pub fn window_pid(h: HWND) -> u32 {
+pub(crate) fn window_pid(h: HWND) -> u32 {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     pid
@@ -97,8 +99,61 @@ fn store_string_allow_empty(store: &IPropertyStore, key: &PROPERTYKEY) -> Option
     }
 }
 
-pub fn link_target(parsing: &str) -> Option<String> {
+fn is_unsafe_shortcut_components(raw_target: Option<&str>, raw_icon: Option<&str>) -> bool {
+    raw_target.is_some_and(crate::config::is_unc_or_device_path)
+        || raw_icon.is_some_and(crate::config::is_unc_or_device_path)
+}
+
+/// Inspect a local `.lnk` shortcut without resolving network paths (`IPersistFile::Load` +
+/// `SLGP_RAWPATH` + `GetIconLocation`) and return `true` if its target or icon location points to
+/// a remote UNC (`\\server\share`) or Windows device path that could trigger outbound SMB/NTLM auth.
+pub fn has_unsafe_shortcut_reference(parsing: &str) -> bool {
     if crate::config::is_unc_or_device_path(parsing) {
+        return true;
+    }
+    if !parsing.to_ascii_lowercase().ends_with(".lnk") {
+        return false;
+    }
+    unsafe {
+        let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else {
+            return false;
+        };
+        let Ok(file) = link.cast::<IPersistFile>() else {
+            return false;
+        };
+        let w = wide(parsing);
+        if file.Load(PCWSTR(w.as_ptr()), STGM_READ).is_err() {
+            return false;
+        }
+        let mut target_buf = [0u16; 1024];
+        let raw_target = link
+            .GetPath(&mut target_buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+            .ok()
+            .map(|_| from_wide(&target_buf))
+            .filter(|s| !s.is_empty());
+        let mut icon_buf = [0u16; 1024];
+        let mut icon_idx = 0i32;
+        let raw_icon = link
+            .GetIconLocation(&mut icon_buf, &mut icon_idx)
+            .ok()
+            .map(|_| from_wide(&icon_buf))
+            .filter(|s| !s.is_empty());
+        if is_unsafe_shortcut_components(raw_target.as_deref(), raw_icon.as_deref()) {
+            return true;
+        }
+        if let Ok(store) = link.cast::<IPropertyStore>() {
+            if let Some(prop_target) = store_string(&store, &PKEY_LINK_TARGET) {
+                if crate::config::is_unc_or_device_path(&prop_target) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn link_target(parsing: &str) -> Option<String> {
+    if has_unsafe_shortcut_reference(parsing) {
         return None;
     }
     unsafe {
@@ -109,8 +164,8 @@ pub fn link_target(parsing: &str) -> Option<String> {
     }
 }
 
-pub fn link_arguments(parsing: &str) -> Option<String> {
-    if crate::config::is_unc_or_device_path(parsing) {
+fn link_arguments(parsing: &str) -> Option<String> {
+    if has_unsafe_shortcut_reference(parsing) {
         return None;
     }
     unsafe {
@@ -241,8 +296,8 @@ pub fn heal_broken_pinned_targets(pinned: &mut [String]) -> bool {
     changed
 }
 
-pub fn item_aumid(parsing: &str) -> Option<String> {
-    if crate::config::is_unc_or_device_path(parsing) {
+fn item_aumid(parsing: &str) -> Option<String> {
+    if has_unsafe_shortcut_reference(parsing) {
         return None;
     }
     unsafe {
@@ -254,7 +309,7 @@ pub fn item_aumid(parsing: &str) -> Option<String> {
 }
 
 pub fn display_name(parsing: &str) -> Option<String> {
-    if crate::config::is_unc_or_device_path(parsing) {
+    if has_unsafe_shortcut_reference(parsing) {
         return None;
     }
     unsafe {
@@ -269,7 +324,7 @@ pub fn display_name(parsing: &str) -> Option<String> {
 
 /// Parse Windows 11 `Taskband\Favorites` binary stream into raw serialized PIDL slices in exact user order.
 /// Format: repeated `[tag: u8 == 0x00][len: u32 LE][pidl bytes: len]`, terminated by `0xFF`.
-pub fn parse_taskband_favorites_blobs(bytes: &[u8]) -> Vec<&[u8]> {
+fn parse_taskband_favorites_blobs(bytes: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos < bytes.len() {
@@ -594,13 +649,18 @@ impl ShellTracker {
 
 pub fn friendly_name(exe: Option<&str>, aumid: Option<&str>, fallback: &str) -> String {
     if let Some(a) = aumid {
-        if let Some(n) = display_name(&format!(r"shell:AppsFolder\{a}")) {
-            return n;
+        let apps = format!(r"shell:AppsFolder\{a}");
+        if crate::config::is_safe_pinned_target(&apps) {
+            if let Some(n) = display_name(&apps) {
+                return n;
+            }
         }
     }
     if let Some(e) = exe {
-        if let Some(n) = display_name(e) {
-            return n.trim_end_matches(".exe").to_string();
+        if !crate::config::is_unc_or_device_path(e) {
+            if let Some(n) = display_name(e) {
+                return n.trim_end_matches(".exe").to_string();
+            }
         }
         if let Some(stem) = std::path::Path::new(e).file_stem() {
             return stem.to_string_lossy().into_owned();
@@ -626,6 +686,14 @@ fn file_name_lower(path: &str) -> Option<String> {
 /// pinned shortcuts always merge cleanly with their running windows without duplicates.
 pub fn resolve_target_identity(target: &str) -> AppIdentity {
     let lower = target.to_ascii_lowercase();
+    if crate::config::is_unc_or_device_path(target) {
+        return AppIdentity {
+            key: format!("blocked:{lower}"),
+            aumid: None,
+            exe: None,
+            exe_name: None,
+        };
+    }
     if let Some(rest) = target
         .strip_prefix(r"shell:AppsFolder\")
         .or_else(|| target.strip_prefix("shell:AppsFolder/"))
@@ -723,7 +791,7 @@ fn system32_exe(name: &str) -> String {
 /// dangerous URI schemes (`ms-msdt:`, `search-ms:`, `http:`, `javascript:`, etc.),
 /// arbitrary `shell:` namespaces, control characters, and embedded quotes.
 /// Permits safe local paths / `shell:AppsFolder\<AUMID>` plus Windows `ms-settings:` deep links.
-pub fn is_safe_launch_target(target: &str) -> bool {
+fn is_safe_launch_target(target: &str) -> bool {
     let t = target.trim();
     if crate::config::is_safe_pinned_target(t) {
         return true;
@@ -741,7 +809,7 @@ pub fn is_safe_launch_target(target: &str) -> bool {
 
 pub fn launch(target: &str) {
     let target = target.trim();
-    if !is_safe_launch_target(target) {
+    if !is_safe_launch_target(target) || has_unsafe_shortcut_reference(target) {
         return;
     }
     unsafe {
@@ -775,6 +843,7 @@ pub fn launch_elevated(target: &str) {
     let target = target.trim();
     if !crate::config::is_safe_pinned_target(target)
         || target.to_ascii_lowercase().starts_with("shell:")
+        || has_unsafe_shortcut_reference(target)
     {
         return;
     }
@@ -887,7 +956,7 @@ pub fn open_run_dialog() {
     }
 }
 
-pub fn launch_with_args(exe: &str, args: &str) {
+fn launch_with_args(exe: &str, args: &str) {
     let exe = exe.trim();
     if !crate::config::is_safe_pinned_target(exe)
         || exe.to_ascii_lowercase().starts_with("shell:")
@@ -996,15 +1065,23 @@ pub fn extract_icon(parsing: &str, target_px: u32) -> Option<Pixmap> {
     crate::draw::resize_lanczos3(&raw, target_px, target_px).or(Some(raw))
 }
 
+enum ResourceIconResult {
+    Found(Pixmap),
+    NotFound,
+    BlockedUnc,
+}
+
 fn extract_icon_hi_res(parsing: &str, ask_px: u32) -> Option<Pixmap> {
-    if crate::config::is_unc_or_device_path(parsing) {
+    if has_unsafe_shortcut_reference(parsing) {
         return None;
     }
     unsafe {
         let w = wide(parsing);
         let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
-        if let Some(pm) = resource_icon(&item, parsing, ask_px) {
-            return Some(pm);
+        match resource_icon(&item, parsing, ask_px) {
+            ResourceIconResult::Found(pm) => return Some(pm),
+            ResourceIconResult::BlockedUnc => return None,
+            ResourceIconResult::NotFound => {}
         }
         if parsing.to_ascii_lowercase().ends_with(".lnk") {
             if let Some(exe) = link_target(parsing)
@@ -1026,24 +1103,31 @@ fn extract_icon_hi_res(parsing: &str, ask_px: u32) -> Option<Pixmap> {
     }
 }
 
-unsafe fn resource_icon(item: &IShellItem, parsing: &str, max_px: u32) -> Option<Pixmap> {
-    let x: IExtractIconW = item.BindToHandler(None, &BHID_SFUIObject).ok()?;
+unsafe fn resource_icon(item: &IShellItem, parsing: &str, max_px: u32) -> ResourceIconResult {
+    let Ok(x) = item.BindToHandler::<_, IExtractIconW>(None, &BHID_SFUIObject) else {
+        return ResourceIconResult::NotFound;
+    };
     let mut buf = [0u16; 1024];
     let (mut idx, mut flags) = (0i32, 0u32);
-    x.GetIconLocation(0, &mut buf, &mut idx, &mut flags).ok()?;
+    if x.GetIconLocation(0, &mut buf, &mut idx, &mut flags).is_err() {
+        return ResourceIconResult::NotFound;
+    }
     let loc = from_wide(&buf);
     if crate::config::is_unc_or_device_path(&loc) {
-        return None;
+        return ResourceIconResult::BlockedUnc;
     }
     let lower = loc.to_ascii_lowercase();
     if let Some(cut) = lower.rfind(".png") {
         let base = &loc[..cut + 4];
         if let Some(best) = best_mrt_png(base, max_px).or_else(|| std::path::Path::new(base).is_file().then(|| base.to_string())) {
-            return decode_image_file(&best, max_px);
+            return match decode_image_file(&best, max_px) {
+                Some(pm) => ResourceIconResult::Found(pm),
+                None => ResourceIconResult::NotFound,
+            };
         }
     }
     if !(lower.ends_with(".exe") || lower.ends_with(".dll") || lower.ends_with(".ico")) {
-        return None;
+        return ResourceIconResult::NotFound;
     }
     if (flags & GIL_NOTFILENAME) != 0 {
         let target = parsing.strip_prefix(r"shell:AppsFolder\").unwrap_or(parsing);
@@ -1051,7 +1135,7 @@ unsafe fn resource_icon(item: &IShellItem, parsing: &str, max_px: u32) -> Option
             || !(loc.eq_ignore_ascii_case(target)
                 || link_target(parsing).is_some_and(|exe| loc.eq_ignore_ascii_case(&exe)))
         {
-            return None;
+            return ResourceIconResult::NotFound;
         }
         idx = 0;
     }
@@ -1059,14 +1143,20 @@ unsafe fn resource_icon(item: &IShellItem, parsing: &str, max_px: u32) -> Option
     let mut hicon = HICON::default();
     let res = SHDefExtractIconW(PCWSTR(buf.as_ptr()), idx, 0, Some(&mut hicon), None, px);
     if hicon.0.is_null() {
-        return None;
+        return ResourceIconResult::NotFound;
     }
     let pm = res.ok().ok().and_then(|_| hicon_native_pixmap(hicon, px));
     let _ = DestroyIcon(hicon);
-    pm
+    match pm {
+        Some(pm) => ResourceIconResult::Found(pm),
+        None => ResourceIconResult::NotFound,
+    }
 }
 
 fn best_mrt_png(png: &str, want: u32) -> Option<String> {
+    if crate::config::is_unc_or_device_path(png) {
+        return None;
+    }
     let path = std::path::Path::new(png);
     let dir = path.parent()?;
     let stem = path.file_stem()?.to_str()?.to_ascii_lowercase();
@@ -1106,6 +1196,9 @@ fn best_mrt_png(png: &str, want: u32) -> Option<String> {
 }
 
 fn decode_image_file(path: &str, max_px: u32) -> Option<Pixmap> {
+    if crate::config::is_unc_or_device_path(path) {
+        return None;
+    }
     unsafe {
         let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let wp = wide(path);
@@ -1249,7 +1342,7 @@ pub fn hicon_native_pixmap(h: HICON, fallback: u32) -> Option<Pixmap> {
     hicon_to_pixmap(h, w.clamp(16, 256), ht.clamp(16, 256))
 }
 
-pub fn hicon_to_pixmap(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {
+fn hicon_to_pixmap(h: HICON, w: u32, ht: u32) -> Option<Pixmap> {
     if h.0.is_null() {
         return None;
     }
@@ -1583,5 +1676,25 @@ mod tests {
         assert_eq!(checked_icon_rgba_len(257, 32, 256), None);
         assert_eq!(checked_icon_rgba_len(u32::MAX, u32::MAX, u32::MAX), None);
         assert_eq!(checked_icon_rgba_len(64, 64, 256), Some((256, 64 * 64 * 4)));
+    }
+
+    #[test]
+    fn unc_and_device_paths_are_rejected_in_shortcut_and_icon_helpers() {
+        assert!(is_unsafe_shortcut_components(Some(r"\\attacker\share\evil.exe"), None));
+        assert!(is_unsafe_shortcut_components(None, Some(r"\\attacker\share\evil.ico")));
+        assert!(is_unsafe_shortcut_components(Some(r"\\?\UNC\attacker\share\a.exe"), None));
+        assert!(is_unsafe_shortcut_components(Some(r"\??\C:\evil.exe"), None));
+        assert!(!is_unsafe_shortcut_components(
+            Some(r"C:\Windows\notepad.exe"),
+            Some(r"C:\Windows\notepad.exe"),
+        ));
+        assert!(has_unsafe_shortcut_reference(r"\\attacker\share\evil.lnk"));
+        assert!(has_unsafe_shortcut_reference(r"//attacker/share/evil.exe"));
+        assert!(extract_icon(r"\\attacker\share\evil.exe", 32).is_none());
+        assert!(best_mrt_png(r"\\attacker\share\icon.png", 32).is_none());
+        let id = resolve_target_identity(r"\\attacker\share\evil.lnk");
+        assert!(id.key.starts_with("blocked:"));
+        assert!(id.exe.is_none());
+        assert!(id.aumid.is_none());
     }
 }

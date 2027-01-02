@@ -61,7 +61,7 @@ impl VirtualViewport {
         }
     }
 
-    pub fn content_height(&self) -> f32 {
+    fn content_height(&self) -> f32 {
         self.total_rows as f32 * self.safe_row_height()
     }
 

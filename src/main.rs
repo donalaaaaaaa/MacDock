@@ -39,7 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
     ShowWindow, TrackPopupMenu, TranslateMessage, ASFW_ANY, HMENU, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE,
     MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -1820,6 +1821,9 @@ impl App {
     }
 
     fn cached_icon(&mut self, target: &str, px: u32) -> Option<Arc<Pixmap>> {
+        if config::is_unc_or_device_path(target) {
+            return Some(Arc::new(draw::fallback_app_icon(px)));
+        }
         let k = (target.to_string(), px);
         if let Some(pm) = self.icon_cache.get(&k) {
             return pm.clone();
@@ -1833,6 +1837,9 @@ impl App {
     }
 
     fn cached_real_icon(&mut self, target: &str, px: u32) -> Option<Arc<Pixmap>> {
+        if config::is_unc_or_device_path(target) {
+            return None;
+        }
         let k = (format!("real:{target}"), px);
         if let Some(pm) = self.icon_cache.get(&k) {
             return pm.clone();
@@ -2717,6 +2724,7 @@ impl App {
 
         self.overflow_gpu.begin_frame();
         self.overflow_cells.clear();
+        self.overflow_pressed = None;
 
         let now = Instant::now();
         let mut visible_items: Vec<(usize, u64, Pixmap)> = Vec::new();
@@ -2795,6 +2803,9 @@ impl App {
                     1.0,
                 );
             }
+        }
+        if self.overflow_hover.is_some_and(|slot| slot >= self.overflow_cells.len()) {
+            self.overflow_hover = None;
         }
 
         let bd = self.flyout_backdrop.as_ref().or(self.backdrop.as_ref());
@@ -4801,6 +4812,18 @@ impl App {
         }
     }
 
+    fn on_dock_capture_lost(&mut self) {
+        let was_active = self.dock_dragging || self.dock_pressed_idx.is_some();
+        self.dock_pressed_idx = None;
+        self.dock_dragging = false;
+        self.dock_tracking = false;
+        self.enforce_cursor_leave_guard();
+        if was_active {
+            self.dock_dirty = true;
+            self.render_dirty(false);
+        }
+    }
+
     fn on_dock_left_up(&mut self, x: f32, y: f32) {
         let pressed = self.dock_pressed_idx.take();
         let was_dragging = self.dock_dragging;
@@ -4914,6 +4937,9 @@ impl App {
             }
             let lower = path.to_ascii_lowercase();
             if !(lower.ends_with(".exe") || lower.ends_with(".lnk")) {
+                continue;
+            }
+            if lower.ends_with(".lnk") && shell::has_unsafe_shortcut_reference(&path) {
                 continue;
             }
             let target = if lower.ends_with(".lnk") {
@@ -5524,12 +5550,23 @@ impl App {
         self.render_dirty(false);
     }
 
+    fn on_overflow_capture_lost(&mut self) {
+        self.overflow_pressed = None;
+        self.overflow_tracking = false;
+        self.fly_dirty = true;
+        self.render_dirty(false);
+    }
+
     fn on_overflow_left_down(&mut self, x: f32, y: f32) {
         let Some(slot) = self.overflow_cells.iter().position(|(_, r)| r.contains(x, y)) else {
+            self.overflow_pressed = None;
+            return;
+        };
+        let Some(&(raw_idx, _)) = self.overflow_cells.get(slot) else {
+            self.overflow_pressed = None;
             return;
         };
         self.overflow_pressed = Some(slot);
-        let raw_idx = self.overflow_cells[slot].0;
         tray::with_icons(|icons| {
             if let Some(ic) = icons.and_then(|v| v.get(raw_idx)) {
                 tray::send_mouse(ic, WM_MOUSEMOVE);
@@ -5540,15 +5577,9 @@ impl App {
 
     fn on_overflow_click(&mut self, x: f32, y: f32, right: bool, dbl: bool) {
         let pressed = self.overflow_pressed.take();
-        let slot = self
-            .overflow_cells
-            .iter()
-            .position(|(_, r)| r.contains(x, y))
-            .or_else(|| if !right { pressed } else { None });
-        let Some(slot) = slot else {
+        let Some(raw_idx) = resolve_overflow_click_raw_idx(&self.overflow_cells, x, y, right, pressed) else {
             return;
         };
-        let raw_idx = self.overflow_cells[slot].0;
         tray::with_icons(|icons| {
             if let Some(ic) = icons.and_then(|v| v.get(raw_idx)) {
                 if right {
@@ -5811,6 +5842,16 @@ impl App {
                 }
                 self.apply_volume_from_x(x);
             }
+        }
+    }
+
+    fn on_quick_capture_lost(&mut self) {
+        let was_dragging = self.quick_drag != QuickDrag::None;
+        self.quick_drag = QuickDrag::None;
+        self.quick_tracking = false;
+        if was_dragging {
+            self.fly_dirty = true;
+            self.render_dirty(false);
         }
     }
 
@@ -6422,6 +6463,20 @@ fn lparam_xy(lp: LPARAM) -> (f32, f32) {
     (x, y)
 }
 
+fn resolve_overflow_click_raw_idx(
+    cells: &[(usize, RectF)],
+    x: f32,
+    y: f32,
+    right: bool,
+    pressed: Option<usize>,
+) -> Option<usize> {
+    let slot = cells
+        .iter()
+        .position(|(_, r)| r.contains(x, y))
+        .or(if !right { pressed } else { None })?;
+    cells.get(slot).map(|&(raw_idx, _)| raw_idx)
+}
+
 fn should_queue_during_reentrancy(msg: u32, taskbar_created_msg: u32) -> bool {
     if taskbar_created_msg != 0 && msg == taskbar_created_msg {
         return true;
@@ -6433,6 +6488,8 @@ fn should_queue_during_reentrancy(msg: u32, taskbar_created_msg: u32) -> bool {
             | WM_LBUTTONDBLCLK
             | WM_RBUTTONDOWN
             | WM_RBUTTONUP
+            | WM_CAPTURECHANGED
+            | WM_CANCELMODE
             | WM_MOUSEWHEEL
             | WM_DROPFILES
             | WM_CLOSE
@@ -6571,6 +6628,7 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
             let (x, y) = lparam_xy(lp);
             app.on_dock_left_up(x, y);
         }
+        (ROLE_DOCK, WM_CAPTURECHANGED | WM_CANCELMODE) => app.on_dock_capture_lost(),
         (ROLE_DOCK, WM_RBUTTONUP) => {
             let (x, _) = lparam_xy(lp);
             app.on_dock_right_click(x);
@@ -6617,6 +6675,7 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
             let (x, y) = lparam_xy(lp);
             app.on_overflow_click(x, y, true, false);
         }
+        (ROLE_OVERFLOW, WM_CAPTURECHANGED | WM_CANCELMODE) => app.on_overflow_capture_lost(),
 
         // Quick Control Flyout events
         (ROLE_QUICK, WM_MOUSEMOVE) => {
@@ -6632,6 +6691,7 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
             let (x, y) = lparam_xy(lp);
             app.on_quick_left_up(x, y);
         }
+        (ROLE_QUICK, WM_CAPTURECHANGED | WM_CANCELMODE) => app.on_quick_capture_lost(),
         (ROLE_QUICK, WM_RBUTTONUP) => {
             if app.quick_page != QuickPage::Main {
                 app.open_quick_subpage(QuickPage::Main);
@@ -6677,6 +6737,9 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
         (ROLE_NOTIFY_CAL, WM_MOUSEWHEEL) => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
             app.on_notify_wheel(delta);
+        }
+        (ROLE_TRAY | ROLE_START_MENU | ROLE_WINLIST | ROLE_NOTIFY_CAL, WM_CANCELMODE) => {
+            app.enforce_cursor_leave_guard();
         }
         _ => {}
     }
@@ -7241,7 +7304,7 @@ fn main() {
 
     let mut msg = MSG::default();
     unsafe {
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -7268,6 +7331,29 @@ mod tests {
         assert!(!controller_is_ending(WM_ENDSESSION, WPARAM(0)));
         assert!(controller_is_ending(WM_ENDSESSION, WPARAM(1)));
         assert!(controller_is_ending(WM_DESTROY, WPARAM(0)));
+    }
+
+    #[test]
+    fn overflow_click_resolution_bounds_checks_stale_pressed_indices() {
+        let cells = vec![
+            (10usize, RectF { x: 0.0, y: 0.0, w: 32.0, h: 32.0 }),
+            (20usize, RectF { x: 36.0, y: 0.0, w: 32.0, h: 32.0 }),
+        ];
+        // Direct hit resolves the matching raw icon index
+        assert_eq!(resolve_overflow_click_raw_idx(&cells, 10.0, 10.0, false, None), Some(10));
+        // Valid pressed fallback when cursor drifted outside rect
+        assert_eq!(resolve_overflow_click_raw_idx(&cells, 999.0, 999.0, false, Some(1)), Some(20));
+        // Stale out-of-bounds pressed index after icons vanished must return None instead of panicking
+        assert_eq!(resolve_overflow_click_raw_idx(&cells, 999.0, 999.0, false, Some(5)), None);
+        assert_eq!(resolve_overflow_click_raw_idx(&[], 10.0, 10.0, false, Some(0)), None);
+        // Right-click never falls back to stale left-pressed index
+        assert_eq!(resolve_overflow_click_raw_idx(&cells, 999.0, 999.0, true, Some(0)), None);
+    }
+
+    #[test]
+    fn capture_loss_messages_are_queued_during_reentrancy() {
+        assert!(should_queue_during_reentrancy(WM_CAPTURECHANGED, 0));
+        assert!(should_queue_during_reentrancy(WM_CANCELMODE, 0));
     }
 
     #[test]
