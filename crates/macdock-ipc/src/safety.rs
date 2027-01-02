@@ -48,7 +48,7 @@ impl BootGuard {
     }
 
     fn load_timestamps(&self) -> Vec<u64> {
-        if crate::restore::is_reparse_point(&self.path) {
+        if crate::restore::has_reparse_point_in_chain(&self.path) {
             return Vec::new();
         }
         let Ok(raw) = fs::read_to_string(&self.path) else {

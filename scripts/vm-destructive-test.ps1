@@ -131,7 +131,16 @@ function Invoke-ExeWait {
     $psi.FileName = $FilePath
     if ($ArgumentList.Count -gt 0) {
         $escaped = foreach ($a in $ArgumentList) {
-            if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a }
+            if ($null -eq $a -or $a.Length -eq 0) {
+                '""'
+            } elseif ($a -match '[\s"]') {
+                # Windows CRT CommandLineToArgvW rules: double backslashes before '"' and before closing '"'.
+                $q = [regex]::Replace($a, '(\\*)"', '$1$1\"')
+                $q = [regex]::Replace($q, '(\\+)$', '$1$1')
+                '"' + $q + '"'
+            } else {
+                $a
+            }
         }
         $psi.Arguments = ($escaped -join ' ')
     }

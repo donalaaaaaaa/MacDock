@@ -102,18 +102,18 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "macdock-setup build failed" }
 
     $SetupBuilt = Join-Path $TargetDir "release\macdock-setup.exe"
-    Copy-Item $SetupBuilt $SetupOut -Force
+    Copy-Item -LiteralPath $SetupBuilt -Destination $SetupOut -Force
 
     if (-not $SkipSmokeTest) {
         Write-Host "[5/5] Running portable & payload smoke test..." -ForegroundColor Yellow
         $SmokeStage = New-MacDockStage -Purpose Smoke
         try {
             $SmokeDir = $SmokeStage.Path
-            Copy-Item (Join-Path $PortableDir "MacDock.exe") $SmokeDir -Force
-            Copy-Item (Join-Path $PortableDir "portable.flag") $SmokeDir -Force
+            Copy-Item -LiteralPath (Join-Path $PortableDir "MacDock.exe") -Destination $SmokeDir -Force
+            Copy-Item -LiteralPath (Join-Path $PortableDir "portable.flag") -Destination $SmokeDir -Force
             $smokeProc = Start-Process -FilePath (Join-Path $SmokeDir "MacDock.exe") -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
             if ($smokeProc.ExitCode -ne 0) { throw "MacDock portable smoke-test failed (exit=$($smokeProc.ExitCode))" }
-            if (-not (Test-Path (Join-Path $SmokeDir "data\config.json"))) {
+            if (-not (Test-Path -LiteralPath (Join-Path $SmokeDir "data\config.json"))) {
                 throw "Portable mode did not write config.json under local data\ directory"
             }
             $shimProc = Start-Process -FilePath (Join-Path $PortableDir "macdock-ifeo-shim.exe") -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
@@ -129,7 +129,7 @@ try {
     }
 
     Write-Host "`n=== Build Complete ===" -ForegroundColor Green
-    Get-Item $PortableZip, $SetupOut | Select-Object Name, @{N="SizeMB";E={[math]::Round($_.Length / 1MB, 2)}}, FullName | Format-Table -AutoSize
+    Get-Item -LiteralPath @($PortableZip, $SetupOut) | Select-Object Name, @{N="SizeMB";E={[math]::Round($_.Length / 1MB, 2)}}, FullName | Format-Table -AutoSize
 } finally {
     foreach ($name in $PreviousPayloads.Keys) {
         [Environment]::SetEnvironmentVariable($name, $PreviousPayloads[$name])

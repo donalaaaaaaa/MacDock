@@ -111,9 +111,9 @@ function Update-SingleApp {
         try {
             $smokeDir = $smokeStage.Path
             $smokeExe = Join-Path $smokeDir $DistExeName
-            Copy-Item $BuiltExe $smokeExe -Force
+            Copy-Item -LiteralPath $BuiltExe -Destination $smokeExe -Force
             if ($ProcName -eq "MacDock") {
-                Set-Content -Path (Join-Path $smokeDir "portable.flag") -Value "portable=1" -Encoding Ascii
+                Set-Content -LiteralPath (Join-Path $smokeDir "portable.flag") -Value "portable=1" -Encoding Ascii
             }
             $p = Start-Process -FilePath $smokeExe -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
             if ($p.ExitCode -ne 0) { throw "$ProcName --smoke-test failed (exit=$($p.ExitCode))" }
