@@ -2,31 +2,45 @@
 //! (supports HKCU/HKLM and dual 64-bit / WOW6432Node views for Explorer & Task Manager takeover).
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::windows::fs::MetadataExt;
+use std::io::{Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_ABANDONED, WAIT_OBJECT_0,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, GetFullPathNameW,
+    GetLongPathNameW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
     REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
 };
-use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex, WaitForSingleObject,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RegRoot {
+pub(crate) enum RegRoot {
     Hkcu,
     Hklm,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RegView {
+pub(crate) enum RegView {
     Native64,
     Wow6432,
 }
@@ -40,18 +54,18 @@ pub enum RegValue {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RegEntrySnapshot {
-    pub tag: String,
-    pub root: RegRoot,
-    pub view: RegView,
-    pub subkey: String,
-    pub value_name: String,
-    pub previous: RegValue,
+pub(crate) struct RegEntrySnapshot {
+    pub(crate) tag: String,
+    pub(crate) root: RegRoot,
+    pub(crate) view: RegView,
+    pub(crate) subkey: String,
+    pub(crate) value_name: String,
+    pub(crate) previous: RegValue,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RestoreManifest {
-    pub entries: Vec<RegEntrySnapshot>,
+    pub(crate) entries: Vec<RegEntrySnapshot>,
 }
 
 pub(crate) fn wide_z(s: &str) -> Vec<u16> {
@@ -72,26 +86,7 @@ fn view_flags(view: RegView) -> REG_SAM_FLAGS {
     }
 }
 
-/// Read the current registry value so it can be snapshotted prior to L2 takeover mutation.
-pub fn snapshot_current_value(
-    tag: &str,
-    root: RegRoot,
-    view: RegView,
-    subkey: &str,
-    value_name: &str,
-) -> RegEntrySnapshot {
-    let previous = read_reg_value(root, view, subkey, value_name);
-    RegEntrySnapshot {
-        tag: tag.to_string(),
-        root,
-        view,
-        subkey: subkey.to_string(),
-        value_name: value_name.to_string(),
-        previous,
-    }
-}
-
-pub fn read_reg_value(root: RegRoot, view: RegView, subkey: &str, value_name: &str) -> RegValue {
+pub(crate) fn read_reg_value(root: RegRoot, view: RegView, subkey: &str, value_name: &str) -> RegValue {
     let wkey = wide_z(subkey);
     let wval = wide_z(value_name);
     unsafe {
@@ -166,7 +161,7 @@ pub fn read_reg_value(root: RegRoot, view: RegView, subkey: &str, value_name: &s
     }
 }
 
-pub fn write_reg_value(root: RegRoot, view: RegView, subkey: &str, value_name: &str, val: &RegValue) -> bool {
+pub(crate) fn write_reg_value(root: RegRoot, view: RegView, subkey: &str, value_name: &str, val: &RegValue) -> bool {
     let wkey = wide_z(subkey);
     let wval = wide_z(value_name);
     unsafe {
@@ -323,8 +318,190 @@ impl Drop for FileLock {
     }
 }
 
+/// Normalize a Win32 path string for final-path comparison, stripping `\\?\` and rejecting UNC paths.
+fn normalize_final_path_str(raw: &str) -> Option<String> {
+    let replaced = raw.replace('/', "\\");
+    let lower = replaced.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\") {
+        return None;
+    }
+    let stripped = if let Some(rest) = lower.strip_prefix(r"\\?\") {
+        rest
+    } else if lower.starts_with(r"\\") {
+        return None;
+    } else {
+        lower.as_str()
+    };
+    let trimmed = stripped.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Resolve `.`/`..` and 8.3 short names (e.g. `RUNNER~1`) on `path` via `GetFullPathNameW` +
+/// `GetLongPathNameW` so comparing against `GetFinalPathNameByHandleW` never false-positives on
+/// short temp paths while still catching any symlink/junction redirection.
+fn expand_expected_long_path(path: &Path) -> Option<String> {
+    let wpath = wide_z(&path.to_string_lossy());
+    unsafe {
+        let full_len = GetFullPathNameW(PCWSTR(wpath.as_ptr()), None, None);
+        if full_len == 0 {
+            return normalize_final_path_str(&path.to_string_lossy());
+        }
+        let mut full_buf = vec![0u16; full_len as usize + 1];
+        let written = GetFullPathNameW(PCWSTR(wpath.as_ptr()), Some(&mut full_buf), None) as usize;
+        if written == 0 || written >= full_buf.len() {
+            return normalize_final_path_str(&path.to_string_lossy());
+        }
+        full_buf[written] = 0;
+
+        let long_len = GetLongPathNameW(PCWSTR(full_buf.as_ptr()), None);
+        if long_len > 0 {
+            let mut long_buf = vec![0u16; long_len as usize + 1];
+            let lw = GetLongPathNameW(PCWSTR(full_buf.as_ptr()), Some(&mut long_buf)) as usize;
+            if lw > 0 && lw < long_buf.len() {
+                let s = String::from_utf16_lossy(&long_buf[..lw]);
+                return normalize_final_path_str(&s);
+            }
+        }
+        let s = String::from_utf16_lossy(&full_buf[..written]);
+        normalize_final_path_str(&s)
+    }
+}
+
+/// Verify an already-opened Win32 handle is NOT a reparse point, matches `expect_dir`, and whose
+/// kernel-resolved `GetFinalPathNameByHandleW` path matches `expected` (defeating TOCTOU junction swaps).
+fn verify_handle_no_reparse_and_final_path(
+    handle: HANDLE,
+    expected: &Path,
+    expect_dir: bool,
+) -> std::io::Result<()> {
+    unsafe {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        GetFileInformationByHandle(handle, &mut info).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("GetFileInformationByHandle failed: {e}"),
+            )
+        })?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "handle refers to a symlink/reparse point",
+            ));
+        }
+        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        if is_dir != expect_dir {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "handle file type mismatch",
+            ));
+        }
+        let needed = GetFinalPathNameByHandleW(handle, &mut [], FILE_NAME_NORMALIZED);
+        if needed == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "GetFinalPathNameByHandleW failed",
+            ));
+        }
+        let mut buf = vec![0u16; needed as usize + 1];
+        let written = GetFinalPathNameByHandleW(handle, &mut buf, FILE_NAME_NORMALIZED) as usize;
+        if written == 0 || written >= buf.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "GetFinalPathNameByHandleW returned invalid length",
+            ));
+        }
+        let final_str = String::from_utf16_lossy(&buf[..written]);
+        let Some(final_norm) = normalize_final_path_str(&final_str) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "final handle path resolved to forbidden UNC/device target",
+            ));
+        };
+        let Some(expected_norm) = expand_expected_long_path(expected) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "expected path is invalid for final-path verification",
+            ));
+        };
+        if final_norm != expected_norm {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "final handle path mismatch (possible symlink/junction redirection): expected {expected_norm}, got {final_norm}"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// RAII handle that pins a directory open and verifies it is not a reparse point or redirected.
+struct PinnedDirHandle(HANDLE);
+
+impl Drop for PinnedDirHandle {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
+fn pin_dir_no_reparse(dir: &Path) -> std::io::Result<PinnedDirHandle> {
+    let wdir = wide_z(&dir.to_string_lossy());
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wdir.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(
+                FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0,
+            ),
+            None,
+        )
+    }
+    .map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("failed to pin directory {}: {e}", dir.display()),
+        )
+    })?;
+    let pinned = PinnedDirHandle(handle);
+    verify_handle_no_reparse_and_final_path(pinned.0, dir, true)?;
+    Ok(pinned)
+}
+
+fn is_process_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
 /// Write `bytes` atomically to `path` using a unique `create_new` temp file in the same directory,
-/// rejecting reparse points (symlinks/junctions) on both ancestor chain and target before write and replace.
+/// pinning the parent directory handle and verifying final handle paths via
+/// `GetFinalPathNameByHandleW` to reject reparse points and TOCTOU junction swaps.
 pub(crate) fn write_file_atomic_no_reparse(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -336,7 +513,7 @@ pub(crate) fn write_file_atomic_no_reparse(path: &Path, bytes: &[u8]) -> std::io
     }
 
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if let Some(p) = parent {
+    let _pinned_parent = if let Some(p) = parent {
         fs::create_dir_all(p)?;
         if has_reparse_point_in_chain(p) {
             return Err(std::io::Error::new(
@@ -344,7 +521,10 @@ pub(crate) fn write_file_atomic_no_reparse(path: &Path, bytes: &[u8]) -> std::io
                 "refusing to write file into reparse point directory",
             ));
         }
-    }
+        Some(pin_dir_no_reparse(p)?)
+    } else {
+        None
+    };
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -369,7 +549,13 @@ pub(crate) fn write_file_atomic_no_reparse(path: &Path, bytes: &[u8]) -> std::io
     }
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&tmp)?;
+        let raw_h = HANDLE(file.as_raw_handle() as _);
+        verify_handle_no_reparse_and_final_path(raw_h, &tmp, false)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         Ok(())
@@ -409,7 +595,7 @@ pub(crate) fn write_file_atomic_no_reparse(path: &Path, bytes: &[u8]) -> std::io
 /// Strict allowlist of registry targets that `RestoreManifest::replay_rollback` is allowed to mutate.
 /// Prevents an unprivileged attacker tampering with `restore_manifest.json` from writing arbitrary
 /// HKLM/HKCU keys when `--restore` runs elevated.
-pub fn is_allowed_restore_target(root: RegRoot, subkey: &str, value_name: &str) -> bool {
+pub(crate) fn is_allowed_restore_target(root: RegRoot, subkey: &str, value_name: &str) -> bool {
     match root {
         RegRoot::Hklm => {
             subkey.eq_ignore_ascii_case(
@@ -423,11 +609,210 @@ pub fn is_allowed_restore_target(root: RegRoot, subkey: &str, value_name: &str) 
                 || subkey.eq_ignore_ascii_case(
                     r"Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open\command",
                 );
-            (is_explorer_l2_subkey
-                && (value_name.is_empty() || value_name.eq_ignore_ascii_case("DelegateExecute")))
-                || (subkey.eq_ignore_ascii_case(
-                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3",
-                ) && value_name.eq_ignore_ascii_case("Settings"))
+            is_explorer_l2_subkey
+                && (value_name.is_empty() || value_name.eq_ignore_ascii_case("DelegateExecute"))
+        }
+    }
+}
+
+/// Validates a strict braced COM CLSID GUID `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}`.
+pub(crate) fn is_valid_braced_guid(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 38 || b[0] != b'{' || b[37] != b'}' {
+        return false;
+    }
+    for (i, &ch) in b[1..37].iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Sanitizes a `DelegateExecute` registry value read from `restore_manifest.json`.
+/// Accepts only `Absent` or a valid braced COM CLSID GUID (`RegValue::Sz`).
+/// Rejects empty strings, `REG_EXPAND_SZ`, `REG_DWORD`, or arbitrary text by clearing to `Absent`.
+pub(crate) fn sanitize_delegate_execute_value(val: &RegValue) -> RegValue {
+    match val {
+        RegValue::Absent => RegValue::Absent,
+        RegValue::Sz(s) if is_valid_braced_guid(s) => RegValue::Sz(s.clone()),
+        _ => RegValue::Absent,
+    }
+}
+
+const FORBIDDEN_COMMAND_INTERPRETERS: &[&str] = &[
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "rundll32.exe",
+    "regsvr32.exe",
+    "certutil.exe",
+    "bitsadmin.exe",
+    "msiexec.exe",
+    "schtasks.exe",
+    "reg.exe",
+    "sc.exe",
+    "net.exe",
+    "wmic.exe",
+    "conhost.exe",
+    "bash.exe",
+    "wsl.exe",
+    "forfiles.exe",
+    "pcalua.exe",
+    "macexplorer.exe",
+];
+
+fn has_forbidden_command_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control() || matches!(c, '&' | '|' | ';' | '<' | '>' | '^' | '`' | '$')
+    })
+}
+
+fn has_disallowed_percent_expansion(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 1 >= bytes.len() {
+                return true;
+            }
+            let next = bytes[i + 1];
+            // Allow standard Windows Shell command placeholders (%1, %I, %L, %V, %W, %*, %S, %D, %H).
+            if matches!(
+                next,
+                b'0'..=b'9' | b'*' | b'I' | b'i' | b'L' | b'l' | b'V' | b'v' | b'W' | b'w' | b'S' | b's' | b'D' | b'd' | b'H' | b'h'
+            ) {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn split_command_executable(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let (exe, rest) = after_quote.split_once('"')?;
+        if exe.is_empty() {
+            return None;
+        }
+        if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
+            return None;
+        }
+        Some((exe, rest.trim()))
+    } else {
+        match trimmed.find([' ', '\t']) {
+            Some(idx) => Some((&trimmed[..idx], trimmed[idx..].trim())),
+            None => Some((trimmed, "")),
+        }
+    }
+}
+
+/// Sanitizes an HKCU Explorer L2 `(default)` command value read from `restore_manifest.json`.
+/// Rejects `REG_DWORD`, script/LOLBin interpreters, shell metacharacters, UNC paths, traversal,
+/// arbitrary `%VAR%` expansions, and MacExplorer itself — clearing unsafe values to `RegValue::Absent`.
+pub(crate) fn sanitize_explorer_command_value(val: &RegValue) -> RegValue {
+    match val {
+        RegValue::Absent => RegValue::Absent,
+        RegValue::Dword(_) => RegValue::Absent,
+        RegValue::ExpandSz(raw) => {
+            if raw.is_empty() || has_forbidden_command_chars(raw) || raw.contains("..") {
+                return RegValue::Absent;
+            }
+            let Some((exe, args)) = split_command_executable(raw) else {
+                return RegValue::Absent;
+            };
+            let exe_norm = exe.replace('/', "\\").to_ascii_lowercase();
+            let is_stock_explorer =
+                exe_norm == r"%systemroot%\explorer.exe" || exe_norm == r"%windir%\explorer.exe";
+            if !is_stock_explorer || has_disallowed_percent_expansion(args) {
+                return RegValue::Absent;
+            }
+            RegValue::ExpandSz(raw.clone())
+        }
+        RegValue::Sz(raw) => {
+            if raw.is_empty()
+                || has_forbidden_command_chars(raw)
+                || raw.contains("..")
+                || has_disallowed_percent_expansion(raw)
+            {
+                return RegValue::Absent;
+            }
+            let Some((exe, _args)) = split_command_executable(raw) else {
+                return RegValue::Absent;
+            };
+            if exe.starts_with(r"\\") || exe.starts_with("//") {
+                return RegValue::Absent;
+            }
+            let bytes = exe.as_bytes();
+            if bytes.len() < 7
+                || !bytes[0].is_ascii_alphabetic()
+                || bytes[1] != b':'
+                || (bytes[2] != b'\\' && bytes[2] != b'/')
+            {
+                return RegValue::Absent;
+            }
+            if exe
+                .chars()
+                .enumerate()
+                .any(|(idx, c)| matches!(c, '?' | '*' | '"') || (c == ':' && idx != 1))
+            {
+                return RegValue::Absent;
+            }
+            let base = exe.rsplit(['\\', '/']).next().unwrap_or_default();
+            if !base.to_ascii_lowercase().ends_with(".exe") {
+                return RegValue::Absent;
+            }
+            if FORBIDDEN_COMMAND_INTERPRETERS
+                .iter()
+                .any(|&bad| base.eq_ignore_ascii_case(bad))
+            {
+                return RegValue::Absent;
+            }
+            RegValue::Sz(raw.clone())
+        }
+    }
+}
+
+/// Strictly validates and sanitizes a `RestoreManifest` entry before replaying it to the registry.
+/// Returns `None` if the entry targets a disallowed key OR attempts an unverified HKCU->admin
+/// cross-privilege write while elevated.
+pub(crate) fn sanitize_restore_entry_value(
+    root: RegRoot,
+    subkey: &str,
+    value_name: &str,
+    previous: &RegValue,
+    is_elevated: bool,
+) -> Option<RegValue> {
+    if !is_allowed_restore_target(root, subkey, value_name) {
+        return None;
+    }
+    match root {
+        RegRoot::Hklm => Some(crate::ifeo::sanitize_ifeo_previous_value(previous)),
+        RegRoot::Hkcu => {
+            // Under elevated context, refuse to replay non-Absent HKCU command/CLSID values from a
+            // user-writable restore_manifest.json into the elevated administrator's HKCU hive.
+            if is_elevated && !matches!(previous, RegValue::Absent) {
+                return None;
+            }
+            if value_name.eq_ignore_ascii_case("DelegateExecute") {
+                Some(sanitize_delegate_execute_value(previous))
+            } else {
+                Some(sanitize_explorer_command_value(previous))
+            }
         }
     }
 }
@@ -437,13 +822,26 @@ impl RestoreManifest {
         data_dir.join("restore_manifest.json")
     }
 
-    pub fn load(path: &Path) -> Self {
-        if is_reparse_point(path) {
+    pub(crate) fn load(path: &Path) -> Self {
+        if has_reparse_point_in_chain(path) {
             return Self::default();
         }
-        let Ok(raw) = fs::read_to_string(path) else {
+        let Ok(mut file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+        else {
             return Self::default();
         };
+        if verify_handle_no_reparse_and_final_path(HANDLE(file.as_raw_handle() as _), path, false)
+            .is_err()
+        {
+            return Self::default();
+        }
+        let mut raw = String::new();
+        if file.read_to_string(&mut raw).is_err() {
+            return Self::default();
+        }
         let raw = raw
             .trim_start_matches('\u{feff}')
             .trim_matches(|c: char| c == '\0' || c.is_whitespace());
@@ -501,7 +899,7 @@ impl RestoreManifest {
     }
 
     /// Persist atomically via unique `create_new` temp file + rename BEFORE mutating Windows registry.
-    pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
+    pub(crate) fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
         let arr: Vec<serde_json::Value> = self
             .entries
             .iter()
@@ -531,7 +929,7 @@ impl RestoreManifest {
 
     /// Record original value only once per `(root, view, subkey, value_name)` so repeated toggles
     /// never overwrite the true pre-MacDock baseline.
-    pub fn record_once(&mut self, snap: RegEntrySnapshot) {
+    pub(crate) fn record_once(&mut self, snap: RegEntrySnapshot) {
         let exists = self.entries.iter().any(|e| {
             e.root == snap.root
                 && e.view == snap.view
@@ -546,6 +944,7 @@ impl RestoreManifest {
     /// Replay all entries matching `tag_filter` (or all entries if `None`) in reverse order.
     /// Retains any entry that failed (e.g. HKLM without elevation) so recovery can retry elevated.
     pub fn replay_rollback(&mut self, tag_filter: Option<&str>) -> (usize, usize) {
+        let elevated = is_process_elevated();
         let mut restored = 0usize;
         let mut failed = 0usize;
         let mut remaining = Vec::new();
@@ -555,22 +954,16 @@ impl RestoreManifest {
                 remaining.push(entry);
                 continue;
             }
-            if !is_allowed_restore_target(entry.root, &entry.subkey, &entry.value_name) {
-                // Drop disallowed/tampered entries rather than writing arbitrary registry paths.
+            let Some(safe_value) = sanitize_restore_entry_value(
+                entry.root,
+                &entry.subkey,
+                &entry.value_name,
+                &entry.previous,
+                elevated,
+            ) else {
+                // Drop disallowed/tampered or cross-privilege entries rather than writing arbitrary keys.
                 failed += 1;
                 continue;
-            }
-            let safe_value = if entry.root == RegRoot::Hklm
-                && entry
-                    .subkey
-                    .eq_ignore_ascii_case(crate::ifeo::TASKMGR_IFEO_SUBKEY)
-                && entry
-                    .value_name
-                    .eq_ignore_ascii_case(crate::ifeo::IFEO_DEBUGGER_VALUE)
-            {
-                crate::ifeo::sanitize_ifeo_previous_value(&entry.previous)
-            } else {
-                entry.previous.clone()
             };
             if write_reg_value(entry.root, entry.view, &entry.subkey, &entry.value_name, &safe_value) {
                 restored += 1;
@@ -839,5 +1232,97 @@ mod tests {
         assert_eq!(entries, vec!["restore_manifest.json"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_restore_entry_blocks_command_injection_and_elevated_hkcu_writes() {
+        let dir_key = r"Software\Classes\Directory\shell\open\command";
+
+        // StuckRects3 is no longer allowlisted (REG_BINARY cannot be safely replayed by RegValue).
+        assert!(!is_allowed_restore_target(
+            RegRoot::Hkcu,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\StuckRects3",
+            "Settings",
+        ));
+
+        // Unelevated: legitimate third-party file manager and stock %SystemRoot%\Explorer.exe allowed.
+        let legit_fm = RegValue::Sz(r#""C:\Tools\Files.exe" "%1""#.into());
+        assert_eq!(
+            sanitize_restore_entry_value(RegRoot::Hkcu, dir_key, "", &legit_fm, false),
+            Some(legit_fm.clone())
+        );
+        let stock_exp = RegValue::ExpandSz(r#"%SystemRoot%\Explorer.exe /idlist,%I,%L"#.into());
+        assert_eq!(
+            sanitize_restore_entry_value(RegRoot::Hkcu, dir_key, "", &stock_exp, false),
+            Some(stock_exp.clone())
+        );
+        let valid_guid = RegValue::Sz("{11dbb47c-a525-400b-9e80-a54615a090c0}".into());
+        assert_eq!(
+            sanitize_restore_entry_value(RegRoot::Hkcu, dir_key, "DelegateExecute", &valid_guid, false),
+            Some(valid_guid.clone())
+        );
+
+        // Unelevated: command injection, LOLBins, bad ExpandSz, Dword, and non-GUID DelegateExecute sanitized to Absent.
+        for evil_cmd in [
+            RegValue::Sz(r#"C:\Windows\System32\cmd.exe /c calc.exe"#.into()),
+            RegValue::Sz(r#""C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -enc AAAA"#.into()),
+            RegValue::Sz(r#"C:\Tools\FM.exe "%1" & calc.exe"#.into()),
+            RegValue::Sz(r#"C:\Tools\FM.exe | evil.exe"#.into()),
+            RegValue::Sz(r#"\\attacker\share\evil.exe "%1""#.into()),
+            RegValue::Sz(r#"C:\Tools\..\Temp\evil.exe"#.into()),
+            RegValue::Sz(r#"C:\Tools\evil.bat "%1""#.into()),
+            RegValue::Sz(r#""C:\Program Files\MacDock\MacExplorer.exe" "%1""#.into()),
+            RegValue::ExpandSz(r#"%TEMP%\evil.exe "%1""#.into()),
+            RegValue::ExpandSz(r#"%SystemRoot%\Explorer.exe & calc.exe"#.into()),
+            RegValue::Dword(42),
+        ] {
+            assert_eq!(
+                sanitize_restore_entry_value(RegRoot::Hkcu, dir_key, "", &evil_cmd, false),
+                Some(RegValue::Absent),
+                "expected malicious command {evil_cmd:?} to be sanitized to Absent"
+            );
+        }
+
+        for bad_delegate in [
+            RegValue::Sz(String::new()),
+            RegValue::Sz("not-a-guid".into()),
+            RegValue::Sz("{ZZZZZZZZ-0000-0000-0000-000000000000}".into()),
+            RegValue::ExpandSz("{11dbb47c-a525-400b-9e80-a54615a090c0}".into()),
+            RegValue::Dword(1),
+        ] {
+            assert_eq!(
+                sanitize_restore_entry_value(RegRoot::Hkcu, dir_key, "DelegateExecute", &bad_delegate, false),
+                Some(RegValue::Absent),
+                "expected invalid DelegateExecute {bad_delegate:?} to be sanitized to Absent"
+            );
+        }
+
+        // Elevated: cross-privilege HKCU->admin writes of non-Absent values MUST be rejected (None).
+        assert_eq!(
+            sanitize_restore_entry_value(RegRoot::Hkcu, dir_key, "", &legit_fm, true),
+            None
+        );
+        assert_eq!(
+            sanitize_restore_entry_value(RegRoot::Hkcu, dir_key, "DelegateExecute", &valid_guid, true),
+            None
+        );
+        assert_eq!(
+            sanitize_restore_entry_value(RegRoot::Hkcu, dir_key, "", &RegValue::Absent, true),
+            Some(RegValue::Absent)
+        );
+    }
+
+    #[test]
+    fn normalize_final_path_rejects_unc_and_normalizes_extended_prefix() {
+        assert_eq!(
+            normalize_final_path_str(r"\\?\C:\Program Files\MacDock\"),
+            Some(r"c:\program files\macdock".to_string())
+        );
+        assert_eq!(
+            normalize_final_path_str(r"C:/Program Files/MacDock"),
+            Some(r"c:\program files\macdock".to_string())
+        );
+        assert_eq!(normalize_final_path_str(r"\\?\UNC\attacker\share\file"), None);
+        assert_eq!(normalize_final_path_str(r"\\attacker\share\file"), None);
     }
 }

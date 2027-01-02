@@ -11,9 +11,4 @@ pub mod pipe;
 pub mod restore;
 pub mod safety;
 
-pub use explorer_l2::{
-    disable_explorer_l2, enable_explorer_l2, generate_offline_explorer_recovery_cmd,
-    generate_offline_explorer_recovery_reg, is_explorer_l2_enabled, is_portable_install_dir,
-    read_explorer_l2_status, validate_explorer_exe_path, write_offline_explorer_recovery_reg,
-    ExplorerL2DisableReport, ExplorerL2Error, ExplorerL2Status,
-};
+pub use explorer_l2::{ExplorerL2DisableReport, ExplorerL2Error};

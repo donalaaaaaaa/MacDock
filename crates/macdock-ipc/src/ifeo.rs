@@ -15,16 +15,23 @@ use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use windows::core::GUID;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
+    FOLDERID_Public, FOLDERID_RoamingAppData, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG,
+};
+
 use crate::restore::{
     has_reparse_point_in_chain, is_allowed_restore_target, read_reg_value,
     write_file_atomic_no_reparse, write_reg_value, FileLock, RegEntrySnapshot, RegRoot, RegValue,
     RegView, RestoreManifest,
 };
 
-pub const TASKMGR_IFEO_SUBKEY: &str =
+pub(crate) const TASKMGR_IFEO_SUBKEY: &str =
     r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
-pub const IFEO_DEBUGGER_VALUE: &str = "Debugger";
-pub const IFEO_MANIFEST_TAG: &str = "taskmgr_ifeo";
+pub(crate) const IFEO_DEBUGGER_VALUE: &str = "Debugger";
+pub(crate) const IFEO_MANIFEST_TAG: &str = "taskmgr_ifeo";
 pub const OFFLINE_RECOVERY_REG_FILENAME: &str = "恢复原生任务管理器_IFEO.reg";
 
 const BOTH_VIEWS: [RegView; 2] = [RegView::Native64, RegView::Wow6432];
@@ -74,10 +81,6 @@ impl IfeoStatus {
     pub fn is_macdock_active(&self) -> bool {
         Self::value_is_macdock(&self.native64) || Self::value_is_macdock(&self.wow6432)
     }
-
-    pub fn has_any_debugger(&self) -> bool {
-        !matches!(self.native64, RegValue::Absent) || !matches!(self.wow6432, RegValue::Absent)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,12 +129,25 @@ fn is_under_root(norm_path: &str, norm_root: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('\\'))
 }
 
+fn known_folder_path(id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let pwstr = SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let s = pwstr.to_string().ok();
+        CoTaskMemFree(Some(pwstr.0 as *const _));
+        s.filter(|p| !p.trim().is_empty()).map(PathBuf::from)
+    }
+}
+
+/// Resolve ACL-protected Program Files trust roots exclusively from OS Known Folders
+/// (`FOLDERID_ProgramFiles`, `FOLDERID_ProgramFilesX86`) rather than caller-mutable
+/// environment variables (`ProgramFiles`, `ProgramW6432`).
 fn default_allowed_program_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-        if let Some(v) = std::env::var_os(key) {
-            let p = PathBuf::from(v);
-            if !p.as_os_str().is_empty() {
+    for id in [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86] {
+        if let Some(p) = known_folder_path(id) {
+            if !roots.iter().any(|existing: &PathBuf| {
+                normalize_windows_path_lower(existing) == normalize_windows_path_lower(&p)
+            }) {
                 roots.push(p);
             }
         }
@@ -145,6 +161,16 @@ fn default_allowed_program_roots() -> Vec<PathBuf> {
 
 fn default_denied_user_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
+    for id in [
+        &FOLDERID_LocalAppData,
+        &FOLDERID_RoamingAppData,
+        &FOLDERID_Profile,
+        &FOLDERID_Public,
+    ] {
+        if let Some(p) = known_folder_path(id) {
+            roots.push(p);
+        }
+    }
     for key in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP", "PUBLIC"] {
         if let Some(v) = std::env::var_os(key) {
             let p = PathBuf::from(v);
@@ -1012,5 +1038,18 @@ mod tests {
         );
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn allowed_program_roots_uses_known_folders_and_ignores_spoofed_env() {
+        let roots = default_allowed_program_roots();
+        assert!(!roots.is_empty());
+        for root in &roots {
+            let norm = normalize_windows_path_lower(root);
+            assert!(
+                !norm.contains(r"\users\") && !norm.contains(r"\temp\"),
+                "Program Files trust root must not point into user/temp directory: {norm}"
+            );
+        }
     }
 }

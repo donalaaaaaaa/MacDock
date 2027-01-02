@@ -1,27 +1,40 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Interface, PCWSTR};
+use windows::core::{w, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, COLORREF, HANDLE, HLOCAL, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    CloseHandle, LocalFree, COLORREF, HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
+    RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetStockObject, InvalidateRect,
     SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
     FF_SWISS, HBRUSH, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT, WHITE_BRUSH,
 };
-use windows::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+};
 use windows::Win32::Security::{
-    GetTokenInformation, IsWellKnownSid, TokenElevation, WinBuiltinAdministratorsSid, WinLocalSystemSid,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION, TOKEN_QUERY,
+    GetTokenInformation, IsWellKnownSid, TokenElevation, TokenUser, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_ELEVATION,
+    TOKEN_QUERY, TOKEN_USER,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, GetFullPathNameW,
+    GetLongPathNameW, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT as WIN_FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
@@ -34,7 +47,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForMultipleObjects, CREATE_NO_WINDOW,
-    PROCESS_SYNCHRONIZE,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
@@ -42,13 +55,15 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, FileOpenDialog, IFileOpenDialog, IShellLinkW,
-    SHGetKnownFolderPath, ShellExecuteW, ShellLink, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, KNOWN_FOLDER_FLAG,
-    SIGDN_FILESYSPATH,
+    FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData,
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Programs, FOLDERID_RoamingAppData,
+    FOLDERID_System, FOLDERID_Windows, FileOpenDialog, IFileOpenDialog, IShellLinkW,
+    SHAppBarMessage, SHGetKnownFolderPath, ShellExecuteW, ShellLink, ABM_SETSTATE, APPBARDATA,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, KNOWN_FOLDER_FLAG, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, FindWindowExW,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+    FindWindowW, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsWindow, LoadCursorW, LoadImageW, MessageBoxW, PostMessageW, PostQuitMessage,
     RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK,
     BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, DI_NORMAL, ES_AUTOHSCROLL, GWLP_USERDATA,
@@ -283,6 +298,9 @@ fn validate_install_dir_with_env(
 
 fn validate_install_dir(path: &Path) -> Result<(), String> {
     let mut system_roots = Vec::new();
+    if let Some(win_dir) = known_folder(&FOLDERID_Windows) {
+        system_roots.push(win_dir.to_string_lossy().into_owned());
+    }
     for key in ["SystemRoot", "WINDIR"] {
         if let Ok(v) = std::env::var(key) {
             if !v.trim().is_empty() {
@@ -291,6 +309,22 @@ fn validate_install_dir(path: &Path) -> Result<(), String> {
         }
     }
     let mut exact_forbidden = Vec::new();
+    for id in [
+        &FOLDERID_Profile,
+        &FOLDERID_LocalAppData,
+        &FOLDERID_RoamingAppData,
+        &FOLDERID_ProgramFiles,
+        &FOLDERID_ProgramFilesX86,
+        &FOLDERID_ProgramData,
+    ] {
+        if let Some(dir) = known_folder(id) {
+            let s = dir.to_string_lossy().into_owned();
+            if *id == FOLDERID_LocalAppData {
+                exact_forbidden.push(format!(r"{}\Programs", s.trim_end_matches(['\\', '/'])));
+            }
+            exact_forbidden.push(s);
+        }
+    }
     for key in [
         "USERPROFILE",
         "LOCALAPPDATA",
@@ -318,11 +352,9 @@ fn has_cmd_metacharacters(s: &str) -> bool {
 }
 
 fn system_cmd_exe() -> PathBuf {
-    let sys_root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    sys_root.join("System32").join("cmd.exe")
+    known_folder(&FOLDERID_System)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"))
+        .join("cmd.exe")
 }
 
 fn build_self_delete_cmd_arg(uninst: &Path, install_dir: &Path) -> Result<String, String> {
@@ -386,6 +418,148 @@ fn is_regular_non_reparse_file(path: &Path) -> bool {
     }
 }
 
+fn normalize_final_path_str(raw: &str) -> Option<String> {
+    let replaced = raw.replace('/', "\\");
+    let lower = replaced.to_ascii_lowercase();
+    if lower.starts_with(r"\\?\unc\") {
+        return None;
+    }
+    let stripped = if let Some(rest) = lower.strip_prefix(r"\\?\") {
+        rest
+    } else if lower.starts_with(r"\\") {
+        return None;
+    } else {
+        lower.as_str()
+    };
+    let trimmed = stripped.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn expand_expected_long_path(path: &Path) -> Option<String> {
+    let wpath = to_wide(&path.to_string_lossy());
+    unsafe {
+        let full_len = GetFullPathNameW(PCWSTR(wpath.as_ptr()), None, None);
+        if full_len == 0 {
+            return normalize_final_path_str(&path.to_string_lossy());
+        }
+        let mut full_buf = vec![0u16; full_len as usize + 1];
+        let written = GetFullPathNameW(PCWSTR(wpath.as_ptr()), Some(&mut full_buf), None) as usize;
+        if written == 0 || written >= full_buf.len() {
+            return normalize_final_path_str(&path.to_string_lossy());
+        }
+        full_buf[written] = 0;
+
+        let long_len = GetLongPathNameW(PCWSTR(full_buf.as_ptr()), None);
+        if long_len > 0 {
+            let mut long_buf = vec![0u16; long_len as usize + 1];
+            let lw = GetLongPathNameW(PCWSTR(full_buf.as_ptr()), Some(&mut long_buf)) as usize;
+            if lw > 0 && lw < long_buf.len() {
+                let s = String::from_utf16_lossy(&long_buf[..lw]);
+                return normalize_final_path_str(&s);
+            }
+        }
+        let s = String::from_utf16_lossy(&full_buf[..written]);
+        normalize_final_path_str(&s)
+    }
+}
+
+fn verify_handle_no_reparse_and_final_path(
+    handle: HANDLE,
+    expected: &Path,
+    expect_dir: bool,
+) -> Result<(), String> {
+    unsafe {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        GetFileInformationByHandle(handle, &mut info)
+            .map_err(|e| format!("无法验证文件句柄信息 {}: {e}", expected.display()))?;
+        if (info.dwFileAttributes & WIN_FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(format!("句柄指向符号链接或重解析点: {}", expected.display()));
+        }
+        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+        if is_dir != expect_dir {
+            return Err(format!("句柄文件类型不匹配: {}", expected.display()));
+        }
+        let needed = GetFinalPathNameByHandleW(handle, &mut [], FILE_NAME_NORMALIZED);
+        if needed == 0 {
+            return Err(format!("无法获取句柄最终路径: {}", expected.display()));
+        }
+        let mut buf = vec![0u16; needed as usize + 1];
+        let written = GetFinalPathNameByHandleW(handle, &mut buf, FILE_NAME_NORMALIZED) as usize;
+        if written == 0 || written >= buf.len() {
+            return Err(format!("句柄最终路径长度无效: {}", expected.display()));
+        }
+        let final_str = String::from_utf16_lossy(&buf[..written]);
+        let final_norm = normalize_final_path_str(&final_str)
+            .ok_or_else(|| format!("句柄最终路径解析到不安全的 UNC/设备路径: {}", expected.display()))?;
+        let expected_norm = expand_expected_long_path(expected)
+            .ok_or_else(|| format!("无法规范化目标路径: {}", expected.display()))?;
+        if final_norm != expected_norm {
+            return Err(format!(
+                "检测到路径重定向或联接点替换（期望 {expected_norm}，实际 {final_norm}）"
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct PinnedDirHandle(HANDLE);
+
+impl Drop for PinnedDirHandle {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
+fn pin_dir_no_reparse(dir: &Path) -> Result<PinnedDirHandle, String> {
+    let wdir = to_wide(&dir.to_string_lossy());
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wdir.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(
+                FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0,
+            ),
+            None,
+        )
+    }
+    .map_err(|e| format!("无法锁定目录句柄 {}: {e}", dir.display()))?;
+    let pinned = PinnedDirHandle(handle);
+    verify_handle_no_reparse_and_final_path(pinned.0, dir, true)?;
+    Ok(pinned)
+}
+
+fn verify_regular_file_final_path(path: &Path) -> Result<(), String> {
+    let wpath = to_wide(&path.to_string_lossy());
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wpath.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|e| format!("无法打开文件句柄验证 {}: {e}", path.display()))?;
+    let res = verify_handle_no_reparse_and_final_path(handle, path, false);
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    res
+}
+
 fn is_process_elevated() -> bool {
     unsafe {
         let mut token = HANDLE::default();
@@ -445,12 +619,17 @@ fn verify_owner_trusted(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Resolve ACL-protected Program Files trust roots exclusively from OS Known Folders
+/// (`FOLDERID_ProgramFiles`, `FOLDERID_ProgramFilesX86`) rather than mutable env vars.
 fn program_files_roots() -> Vec<String> {
     let mut roots = Vec::new();
-    for key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-        if let Ok(v) = std::env::var(key) {
-            if !v.trim().is_empty() {
-                roots.push(v);
+    for id in [&FOLDERID_ProgramFiles, &FOLDERID_ProgramFilesX86] {
+        if let Some(p) = known_folder(id) {
+            let s = p.to_string_lossy().into_owned();
+            if !s.trim().is_empty()
+                && !roots.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&s))
+            {
+                roots.push(s);
             }
         }
     }
@@ -459,6 +638,180 @@ fn program_files_roots() -> Vec<String> {
         roots.push(r"C:\Program Files (x86)".to_string());
     }
     roots
+}
+
+unsafe fn token_user_sid_string(token: HANDLE) -> Option<String> {
+    let mut needed = 0u32;
+    let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+    if needed == 0 {
+        return None;
+    }
+    let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    GetTokenInformation(
+        token,
+        TokenUser,
+        Some(buf.as_mut_ptr() as *mut c_void),
+        needed,
+        &mut needed,
+    )
+    .ok()?;
+    let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+    let mut sid_pwstr = PWSTR::null();
+    if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr).is_err() || sid_pwstr.is_null() {
+        return None;
+    }
+    let sid_str = sid_pwstr.to_string().ok();
+    let _ = LocalFree(HLOCAL(sid_pwstr.0 as *mut c_void));
+    sid_str.filter(|s| !s.is_empty())
+}
+
+fn shell_tray_owner_sid() -> Option<String> {
+    unsafe {
+        let hwnd = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut token = HANDLE::default();
+        let sid = if OpenProcessToken(hproc, TOKEN_QUERY, &mut token).is_ok() {
+            let s = token_user_sid_string(token);
+            let _ = CloseHandle(token);
+            s
+        } else {
+            None
+        };
+        let _ = CloseHandle(hproc);
+        sid
+    }
+}
+
+/// Detects cross-account UAC elevation (e.g. standard user elevated via separate admin credentials)
+/// either by comparing the current token SID against the interactive Explorer shell SID or by
+/// checking if `install_dir` resides under a different `Users\<account>` profile than `self_profile`.
+fn is_cross_account_elevated_with(
+    is_elevated: bool,
+    self_sid: Option<&str>,
+    shell_sid: Option<&str>,
+    install_dir: Option<&Path>,
+    self_profile: Option<&Path>,
+) -> bool {
+    if !is_elevated {
+        return false;
+    }
+    if let (Some(me), Some(shell)) = (self_sid, shell_sid) {
+        if !me.eq_ignore_ascii_case(shell) {
+            return true;
+        }
+    }
+    if let (Some(dir), Some(profile)) = (install_dir, self_profile) {
+        if let (Some((d_drive, d_segs)), Some((p_drive, p_segs))) = (
+            normalize_win_path_for_check(&dir.to_string_lossy()),
+            normalize_win_path_for_check(&profile.to_string_lossy()),
+        ) {
+            if d_drive == p_drive
+                && d_segs.len() >= 2
+                && p_segs.len() >= 2
+                && d_segs[0] == "users"
+                && p_segs[0] == "users"
+                && d_segs[1] != "public"
+                && d_segs[1] != p_segs[1]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_cross_account_elevated(install_dir: Option<&Path>) -> bool {
+    let self_sid = macdock_ipc::pipe::current_user_sid();
+    let shell_sid = shell_tray_owner_sid();
+    let self_profile = known_folder(&FOLDERID_Profile);
+    is_cross_account_elevated_with(
+        is_process_elevated(),
+        self_sid.as_deref(),
+        shell_sid.as_deref(),
+        install_dir,
+        self_profile.as_deref(),
+    )
+}
+
+/// Validates that `dir` is a safe install directory AND actually contains MacDock installation
+/// layout markers so uninstall can never delete files in an unrelated directory (e.g. Downloads).
+fn validate_uninstall_target_dir_with<FV, FD, FF>(
+    dir: &Path,
+    validate_dir: FV,
+    is_dir: FD,
+    is_regular_file: FF,
+) -> Result<(), String>
+where
+    FV: Fn(&Path) -> Result<(), String>,
+    FD: Fn(&Path) -> bool,
+    FF: Fn(&Path) -> bool,
+{
+    validate_dir(dir)?;
+    if !is_dir(dir) {
+        return Err(format!("安装目录不存在或不是有效目录: {}", dir.display()));
+    }
+    // Primary marker: MacDock.exe present directly inside install_dir.
+    if is_regular_file(&dir.join("MacDock.exe")) {
+        return Ok(());
+    }
+    // Secondary markers for resuming an interrupted/partial uninstall:
+    // require at least 2 MacDock-specific payload/recovery files (never generic LICENSE/data alone).
+    const SECONDARY_MARKERS: &[&str] = &[
+        "MacTaskMgr.exe",
+        "MacExplorer.exe",
+        "macdock-ifeo-shim.exe",
+        "恢复原生任务栏.cmd",
+        "恢复原生任务管理器_IFEO.reg",
+        "Uninstall.exe",
+    ];
+    let mut marker_hits = SECONDARY_MARKERS
+        .iter()
+        .filter(|&&name| is_regular_file(&dir.join(name)))
+        .count();
+    if is_regular_file(&dir.join("nilesoft").join("shell.nss")) {
+        marker_hits += 1;
+    }
+    if marker_hits >= 2 {
+        return Ok(());
+    }
+    Err(format!(
+        "目标目录缺少 MacDock 安装特征文件，已拒绝卸载删除操作: {}",
+        dir.display()
+    ))
+}
+
+fn validate_uninstall_target_dir(dir: &Path) -> Result<(), String> {
+    ensure_path_chain_no_reparse(dir)?;
+    let _pinned = pin_dir_no_reparse(dir)?;
+    validate_uninstall_target_dir_with(
+        dir,
+        validate_install_dir,
+        |p| {
+            fs::symlink_metadata(p)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink() && !is_reparse_point_attrs(m.file_attributes()))
+                .unwrap_or(false)
+        },
+        is_regular_non_reparse_file,
+    )
+}
+
+/// Only allow falling back to `current_exe().parent()` during uninstall when the running binary is
+/// actually `Uninstall.exe` (never `MacDock-Setup.exe` in a user's Downloads folder).
+fn resolve_uninstall_fallback_dir(cur_exe: &Path) -> Option<PathBuf> {
+    let fname = cur_exe.file_name()?.to_str()?;
+    if !fname.eq_ignore_ascii_case("Uninstall.exe") {
+        return None;
+    }
+    cur_exe.parent().map(Path::to_path_buf)
 }
 
 /// Returns `true` only when `path` is a strict subdirectory beneath an ACL-protected Program Files root.
@@ -513,18 +866,59 @@ fn resolve_trusted_restore_exe(self_exe: &Path) -> Option<PathBuf> {
     if ensure_path_chain_no_reparse(self_dir).is_err() {
         return None;
     }
+    let _pinned = pin_dir_no_reparse(self_dir).ok()?;
     let candidate = resolve_trusted_restore_exe_with(
         self_exe,
         validate_install_dir,
         is_reparse_point,
         is_regular_non_reparse_file,
     )?;
+    if verify_regular_file_final_path(&candidate).is_err() {
+        return None;
+    }
     if is_process_elevated()
         && (verify_owner_trusted(self_dir).is_err() || verify_owner_trusted(&candidate).is_err())
     {
         return None;
     }
     Some(candidate)
+}
+
+/// Safe in-process fallback that restores the native Windows taskbar directly via Shell/User32 APIs
+/// without executing an untrusted `MacDock.exe` binary (e.g. when elevated uninstall skips
+/// executing a user-owned `MacDock.exe` or when `MacDock.exe` is already missing).
+fn restore_windows_taskbar_in_process() -> bool {
+    unsafe {
+        let Ok(main_bar) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) else {
+            return false;
+        };
+        if main_bar.0.is_null() {
+            return false;
+        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: main_bar,
+            lParam: LPARAM(0),
+            ..Default::default()
+        };
+        let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
+        let _ = ShowWindow(main_bar, SW_SHOW);
+
+        let mut prev = HWND::default();
+        while let Ok(sec) = FindWindowExW(
+            HWND::default(),
+            prev,
+            w!("Shell_SecondaryTrayWnd"),
+            PCWSTR::null(),
+        ) {
+            if sec.0.is_null() {
+                break;
+            }
+            let _ = ShowWindow(sec, SW_SHOW);
+            prev = sec;
+        }
+        true
+    }
 }
 
 fn check_ifeo_disable_result(
@@ -662,7 +1056,42 @@ fn is_allowlisted_hot_replace_backup(file_name: &str) -> bool {
     })
 }
 
+/// Pure policy check for `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`.
+/// Reboot-time deletion executes as `NT AUTHORITY\SYSTEM`, so it MUST ONLY be scheduled for
+/// allowlisted `.old.<pid>.<seq>` backups inside an ACL-protected Program Files install directory
+/// when running elevated — NEVER on user-writable or unverified paths.
+fn can_schedule_delete_on_reboot_with(path: &Path, is_elevated: bool, pf_roots: &[String]) -> bool {
+    if !is_elevated {
+        return false;
+    }
+    let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_allowlisted_hot_replace_backup(fname) {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    is_elevated_safe_install_location(parent, pf_roots)
+}
+
 fn schedule_delete_on_reboot(path: &Path) {
+    if !can_schedule_delete_on_reboot_with(path, is_process_elevated(), &program_files_roots()) {
+        return;
+    }
+    if ensure_path_chain_no_reparse(path).is_err()
+        || !is_regular_non_reparse_file(path)
+        || verify_regular_file_final_path(path).is_err()
+    {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if verify_owner_trusted(parent).is_err() || verify_owner_trusted(path).is_err() {
+        return;
+    }
     let wpath = to_wide(&path.to_string_lossy());
     unsafe {
         let _ = MoveFileExW(wpath.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT);
@@ -670,7 +1099,8 @@ fn schedule_delete_on_reboot(path: &Path) {
 }
 
 fn remove_allowlisted_contents(install_dir: &Path, skip_uninstall_exe: bool) -> Result<bool, String> {
-    ensure_not_reparse_point(install_dir)?;
+    ensure_path_chain_no_reparse(install_dir)?;
+    let _pinned = pin_dir_no_reparse(install_dir)?;
     let mut failures = Vec::new();
 
     for &name in UNINSTALL_ALLOWLIST_FILES {
@@ -708,7 +1138,9 @@ fn remove_allowlisted_contents(install_dir: &Path, skip_uninstall_exe: bool) -> 
             if is_allowlisted_hot_replace_backup(&fname_str) {
                 let p = entry.path();
                 if let Ok(meta) = fs::symlink_metadata(&p) {
-                    if !meta.is_dir() && remove_file_retry(&p).is_err() {
+                    let is_reparse = meta.file_type().is_symlink()
+                        || is_reparse_point_attrs(meta.file_attributes());
+                    if !meta.is_dir() && !is_reparse && remove_file_retry(&p).is_err() {
                         schedule_delete_on_reboot(&p);
                     }
                 }
@@ -770,6 +1202,13 @@ fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
 fn default_install_dir() -> PathBuf {
     if let Some(existing) = read_existing_install_dir() {
         return existing;
+    }
+    // When running elevated (including cross-account UAC), never default to the elevated
+    // administrator's LocalAppData profile; default to machine-wide Program Files\MacDock.
+    if is_process_elevated() {
+        return known_folder(&FOLDERID_ProgramFiles)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+            .join(APP_NAME);
     }
     known_folder(&FOLDERID_LocalAppData)
         .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
@@ -950,7 +1389,8 @@ fn write_file_retry(path: &Path, data: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("无效的目标文件路径: {}", path.display()))?;
-    ensure_not_reparse_point(parent)?;
+    ensure_path_chain_no_reparse(parent)?;
+    let _pinned_parent = pin_dir_no_reparse(parent)?;
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let base_name = path
@@ -961,15 +1401,22 @@ fn write_file_retry(path: &Path, data: &[u8]) -> Result<(), String> {
     let tmp_path = parent.join(format!(".{base_name}.{pid}.{seq}.tmp"));
     ensure_not_reparse_point(&tmp_path)?;
 
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+    let write_res = (|| -> Result<(), String> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&tmp_path)
+            .map_err(|e| format!("写入临时文件失败 {}: {e}", tmp_path.display()))?;
+        verify_handle_no_reparse_and_final_path(HANDLE(f.as_raw_handle() as _), &tmp_path, false)?;
+        f.write_all(data)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("写入临时文件失败 {}: {e}", tmp_path.display()))?;
         Ok(())
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("写入临时文件失败 {}: {e}", tmp_path.display()));
+        return Err(e);
     }
 
     ensure_not_reparse_point(path).inspect_err(|_| {
@@ -1217,47 +1664,93 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
 fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Result<(), String> {
     let install_dir = explicit_dir
         .or_else(read_existing_install_dir)
-        .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
+        .or_else(|| std::env::current_exe().ok().and_then(|p| resolve_uninstall_fallback_dir(&p)))
         .ok_or_else(|| "未找到已安装的 MacDock 目录".to_string())?;
-    validate_install_dir(&install_dir)?;
-    ensure_path_chain_no_reparse(&install_dir)?;
+    validate_uninstall_target_dir(&install_dir)?;
     stop_running_apps();
 
-    // SECURITY (P0): NEVER execute MacDock.exe from the unprivileged HKCU InstallLocation!
-    // Resolve MacDock.exe strictly from the uninstaller's own executable directory after
-    // verifying directory trust and non-reparse-point safety.
-    let restore = std::env::current_exe()
+    // SECURITY (P0): NEVER execute MacDock.exe from an untrusted or user-owned directory when elevated!
+    // Resolve MacDock.exe strictly from the uninstaller's own executable directory after verifying
+    // directory trust, ownership, and final handle paths. If ownership/trust checks decline to spawn
+    // MacDock.exe, ALWAYS fall back to safe in-process taskbar restoration so the user's taskbar is
+    // never left hidden.
+    let restore = match std::env::current_exe()
         .ok()
         .and_then(|cur| resolve_trusted_restore_exe(&cur))
-        .map(|exe| {
+    {
+        Some(exe) => Some(
             Command::new(exe)
                 .arg("--restore")
                 .creation_flags(CREATE_NO_WINDOW.0)
-                .status()
-        });
+                .status(),
+        ),
+        None => {
+            if touch_system {
+                let _ = restore_windows_taskbar_in_process();
+            }
+            None
+        }
+    };
 
-    finish_uninstall(&install_dir, restore, touch_system, rollback_takeovers, unregister_windows)
+    finish_uninstall(
+        &install_dir,
+        restore,
+        touch_system,
+        rollback_takeovers,
+        || unregister_windows(&install_dir),
+    )
 }
 
 fn rollback_takeovers(install_dir: &Path) -> [Option<String>; 2] {
+    let cross_account = is_cross_account_elevated(Some(install_dir));
     let local_data = install_dir.join("data");
-    let data_dir = if install_dir.join("portable.flag").is_file() || local_data.join("config.json").is_file() {
+    let data_dir = if install_dir.join("portable.flag").is_file()
+        || local_data.join("config.json").is_file()
+        || cross_account
+    {
         local_data
     } else {
-        std::env::var_os("APPDATA")
-            .map(|dir| PathBuf::from(dir).join("WinBarA"))
+        known_folder(&FOLDERID_RoamingAppData)
+            .map(|dir| dir.join("WinBarA"))
             .unwrap_or(local_data)
     };
     let manifest = macdock_ipc::restore::RestoreManifest::manifest_path(&data_dir);
     let ifeo = macdock_ipc::ifeo::disable_taskmgr_ifeo(&manifest);
-    let explorer = macdock_ipc::explorer_l2::disable_explorer_l2(&manifest);
+    // Under cross-account UAC elevation, HKCU belongs to the elevated administrator, not the
+    // standard user who owns `install_dir`; never replay another user's HKCU manifest into admin HKCU.
+    let explorer_err = if cross_account {
+        None
+    } else {
+        let explorer = macdock_ipc::explorer_l2::disable_explorer_l2(&manifest);
+        check_explorer_l2_disable_result(explorer, macdock_ipc::explorer_l2::is_explorer_l2_enabled())
+    };
     [
         check_ifeo_disable_result(ifeo, macdock_ipc::ifeo::is_taskmgr_ifeo_enabled()),
-        check_explorer_l2_disable_result(explorer, macdock_ipc::explorer_l2::is_explorer_l2_enabled()),
+        explorer_err,
     ]
 }
 
-fn unregister_windows() {
+fn paths_match_normalized(a: &Path, b: &Path) -> bool {
+    match (
+        normalize_win_path_for_check(&a.to_string_lossy()),
+        normalize_win_path_for_check(&b.to_string_lossy()),
+    ) {
+        (Some(na), Some(nb)) => na == nb,
+        _ => false,
+    }
+}
+
+fn unregister_windows(install_dir: &Path) {
+    // Under cross-account UAC elevation, only clean the current HKCU profile's shortcuts and
+    // registry keys if this HKCU's InstallLocation actually points to `install_dir`.
+    if is_cross_account_elevated(Some(install_dir)) {
+        let hkcu_matches = read_reg_sz(UNINSTALL_SUBKEY, w!("InstallLocation"))
+            .is_some_and(|loc| paths_match_normalized(Path::new(&loc), install_dir));
+        if !hkcu_matches {
+            return;
+        }
+    }
+
     if let Some(desktop) = known_folder(&FOLDERID_Desktop) {
         let lnk = desktop.join("MacDock.lnk");
         if ensure_not_reparse_point(&lnk).is_ok() {
@@ -1960,7 +2453,7 @@ fn run_gui() -> i32 {
         let _ = InvalidateRect(hwnd, None, true);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -2453,5 +2946,136 @@ mod tests {
         assert_eq!(entries, vec!["MacDock.exe"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstall_target_layout_guard_rejects_unrelated_dirs_and_accepts_macdock_install() {
+        let downloads = Path::new(r"C:\Users\Alice\Downloads");
+        // Empty or generic Downloads directory (even with LICENSE/data) MUST be rejected.
+        assert!(validate_uninstall_target_dir_with(
+            downloads,
+            |p| test_env_validate(&p.to_string_lossy()),
+            |_| true,
+            |p| p.file_name().and_then(|n| n.to_str()) == Some("LICENSE"),
+        )
+        .is_err());
+
+        // Single Uninstall.exe without any other MacDock marker MUST be rejected.
+        assert!(validate_uninstall_target_dir_with(
+            downloads,
+            |p| test_env_validate(&p.to_string_lossy()),
+            |_| true,
+            |p| p.file_name().and_then(|n| n.to_str()) == Some("Uninstall.exe"),
+        )
+        .is_err());
+
+        // Primary marker MacDock.exe accepted.
+        let install = Path::new(r"C:\Program Files\MacDock");
+        assert!(validate_uninstall_target_dir_with(
+            install,
+            |p| test_env_validate(&p.to_string_lossy()),
+            |_| true,
+            |p| p == install.join("MacDock.exe"),
+        )
+        .is_ok());
+
+        // Partial uninstall resume with >=2 MacDock markers (e.g. Uninstall.exe + nilesoft/shell.nss) accepted.
+        assert!(validate_uninstall_target_dir_with(
+            install,
+            |p| test_env_validate(&p.to_string_lossy()),
+            |_| true,
+            |p| p == install.join("Uninstall.exe") || p == install.join("nilesoft").join("shell.nss"),
+        )
+        .is_ok());
+
+        // Fallback dir only allowed for Uninstall.exe, never MacDock-Setup.exe.
+        assert_eq!(
+            resolve_uninstall_fallback_dir(Path::new(r"C:\Program Files\MacDock\Uninstall.exe")),
+            Some(PathBuf::from(r"C:\Program Files\MacDock"))
+        );
+        assert_eq!(
+            resolve_uninstall_fallback_dir(Path::new(r"C:\Users\Alice\Downloads\MacDock-Setup.exe")),
+            None
+        );
+    }
+
+    #[test]
+    fn reboot_delete_guard_blocks_unelevated_and_user_writable_paths() {
+        let pf = vec![
+            r"C:\Program Files".to_string(),
+            r"C:\Program Files (x86)".to_string(),
+        ];
+        // Valid elevated allowlisted hot-replace backup under Program Files -> allowed
+        assert!(can_schedule_delete_on_reboot_with(
+            Path::new(r"C:\Program Files\MacDock\MacDock.exe.old.1234.0"),
+            true,
+            &pf,
+        ));
+        // Unelevated -> rejected
+        assert!(!can_schedule_delete_on_reboot_with(
+            Path::new(r"C:\Program Files\MacDock\MacDock.exe.old.1234.0"),
+            false,
+            &pf,
+        ));
+        // User-writable profile path even when elevated -> rejected (prevents SYSTEM reboot-delete LPE)
+        assert!(!can_schedule_delete_on_reboot_with(
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\MacDock\MacDock.exe.old.1234.0"),
+            true,
+            &pf,
+        ));
+        // Non-backup filename -> rejected
+        assert!(!can_schedule_delete_on_reboot_with(
+            Path::new(r"C:\Program Files\MacDock\MacDock.exe"),
+            true,
+            &pf,
+        ));
+        // Path traversal -> rejected
+        assert!(!can_schedule_delete_on_reboot_with(
+            Path::new(r"C:\Program Files\..\Windows\MacDock.exe.old.1234.0"),
+            true,
+            &pf,
+        ));
+    }
+
+    #[test]
+    fn cross_account_uac_detector_flags_mismatched_sid_or_user_profile() {
+        let admin_sid = "S-1-5-21-1-2-3-500";
+        let alice_sid = "S-1-5-21-1-2-3-1001";
+        let admin_prof = Path::new(r"C:\Users\Admin");
+        let alice_dir = Path::new(r"C:\Users\Alice\AppData\Local\Programs\MacDock");
+        let pf_dir = Path::new(r"C:\Program Files\MacDock");
+
+        // Same-user split-token elevation -> false
+        assert!(!is_cross_account_elevated_with(
+            true,
+            Some(alice_sid),
+            Some(alice_sid),
+            Some(alice_dir),
+            Some(Path::new(r"C:\Users\Alice")),
+        ));
+        // Different SIDs (Admin elevated over Alice desktop) -> true
+        assert!(is_cross_account_elevated_with(
+            true,
+            Some(admin_sid),
+            Some(alice_sid),
+            Some(pf_dir),
+            Some(admin_prof),
+        ));
+        // Profile mismatch even if shell SID unavailable -> true
+        assert!(is_cross_account_elevated_with(
+            true,
+            Some(admin_sid),
+            None,
+            Some(alice_dir),
+            Some(admin_prof),
+        ));
+        // Not elevated -> false
+        assert!(!is_cross_account_elevated_with(
+            false,
+            Some(alice_sid),
+            Some(admin_sid),
+            Some(alice_dir),
+            Some(admin_prof),
+        ));
     }
 }
