@@ -1,16 +1,58 @@
 //! Windows Service Control Manager (SCM) enumeration and start/stop controls.
 
+use std::time::{Duration, Instant};
+
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_MORE_DATA;
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ControlService, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, StartServiceW,
-    ENUM_SERVICE_STATUS_PROCESSW, SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
-    SERVICE_CONTROL_STOP, SERVICE_PAUSED, SERVICE_RUNNING, SERVICE_START, SERVICE_STATE_ALL, SERVICE_STATUS,
-    SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32,
+    CloseServiceHandle, ControlService, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
+    StartServiceW, ENUM_SERVICE_STATUS_PROCESSW, SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT,
+    SC_MANAGER_ENUMERATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_CONTROL_STOP, SERVICE_PAUSED, SERVICE_QUERY_STATUS,
+    SERVICE_RUNNING, SERVICE_START, SERVICE_STATE_ALL, SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP,
+    SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_WIN32,
 };
 
 const MAX_SVC_BUF: usize = 16 * 1024 * 1024;
 const MAX_SVC_STR_UNITS: usize = 4096;
+/// Documented Win32 SCM maximum service name length (256 UTF-16 code units).
+const MAX_SERVICE_NAME_LEN: usize = 256;
+/// Maximum total time `stop_service` may poll `QueryServiceStatusEx` so a hung service never
+/// blocks the UI thread indefinitely.
+const MAX_STOP_WAIT: Duration = Duration::from_millis(500);
+const MIN_STOP_POLL_MS: u64 = 25;
+const MAX_STOP_POLL_MS: u64 = 100;
+
+/// Windows core services that must never be stopped from Task Manager to avoid system crashes,
+/// loss of security/session infrastructure, or unrecoverable deadlocks.
+const CRITICAL_WINDOWS_SERVICES: &[&str] = &[
+    "RpcSs",
+    "RpcEptMapper",
+    "DcomLaunch",
+    "LSM",
+    "WinDefend",
+    "Sense",
+    "WdNisSvc",
+    "SecurityHealthService",
+    "SamSs",
+    "EventLog",
+    "PlugPlay",
+    "BrokerInfrastructure",
+    "Power",
+    "SystemEventsBroker",
+    "ProfSvc",
+    "StateRepository",
+    "CoreMessagingRegistrar",
+    "BFE",
+    "mpssvc",
+    "CryptSvc",
+    "gpsvc",
+    "Winmgmt",
+    "Schedule",
+    "Dhcp",
+    "Dnscache",
+    "nsi",
+    "TrustedInstaller",
+];
 
 /// RAII guard guaranteeing `CloseServiceHandle` is called on every exit/error/unwind path.
 struct ScHandleGuard(SC_HANDLE);
@@ -206,8 +248,45 @@ pub fn list_services() -> Vec<ServiceEntry> {
     out
 }
 
-fn is_valid_service_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains('\0')
+/// Validate a Windows SCM service name: non-empty, not whitespace-only, at most 256 UTF-16 code units,
+/// and free of NUL, control characters, or path separators (`/` and `\`).
+pub fn is_valid_service_name(name: &str) -> bool {
+    if name.is_empty() || name.trim().is_empty() {
+        return false;
+    }
+    if name.encode_utf16().count() > MAX_SERVICE_NAME_LEN {
+        return false;
+    }
+    !name.chars().any(|c| c.is_control() || c == '/' || c == '\\')
+}
+
+/// Returns `true` if `name` matches a protected Windows core service that must not be stopped.
+pub fn is_critical_service(name: &str) -> bool {
+    let trimmed = name.trim();
+    CRITICAL_WINDOWS_SERVICES
+        .iter()
+        .any(|&crit| crit.eq_ignore_ascii_case(trimmed))
+}
+
+/// Clamp `dwWaitHint / 10` into a short bounded poll interval that never exceeds `remaining_ms`.
+pub(crate) fn bounded_stop_poll_interval_ms(wait_hint_ms: u32, remaining_ms: u64) -> u64 {
+    if remaining_ms == 0 {
+        return 0;
+    }
+    let hint_step = (wait_hint_ms as u64) / 10;
+    hint_step.clamp(MIN_STOP_POLL_MS, MAX_STOP_POLL_MS).min(remaining_ms)
+}
+
+unsafe fn query_service_status_process(svc: SC_HANDLE) -> Option<SERVICE_STATUS_PROCESS> {
+    let mut ssp = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0u32;
+    let buf = std::slice::from_raw_parts_mut(
+        (&mut ssp as *mut SERVICE_STATUS_PROCESS).cast::<u8>(),
+        std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+    );
+    QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed)
+        .ok()
+        .map(|()| ssp)
 }
 
 pub fn start_service(name: &str) -> bool {
@@ -229,7 +308,7 @@ pub fn start_service(name: &str) -> bool {
 }
 
 pub fn stop_service(name: &str) -> bool {
-    if !is_valid_service_name(name) {
+    if !is_valid_service_name(name) || is_critical_service(name) {
         return false;
     }
     let wname: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
@@ -238,12 +317,41 @@ pub fn stop_service(name: &str) -> bool {
             return false;
         };
         let scm = ScHandleGuard(scm_raw);
-        let Ok(svc_raw) = OpenServiceW(scm.0, PCWSTR(wname.as_ptr()), SERVICE_STOP) else {
-            return false;
-        };
+        let (svc_raw, can_query) =
+            match OpenServiceW(scm.0, PCWSTR(wname.as_ptr()), SERVICE_STOP | SERVICE_QUERY_STATUS) {
+                Ok(h) => (h, true),
+                Err(_) => match OpenServiceW(scm.0, PCWSTR(wname.as_ptr()), SERVICE_STOP) {
+                    Ok(h) => (h, false),
+                    Err(_) => return false,
+                },
+            };
         let svc = ScHandleGuard(svc_raw);
         let mut st = SERVICE_STATUS::default();
-        ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st).is_ok()
+        if ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st).is_err() {
+            return false;
+        }
+        if can_query && st.dwCurrentState == SERVICE_STOP_PENDING {
+            let deadline = Instant::now() + MAX_STOP_WAIT;
+            let mut wait_hint = st.dwWaitHint;
+            for _ in 0..16 {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let sleep_ms = bounded_stop_poll_interval_ms(wait_hint, rem.as_millis() as u64);
+                if sleep_ms == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+                let Some(ssp) = query_service_status_process(svc.0) else {
+                    break;
+                };
+                if ssp.dwCurrentState == SERVICE_STOPPED {
+                    break;
+                }
+                wait_hint = ssp.dwWaitHint;
+            }
+        }
+        true
     }
 }
 
@@ -325,5 +433,52 @@ mod tests {
         }
         let ptr = windows::core::PWSTR(no_nul.as_mut_ptr().cast::<u16>());
         assert_eq!(read_pwstr_bounded(&no_nul, ptr), "AAAAAA");
+    }
+
+    #[test]
+    fn critical_windows_services_are_protected_from_stop_case_insensitively() {
+        for svc in [
+            "RpcSs",
+            "rpcss",
+            "DcomLaunch",
+            "LSM",
+            "WinDefend",
+            "SamSs",
+            "EventLog",
+            "PlugPlay",
+            "BrokerInfrastructure",
+            "Power",
+            "BFE",
+            "mpssvc",
+        ] {
+            assert!(is_critical_service(svc), "expected critical service: {svc}");
+            assert!(!stop_service(svc), "stop_service must refuse critical service: {svc}");
+        }
+        assert!(!is_critical_service("Spooler"));
+        assert!(!is_critical_service("wuauserv"));
+    }
+
+    #[test]
+    fn service_name_validation_enforces_length_and_character_rules() {
+        assert!(is_valid_service_name("Spooler"));
+        assert!(is_valid_service_name(&"A".repeat(MAX_SERVICE_NAME_LEN)));
+
+        assert!(!is_valid_service_name(""));
+        assert!(!is_valid_service_name("   "));
+        assert!(!is_valid_service_name("Bad\0Name"));
+        assert!(!is_valid_service_name("Bad\nName"));
+        assert!(!is_valid_service_name("Bad\tName"));
+        assert!(!is_valid_service_name("Bad/Name"));
+        assert!(!is_valid_service_name(r"Bad\Name"));
+        assert!(!is_valid_service_name(&"A".repeat(MAX_SERVICE_NAME_LEN + 1)));
+    }
+
+    #[test]
+    fn bounded_stop_poll_interval_clamps_wait_hint_and_remaining_budget() {
+        assert_eq!(bounded_stop_poll_interval_ms(0, 500), MIN_STOP_POLL_MS);
+        assert_eq!(bounded_stop_poll_interval_ms(500, 500), 50);
+        assert_eq!(bounded_stop_poll_interval_ms(60_000, 500), MAX_STOP_POLL_MS);
+        assert_eq!(bounded_stop_poll_interval_ms(60_000, 40), 40);
+        assert_eq!(bounded_stop_poll_interval_ms(1_000, 0), 0);
     }
 }

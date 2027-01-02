@@ -25,10 +25,15 @@ impl HistoryRing {
     }
 
     pub fn push(&mut self, value: f32) {
+        let v = if value.is_finite() { value } else { 0.0 };
         if self.buf.len() >= self.cap {
-            self.buf.remove(0);
+            self.buf.copy_within(1.., 0);
+            if let Some(last) = self.buf.last_mut() {
+                *last = v;
+            }
+        } else {
+            self.buf.push(v);
         }
-        self.buf.push(if value.is_finite() { value } else { 0.0 });
     }
 
     pub fn as_slice(&self) -> &[f32] {

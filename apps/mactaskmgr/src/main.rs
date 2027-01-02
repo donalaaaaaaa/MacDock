@@ -30,11 +30,15 @@ use macdock_telemetry::process::{
     group_processes, visible_window_pids, ProcessCategory, ProcessEntry, ProcessGroup, SystemSampler, SystemSummary,
 };
 use macdock_telemetry::rammap::{
-    oneshot_exit_code, query_memory_lists, run_rammap_action, run_rammap_elevated_oneshot, MemoryListSnapshot,
-    RamMapAction, RamMapOutcome, RamMapReport,
+    oneshot_exit_code, query_memory_lists, run_rammap_action, run_rammap_elevated_oneshot, write_oneshot_report_safe,
+    MemoryListSnapshot, RamMapAction, RamMapOutcome, RamMapReport,
 };
-use macdock_telemetry::services::{list_services, start_service, stop_service, ServiceEntry, ServiceState};
-use macdock_telemetry::startup::{list_startup_items, set_startup_enabled, StartupItem, StartupScope};
+use macdock_telemetry::services::{
+    is_critical_service, list_services, start_service, stop_service, ServiceEntry, ServiceState,
+};
+use macdock_telemetry::startup::{
+    list_startup_items, set_startup_enabled_detailed, StartupItem, StartupScope, StartupToggleError,
+};
 use macdock_telemetry::HistoryRing;
 use tiny_skia::{IntSize, Pixmap};
 
@@ -189,6 +193,7 @@ enum HistKind {
 
 type CachedIcon = (u64, Arc<Pixmap>);
 type IconCache = HashMap<(String, u32), Option<CachedIcon>>;
+type PendingRamMapSlot = Arc<Mutex<Option<(u64, Result<RamMapReport, String>)>>>;
 
 struct ContextMenuState {
     x: f32,
@@ -441,11 +446,11 @@ fn same_startup_item(a: &StartupItem, b: &StartupItem) -> bool {
     a.scope == b.scope && a.name == b.name && a.enabled == b.enabled && a.command == b.command
 }
 
-fn toggle_startup_item(
+fn toggle_startup_item<R>(
     target: &StartupItem,
     current: &[StartupItem],
-    set_enabled: impl FnOnce(&StartupItem, bool) -> bool,
-) -> Option<bool> {
+    set_enabled: impl FnOnce(&StartupItem, bool) -> R,
+) -> Option<R> {
     let item = current.iter().find(|s| same_startup_item(s, target))?;
     Some(set_enabled(item, !target.enabled))
 }
@@ -486,8 +491,9 @@ struct TaskMgrApp {
     standby: bool,
     fast_first_tick_pending: bool,
     pending_backdrop: Arc<Mutex<Option<(u64, isize, wallpaper::WallpaperStrip)>>>,
+    rammap_gen: u64,
     rammap_in_flight: Arc<AtomicBool>,
-    pending_rammap: Arc<Mutex<Option<Result<RamMapReport, String>>>>,
+    pending_rammap: PendingRamMapSlot,
 
     text: DirectWriteCache,
     icon_cache: IconCache,
@@ -676,7 +682,7 @@ fn compute_next_selectable_row(rows: &[ProcRow], cur: usize, delta: isize) -> Op
     }
     let last = rows.len() - 1;
     let clamped_cur = cur.min(last);
-    let mut next = (clamped_cur as isize + delta).clamp(0, last as isize) as usize;
+    let mut next = (clamped_cur as isize).saturating_add(delta).clamp(0, last as isize) as usize;
     if !matches!(rows[next], ProcRow::Section { .. }) {
         return Some(next);
     }
@@ -701,6 +707,16 @@ fn compute_next_selectable_row(rows: &[ProcRow], cur: usize, delta: isize) -> Op
     (!matches!(rows[next], ProcRow::Section { .. })).then_some(next)
 }
 
+/// First selectable (non-Section) row index in the Processes virtual list (for `Home`).
+fn compute_first_selectable_row(rows: &[ProcRow]) -> Option<usize> {
+    rows.iter().position(|r| !matches!(r, ProcRow::Section { .. }))
+}
+
+/// Last selectable (non-Section) row index in the Processes virtual list (for `End`).
+fn compute_last_selectable_row(rows: &[ProcRow]) -> Option<usize> {
+    rows.iter().rposition(|r| !matches!(r, ProcRow::Section { .. }))
+}
+
 /// Inset a maximized borderless window's `WM_NCCALCSIZE` client rectangle by the DPI-scaled
 /// window frame thickness (`SM_CXFRAME + SM_CXPADDEDBORDER`, `SM_CYFRAME + SM_CXPADDEDBORDER`)
 /// so edges never clip off-screen or overhang MacDock/taskbar.
@@ -721,7 +737,28 @@ fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
     }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
     haystack.to_lowercase().contains(needle_lower)
+}
+
+/// Zero-allocation case-insensitive string ordering (ASCII fast path + Unicode fallback).
+fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ba, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+            let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
 }
 
 fn priority_rank(prio: Option<ProcessPriority>) -> u8 {
@@ -785,6 +822,10 @@ fn should_apply_backdrop(
     !standby && ready_gen == current_gen && ready_monitor == current_monitor
 }
 
+fn should_apply_rammap(standby: bool, current_gen: u64, ready_gen: u64) -> bool {
+    !standby && ready_gen == current_gen
+}
+
 fn format_service_or_startup_err(elevated: bool, action: &str, subject: &str) -> String {
     if elevated {
         format!("{action}{subject}失败（目标受系统保护、状态不兼容或已变更）")
@@ -820,7 +861,7 @@ fn build_details_rows(
         let pa = &processes[a];
         let pb = &processes[b];
         let ord = match sort_col {
-            SortCol::Name => pa.name.to_lowercase().cmp(&pb.name.to_lowercase()),
+            SortCol::Name => cmp_ignore_case(&pa.name, &pb.name),
             SortCol::Pid => pa.pid.cmp(&pb.pid),
             SortCol::Priority => {
                 let ra = priority_rank(cached_detail_meta_for(meta, pa).and_then(|m| m.priority));
@@ -842,7 +883,7 @@ fn build_details_rows(
                 let sb = cached_detail_meta_for(meta, pb)
                     .and_then(|m| m.exe_path.as_deref())
                     .unwrap_or("");
-                sa.to_lowercase().cmp(&sb.to_lowercase())
+                cmp_ignore_case(sa, sb)
             }
         };
         let directed = if sort_desc { ord.reverse() } else { ord };
@@ -858,7 +899,7 @@ fn compute_next_detail_row(len: usize, cur: usize, delta: isize) -> Option<usize
     }
     let last = len - 1;
     let clamped_cur = cur.min(last);
-    Some((clamped_cur as isize + delta).clamp(0, last as isize) as usize)
+    Some((clamped_cur as isize).saturating_add(delta).clamp(0, last as isize) as usize)
 }
 
 fn format_control_err(elevated: bool, action_name: &str, err: &str) -> String {
@@ -1131,6 +1172,7 @@ impl TaskMgrApp {
             standby: start_in_standby,
             fast_first_tick_pending: !smoke_only && !start_in_standby,
             pending_backdrop: Arc::new(Mutex::new(None)),
+            rammap_gen: 0,
             rammap_in_flight: Arc::new(AtomicBool::new(false)),
             pending_rammap: Arc::new(Mutex::new(None)),
             text: DirectWriteCache::with_capacity(512),
@@ -1263,6 +1305,7 @@ impl TaskMgrApp {
         self.standby = true;
         self.fast_first_tick_pending = false;
         self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
+        self.rammap_gen = self.rammap_gen.wrapping_add(1);
         if let Ok(mut guard) = self.pending_backdrop.lock() {
             *guard = None;
         }
@@ -1487,137 +1530,141 @@ impl TaskMgrApp {
             self.expanded_groups.retain(|k| live_keys.contains(k.as_str()));
         }
 
-        // Filter matching groups (match group name, exe key, or any child PID)
-        let mut matched_indices: Vec<usize> = (0..self.groups.len())
-            .filter(|&gi| {
-                if q.is_empty() {
-                    return true;
-                }
-                let g = &self.groups[gi];
-                contains_ci(&g.display_name, &q)
-                    || contains_ci(&g.key, &q)
-                    || g.member_indices
-                        .iter()
-                        .any(|&pi| self.processes.get(pi).is_some_and(|p| p.pid.to_string().contains(&q)))
-            })
-            .collect();
-
-        // Sort within each native Windows 11 category (Apps -> Background -> Windows)
-        let groups = &self.groups;
-        matched_indices.sort_by(|&a, &b| {
-            let ga = &groups[a];
-            let gb = &groups[b];
-            ga.category
-                .cmp(&gb.category)
-                .then_with(|| {
-                    let ord = match col {
-                        SortCol::Name => ga
-                            .display_name
-                            .to_lowercase()
-                            .cmp(&gb.display_name.to_lowercase()),
-                        SortCol::Pid => ga.primary_pid.cmp(&gb.primary_pid),
-                        SortCol::Cpu => ga
-                            .total_cpu_pct
-                            .partial_cmp(&gb.total_cpu_pct)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| ga.total_working_set_bytes.cmp(&gb.total_working_set_bytes)),
-                        SortCol::Memory | SortCol::Priority | SortCol::Path => {
-                            ga.total_working_set_bytes.cmp(&gb.total_working_set_bytes)
+        match self.tab {
+            Tab::Processes => {
+                // Filter matching groups (match group name, exe key, or any child PID)
+                let mut matched_indices: Vec<usize> = (0..self.groups.len())
+                    .filter(|&gi| {
+                        if q.is_empty() {
+                            return true;
                         }
-                        SortCol::Io => ga.total_io_bytes_per_sec.cmp(&gb.total_io_bytes_per_sec),
-                        SortCol::Threads => ga.total_threads.cmp(&gb.total_threads),
-                    };
-                    if desc { ord.reverse() } else { ord }
-                })
-                .then_with(|| ga.key.cmp(&gb.key))
-        });
+                        let g = &self.groups[gi];
+                        contains_ci(&g.display_name, &q)
+                            || contains_ci(&g.key, &q)
+                            || g.member_indices
+                                .iter()
+                                .any(|&pi| self.processes.get(pi).is_some_and(|p| p.pid.to_string().contains(&q)))
+                    })
+                    .collect();
 
-        self.rows.clear();
-        for cat in [ProcessCategory::App, ProcessCategory::Background, ProcessCategory::Windows] {
-            let cat_groups: Vec<usize> = matched_indices
-                .iter()
-                .copied()
-                .filter(|&gi| self.groups[gi].category == cat)
-                .collect();
-            if cat_groups.is_empty() {
-                continue;
-            }
-            self.rows.push(ProcRow::Section {
-                category: cat,
-                group_count: cat_groups.len(),
-            });
-            for gi in cat_groups {
-                self.rows.push(ProcRow::Group { group_idx: gi });
-                let g = &self.groups[gi];
-                if g.member_indices.len() > 1 && self.expanded_groups.contains(&g.key) {
-                    let procs = &self.processes;
-                    let mut children: Vec<usize> = g
-                        .member_indices
-                        .iter()
-                        .copied()
-                        .filter(|&pi| pi < procs.len())
-                        .collect();
-                    children.sort_by(|&a, &b| {
-                        let pa = &procs[a];
-                        let pb = &procs[b];
-                        let ord = match col {
-                            SortCol::Name | SortCol::Pid => pa.pid.cmp(&pb.pid),
-                            SortCol::Cpu => pa
-                                .cpu_pct
-                                .partial_cmp(&pb.cpu_pct)
-                                .unwrap_or(std::cmp::Ordering::Equal),
-                            SortCol::Memory | SortCol::Priority | SortCol::Path => {
-                                pa.working_set_bytes.cmp(&pb.working_set_bytes)
-                            }
-                            SortCol::Io => pa.io_bytes_per_sec.cmp(&pb.io_bytes_per_sec),
-                            SortCol::Threads => pa.threads.cmp(&pb.threads),
-                        };
-                        if desc { ord.reverse() } else { ord }
+                // Sort within each native Windows 11 category (Apps -> Background -> Windows)
+                let groups = &self.groups;
+                matched_indices.sort_by(|&a, &b| {
+                    let ga = &groups[a];
+                    let gb = &groups[b];
+                    ga.category
+                        .cmp(&gb.category)
+                        .then_with(|| {
+                            let ord = match col {
+                                SortCol::Name => cmp_ignore_case(&ga.display_name, &gb.display_name),
+                                SortCol::Pid => ga.primary_pid.cmp(&gb.primary_pid),
+                                SortCol::Cpu => ga
+                                    .total_cpu_pct
+                                    .partial_cmp(&gb.total_cpu_pct)
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                                    .then_with(|| ga.total_working_set_bytes.cmp(&gb.total_working_set_bytes)),
+                                SortCol::Memory | SortCol::Priority | SortCol::Path => {
+                                    ga.total_working_set_bytes.cmp(&gb.total_working_set_bytes)
+                                }
+                                SortCol::Io => ga.total_io_bytes_per_sec.cmp(&gb.total_io_bytes_per_sec),
+                                SortCol::Threads => ga.total_threads.cmp(&gb.total_threads),
+                            };
+                            if desc { ord.reverse() } else { ord }
+                        })
+                        .then_with(|| ga.key.cmp(&gb.key))
+                });
+
+                self.rows.clear();
+                // `matched_indices` is already grouped by `ProcessCategory`, so slice each range in-place.
+                let mut cursor = 0usize;
+                for cat in [ProcessCategory::App, ProcessCategory::Background, ProcessCategory::Windows] {
+                    let start = cursor;
+                    while cursor < matched_indices.len() && self.groups[matched_indices[cursor]].category == cat {
+                        cursor += 1;
+                    }
+                    let cat_slice = &matched_indices[start..cursor];
+                    if cat_slice.is_empty() {
+                        continue;
+                    }
+                    self.rows.push(ProcRow::Section {
+                        category: cat,
+                        group_count: cat_slice.len(),
                     });
-                    for pi in children {
-                        self.rows.push(ProcRow::Child { proc_idx: pi });
+                    for &gi in cat_slice {
+                        self.rows.push(ProcRow::Group { group_idx: gi });
+                        let g = &self.groups[gi];
+                        if g.member_indices.len() > 1 && self.expanded_groups.contains(&g.key) {
+                            let procs = &self.processes;
+                            let mut children: Vec<usize> = g
+                                .member_indices
+                                .iter()
+                                .copied()
+                                .filter(|&pi| pi < procs.len())
+                                .collect();
+                            children.sort_by(|&a, &b| {
+                                let pa = &procs[a];
+                                let pb = &procs[b];
+                                let ord = match col {
+                                    SortCol::Name | SortCol::Pid => pa.pid.cmp(&pb.pid),
+                                    SortCol::Cpu => pa
+                                        .cpu_pct
+                                        .partial_cmp(&pb.cpu_pct)
+                                        .unwrap_or(std::cmp::Ordering::Equal),
+                                    SortCol::Memory | SortCol::Priority | SortCol::Path => {
+                                        pa.working_set_bytes.cmp(&pb.working_set_bytes)
+                                    }
+                                    SortCol::Io => pa.io_bytes_per_sec.cmp(&pb.io_bytes_per_sec),
+                                    SortCol::Threads => pa.threads.cmp(&pb.threads),
+                                };
+                                if desc { ord.reverse() } else { ord }
+                            });
+                            for pi in children {
+                                self.rows.push(ProcRow::Child { proc_idx: pi });
+                            }
+                        }
                     }
                 }
             }
-        }
-
-        // Startup
-        self.filtered_startup.clear();
-        for (i, s) in self.startup_items.iter().enumerate() {
-            if q.is_empty() || contains_ci(&s.name, &q) || contains_ci(&s.command, &q) {
-                self.filtered_startup.push(i);
+            Tab::Startup => {
+                self.filtered_startup.clear();
+                for (i, s) in self.startup_items.iter().enumerate() {
+                    if q.is_empty() || contains_ci(&s.name, &q) || contains_ci(&s.command, &q) {
+                        self.filtered_startup.push(i);
+                    }
+                }
             }
-        }
-
-        // Services
-        self.filtered_services.clear();
-        for (i, s) in self.services.iter().enumerate() {
-            if q.is_empty() || contains_ci(&s.name, &q) || contains_ci(&s.display_name, &q) {
-                self.filtered_services.push(i);
+            Tab::Services => {
+                self.filtered_services.clear();
+                for (i, s) in self.services.iter().enumerate() {
+                    if q.is_empty() || contains_ci(&s.name, &q) || contains_ci(&s.display_name, &q) {
+                        self.filtered_services.push(i);
+                    }
+                }
             }
-        }
-
-        // Details (flat all-process table)
-        if self.tab == Tab::Details && (!q.is_empty() || matches!(col, SortCol::Priority | SortCol::Path)) {
-            // Warm only missing entries once so image-path search & priority/path sort stay accurate
-            // without causing per-frame handle storms.
-            let missing: Vec<(u32, String, i64)> = self
-                .processes
-                .iter()
-                .filter(|p| cached_detail_meta_for(&self.detail_meta_cache, p).is_none())
-                .map(|p| (p.pid, p.name.clone(), p.create_time))
-                .collect();
-            for (pid, name, create_time) in missing {
-                self.ensure_detail_meta(pid, &name, create_time, false);
+            Tab::Details => {
+                if !q.is_empty() || matches!(col, SortCol::Priority | SortCol::Path) {
+                    // Warm only missing entries once so image-path search & priority/path sort stay accurate
+                    // without causing per-frame handle storms.
+                    let missing: Vec<(u32, String, i64)> = self
+                        .processes
+                        .iter()
+                        .filter(|p| cached_detail_meta_for(&self.detail_meta_cache, p).is_none())
+                        .map(|p| (p.pid, p.name.clone(), p.create_time))
+                        .collect();
+                    for (pid, name, create_time) in missing {
+                        self.ensure_detail_meta(pid, &name, create_time, false);
+                    }
+                }
+                self.filtered_details = build_details_rows(
+                    &self.processes,
+                    &self.detail_meta_cache,
+                    &self.search,
+                    col,
+                    desc,
+                );
             }
+            Tab::Performance => {}
         }
-        self.filtered_details = build_details_rows(
-            &self.processes,
-            &self.detail_meta_cache,
-            &self.search,
-            col,
-            desc,
-        );
 
         let count = match self.tab {
             Tab::Processes => self.rows.len(),
@@ -1628,6 +1675,12 @@ impl TaskMgrApp {
         };
         self.viewport.total_rows = count;
         self.viewport.set_scroll(self.viewport.scroll_y);
+        if self.scrollbar_dragging && self.viewport.max_scroll() <= 0.0 {
+            self.scrollbar_dragging = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
         self.hover_row = self.hover_row.filter(|&r| r < count);
         if let Some(selected) = self.selection.as_deref() {
             let exited = selected
@@ -1820,7 +1873,7 @@ impl TaskMgrApp {
         let dpi = self.dpi;
         let w = self.width as f32;
         let h = self.height as f32;
-        if w < 16.0 || h < 16.0 {
+        if self.standby || w < 16.0 || h < 16.0 {
             return;
         }
 
@@ -3547,38 +3600,46 @@ impl TaskMgrApp {
         }
 
         let elevated = self.elevated;
+        let req_gen = self.rammap_gen;
         let procs = if elevated { self.processes.clone() } else { Vec::new() };
-        let in_flight = self.rammap_in_flight.clone();
+        // Construct the RAII reset guard BEFORE spawning so `rammap_in_flight` can never stay stuck
+        // even if OS thread creation fails.
+        let reset_guard = ResetFlagGuard(self.rammap_in_flight.clone());
         let slot = self.pending_rammap.clone();
         let alive = self.ipc_alive.clone();
         let raw_hwnd = self.hwnd.0 as isize;
 
-        std::thread::spawn(move || {
-            let _reset_guard = ResetFlagGuard(in_flight);
-            let result = if elevated {
-                Ok(run_rammap_action(action, &procs))
-            } else {
-                run_rammap_elevated_oneshot(action)
-            };
-            if !alive.load(Ordering::SeqCst) {
-                return;
-            }
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some(result);
-            }
-            if alive.load(Ordering::SeqCst) {
-                unsafe {
-                    let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_RAMMAP_DONE, WPARAM(0), LPARAM(0));
+        let spawned = std::thread::Builder::new()
+            .name("mactaskmgr-rammap".to_string())
+            .spawn(move || {
+                let _reset_guard = reset_guard;
+                let result = if elevated {
+                    Ok(run_rammap_action(action, &procs))
+                } else {
+                    run_rammap_elevated_oneshot(action)
+                };
+                if !alive.load(Ordering::SeqCst) {
+                    return;
                 }
-            }
-        });
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some((req_gen, result));
+                }
+                if alive.load(Ordering::SeqCst) {
+                    unsafe {
+                        let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_RAMMAP_DONE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.set_status("无法启动后台清理线程，请重试", true);
+        }
     }
 
     fn apply_rammap_result(&mut self) -> bool {
-        let Some(result) = self.pending_rammap.lock().ok().and_then(|mut g| g.take()) else {
+        let Some((ready_gen, result)) = self.pending_rammap.lock().ok().and_then(|mut g| g.take()) else {
             return false;
         };
-        if self.standby {
+        if !should_apply_rammap(self.standby, self.rammap_gen, ready_gen) {
             return false;
         }
         if let Ok(ref rep) = result {
@@ -3670,16 +3731,65 @@ impl TaskMgrApp {
     }
 
     fn step_selection(&mut self, delta: isize) {
-        let cur = self.selected_row().unwrap_or(0);
-        let next = match self.tab {
-            Tab::Processes => compute_next_selectable_row(&self.rows, cur, delta),
-            Tab::Details => compute_next_detail_row(self.filtered_details.len(), cur, delta),
-            _ => None,
+        let next = match (self.tab, self.selected_row()) {
+            (Tab::Processes, Some(cur)) => compute_next_selectable_row(&self.rows, cur, delta),
+            (Tab::Processes, None) => {
+                if delta >= 0 {
+                    compute_first_selectable_row(&self.rows)
+                } else {
+                    compute_last_selectable_row(&self.rows)
+                }
+            }
+            (Tab::Details, cur) => Self::step_flat_row(self.filtered_details.len(), cur, delta),
+            (Tab::Startup, cur) => Self::step_flat_row(self.filtered_startup.len(), cur, delta),
+            (Tab::Services, cur) => Self::step_flat_row(self.filtered_services.len(), cur, delta),
+            (Tab::Performance, _) => None,
         };
         if let Some(row) = next {
             self.select_row(row);
             self.viewport.ensure_row_visible(row);
             self.render();
+        }
+    }
+
+    fn step_flat_row(len: usize, cur: Option<usize>, delta: isize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        match cur {
+            Some(c) => compute_next_detail_row(len, c, delta),
+            None => Some(if delta >= 0 { 0 } else { len - 1 }),
+        }
+    }
+
+    fn jump_selection_edge(&mut self, to_end: bool) {
+        let next = match self.tab {
+            Tab::Processes => {
+                if to_end {
+                    compute_last_selectable_row(&self.rows)
+                } else {
+                    compute_first_selectable_row(&self.rows)
+                }
+            }
+            Tab::Details => Self::edge_flat_row(self.filtered_details.len(), to_end),
+            Tab::Startup => Self::edge_flat_row(self.filtered_startup.len(), to_end),
+            Tab::Services => Self::edge_flat_row(self.filtered_services.len(), to_end),
+            Tab::Performance => None,
+        };
+        if let Some(row) = next {
+            self.select_row(row);
+            self.viewport.ensure_row_visible(row);
+            self.render();
+        }
+    }
+
+    fn edge_flat_row(len: usize, to_end: bool) -> Option<usize> {
+        if len == 0 {
+            None
+        } else if to_end {
+            Some(len - 1)
+        } else {
+            Some(0)
         }
     }
 
@@ -3693,7 +3803,11 @@ impl TaskMgrApp {
     }
 
     fn on_double_click(&mut self, x: f32, y: f32) {
-        if self.ctx_menu.is_none() && self.tab == Tab::Processes && self.table_rect.contains(x, y) {
+        if self.ctx_menu.is_none()
+            && self.tab == Tab::Processes
+            && self.table_rect.contains(x, y)
+            && !self.scrollbar_track.contains(x, y)
+        {
             if let Some(row_idx) = self.viewport.hit_test(y - self.table_rect.y) {
                 if let Some(ProcRow::Group { group_idx }) = self.rows.get(row_idx) {
                     if let Some(g) = self.groups.get(*group_idx) {
@@ -3732,8 +3846,8 @@ impl TaskMgrApp {
             }
             (Selection::Startup(item), CtxCmd::ToggleStartup) => {
                 self.startup_items = list_startup_items();
-                match toggle_startup_item(item, &self.startup_items, set_startup_enabled) {
-                    Some(true) => {
+                match toggle_startup_item(item, &self.startup_items, set_startup_enabled_detailed) {
+                    Some(Ok(())) => {
                         self.startup_items = list_startup_items();
                         self.selection = Some(Rc::new(Selection::Startup(StartupItem {
                             enabled: !item.enabled,
@@ -3742,7 +3856,15 @@ impl TaskMgrApp {
                         let action = if item.enabled { "禁用" } else { "启用" };
                         self.set_status(format!("已{action}启动项 {}", item.name), false);
                     }
-                    Some(false) => {
+                    Some(Err(StartupToggleError::ElevationRequired)) => {
+                        let scope_hint = if item.scope == StartupScope::LocalMachine {
+                            "修改本机系统启动项 (HKLM) 需要管理员权限，请点击「管理员提权」后重试"
+                        } else {
+                            "修改启动项权限不足，请点击「管理员提权」后重试"
+                        };
+                        self.set_status(scope_hint, true);
+                    }
+                    Some(Err(StartupToggleError::InvalidName | StartupToggleError::RegistryFailed(_))) => {
                         self.set_status(format_service_or_startup_err(self.elevated, "修改", "启动项"), true);
                     }
                     None => self.set_status("启动项已变更，请重新选择", true),
@@ -3755,6 +3877,10 @@ impl TaskMgrApp {
                 self.rebuild_rows();
                 if self.visible_selected_row().is_none() {
                     self.set_status("服务已变更，请重新选择", true);
+                    return;
+                }
+                if cmd == CtxCmd::StopService && is_critical_service(&svc.name) {
+                    self.set_status(format!("{} 为系统关键核心服务，禁止停止", svc.name), true);
                     return;
                 }
                 let (action, ok) = if cmd == CtxCmd::StartService {
@@ -3775,9 +3901,15 @@ impl TaskMgrApp {
         }
 
         let Some(pid) = target.primary_pid() else { return };
-        // Read-only inspection actions must never be blocked by process pinning or mixed-privilege group gates.
+        // Read-only inspection actions allow `UnpinnedAccessDenied` (elevated targets) but must still
+        // reject known-exited/reused targets so stale PIDs are never inspected.
         match cmd {
             CtxCmd::CopyProcessPath => {
+                if target.primary_gate(SelectedProcess::gate) == MemberGate::ExitedOrReused {
+                    self.clear_selection();
+                    self.set_status("进程已退出或 PID 已复用，请重新选择", true);
+                    return;
+                }
                 if let Some(pth) = query_process_path(pid) {
                     if copy_text_to_clipboard(&pth) {
                         self.set_status(format!("已复制映像路径：{}", truncate_str(&pth, 42)), false);
@@ -3790,6 +3922,11 @@ impl TaskMgrApp {
                 return;
             }
             CtxCmd::OpenLocation => {
+                if target.primary_gate(SelectedProcess::gate) == MemberGate::ExitedOrReused {
+                    self.clear_selection();
+                    self.set_status("进程已退出或 PID 已复用，请重新选择", true);
+                    return;
+                }
                 if open_process_location(pid) != ActionResult::Ok {
                     self.set_status("无法读取该系统进程路径（可能需要管理员权限）", true);
                 }
@@ -4540,6 +4677,16 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     0x28 => app.step_selection(1),
                     0x21 => app.step_selection(-10),
                     0x22 => app.step_selection(10),
+                    0x24 if !app.search_focused => app.jump_selection_edge(false),
+                    0x23 if !app.search_focused => app.jump_selection_edge(true),
+                    0x0D if !app.search_focused && app.tab == Tab::Processes => {
+                        if let Some(target) = app.selection.clone() {
+                            if matches!(target.as_ref(), Selection::Group { members, .. } if members.len() > 1) {
+                                app.execute_selected_cmd(&target, CtxCmd::ToggleExpand);
+                                app.render();
+                            }
+                        }
+                    }
                     0x2E if !app.search_focused && matches!(app.tab, Tab::Processes | Tab::Details) => {
                         if let Some(target) = app.selection.clone() {
                             app.execute_selected_cmd(&target, CtxCmd::KillTask);
@@ -4690,7 +4837,7 @@ fn main() {
             .map(|p| p.trim_matches('"'))
             .filter(|p| !p.is_empty())
         {
-            let _ = std::fs::write(report_path, rep.encode_kv());
+            let _ = write_oneshot_report_safe(std::path::Path::new(report_path), &rep);
         }
         std::process::exit(oneshot_exit_code(&rep));
     }
@@ -5366,5 +5513,69 @@ mod tests {
         // DirectWriteCache::trim_to(0) releases cached glyph entries cleanly.
         let mut text = DirectWriteCache::with_capacity(64);
         text.trim_to(0);
+    }
+
+    #[test]
+    fn rammap_generation_guard_rejects_standby_and_pre_standby_late_completions() {
+        // Active window with matching generation applies cleanly.
+        assert!(should_apply_rammap(false, 1, 1));
+        // Late WM_RAMMAP_DONE arriving while parked in standby must never apply or render.
+        assert!(!should_apply_rammap(true, 1, 1));
+        // Stale completion from before enter_standby() arriving after wake_from_standby() is dropped.
+        assert!(!should_apply_rammap(false, 2, 1));
+    }
+
+    #[test]
+    fn virtual_list_navigation_and_scroll_clamp_cleanly_on_home_end_shrink_and_empty() {
+        let rows = vec![
+            ProcRow::Section { category: ProcessCategory::App, group_count: 1 },
+            ProcRow::Group { group_idx: 0 },
+            ProcRow::Section { category: ProcessCategory::Background, group_count: 1 },
+            ProcRow::Group { group_idx: 1 },
+        ];
+        assert_eq!(compute_first_selectable_row(&rows), Some(1));
+        assert_eq!(compute_last_selectable_row(&rows), Some(3));
+        // Saturating arithmetic on extreme deltas never overflows.
+        assert_eq!(compute_next_selectable_row(&rows, 1, isize::MAX), Some(3));
+        assert_eq!(compute_next_selectable_row(&rows, 3, isize::MIN), Some(1));
+        assert_eq!(compute_next_detail_row(10, 5, isize::MAX), Some(9));
+        assert_eq!(compute_next_detail_row(10, 5, isize::MIN), Some(0));
+
+        // Flat list navigation (Details / Startup / Services) with None initial selection and Home/End.
+        assert_eq!(TaskMgrApp::step_flat_row(5, None, 1), Some(0));
+        assert_eq!(TaskMgrApp::step_flat_row(5, None, -1), Some(4));
+        assert_eq!(TaskMgrApp::step_flat_row(0, None, 1), None);
+        assert_eq!(TaskMgrApp::edge_flat_row(5, false), Some(0));
+        assert_eq!(TaskMgrApp::edge_flat_row(5, true), Some(4));
+        assert_eq!(TaskMgrApp::edge_flat_row(0, true), None);
+
+        // Section-only or empty lists return None cleanly.
+        let sections_only = vec![ProcRow::Section { category: ProcessCategory::App, group_count: 0 }];
+        assert_eq!(compute_first_selectable_row(&sections_only), None);
+        assert_eq!(compute_last_selectable_row(&sections_only), None);
+        assert_eq!(compute_first_selectable_row(&[]), None);
+
+        // Viewport scroll clamping when list shrinks or becomes empty.
+        let mut vp = VirtualViewport::new(200, 30.0, 300.0);
+        vp.set_scroll(5000.0);
+        assert!(vp.scroll_y > 0.0);
+        vp.total_rows = 5;
+        vp.set_scroll(vp.scroll_y);
+        assert_eq!(vp.scroll_y, 0.0);
+        assert_eq!(vp.max_scroll(), 0.0);
+        vp.total_rows = 0;
+        vp.set_scroll(vp.scroll_y);
+        assert_eq!(vp.scroll_y, 0.0);
+        assert!(vp.hit_test(10.0).is_none());
+    }
+
+    #[test]
+    fn zero_alloc_case_insensitive_compare_and_contains_match_ascii_and_unicode() {
+        assert_eq!(cmp_ignore_case("Chrome.exe", "chrome.EXE"), std::cmp::Ordering::Equal);
+        assert_eq!(cmp_ignore_case("alpha", "BETA"), std::cmp::Ordering::Less);
+        assert_eq!(cmp_ignore_case("Café", "café"), std::cmp::Ordering::Equal);
+        assert!(contains_ci("C:\\Program Files\\Chrome.EXE", "chrome"));
+        assert!(!contains_ci("svchost.exe", "explorer"));
+        assert!(contains_ci("任务管理器.exe", "管理"));
     }
 }
