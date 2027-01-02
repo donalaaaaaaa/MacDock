@@ -24,6 +24,8 @@ const IF_FLAG_FILTER_INTERFACE: u8 = 0x02;
 
 /// Upper safety bound (32 MiB) for TCP/UDP extended owner-PID table allocations.
 const MAX_NET_TABLE_BYTES: usize = 32 * 1024 * 1024;
+/// Upper safety bound for `MIB_IF_TABLE2::NumEntries` to prevent UB on anomalous tables.
+const MAX_IF_ENTRIES: usize = 4096;
 
 pub(crate) fn next_net_table_alloc_len(size: u32) -> Option<usize> {
     if size == 0 {
@@ -136,6 +138,14 @@ impl NetworkSampler {
         }
     }
 
+    /// Release cached interface octet baselines while parked in standby so wake never produces
+    /// stale or averaged throughput spikes on the first sample.
+    pub fn reset_for_standby(&mut self) {
+        self.prev_octets.clear();
+        self.prev_octets.shrink_to_fit();
+        self.last_sample = None;
+    }
+
     /// Sample live system RX/TX throughput (bytes/sec) and active interface count without
     /// enumerating per-PID TCP/UDP socket tables (lower 1 Hz overhead when `per_pid` is unused).
     pub fn sample_throughput(&mut self) -> NetworkTelemetry {
@@ -194,7 +204,7 @@ impl NetworkSampler {
         let _guard = MibTableGuard(raw_table);
 
         let rows = unsafe {
-            let num_entries = (*raw_table).NumEntries as usize;
+            let num_entries = ((*raw_table).NumEntries as usize).min(MAX_IF_ENTRIES);
             if num_entries == 0 {
                 self.prev_octets.clear();
                 return Some((0, 0, 0));
@@ -335,83 +345,81 @@ fn query_extended_udp_table(af: u32) -> Option<Vec<u8>> {
     None
 }
 
-fn collect_tcp_v4_pids(out: &mut HashMap<u32, PidNetworkStats>) {
-    let Some(buf) = query_extended_tcp_table(AF_INET.0 as u32) else {
-        return;
-    };
-    let rows_offset = offset_of!(MIB_TCPTABLE_OWNER_PID, table);
-    if buf.len() < rows_offset {
+/// Safely parse a Win32 `MIB_*TABLE_OWNER_PID` byte buffer using `ptr::read_unaligned` and
+/// strict checked bounds, clamping inflated `dwNumEntries` counts to what physically fits in `buf`.
+pub(crate) fn parse_owner_pid_table<Row>(buf: &[u8], rows_offset: usize, mut on_row: impl FnMut(Row)) {
+    let header_min = size_of::<u32>().max(rows_offset);
+    let row_size = size_of::<Row>();
+    if buf.len() < header_min || row_size == 0 {
         return;
     }
     let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
-    let row_size = size_of::<MIB_TCPROW_OWNER_PID>();
     let max_rows = (buf.len() - rows_offset) / row_size;
     let n = count.min(max_rows);
-    let base = unsafe { buf.as_ptr().add(rows_offset).cast::<MIB_TCPROW_OWNER_PID>() };
     for i in 0..n {
-        let row = unsafe { ptr::read_unaligned(base.add(i)) };
+        let Some(off) = i.checked_mul(row_size).and_then(|o| rows_offset.checked_add(o)) else {
+            break;
+        };
+        let Some(end) = off.checked_add(row_size) else {
+            break;
+        };
+        if end > buf.len() {
+            break;
+        }
+        let row = unsafe { ptr::read_unaligned(buf.as_ptr().add(off).cast::<Row>()) };
+        on_row(row);
+    }
+}
+
+pub(crate) fn parse_tcp_v4_pids(buf: &[u8], out: &mut HashMap<u32, PidNetworkStats>) {
+    parse_owner_pid_table::<MIB_TCPROW_OWNER_PID>(buf, offset_of!(MIB_TCPTABLE_OWNER_PID, table), |row| {
         let entry = out.entry(row.dwOwningPid).or_default();
         entry.tcp_connections = entry.tcp_connections.saturating_add(1);
+    });
+}
+
+pub(crate) fn parse_tcp_v6_pids(buf: &[u8], out: &mut HashMap<u32, PidNetworkStats>) {
+    parse_owner_pid_table::<MIB_TCP6ROW_OWNER_PID>(buf, offset_of!(MIB_TCP6TABLE_OWNER_PID, table), |row| {
+        let entry = out.entry(row.dwOwningPid).or_default();
+        entry.tcp_connections = entry.tcp_connections.saturating_add(1);
+    });
+}
+
+pub(crate) fn parse_udp_v4_pids(buf: &[u8], out: &mut HashMap<u32, PidNetworkStats>) {
+    parse_owner_pid_table::<MIB_UDPROW_OWNER_PID>(buf, offset_of!(MIB_UDPTABLE_OWNER_PID, table), |row| {
+        let entry = out.entry(row.dwOwningPid).or_default();
+        entry.udp_endpoints = entry.udp_endpoints.saturating_add(1);
+    });
+}
+
+pub(crate) fn parse_udp_v6_pids(buf: &[u8], out: &mut HashMap<u32, PidNetworkStats>) {
+    parse_owner_pid_table::<MIB_UDP6ROW_OWNER_PID>(buf, offset_of!(MIB_UDP6TABLE_OWNER_PID, table), |row| {
+        let entry = out.entry(row.dwOwningPid).or_default();
+        entry.udp_endpoints = entry.udp_endpoints.saturating_add(1);
+    });
+}
+
+fn collect_tcp_v4_pids(out: &mut HashMap<u32, PidNetworkStats>) {
+    if let Some(buf) = query_extended_tcp_table(AF_INET.0 as u32) {
+        parse_tcp_v4_pids(&buf, out);
     }
 }
 
 fn collect_tcp_v6_pids(out: &mut HashMap<u32, PidNetworkStats>) {
-    let Some(buf) = query_extended_tcp_table(AF_INET6.0 as u32) else {
-        return;
-    };
-    let rows_offset = offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
-    if buf.len() < rows_offset {
-        return;
-    }
-    let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
-    let row_size = size_of::<MIB_TCP6ROW_OWNER_PID>();
-    let max_rows = (buf.len() - rows_offset) / row_size;
-    let n = count.min(max_rows);
-    let base = unsafe { buf.as_ptr().add(rows_offset).cast::<MIB_TCP6ROW_OWNER_PID>() };
-    for i in 0..n {
-        let row = unsafe { ptr::read_unaligned(base.add(i)) };
-        let entry = out.entry(row.dwOwningPid).or_default();
-        entry.tcp_connections = entry.tcp_connections.saturating_add(1);
+    if let Some(buf) = query_extended_tcp_table(AF_INET6.0 as u32) {
+        parse_tcp_v6_pids(&buf, out);
     }
 }
 
 fn collect_udp_v4_pids(out: &mut HashMap<u32, PidNetworkStats>) {
-    let Some(buf) = query_extended_udp_table(AF_INET.0 as u32) else {
-        return;
-    };
-    let rows_offset = offset_of!(MIB_UDPTABLE_OWNER_PID, table);
-    if buf.len() < rows_offset {
-        return;
-    }
-    let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
-    let row_size = size_of::<MIB_UDPROW_OWNER_PID>();
-    let max_rows = (buf.len() - rows_offset) / row_size;
-    let n = count.min(max_rows);
-    let base = unsafe { buf.as_ptr().add(rows_offset).cast::<MIB_UDPROW_OWNER_PID>() };
-    for i in 0..n {
-        let row = unsafe { ptr::read_unaligned(base.add(i)) };
-        let entry = out.entry(row.dwOwningPid).or_default();
-        entry.udp_endpoints = entry.udp_endpoints.saturating_add(1);
+    if let Some(buf) = query_extended_udp_table(AF_INET.0 as u32) {
+        parse_udp_v4_pids(&buf, out);
     }
 }
 
 fn collect_udp_v6_pids(out: &mut HashMap<u32, PidNetworkStats>) {
-    let Some(buf) = query_extended_udp_table(AF_INET6.0 as u32) else {
-        return;
-    };
-    let rows_offset = offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
-    if buf.len() < rows_offset {
-        return;
-    }
-    let count = unsafe { ptr::read_unaligned(buf.as_ptr().cast::<u32>()) } as usize;
-    let row_size = size_of::<MIB_UDP6ROW_OWNER_PID>();
-    let max_rows = (buf.len() - rows_offset) / row_size;
-    let n = count.min(max_rows);
-    let base = unsafe { buf.as_ptr().add(rows_offset).cast::<MIB_UDP6ROW_OWNER_PID>() };
-    for i in 0..n {
-        let row = unsafe { ptr::read_unaligned(base.add(i)) };
-        let entry = out.entry(row.dwOwningPid).or_default();
-        entry.udp_endpoints = entry.udp_endpoints.saturating_add(1);
+    if let Some(buf) = query_extended_udp_table(AF_INET6.0 as u32) {
+        parse_udp_v6_pids(&buf, out);
     }
 }
 
@@ -508,5 +516,62 @@ mod tests {
         assert!(snap.per_pid.is_empty());
         assert_eq!(snap.rx_bytes_per_sec, 0);
         assert_eq!(snap.tx_bytes_per_sec, 0);
+    }
+
+    #[test]
+    fn network_sampler_reset_for_standby_clears_baselines() {
+        let mut sampler = NetworkSampler::new();
+        sampler.prev_octets.insert(1, PrevIfOctets { in_octets: 100, out_octets: 200 });
+        sampler.last_sample = Some(Instant::now());
+        sampler.reset_for_standby();
+        assert!(sampler.prev_octets.is_empty());
+        assert!(sampler.last_sample.is_none());
+    }
+
+    #[test]
+    fn tcp_and_udp_table_parsers_handle_truncated_unaligned_and_inflated_counts() {
+        let mut out = HashMap::new();
+        // Empty and sub-header buffers must be ignored safely.
+        parse_tcp_v4_pids(&[], &mut out);
+        parse_tcp_v4_pids(&[0u8; 3], &mut out);
+        parse_tcp_v6_pids(&[0u8; 3], &mut out);
+        parse_udp_v4_pids(&[0u8; 3], &mut out);
+        parse_udp_v6_pids(&[0u8; 3], &mut out);
+        assert!(out.is_empty());
+
+        // Construct an intentionally unaligned TCPv4 buffer (+1 byte offset) claiming u32::MAX rows
+        // when only 2 complete rows + 3 trailing truncated bytes physically fit.
+        let tcp4_off = offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        let tcp4_row_sz = size_of::<MIB_TCPROW_OWNER_PID>();
+        let mut backing = vec![0u8; 1 + tcp4_off + tcp4_row_sz * 2 + 3];
+        let unaligned = &mut backing[1..];
+        unaligned[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        let mut r0: MIB_TCPROW_OWNER_PID = unsafe { std::mem::zeroed() };
+        r0.dwOwningPid = 4242;
+        let mut r1: MIB_TCPROW_OWNER_PID = unsafe { std::mem::zeroed() };
+        r1.dwOwningPid = 4242;
+        unsafe {
+            ptr::write_unaligned(unaligned.as_mut_ptr().add(tcp4_off).cast::<MIB_TCPROW_OWNER_PID>(), r0);
+            ptr::write_unaligned(
+                unaligned.as_mut_ptr().add(tcp4_off + tcp4_row_sz).cast::<MIB_TCPROW_OWNER_PID>(),
+                r1,
+            );
+        }
+        parse_tcp_v4_pids(unaligned, &mut out);
+        assert_eq!(out.get(&4242), Some(&PidNetworkStats { tcp_connections: 2, udp_endpoints: 0 }));
+
+        // UDPv6 unaligned buffer with inflated count (999) and 1 valid row.
+        let udp6_off = offset_of!(MIB_UDP6TABLE_OWNER_PID, table);
+        let udp6_row_sz = size_of::<MIB_UDP6ROW_OWNER_PID>();
+        let mut u6_backing = vec![0u8; 1 + udp6_off + udp6_row_sz + 5];
+        let u6_unaligned = &mut u6_backing[1..];
+        u6_unaligned[..4].copy_from_slice(&999u32.to_ne_bytes());
+        let mut ur: MIB_UDP6ROW_OWNER_PID = unsafe { std::mem::zeroed() };
+        ur.dwOwningPid = 4242;
+        unsafe {
+            ptr::write_unaligned(u6_unaligned.as_mut_ptr().add(udp6_off).cast::<MIB_UDP6ROW_OWNER_PID>(), ur);
+        }
+        parse_udp_v6_pids(u6_unaligned, &mut out);
+        assert_eq!(out.get(&4242), Some(&PidNetworkStats { tcp_connections: 2, udp_endpoints: 1 }));
     }
 }

@@ -30,6 +30,41 @@ const APPROVED_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Expl
 /// Safe upper bounds for dynamic registry value enumeration buffers.
 const MAX_REG_NAME_CHARS: usize = 16_384;
 const MAX_REG_DATA_BYTES: usize = 64 * 1024;
+const MAX_REG_VALUES: u32 = 4096;
+
+/// RAII guard guaranteeing `RegCloseKey` is called on every exit/error/unwind path.
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+            self.0 = HKEY::default();
+        }
+    }
+}
+
+/// Safely decode a `REG_SZ` / `REG_EXPAND_SZ` byte slice as UTF-16LE up to the first NUL terminator,
+/// ignoring any trailing odd byte.
+pub(crate) fn decode_reg_utf16_sz(bytes: &[u8]) -> String {
+    let mut u16s = Vec::with_capacity(bytes.len() / 2);
+    for &c in bytes.as_chunks::<2>().0 {
+        let code = u16::from_le_bytes(c);
+        if code == 0 {
+            break;
+        }
+        u16s.push(code);
+    }
+    String::from_utf16_lossy(&u16s)
+}
+
+/// Parse Windows `StartupApproved\Run` binary payload: first byte even (e.g. `0x02`) = enabled,
+/// odd (e.g. `0x03`) = disabled.
+pub(crate) fn is_startup_approved_enabled(data: &[u8]) -> Option<bool> {
+    data.first().map(|&b| (b & 1) == 0)
+}
 
 enum RegEnumStep {
     Value {
@@ -103,37 +138,37 @@ unsafe fn enum_reg_value_dynamic(
 fn read_approved_map(root: HKEY) -> HashMap<String, bool> {
     let mut map = HashMap::new();
     unsafe {
-        let mut hk = HKEY::default();
-        if RegOpenKeyExW(root, APPROVED_KEY, 0, KEY_READ, &mut hk).is_err() {
+        let mut hk_raw = HKEY::default();
+        if RegOpenKeyExW(root, APPROVED_KEY, 0, KEY_READ, &mut hk_raw).is_err() {
             return map;
         }
+        let hk = RegKeyGuard(hk_raw);
         let mut name_buf = vec![0u16; 260];
         let mut data_buf = vec![0u8; 64];
         let mut idx = 0u32;
         let mut consecutive_skips = 0u32;
-        loop {
-            match enum_reg_value_dynamic(hk, idx, &mut name_buf, &mut data_buf) {
+        while idx < MAX_REG_VALUES {
+            match enum_reg_value_dynamic(hk.0, idx, &mut name_buf, &mut data_buf) {
                 RegEnumStep::Done => break,
                 RegEnumStep::Skip => {
-                    idx = idx.saturating_add(1);
+                    idx += 1;
                     consecutive_skips += 1;
                     if consecutive_skips >= 32 {
                         break;
                     }
                 }
                 RegEnumStep::Value { name_len, typ, data_len } => {
-                    idx = idx.saturating_add(1);
+                    idx += 1;
                     consecutive_skips = 0;
-                    if typ == REG_BINARY && data_len >= 1 {
-                        let name = String::from_utf16_lossy(&name_buf[..name_len]).to_ascii_lowercase();
-                        // Windows StartupApproved: first byte 0x02 (or even) = enabled; 0x03 (or odd) = disabled
-                        let enabled = (data_buf[0] & 1) == 0;
-                        map.insert(name, enabled);
+                    if typ == REG_BINARY {
+                        if let Some(enabled) = is_startup_approved_enabled(&data_buf[..data_len]) {
+                            let name = String::from_utf16_lossy(&name_buf[..name_len]).to_ascii_lowercase();
+                            map.insert(name, enabled);
+                        }
                     }
                 }
             }
         }
-        let _ = RegCloseKey(hk);
     }
     map
 }
@@ -141,37 +176,31 @@ fn read_approved_map(root: HKEY) -> HashMap<String, bool> {
 fn read_run_scope(root: HKEY, scope: StartupScope, out: &mut Vec<StartupItem>) {
     let approved = read_approved_map(root);
     unsafe {
-        let mut hk = HKEY::default();
-        if RegOpenKeyExW(root, RUN_KEY, 0, KEY_READ, &mut hk).is_err() {
+        let mut hk_raw = HKEY::default();
+        if RegOpenKeyExW(root, RUN_KEY, 0, KEY_READ, &mut hk_raw).is_err() {
             return;
         }
+        let hk = RegKeyGuard(hk_raw);
         let mut name_buf = vec![0u16; 260];
         let mut data_buf = vec![0u8; 2048];
         let mut idx = 0u32;
         let mut consecutive_skips = 0u32;
-        loop {
-            match enum_reg_value_dynamic(hk, idx, &mut name_buf, &mut data_buf) {
+        while idx < MAX_REG_VALUES {
+            match enum_reg_value_dynamic(hk.0, idx, &mut name_buf, &mut data_buf) {
                 RegEnumStep::Done => break,
                 RegEnumStep::Skip => {
-                    idx = idx.saturating_add(1);
+                    idx += 1;
                     consecutive_skips += 1;
                     if consecutive_skips >= 32 {
                         break;
                     }
                 }
                 RegEnumStep::Value { name_len, typ, data_len } => {
-                    idx = idx.saturating_add(1);
+                    idx += 1;
                     consecutive_skips = 0;
                     if typ == REG_SZ || typ == REG_EXPAND_SZ {
                         let name = String::from_utf16_lossy(&name_buf[..name_len]);
-                        let u16s: Vec<u16> = data_buf[..data_len]
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|&c| u16::from_le_bytes(c))
-                            .collect();
-                        let n = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
-                        let command = String::from_utf16_lossy(&u16s[..n]);
+                        let command = decode_reg_utf16_sz(&data_buf[..data_len]);
                         let enabled = approved.get(&name.to_ascii_lowercase()).copied().unwrap_or(true);
                         out.push(StartupItem {
                             name,
@@ -183,7 +212,6 @@ fn read_run_scope(root: HKEY, scope: StartupScope, out: &mut Vec<StartupItem>) {
                 }
             }
         }
-        let _ = RegCloseKey(hk);
     }
 }
 
@@ -211,7 +239,7 @@ pub fn set_startup_enabled(item: &StartupItem, enable: bool) -> bool {
         [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     };
     unsafe {
-        let mut hk = HKEY::default();
+        let mut hk_raw = HKEY::default();
         if RegCreateKeyExW(
             root,
             APPROVED_KEY,
@@ -220,16 +248,15 @@ pub fn set_startup_enabled(item: &StartupItem, enable: bool) -> bool {
             REG_OPTION_NON_VOLATILE,
             KEY_SET_VALUE,
             None,
-            &mut hk,
+            &mut hk_raw,
             None,
         )
         .is_err()
         {
             return false;
         }
-        let ok = RegSetValueExW(hk, PCWSTR(wname.as_ptr()), 0, REG_BINARY, Some(&payload)).is_ok();
-        let _ = RegCloseKey(hk);
-        ok
+        let hk = RegKeyGuard(hk_raw);
+        RegSetValueExW(hk.0, PCWSTR(wname.as_ptr()), 0, REG_BINARY, Some(&payload)).is_ok()
     }
 }
 
@@ -248,5 +275,26 @@ mod tests {
             };
             assert!(!set_startup_enabled(&item, false));
         }
+    }
+
+    #[test]
+    fn decode_reg_utf16_sz_and_approved_payload_handle_malformed_buffers() {
+        assert_eq!(decode_reg_utf16_sz(&[]), "");
+        assert_eq!(decode_reg_utf16_sz(&[0x41]), ""); // odd single trailing byte ignored
+        let raw: Vec<u8> = "app.exe\0trailing"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_reg_utf16_sz(&raw), "app.exe");
+        let mut no_nul: Vec<u8> = "run.exe"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        no_nul.push(0xFF); // trailing odd byte
+        assert_eq!(decode_reg_utf16_sz(&no_nul), "run.exe");
+
+        assert_eq!(is_startup_approved_enabled(&[]), None);
+        assert_eq!(is_startup_approved_enabled(&[2, 0, 0, 0]), Some(true));
+        assert_eq!(is_startup_approved_enabled(&[3, 0, 0, 0]), Some(false));
     }
 }

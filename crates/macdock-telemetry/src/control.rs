@@ -527,7 +527,8 @@ pub fn query_process_path(pid: u32) -> Option<String> {
             .is_ok();
         let _ = CloseHandle(h);
         if ok && len > 0 {
-            Some(String::from_utf16_lossy(&buf[..len as usize]))
+            let safe_len = (len as usize).min(buf.len());
+            Some(String::from_utf16_lossy(&buf[..safe_len]))
         } else {
             None
         }
@@ -958,7 +959,9 @@ pub fn query_process_priority(pid: u32) -> Option<ProcessPriority> {
 /// Copy UTF-8 text to the Windows clipboard as `CF_UNICODETEXT` with zero external crate dependencies.
 pub fn copy_text_to_clipboard(text: &str) -> bool {
     let wide = wide_z(text);
-    let byte_len = wide.len().saturating_mul(std::mem::size_of::<u16>());
+    let Some(byte_len) = wide.len().checked_mul(std::mem::size_of::<u16>()) else {
+        return false;
+    };
     unsafe {
         if OpenClipboard(core::ptr::null_mut()) == 0 {
             return false;
