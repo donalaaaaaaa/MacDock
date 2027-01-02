@@ -98,6 +98,43 @@ pub fn is_elevated() -> bool {
     }
 }
 
+/// `ShellExecuteW` indicates success when its returned `HINSTANCE` cast to `isize` is strictly `> 32`.
+pub(crate) fn shell_execute_succeeded(ret: isize) -> bool {
+    ret > 32
+}
+
+/// Returns `true` when `h` is neither null nor `INVALID_HANDLE_VALUE`.
+pub(crate) fn is_valid_win32_handle(h: HANDLE) -> bool {
+    !h.is_invalid() && !h.0.is_null()
+}
+
+/// Resolve a trusted, non-user-writable working directory (`%SystemRoot%\System32`) under `system_root`.
+pub(crate) fn resolve_safe_working_dir(system_root: &Path) -> PathBuf {
+    system_root.join("System32")
+}
+
+/// Resolve the process-safe working directory (`%SystemRoot%\System32`) so launched children never
+/// inherit an untrusted CWD (e.g. Downloads or Temp).
+pub(crate) fn safe_working_dir() -> PathBuf {
+    resolve_safe_working_dir(&resolve_system_root())
+}
+
+/// RAII guard ensuring `PROCESS_INFORMATION` handles (`hThread`, `hProcess`) are closed on every path.
+struct ProcessInfoGuard(PROCESS_INFORMATION);
+
+impl Drop for ProcessInfoGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if is_valid_win32_handle(self.0.hThread) {
+                let _ = CloseHandle(self.0.hThread);
+            }
+            if is_valid_win32_handle(self.0.hProcess) {
+                let _ = CloseHandle(self.0.hProcess);
+            }
+        }
+    }
+}
+
 /// Relaunch the current binary elevated via UAC (`runas`). Returns `true` if elevation launch succeeded.
 pub fn relaunch_elevated(extra_args: &str) -> bool {
     let Ok(exe) = std::env::current_exe() else {
@@ -105,6 +142,7 @@ pub fn relaunch_elevated(extra_args: &str) -> bool {
     };
     let wexe = wide_z(&exe.to_string_lossy());
     let wargs = wide_z(extra_args);
+    let wdir = wide_z(&safe_working_dir().to_string_lossy());
     let r = unsafe {
         ShellExecuteW(
             None,
@@ -115,11 +153,11 @@ pub fn relaunch_elevated(extra_args: &str) -> bool {
             } else {
                 PCWSTR(wargs.as_ptr())
             },
-            PCWSTR::null(),
+            PCWSTR(wdir.as_ptr()),
             SW_SHOWNORMAL,
         )
     };
-    r.0 as isize > 32
+    shell_execute_succeeded(r.0 as isize)
 }
 
 /// Resolve `%SystemRoot%` via `GetSystemWindowsDirectoryW` with safe fallback.
@@ -443,11 +481,12 @@ pub(crate) fn classify_open_process_error(hr: HRESULT) -> ActionResult {
 fn try_launch_stock_taskmgr_anti_recursion(exe_path: &Path) -> Result<(), u32> {
     let wexe = wide_z(&exe_path.to_string_lossy());
     let mut cmd_buf = wide_z(&format!("\"{}\"", exe_path.to_string_lossy()));
+    let wdir = wide_z(&safe_working_dir().to_string_lossy());
     let si = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
     };
-    let mut pi = PROCESS_INFORMATION::default();
+    let mut raw_pi = PROCESS_INFORMATION::default();
 
     unsafe {
         if let Err(err) = CreateProcessW(
@@ -458,29 +497,24 @@ fn try_launch_stock_taskmgr_anti_recursion(exe_path: &Path) -> Result<(), u32> {
             false,
             ANTI_RECURSION_CREATION_FLAGS,
             None,
-            PCWSTR::null(),
+            PCWSTR(wdir.as_ptr()),
             &si,
-            &mut pi,
+            &mut raw_pi,
         ) {
             return Err(win32_error_from_hresult(err.code()));
         }
+        let pi = ProcessInfoGuard(raw_pi);
 
         // Best-effort: prevent OS from killing taskmgr.exe if this process exits before detach.
         let _ = DebugSetProcessKillOnExit(0);
-        let detached = DebugActiveProcessStop(pi.dwProcessId) != 0;
-        let has_thread = !pi.hThread.is_invalid() && !pi.hThread.0.is_null();
-        let has_process = !pi.hProcess.is_invalid() && !pi.hProcess.0.is_null();
-        let resumed = detached && has_thread && ResumeThread(pi.hThread) != u32::MAX;
+        let detached = DebugActiveProcessStop(pi.0.dwProcessId) != 0;
+        let has_thread = is_valid_win32_handle(pi.0.hThread);
+        let has_process = is_valid_win32_handle(pi.0.hProcess);
+        let resumed = detached && has_thread && ResumeThread(pi.0.hThread) != u32::MAX;
         // Capture GetLastError() BEFORE TerminateProcess / CloseHandle can clobber it.
         let fail_err = if !resumed { GetLastError().0 } else { 0 };
         if !resumed && has_process {
-            let _ = TerminateProcess(pi.hProcess, 1);
-        }
-        if has_thread {
-            let _ = CloseHandle(pi.hThread);
-        }
-        if has_process {
-            let _ = CloseHandle(pi.hProcess);
+            let _ = TerminateProcess(pi.0.hProcess, 1);
         }
 
         if resumed {
@@ -498,45 +532,50 @@ fn try_launch_stock_taskmgr_anti_recursion(exe_path: &Path) -> Result<(), u32> {
 /// without looping back into `MacTaskMgr`. If `CreateProcessW` fails (e.g. `ERROR_ELEVATION_REQUIRED`
 /// (740) when running unelevated), delegates to the validated `macdock-ifeo-shim.exe` via UAC
 /// `ShellExecuteW("runas", ..., "--bypass-stock")` so the elevated shim opens stock Task Manager.
-pub fn launch_stock_taskmgr() {
-    let exe_path = resolve_windows_exe(&resolve_system_root(), r"System32\taskmgr.exe");
+/// Returns `true` if stock Task Manager (or the elevated bypass shim) was launched successfully.
+pub fn launch_stock_taskmgr() -> bool {
+    let sys_root = resolve_system_root();
+    let exe_path = resolve_windows_exe(&sys_root, r"System32\taskmgr.exe");
+    let wdir = wide_z(&resolve_safe_working_dir(&sys_root).to_string_lossy());
 
     if let Some(debugger) = query_taskmgr_ifeo_debugger() {
         match try_launch_stock_taskmgr_anti_recursion(&exe_path) {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(_last_err) => {
                 // When unelevated, CreateProcessW on taskmgr.exe fails with ERROR_ELEVATION_REQUIRED (740).
                 // For 740 or any failure while IFEO is active, fall back only to a validated
                 // Program Files `macdock-ifeo-shim.exe --bypass-stock` elevated via UAC.
                 if let Some(shim_path) = resolve_trusted_ifeo_shim_on_disk(&debugger) {
                     let wshim = wide_z(&shim_path.to_string_lossy());
-                    unsafe {
-                        let _ = ShellExecuteW(
+                    let r = unsafe {
+                        ShellExecuteW(
                             None,
                             w!("runas"),
                             PCWSTR(wshim.as_ptr()),
                             w!("--bypass-stock"),
-                            PCWSTR::null(),
+                            PCWSTR(wdir.as_ptr()),
                             SW_SHOWNORMAL,
-                        );
-                    }
+                        )
+                    };
+                    return shell_execute_succeeded(r.0 as isize);
                 }
-                return;
+                return false;
             }
         }
     }
 
     let wexe = wide_z(&exe_path.to_string_lossy());
-    unsafe {
-        let _ = ShellExecuteW(
+    let r = unsafe {
+        ShellExecuteW(
             None,
             w!("open"),
             PCWSTR(wexe.as_ptr()),
             PCWSTR::null(),
-            PCWSTR::null(),
+            PCWSTR(wdir.as_ptr()),
             SW_SHOWNORMAL,
-        );
-    }
+        )
+    };
+    shell_execute_succeeded(r.0 as isize)
 }
 
 pub fn query_process_path(pid: u32) -> Option<String> {
@@ -556,40 +595,61 @@ pub fn query_process_path(pid: u32) -> Option<String> {
     }
 }
 
-/// Reject paths containing quotes or control characters before interpolating into `explorer.exe /select,"<path>"`.
+/// Validate a process image path before interpolating into `explorer.exe /select,"<path>"`.
+/// Accepts only a local drive-letter absolute file path (`C:\...`), rejecting UNC/device paths
+/// (`\\...`, `//...`, `\\?\...`, `\\.\...`, `\??\...`), relative/flag-like inputs, `..`/`.`
+/// traversal segments, embedded quotes (`"`), embedded commas (`,` — `explorer.exe` argument
+/// delimiter), control characters, and trailing path separators that would escape the closing quote.
 pub(crate) fn sanitize_explorer_select_path(path: &str) -> Option<&str> {
-    if path.chars().any(|c| c == '"' || c.is_control()) {
+    if path.chars().any(|c| c == '"' || c == ',' || c.is_control()) {
         return None;
     }
     let trimmed = path.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(r"\??\")
+        || !is_local_drive_abs_path(trimmed)
+        || trimmed.ends_with('\\')
+        || trimmed.ends_with('/')
+    {
+        return None;
+    }
+    if trimmed.split(['\\', '/']).any(|seg| seg == "." || seg == "..") {
         return None;
     }
     Some(trimmed)
+}
+
+/// Build the sanitized `explorer.exe` argument string `/select,"<path>"`.
+pub(crate) fn build_explorer_select_args(path: &str) -> Option<String> {
+    let safe_path = sanitize_explorer_select_path(path)?;
+    Some(format!("/select,\"{safe_path}\""))
 }
 
 pub fn open_process_location(pid: u32) -> ActionResult {
     let Some(path) = query_process_path(pid) else {
         return ActionResult::AccessDenied;
     };
-    let Some(safe_path) = sanitize_explorer_select_path(&path) else {
+    let Some(arg) = build_explorer_select_args(&path) else {
         return ActionResult::Failed;
     };
-    let explorer_path = resolve_windows_exe(&resolve_system_root(), "explorer.exe");
+    let sys_root = resolve_system_root();
+    let explorer_path = resolve_windows_exe(&sys_root, "explorer.exe");
     let wexplorer = wide_z(&explorer_path.to_string_lossy());
-    let arg = format!("/select,\"{safe_path}\"");
     let warg = wide_z(&arg);
+    let wdir = wide_z(&resolve_safe_working_dir(&sys_root).to_string_lossy());
     let r = unsafe {
         ShellExecuteW(
             None,
             w!("open"),
             PCWSTR(wexplorer.as_ptr()),
             PCWSTR(warg.as_ptr()),
-            PCWSTR::null(),
+            PCWSTR(wdir.as_ptr()),
             SW_SHOWNORMAL,
         )
     };
-    if r.0 as isize > 32 {
+    if shell_execute_succeeded(r.0 as isize) {
         ActionResult::Ok
     } else {
         ActionResult::Failed
@@ -1575,16 +1635,76 @@ mod tests {
     }
 
     #[test]
-    fn explorer_select_path_rejects_quotes_and_control_chars() {
+    fn explorer_select_path_rejects_unc_device_quotes_commas_traversal_and_arg_injection() {
         assert_eq!(
             sanitize_explorer_select_path(r"C:\Program Files\App\app.exe"),
             Some(r"C:\Program Files\App\app.exe")
         );
-        assert_eq!(sanitize_explorer_select_path(""), None);
-        assert_eq!(sanitize_explorer_select_path("   "), None);
-        assert_eq!(sanitize_explorer_select_path(r#"C:\App\"evil.exe"#), None);
-        assert_eq!(sanitize_explorer_select_path("C:\\App\\app.exe\0/other"), None);
-        assert_eq!(sanitize_explorer_select_path("C:\\App\\app.exe\n"), None);
+        assert_eq!(
+            build_explorer_select_args(r"  C:\Program Files\中文🚀\app.exe  "),
+            Some(r#"/select,"C:\Program Files\中文🚀\app.exe""#.to_string())
+        );
+
+        let rejected = [
+            "",
+            "   ",
+            r#"C:\App\"evil.exe"#,
+            "C:\\App\\app.exe\0/other",
+            "C:\\App\\app.exe\n",
+            // Embedded commas can split explorer.exe command-line tokens.
+            r"C:\Users\Smith, John\app.exe",
+            r"C:\App\app.exe,/root,\\attacker\share",
+            // UNC and device namespace paths (NTLM leak / raw device access).
+            r"\\attacker\share\app.exe",
+            "//attacker/share/app.exe",
+            r"\\?\UNC\attacker\share\app.exe",
+            r"\\.\PhysicalDrive0",
+            r"\\?\C:\Windows\notepad.exe",
+            r"\??\C:\Windows\notepad.exe",
+            // Relative paths, switch/argument injection, traversal, and trailing backslash quote-escape.
+            "notepad.exe",
+            r"/root,C:\Windows",
+            r"-select,C:\Windows",
+            r"C:\Program Files\..\Windows\cmd.exe",
+            r"C:\Program Files\.\app.exe",
+            r"C:\Windows\",
+            r"C:\",
+            "C:/Windows/",
+        ];
+        for candidate in rejected {
+            assert_eq!(
+                sanitize_explorer_select_path(candidate),
+                None,
+                "expected explorer select path to be rejected: {candidate}"
+            );
+            assert_eq!(build_explorer_select_args(candidate), None);
+        }
+    }
+
+    #[test]
+    fn shell_execute_status_threshold_matches_win32_contract() {
+        assert!(!shell_execute_succeeded(isize::MIN));
+        assert!(!shell_execute_succeeded(-1));
+        assert!(!shell_execute_succeeded(0));
+        assert!(!shell_execute_succeeded(2)); // SE_ERR_FNF
+        assert!(!shell_execute_succeeded(5)); // SE_ERR_ACCESSDENIED
+        assert!(!shell_execute_succeeded(31)); // SE_ERR_NOASSOC
+        assert!(!shell_execute_succeeded(32)); // boundary: <= 32 is failure
+        assert!(shell_execute_succeeded(33)); // boundary: > 32 is success
+        assert!(shell_execute_succeeded(42));
+        assert!(shell_execute_succeeded(isize::MAX));
+    }
+
+    #[test]
+    fn resolve_safe_working_dir_pins_system32_under_system_root() {
+        assert_eq!(
+            resolve_safe_working_dir(Path::new(r"C:\Windows")),
+            PathBuf::from(r"C:\Windows").join("System32")
+        );
+        assert_eq!(
+            resolve_safe_working_dir(Path::new(r"D:\WinNT")),
+            PathBuf::from(r"D:\WinNT").join("System32")
+        );
     }
 
     #[test]

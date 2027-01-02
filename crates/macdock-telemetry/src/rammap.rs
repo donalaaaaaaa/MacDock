@@ -32,7 +32,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-use crate::control::{is_elevated, trim_system_memory};
+use crate::control::{is_elevated, is_valid_win32_handle, safe_working_dir, trim_system_memory};
 use crate::process::ProcessEntry;
 
 const SYSTEM_MEMORY_LIST_INFORMATION: u32 = 80;
@@ -682,6 +682,7 @@ pub fn run_rammap_elevated_oneshot(action: RamMapAction) -> Result<RamMapReport,
         None => format!("--rammap-oneshot={}", action.cli_arg()),
     };
     let wargs = wide_z(&arg_str);
+    let wdir = wide_z(&safe_working_dir().to_string_lossy());
 
     let avail_before = read_avail_phys();
     let mut sei = SHELLEXECUTEINFOW {
@@ -690,9 +691,21 @@ pub fn run_rammap_elevated_oneshot(action: RamMapAction) -> Result<RamMapReport,
         lpVerb: w!("runas"),
         lpFile: PCWSTR(wexe.as_ptr()),
         lpParameters: PCWSTR(wargs.as_ptr()),
+        lpDirectory: PCWSTR(wdir.as_ptr()),
         nShow: SW_HIDE.0,
         ..Default::default()
     };
+
+    struct ProcessHandleGuard(HANDLE);
+    impl Drop for ProcessHandleGuard {
+        fn drop(&mut self) {
+            if is_valid_win32_handle(self.0) {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
 
     let mut exit_code = 1u32;
     let mut timed_out = false;
@@ -700,14 +713,14 @@ pub fn run_rammap_elevated_oneshot(action: RamMapAction) -> Result<RamMapReport,
         if ShellExecuteExW(&mut sei).is_err() {
             return Err("已取消 UAC 提权授权".into());
         }
-        if !sei.hProcess.0.is_null() {
+        let _proc_guard = ProcessHandleGuard(sei.hProcess);
+        if is_valid_win32_handle(sei.hProcess) {
             let wait = WaitForSingleObject(sei.hProcess, 15_000);
             if wait == WAIT_OBJECT_0 {
                 let _ = GetExitCodeProcess(sei.hProcess, &mut exit_code);
             } else if wait == WAIT_TIMEOUT {
                 timed_out = true;
             }
-            let _ = CloseHandle(sei.hProcess);
         }
     }
     if timed_out {
