@@ -349,12 +349,17 @@ pub fn send_mouse(ic: &TrayIcon, mouse_msg: u32) {
 }
 
 fn u32_at(b: &[u8], o: usize) -> u32 {
-    b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap())).unwrap_or(0)
+    o.checked_add(4)
+        .and_then(|end| b.get(o..end))
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0)
 }
 
 fn wstr(b: &[u8], off: usize, chars: usize) -> String {
-    let end = (off + chars * 2).min(b.len());
-    let v: Vec<u16> = b[off.min(end)..end]
+    let end = off.saturating_add(chars.saturating_mul(2)).min(b.len());
+    let start = off.min(end);
+    let v: Vec<u16> = b[start..end]
         .chunks_exact(2)
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .take_while(|&c| c != 0)
@@ -363,12 +368,13 @@ fn wstr(b: &[u8], off: usize, chars: usize) -> String {
 }
 
 fn guid_at(b: &[u8], o: usize) -> Option<GUID> {
-    let s = b.get(o..o + 16)?;
+    let end = o.checked_add(16)?;
+    let s = b.get(o..end)?;
     let g = GUID::from_values(
-        u32::from_le_bytes(s[0..4].try_into().unwrap()),
-        u16::from_le_bytes(s[4..6].try_into().unwrap()),
-        u16::from_le_bytes(s[6..8].try_into().unwrap()),
-        s[8..16].try_into().unwrap(),
+        u32::from_le_bytes(<[u8; 4]>::try_from(&s[0..4]).ok()?),
+        u16::from_le_bytes(<[u8; 2]>::try_from(&s[4..6]).ok()?),
+        u16::from_le_bytes(<[u8; 2]>::try_from(&s[6..8]).ok()?),
+        <[u8; 8]>::try_from(&s[8..16]).ok()?,
     );
     (g != GUID::zeroed()).then_some(g)
 }
@@ -706,5 +712,25 @@ mod tests {
         let _ = on_notify(&mut host, &extra);
         assert_eq!(host.icons.len(), MAX_TRAY_ICONS);
         assert!(host.icons.iter().any(|ic| ic.hwnd == 999_999));
+    }
+
+    #[test]
+    fn tray_ffi_buffer_parsers_handle_overflow_truncation_and_unterminated_utf16() {
+        let buf = [1u8, 2, 3, 4];
+        assert_eq!(u32_at(&buf, 0), u32::from_le_bytes(buf));
+        assert_eq!(u32_at(&buf, usize::MAX), 0);
+        assert_eq!(u32_at(&buf, 2), 0);
+
+        assert!(guid_at(&[0u8; 16], 0).is_none()); // zeroed GUID filtered
+        assert!(guid_at(&[1u8; 15], 0).is_none()); // truncated
+        assert!(guid_at(&[1u8; 16], usize::MAX).is_none()); // overflow
+        assert!(guid_at(&[1u8; 16], 0).is_some());
+
+        // Unterminated UTF-16LE + odd trailing byte + overflowing char count never panic
+        let raw_utf16 = [b'H', 0, b'i', 0, b'!'];
+        assert_eq!(wstr(&raw_utf16, 0, usize::MAX), "Hi");
+        assert_eq!(wstr(&raw_utf16, usize::MAX, 10), "");
+        let nul_utf16 = [b'A', 0, 0, 0, b'B', 0];
+        assert_eq!(wstr(&nul_utf16, 0, 8), "A");
     }
 }

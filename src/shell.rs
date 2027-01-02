@@ -341,15 +341,44 @@ fn parse_taskband_favorites_blobs(bytes: &[u8]) -> Vec<&[u8]> {
             bytes[pos + 3],
             bytes[pos + 4],
         ]) as usize;
-        if len < 2 || pos + 5 + len > bytes.len() {
+        let Some(end) = pos.checked_add(5).and_then(|n| n.checked_add(len)) else {
+            break;
+        };
+        if len < 2 || end > bytes.len() {
             break;
         }
         if tag == 0x00 {
-            out.push(&bytes[pos + 5..pos + 5 + len]);
+            out.push(&bytes[pos + 5..end]);
         }
-        pos += 5 + len;
+        pos = end;
     }
     out
+}
+
+const MAX_TASKBAND_FAVORITES_BYTES: u32 = 4 * 1024 * 1024;
+
+/// Validate that a raw PIDL byte slice forms a well-formed `SHITEMID` chain
+/// terminated by a 2-byte zero `cb` marker within bounds, preventing out-of-bounds
+/// reads inside `SHCreateItemFromIDList`.
+fn validate_pidl_bytes(pidl_bytes: &[u8]) -> bool {
+    let mut off = 0usize;
+    while let Some(hdr) = pidl_bytes.get(off..off + 2) {
+        let cb = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+        if cb == 0 {
+            return off > 0;
+        }
+        if cb < 2 {
+            return false;
+        }
+        let Some(next) = off.checked_add(cb) else {
+            return false;
+        };
+        if next > pidl_bytes.len() {
+            return false;
+        }
+        off = next;
+    }
+    false
 }
 
 fn read_taskband_favorites_raw() -> Option<Vec<u8>> {
@@ -369,7 +398,7 @@ fn read_taskband_favorites_raw() -> Option<Vec<u8>> {
         let mut ty = REG_VALUE_TYPE(0);
         let mut len = 0u32;
         let q1 = RegQueryValueExW(hk, w!("Favorites"), None, Some(&mut ty), None, Some(&mut len));
-        if q1.is_err() || len == 0 {
+        if q1.is_err() || len == 0 || len > MAX_TASKBAND_FAVORITES_BYTES {
             let _ = RegCloseKey(hk);
             return None;
         }
@@ -384,7 +413,7 @@ fn read_taskband_favorites_raw() -> Option<Vec<u8>> {
         );
         let _ = RegCloseKey(hk);
         if q2.is_ok() {
-            buf.truncate(len as usize);
+            buf.truncate((len as usize).min(buf.len()));
             Some(buf)
         } else {
             None
@@ -393,6 +422,9 @@ fn read_taskband_favorites_raw() -> Option<Vec<u8>> {
 }
 
 fn resolve_pidl_to_target(pidl_bytes: &[u8]) -> Option<String> {
+    if !validate_pidl_bytes(pidl_bytes) {
+        return None;
+    }
     // Copy into an aligned buffer with guaranteed 2-byte zero terminator for SHCreateItemFromIDList
     let mut aligned = Vec::<u16>::with_capacity(pidl_bytes.len().div_ceil(2) + 2);
     let mut padded = pidl_bytes.to_vec();
@@ -532,7 +564,8 @@ impl ShellTracker {
                 let mut buf = [0u16; 1024];
                 let mut n = buf.len() as u32;
                 if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok() {
-                    r.0 = Some(from_wide(&buf[..n as usize]));
+                    let n = (n as usize).min(buf.len());
+                    r.0 = Some(from_wide(&buf[..n]));
                 }
                 let mut ab = [0u16; 512];
                 let mut len = ab.len() as u32;
@@ -585,8 +618,8 @@ impl ShellTracker {
                 if tn <= 0 {
                     continue;
                 }
-                let title = String::from_utf16_lossy(&tb[..tn as usize]);
-                let cn = GetClassNameW(h, &mut cls) as usize;
+                let title = String::from_utf16_lossy(&tb[..(tn as usize).min(tb.len())]);
+                let cn = (GetClassNameW(h, &mut cls) as usize).min(cls.len());
                 let class = String::from_utf16_lossy(&cls[..cn]);
                 if matches!(
                     class.as_str(),
@@ -1284,7 +1317,7 @@ fn hicon_direct_32bpp_pixmap(h: HICON) -> Option<Pixmap> {
                                 p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
                                 p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
                             }
-                            Pixmap::from_vec(raw, IntSize::from_wh(w, ht)?)
+                            IntSize::from_wh(w, ht).and_then(|sz| Pixmap::from_vec(raw, sz))
                         } else {
                             None
                         }
@@ -1696,5 +1729,28 @@ mod tests {
         assert!(id.key.starts_with("blocked:"));
         assert!(id.exe.is_none());
         assert!(id.aumid.is_none());
+    }
+
+    #[test]
+    fn validate_pidl_bytes_rejects_truncated_unterminated_and_corrupt_chains() {
+        // Valid 1-item PIDL: cb=4, 2 payload bytes, then cb=0 terminator
+        assert!(validate_pidl_bytes(&[4, 0, 0xAA, 0xBB, 0, 0]));
+        // Valid 2-item PIDL
+        assert!(validate_pidl_bytes(&[4, 0, 1, 2, 6, 0, 3, 4, 5, 6, 0, 0]));
+        // Empty or bare terminator (no items)
+        assert!(!validate_pidl_bytes(&[]));
+        assert!(!validate_pidl_bytes(&[0, 0]));
+        // Missing terminator
+        assert!(!validate_pidl_bytes(&[4, 0, 0xAA, 0xBB]));
+        // Invalid cb == 1 (smaller than 2-byte header)
+        assert!(!validate_pidl_bytes(&[1, 0, 0, 0]));
+        // cb overflows slice bounds
+        assert!(!validate_pidl_bytes(&[0xFF, 0x00, 0, 0]));
+
+        // Taskband favorites parser handles overflowing u32::MAX length safely
+        let mut bad_fav = vec![0x00];
+        bad_fav.extend_from_slice(&u32::MAX.to_le_bytes());
+        bad_fav.extend_from_slice(&[0u8; 8]);
+        assert!(parse_taskband_favorites_blobs(&bad_fav).is_empty());
     }
 }

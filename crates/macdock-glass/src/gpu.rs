@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use tiny_skia::Pixmap;
 use windows::core::{s, w, Interface};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, E_POINTER, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
     D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -41,6 +41,11 @@ const MAX_FRAME_VERTS: usize = 65_536 * 6;
 const MAX_TEX_DIM: u32 = 16_384;
 
 #[inline]
+fn require_com<T>(opt: Option<T>) -> windows::core::Result<T> {
+    opt.ok_or_else(|| windows::core::Error::from(E_POINTER))
+}
+
+#[inline]
 fn is_device_lost_hr(hr: windows::core::HRESULT) -> bool {
     hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET
 }
@@ -48,6 +53,56 @@ fn is_device_lost_hr(hr: windows::core::HRESULT) -> bool {
 #[inline]
 fn is_device_lost_err(err: &windows::core::Error) -> bool {
     is_device_lost_hr(err.code())
+}
+
+/// Resolve the target surface dimensions to preserve across D3D11 TDR recovery.
+/// Prefers an explicit positive `desired` size (e.g. from `place`/`resize`), otherwise
+/// preserves the existing positive `current` size so transient recovery failures never
+/// reset the surface to `(0, 0)`.
+#[inline]
+fn resolve_tdr_target_size(current: (u32, u32), desired: Option<(u32, u32)>) -> (u32, u32) {
+    if let Some((w, h)) = desired {
+        if w > 0 && h > 0 {
+            return (w, h);
+        }
+    }
+    if current.0 > 0 && current.1 > 0 {
+        current
+    } else {
+        (0, 0)
+    }
+}
+
+/// Pure state helper modeling `GlassSurface` size and recovery-pending transitions across
+/// transient D3D11 device-lost / TDR recovery attempts and ephemeral `hide()` resets.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SurfaceRecoveryState {
+    size: (u32, u32),
+    has_swapchain: bool,
+    needs_recovery: bool,
+}
+
+#[cfg(test)]
+impl SurfaceRecoveryState {
+    fn begin_tdr_recovery(&mut self, desired: Option<(u32, u32)>) -> (u32, u32) {
+        let target = resolve_tdr_target_size(self.size, desired);
+        self.has_swapchain = false;
+        self.size = target;
+        self.needs_recovery = true;
+        target
+    }
+
+    fn finish_tdr_recovery(&mut self, swapchain_ready: bool) {
+        self.has_swapchain = swapchain_ready;
+        self.needs_recovery = false;
+    }
+
+    fn release_for_hide(&mut self) {
+        self.has_swapchain = false;
+        self.size = (0, 0);
+        self.needs_recovery = false;
+    }
 }
 
 fn validate_bgra_upload(w: u32, h: u32, data_len: usize) -> Option<u32> {
@@ -142,7 +197,7 @@ fn shared_core() -> windows::core::Result<GpuCore> {
             None,
             Some(&mut ctx),
         )?;
-        Ok::<_, windows::core::Error>((dev.unwrap(), ctx.unwrap()))
+        Ok::<_, windows::core::Error>((require_com(dev)?, require_com(ctx)?))
     };
     let (dev, ctx) = create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(D3D_DRIVER_TYPE_WARP))?;
     if let Ok(mt) = ctx.cast::<ID3D11Multithread>() {
@@ -365,20 +420,20 @@ fn build_gpu_core(dev: ID3D11Device, ctx: ID3D11DeviceContext) -> windows::core:
             ctx,
             factory,
             dcomp,
-            vs_plate: vs_plate.unwrap(),
-            ps_plate: ps_plate.unwrap(),
-            vs_sprite: vs_sprite.unwrap(),
-            ps_sprite: ps_sprite.unwrap(),
-            ps_text_ct: ps_text_ct.unwrap(),
-            layout: layout.unwrap(),
-            plate_cb: plate_cb.unwrap(),
-            sprite_cb: sprite_cb.unwrap(),
-            vbuf: Arc::new(Mutex::new((vbuf.unwrap(), vbuf_cap))),
-            sampler_linear: sampler_linear.unwrap(),
-            sampler_point: sampler_point.unwrap(),
-            raster: raster.unwrap(),
-            blend: blend.unwrap(),
-            blend_ct: blend_ct.unwrap(),
+            vs_plate: require_com(vs_plate)?,
+            ps_plate: require_com(ps_plate)?,
+            vs_sprite: require_com(vs_sprite)?,
+            ps_sprite: require_com(ps_sprite)?,
+            ps_text_ct: require_com(ps_text_ct)?,
+            layout: require_com(layout)?,
+            plate_cb: require_com(plate_cb)?,
+            sprite_cb: require_com(sprite_cb)?,
+            vbuf: Arc::new(Mutex::new((require_com(vbuf)?, vbuf_cap))),
+            sampler_linear: require_com(sampler_linear)?,
+            sampler_point: require_com(sampler_point)?,
+            raster: require_com(raster)?,
+            blend: require_com(blend)?,
+            blend_ct: require_com(blend_ct)?,
         })
     }
 }
@@ -504,12 +559,12 @@ impl SharedBackdrop {
         };
         let mut tex = None;
         unsafe { dev.CreateTexture2D(&desc, Some(&init), Some(&mut tex))? };
-        let tex = tex.unwrap();
+        let tex = require_com(tex)?;
         let mut srv = None;
         unsafe { dev.CreateShaderResourceView(&tex, None, Some(&mut srv))? };
         Ok(Self {
             dev,
-            srv: srv.unwrap(),
+            srv: require_com(srv)?,
             _tex: tex,
             origin_x: strip.origin_x,
             origin_y: strip.origin_y,
@@ -596,6 +651,7 @@ pub struct GlassSurface {
     size: (u32, u32),
     win_origin: (i32, i32),
     visible: bool,
+    needs_recovery: bool,
 
     textures: HashMap<u64, CachedTex>,
     max_tex_cache: usize,
@@ -607,7 +663,7 @@ pub struct GlassSurface {
 
 impl Drop for GlassSurface {
     fn drop(&mut self) {
-        self.release_swapchain(false);
+        self.release_swapchain(false, false);
         if self.owns_hwnd && !self.vis_hwnd.0.is_null() {
             unsafe {
                 let _ = DestroyWindow(self.vis_hwnd);
@@ -644,6 +700,7 @@ impl GlassSurface {
             size: (0, 0),
             win_origin: (0, 0),
             visible: true,
+            needs_recovery: false,
             textures: HashMap::new(),
             max_tex_cache: INTERACTIVE_TEX_CACHE,
             frame_id: 0,
@@ -684,6 +741,7 @@ impl GlassSurface {
             size: (0, 0),
             win_origin: (0, 0),
             visible: false,
+            needs_recovery: false,
             textures: HashMap::new(),
             max_tex_cache: DEFAULT_TEX_CACHE,
             frame_id: 0,
@@ -693,9 +751,13 @@ impl GlassSurface {
         })
     }
 
-    fn recover_device_lost(&mut self) -> windows::core::Result<()> {
-        let prev_size = self.size;
-        self.release_swapchain(false);
+    fn recover_device_lost(&mut self, desired_size: Option<(u32, u32)>) -> windows::core::Result<()> {
+        let target_size = resolve_tdr_target_size(self.size, desired_size);
+        self.needs_recovery = true;
+        // Release all old D3D11/DirectComposition resources while preserving target_size so a
+        // transient TDR error during driver reset never clobbers the surface to (0, 0).
+        self.release_swapchain(false, true);
+        self.size = target_size;
         {
             let mut slot = SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(shared) = slot.as_ref() {
@@ -705,20 +767,21 @@ impl GlassSurface {
             }
         }
         self.core = shared_core()?;
-        if prev_size.0 > 0 && prev_size.1 > 0 && !self.vis_hwnd.0.is_null() {
-            self.ensure_swapchain_inner(prev_size.0, prev_size.1)?;
+        self.needs_recovery = false;
+        if target_size.0 > 0 && target_size.1 > 0 && !self.vis_hwnd.0.is_null() {
+            self.ensure_swapchain_inner(target_size.0, target_size.1)?;
         }
         Ok(())
     }
 
     fn ensure_swapchain(&mut self, w: u32, h: u32) -> windows::core::Result<()> {
-        if unsafe { self.core.dev.GetDeviceRemovedReason() }.is_err() {
-            self.recover_device_lost()?;
+        if self.needs_recovery || unsafe { self.core.dev.GetDeviceRemovedReason() }.is_err() {
+            self.recover_device_lost(Some((w, h)))?;
         }
         match self.ensure_swapchain_inner(w, h) {
             Ok(()) => Ok(()),
             Err(e) if is_device_lost_err(&e) => {
-                self.recover_device_lost()?;
+                self.recover_device_lost(Some((w, h)))?;
                 self.ensure_swapchain_inner(w, h)
             }
             Err(e) => Err(e),
@@ -748,6 +811,10 @@ impl GlassSurface {
                     ..Default::default()
                 };
                 let swap = self.core.factory.CreateSwapChainForComposition(&self.core.dev, &desc, None)?;
+                let back: ID3D11Texture2D = swap.GetBuffer(0)?;
+                let mut rtv = None;
+                self.core.dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
+                let rtv = require_com(rtv)?;
                 let target = self.core.dcomp.CreateTargetForHwnd(self.vis_hwnd, true)?;
                 let visual = self.core.dcomp.CreateVisual()?;
                 visual.SetContent(&swap)?;
@@ -756,8 +823,8 @@ impl GlassSurface {
                 self.swap = Some(swap);
                 self.target = Some(target);
                 self.visual = Some(visual);
+                self.rtv = Some(rtv);
                 self.size = (w, h);
-                self.recreate_rtv()?;
             } else if self.size != (w, h) {
                 self.rtv = None;
                 self.core.ctx.OMSetRenderTargets(None, None);
@@ -774,14 +841,26 @@ impl GlassSurface {
         Ok(())
     }
 
-    fn release_swapchain(&mut self, trim: bool) {
-        let had_gpu = self.swap.is_some() || !self.textures.is_empty();
+    fn release_swapchain(&mut self, trim: bool, preserve_size: bool) {
+        let had_gpu = self.swap.is_some()
+            || self.rtv.is_some()
+            || self.target.is_some()
+            || self.visual.is_some()
+            || !self.textures.is_empty();
         if !had_gpu {
+            if !preserve_size {
+                self.size = (0, 0);
+            }
             return;
         }
         self.rtv = None;
         unsafe {
             self.core.ctx.OMSetRenderTargets(None, None);
+        }
+        if let Some(ref t) = self.target {
+            unsafe {
+                let _ = t.SetRoot(None);
+            }
         }
         if let Some(ref v) = self.visual {
             unsafe {
@@ -791,7 +870,9 @@ impl GlassSurface {
         self.visual = None;
         self.target = None;
         self.swap = None;
-        self.size = (0, 0);
+        if !preserve_size {
+            self.size = (0, 0);
+        }
         self.textures.clear();
         self.textures.shrink_to_fit();
         self.verts.clear();
@@ -822,7 +903,7 @@ impl GlassSurface {
             let back: ID3D11Texture2D = swap.GetBuffer(0)?;
             let mut rtv = None;
             self.core.dev.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
-            self.rtv = rtv;
+            self.rtv = Some(require_com(rtv)?);
         }
         Ok(())
     }
@@ -854,7 +935,7 @@ impl GlassSurface {
             self.visible = false;
         }
         if self.ephemeral {
-            self.release_swapchain(true);
+            self.release_swapchain(true, false);
         }
     }
 
@@ -1101,13 +1182,13 @@ impl GlassSurface {
                 if self.core.dev.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
                     return;
                 }
-                let tex = tex.unwrap();
+                let Some(tex) = tex else { return };
                 self.core.ctx.UpdateSubresource(&tex, 0, None, data.as_ptr().cast(), pitch, 0);
                 let mut srv = None;
                 if self.core.dev.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_err() {
                     return;
                 }
-                let srv = srv.unwrap();
+                let Some(srv) = srv else { return };
                 self.core.ctx.GenerateMips(&srv);
                 (tex, srv)
             } else {
@@ -1131,12 +1212,13 @@ impl GlassSurface {
                 if self.core.dev.CreateTexture2D(&desc, Some(&init), Some(&mut tex)).is_err() {
                     return;
                 }
-                let tex = tex.unwrap();
+                let Some(tex) = tex else { return };
                 let mut srv = None;
                 if self.core.dev.CreateShaderResourceView(&tex, None, Some(&mut srv)).is_err() {
                     return;
                 }
-                (tex, srv.unwrap())
+                let Some(srv) = srv else { return };
+                (tex, srv)
             };
             self.textures.insert(
                 key,
@@ -1224,8 +1306,12 @@ impl GlassSurface {
 
     pub fn present(&mut self, plates: &[PlateParams], backdrop: Option<&SharedBackdrop>) -> windows::core::Result<()> {
         if let Err(e) = unsafe { self.core.dev.GetDeviceRemovedReason() } {
-            let _ = self.recover_device_lost();
+            let _ = self.recover_device_lost(None);
             return Err(e);
+        }
+        if self.needs_recovery {
+            self.recover_device_lost(None)?;
+            return Err(windows::core::Error::from(DXGI_ERROR_DEVICE_RESET));
         }
         if (self.rtv.is_none() || self.swap.is_none()) && self.size.0 > 0 && self.size.1 > 0 {
             self.ensure_swapchain(self.size.0, self.size.1)?;
@@ -1287,7 +1373,7 @@ impl GlassSurface {
                         ctx.Unmap(&self.core.plate_cb, 0);
                     }
                     Err(e) if is_device_lost_err(&e) => {
-                        let _ = self.recover_device_lost();
+                        let _ = self.recover_device_lost(None);
                         return Err(e);
                     }
                     Err(_) => {}
@@ -1321,11 +1407,15 @@ impl GlassSurface {
                     ) {
                         drop(vb_guard);
                         if is_device_lost_err(&e) {
-                            let _ = self.recover_device_lost();
+                            let _ = self.recover_device_lost(None);
                         }
                         return Err(e);
                     }
-                    vb_guard.0 = nb.unwrap();
+                    let Some(nb) = nb else {
+                        drop(vb_guard);
+                        return Err(windows::core::Error::from(E_POINTER));
+                    };
+                    vb_guard.0 = nb;
                     vb_guard.1 = next_cap;
                 }
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -1344,7 +1434,7 @@ impl GlassSurface {
                     }
                     Err(e) if is_device_lost_err(&e) => {
                         drop(vb_guard);
-                        let _ = self.recover_device_lost();
+                        let _ = self.recover_device_lost(None);
                         return Err(e);
                     }
                     Err(_) => {}
@@ -1363,7 +1453,7 @@ impl GlassSurface {
                         }
                         Err(e) if is_device_lost_err(&e) => {
                             drop(vb_guard);
-                            let _ = self.recover_device_lost();
+                            let _ = self.recover_device_lost(None);
                             return Err(e);
                         }
                         Err(_) => {}
@@ -1437,13 +1527,13 @@ impl GlassSurface {
             ctx.PSSetShaderResources(0, Some(&none_srv));
             let present_hr = swap.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
             if is_device_lost_hr(present_hr) {
-                let _ = self.recover_device_lost();
+                let _ = self.recover_device_lost(None);
                 return Err(windows::core::Error::from(present_hr));
             }
             present_hr.ok()?;
             if let Err(e) = self.core.dcomp.Commit() {
                 if is_device_lost_err(&e) {
-                    let _ = self.recover_device_lost();
+                    let _ = self.recover_device_lost(None);
                 }
                 return Err(e);
             }
@@ -1524,5 +1614,47 @@ mod tests {
         assert!(zero.iter().all(|v| v.is_finite()));
         assert_eq!(zero[2], 1.0);
         assert_eq!(zero[3], 1.0);
+    }
+
+    #[test]
+    fn require_com_returns_e_pointer_on_none_without_panicking() {
+        assert_eq!(require_com(Some(42u32)).ok(), Some(42));
+        let err = require_com::<u32>(None).expect_err("None must produce E_POINTER");
+        assert_eq!(err.code(), E_POINTER);
+    }
+
+    #[test]
+    fn tdr_recovery_preserves_surface_size_across_transient_failures() {
+        assert_eq!(resolve_tdr_target_size((1920, 64), None), (1920, 64));
+        assert_eq!(resolve_tdr_target_size((1920, 64), Some((2560, 72))), (2560, 72));
+        assert_eq!(resolve_tdr_target_size((1920, 64), Some((0, 72))), (1920, 64));
+        assert_eq!(resolve_tdr_target_size((0, 0), None), (0, 0));
+
+        // Simulate two consecutive transient TDR recovery failures followed by success:
+        // size must remain (1920, 64) throughout instead of resetting to (0, 0).
+        let mut st = SurfaceRecoveryState {
+            size: (1920, 64),
+            has_swapchain: true,
+            needs_recovery: false,
+        };
+        assert_eq!(st.begin_tdr_recovery(None), (1920, 64));
+        assert!(!st.has_swapchain);
+        assert!(st.needs_recovery);
+        assert_eq!(st.size, (1920, 64));
+
+        // Second transient failure while driver is still resetting: size is still preserved.
+        assert_eq!(st.begin_tdr_recovery(None), (1920, 64));
+        assert_eq!(st.size, (1920, 64));
+
+        // Driver recovers: swapchain is recreated at the preserved (1920, 64) size.
+        st.finish_tdr_recovery(true);
+        assert!(st.has_swapchain);
+        assert!(!st.needs_recovery);
+        assert_eq!(st.size, (1920, 64));
+
+        // Ephemeral hide still clears size to (0, 0).
+        st.release_for_hide();
+        assert_eq!(st.size, (0, 0));
+        assert!(!st.has_swapchain);
     }
 }
