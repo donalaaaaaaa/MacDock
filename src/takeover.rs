@@ -365,10 +365,14 @@ fn run_elevated_self(params: &str) -> Result<(), String> {
     if config::is_unc_or_device_path(exe_clean) || exe_clean.chars().any(|c| c.is_control() || c == '"') {
         return Err("当前程序路径不安全，无法发起 UAC 提权".into());
     }
+    if params.chars().any(|c| c.is_control()) {
+        return Err("提权参数包含非法控制字符".into());
+    }
 
     let w_verb = wide_z("runas");
     let w_file = wide_z(exe_clean);
     let w_params = wide_z(params);
+    let safe_dir = crate::shell::safe_system_working_dir().map(|d| wide_z(&d.to_string_lossy()));
 
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -377,7 +381,7 @@ fn run_elevated_self(params: &str) -> Result<(), String> {
         lpVerb: PCWSTR(w_verb.as_ptr()),
         lpFile: PCWSTR(w_file.as_ptr()),
         lpParameters: PCWSTR(w_params.as_ptr()),
-        lpDirectory: PCWSTR::null(),
+        lpDirectory: safe_dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
         nShow: SW_HIDE.0,
         ..Default::default()
     };
@@ -1009,6 +1013,7 @@ fn sync_nilesoft_presets_direct_in(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = std::process::Command::new(&canon_shell)
             .arg("-r")
+            .current_dir(&canon_dst)
             .creation_flags(CREATE_NO_WINDOW)
             .status();
     }
