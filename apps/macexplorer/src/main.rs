@@ -11,8 +11,8 @@ mod shell_icons;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use context_menu::{
@@ -40,8 +40,10 @@ use recycle_bin::{
 };
 use shell_icons::{is_supported_thumbnail_ext, ShellIconCache};
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{w, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{
+    GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, S_FALSE, S_OK, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
@@ -88,6 +90,10 @@ const MAX_ICON_EXTRACTIONS_PER_FRAME: usize = 8;
 const MAX_THUMB_DECODES_PER_FRAME: usize = 6;
 /// Maximum external dropped files accepted from a single `WM_DROPFILES` message.
 const MAX_DROP_FILES: usize = 10_000;
+/// Maximum concurrent background tab reload worker threads (prevents thread storms on rapid navigation/F5).
+const MAX_CONCURRENT_RELOAD_WORKERS: usize = 4;
+/// Maximum concurrent background wallpaper backdrop capture threads.
+const MAX_CONCURRENT_BACKDROP_WORKERS: usize = 2;
 
 #[derive(Clone, Copy, Default)]
 struct RectF {
@@ -793,6 +799,7 @@ struct ExplorerTab {
     reload_gen: Arc<AtomicU64>,
     reload_in_flight: bool,
     reload_dirty: bool,
+    reload_dirty_refresh_drives: bool,
     loading: bool,
     pending_select_name: Option<String>,
     location: Location,
@@ -822,6 +829,7 @@ impl ExplorerTab {
             reload_gen: Arc::new(AtomicU64::new(0)),
             reload_in_flight: false,
             reload_dirty: false,
+            reload_dirty_refresh_drives: false,
             loading: false,
             pending_select_name: None,
             location: loc.clone(),
@@ -987,6 +995,7 @@ impl ExplorerTab {
         self.scroll_y = 0.0;
         self.reload_in_flight = false;
         self.reload_dirty = false;
+        self.reload_dirty_refresh_drives = false;
         self.pending_select_name = None;
         self.selection_mut().clear();
         self.anchor_row = None;
@@ -1140,8 +1149,11 @@ struct ExplorerApp {
     _ipc_server: Option<PipeServer>,
     window_alive: Arc<AtomicBool>,
     backdrop_gen: Arc<AtomicU64>,
+    backdrop_workers: WorkerSlotPool,
+    backdrop_dirty: bool,
     pending_backdrop: PendingBackdrop,
     next_tab_id: u64,
+    reload_workers: WorkerSlotPool,
     pending_reloads: Arc<Mutex<VecDeque<TabReloadResult>>>,
     archive_gen: Arc<AtomicU64>,
     archive_in_flight: Arc<AtomicBool>,
@@ -1152,19 +1164,17 @@ impl Drop for ExplorerApp {
     fn drop(&mut self) {
         self.window_alive.store(false, AtomicOrdering::Release);
         self.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel);
+        self.backdrop_dirty = false;
         self.archive_gen.fetch_add(1, AtomicOrdering::AcqRel);
+        self.watcher = None;
         for tab in &mut self.tabs {
             tab.invalidate_reload();
+            tab.reload_dirty = false;
+            tab.reload_dirty_refresh_drives = false;
         }
-        if let Ok(mut g) = self.pending_backdrop.lock() {
-            *g = None;
-        }
-        if let Ok(mut q) = self.pending_reloads.lock() {
-            q.clear();
-        }
-        if let Ok(mut q) = self.pending_archive_ops.lock() {
-            q.clear();
-        }
+        *lock_recover(&self.pending_backdrop) = None;
+        lock_recover(&self.pending_reloads).clear();
+        lock_recover(&self.pending_archive_ops).clear();
     }
 }
 
@@ -1244,6 +1254,114 @@ fn should_accept_tab_reload(
 /// Gate background ZIP extract/compress completions by standby state and generation token.
 fn should_accept_archive_op(standby: bool, ready_gen: u64, current_gen: u64) -> bool {
     !standby && ready_gen == current_gen
+}
+
+/// Returns `true` iff `CoInitializeEx` incremented this thread's COM initialization count
+/// (`S_OK` or `S_FALSE`) and therefore requires a matching `CoUninitialize()` call.
+/// Never returns `true` for `RPC_E_CHANGED_MODE` or any other failure `HRESULT`.
+fn should_uninitialize_com(hr: HRESULT) -> bool {
+    hr == S_OK || hr == S_FALSE
+}
+
+/// RAII guard for Win32 STA COM apartment initialization.
+/// Calls `CoUninitialize()` on drop ONLY when `CoInitializeEx` returned `S_OK` or `S_FALSE`.
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_sta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self {
+            should_uninit: should_uninitialize_com(hr),
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Take and drop the thread-local `ExplorerApp` outside the `RefCell` borrow so reentrant
+/// teardown cannot panic and all COM/D3D11/DirectWrite/WIC resources release before `CoUninitialize()`.
+fn clear_thread_local_app() {
+    let app = APP.with(|cell| cell.borrow_mut().take());
+    drop(app);
+}
+
+/// RAII guard that guarantees thread-local `APP` is cleared and dropped before `ComGuard` drops.
+struct AppTlsCleanupGuard;
+
+impl Drop for AppTlsCleanupGuard {
+    fn drop(&mut self) {
+        clear_thread_local_app();
+    }
+}
+
+/// Acquire a `Mutex` lock, recovering the inner value if a previous holder panicked instead of
+/// panicking or silently dropping updates.
+fn lock_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Bounded concurrency gate for background worker threads to defend against thread storms.
+#[derive(Clone)]
+struct WorkerSlotPool {
+    active: Arc<AtomicUsize>,
+    max_concurrent: usize,
+}
+
+struct WorkerSlotGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl WorkerSlotPool {
+    fn new(max_concurrent: usize) -> Self {
+        Self {
+            active: Arc::new(AtomicUsize::new(0)),
+            max_concurrent: max_concurrent.max(1),
+        }
+    }
+
+    fn try_acquire(&self) -> Option<WorkerSlotGuard> {
+        let mut cur = self.active.load(AtomicOrdering::Acquire);
+        while cur < self.max_concurrent {
+            match self.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(WorkerSlotGuard {
+                        active: self.active.clone(),
+                    });
+                }
+                Err(next) => cur = next,
+            }
+        }
+        None
+    }
+
+    fn active_count(&self) -> usize {
+        self.active.load(AtomicOrdering::Acquire)
+    }
+
+    fn max_concurrent(&self) -> usize {
+        self.max_concurrent
+    }
+}
+
+impl Drop for WorkerSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, AtomicOrdering::AcqRel);
+    }
 }
 
 /// RAII guard that resets an `AtomicBool` flag to `false` when a background worker exits or panics.
@@ -1329,18 +1447,18 @@ fn is_valid_drop_dir_paths(
 impl ExplorerApp {
     fn new(hwnd: HWND, initial_loc: Location, smoke_only: bool, start_standby: bool) -> windows::core::Result<Self> {
         // Load places, drives, and initial tab in parallel with D3D11 + DComp startup.
-        let init_worker = std::thread::spawn(move || {
-            let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-            let places = quick_places();
-            let drives = enumerate_drives();
-            let first_tab = ExplorerTab::new_sync(1, initial_loc, false);
-            if com_ok {
-                unsafe {
-                    CoUninitialize();
-                }
-            }
-            (places, drives, first_tab)
-        });
+        // Uses fallible Builder::spawn so thread creation failure falls back cleanly instead of aborting.
+        let fallback_loc = initial_loc.clone();
+        let init_worker = std::thread::Builder::new()
+            .name("macexplorer-init".into())
+            .spawn(move || {
+                let _com = ComGuard::init_sta();
+                let places = quick_places();
+                let drives = enumerate_drives();
+                let first_tab = ExplorerTab::new_sync(1, initial_loc, false);
+                (places, drives, first_tab)
+            })
+            .ok();
 
         let disp = Display::from_hwnd(hwnd);
         let dpi = disp.scale;
@@ -1367,9 +1485,7 @@ impl ExplorerApp {
                 if !alive.load(AtomicOrdering::Acquire) {
                     return;
                 }
-                if let Ok(mut guard) = q.lock() {
-                    guard.push_back(cmd);
-                }
+                lock_recover(&q).push_back(cmd);
                 if alive.load(AtomicOrdering::Acquire) {
                     unsafe {
                         let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_IPC_CMD, WPARAM(0), LPARAM(0));
@@ -1378,13 +1494,15 @@ impl ExplorerApp {
             }))
         };
 
-        let (places, drives, first_tab) = init_worker.join().unwrap_or_else(|_| {
-            (
-                quick_places(),
-                enumerate_drives(),
-                ExplorerTab::new_sync(1, Location::ThisPc, false),
-            )
-        });
+        let (places, drives, first_tab) = init_worker
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_else(|| {
+                (
+                    quick_places(),
+                    enumerate_drives(),
+                    ExplorerTab::new_sync(1, fallback_loc, false),
+                )
+            });
 
         let mut app = Self {
             hwnd,
@@ -1436,8 +1554,11 @@ impl ExplorerApp {
             _ipc_server: ipc_server,
             window_alive,
             backdrop_gen,
+            backdrop_workers: WorkerSlotPool::new(MAX_CONCURRENT_BACKDROP_WORKERS),
+            backdrop_dirty: false,
             pending_backdrop: Arc::new(Mutex::new(None)),
             next_tab_id: 2,
+            reload_workers: WorkerSlotPool::new(MAX_CONCURRENT_RELOAD_WORKERS),
             pending_reloads: Arc::new(Mutex::new(VecDeque::new())),
             archive_gen: Arc::new(AtomicU64::new(0)),
             archive_in_flight: Arc::new(AtomicBool::new(false)),
@@ -1477,64 +1598,73 @@ impl ExplorerApp {
         let blur_r = (9.0 * self.dpi).round().max(6.0) as usize;
         if let Some(strip) = wallpaper::try_load_cached_frosted_monitor(disp.rect, blur_r, 0.0) {
             self.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel);
-            if let Ok(mut g) = self.pending_backdrop.lock() {
-                *g = None;
-            }
+            self.backdrop_dirty = false;
+            *lock_recover(&self.pending_backdrop) = None;
             self.dark_mode = strip.is_dark();
             self.backdrop = SharedBackdrop::upload(&strip).ok();
             return;
         }
         if self.smoke_only {
+            self.backdrop_dirty = false;
             let strip = wallpaper::capture_frosted_monitor(disp.rect, blur_r, 0.0);
             self.dark_mode = strip.is_dark();
             self.backdrop = SharedBackdrop::upload(&strip).ok();
             return;
         }
         let my_gen = self.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+        let Some(slot_guard) = self.backdrop_workers.try_acquire() else {
+            self.backdrop_dirty = true;
+            return;
+        };
+        self.backdrop_dirty = false;
         let rect = disp.rect;
         let dpi = self.dpi;
         let slot = self.pending_backdrop.clone();
         let gen_arc = self.backdrop_gen.clone();
         let alive = self.window_alive.clone();
         let raw_hwnd = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-            let strip = wallpaper::capture_frosted_monitor(rect, blur_r, 0.0);
-            if com_ok {
-                unsafe {
-                    CoUninitialize();
+        let _ = std::thread::Builder::new()
+            .name("macexplorer-backdrop".into())
+            .spawn(move || {
+                let strip = {
+                    let _com = ComGuard::init_sta();
+                    wallpaper::capture_frosted_monitor(rect, blur_r, 0.0)
+                };
+                if gen_arc.load(AtomicOrdering::Acquire) == my_gen && alive.load(AtomicOrdering::Acquire) {
+                    let mut guard = lock_recover(&slot);
+                    if gen_arc.load(AtomicOrdering::Acquire) == my_gen {
+                        *guard = Some((my_gen, mon_id, dpi, strip));
+                    }
                 }
-            }
-            if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
-                return;
-            }
-            if let Ok(mut guard) = slot.lock() {
-                if gen_arc.load(AtomicOrdering::Acquire) == my_gen {
-                    *guard = Some((my_gen, mon_id, dpi, strip));
+                // Release slot before posting WM_BACKDROP_READY so any deferred capture can start immediately.
+                drop(slot_guard);
+                if alive.load(AtomicOrdering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_BACKDROP_READY, WPARAM(0), LPARAM(0));
+                    }
                 }
-            }
-            if gen_arc.load(AtomicOrdering::Acquire) == my_gen && alive.load(AtomicOrdering::Acquire) {
-                unsafe {
-                    let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_BACKDROP_READY, WPARAM(0), LPARAM(0));
-                }
-            }
-        });
+            });
     }
 
     fn apply_ready_backdrop(&mut self) {
-        let ready = self.pending_backdrop.lock().ok().and_then(|mut g| g.take());
-        let Some((ready_gen, mon_id, dpi, strip)) = ready else { return };
-        if should_accept_backdrop(
-            self.standby,
-            ready_gen,
-            self.backdrop_gen.load(AtomicOrdering::Acquire),
-            mon_id,
-            self.backdrop_mon,
-            dpi,
-            self.backdrop_dpi,
-        ) {
-            self.dark_mode = strip.is_dark();
-            self.backdrop = SharedBackdrop::upload(&strip).ok();
+        let ready = lock_recover(&self.pending_backdrop).take();
+        if let Some((ready_gen, mon_id, dpi, strip)) = ready {
+            if should_accept_backdrop(
+                self.standby,
+                ready_gen,
+                self.backdrop_gen.load(AtomicOrdering::Acquire),
+                mon_id,
+                self.backdrop_mon,
+                dpi,
+                self.backdrop_dpi,
+            ) {
+                self.dark_mode = strip.is_dark();
+                self.backdrop = SharedBackdrop::upload(&strip).ok();
+            }
+        }
+        if self.backdrop_dirty && !self.standby {
+            self.backdrop_dirty = false;
+            self.ensure_backdrop(true);
         }
     }
 
@@ -1645,6 +1775,7 @@ impl ExplorerApp {
         let Some(tab) = self.tabs.get_mut(tab_idx) else { return };
         let my_gen = tab.invalidate_reload();
         tab.reload_dirty = false;
+        tab.reload_dirty_refresh_drives = false;
         let loc = tab.location.clone();
         let tab_id = tab.id;
 
@@ -1676,11 +1807,26 @@ impl ExplorerApp {
             return;
         }
 
-        tab.reload_in_flight = true;
-        if clear_existing {
-            tab.loading = true;
-        }
-        let gen_arc = tab.reload_gen.clone();
+        let Some(slot_guard) = self.reload_workers.try_acquire() else {
+            if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                tab.reload_in_flight = false;
+                tab.reload_dirty = true;
+                tab.reload_dirty_refresh_drives |= refresh_drives;
+                if clear_existing {
+                    tab.loading = true;
+                }
+            }
+            return;
+        };
+
+        let gen_arc = {
+            let Some(tab) = self.tabs.get_mut(tab_idx) else { return };
+            tab.reload_in_flight = true;
+            if clear_existing {
+                tab.loading = true;
+            }
+            tab.reload_gen.clone()
+        };
         let alive = self.window_alive.clone();
         let queue = self.pending_reloads.clone();
         let raw_hwnd = self.hwnd.0 as isize;
@@ -1688,30 +1834,26 @@ impl ExplorerApp {
         if std::thread::Builder::new()
             .name("macexplorer-reload".into())
             .spawn(move || {
-                if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
-                    return;
-                }
-                let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-                let payload = load_location_payload(&loc, refresh_drives);
-                if com_ok {
-                    unsafe {
-                        CoUninitialize();
-                    }
-                }
-                if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
-                    return;
-                }
-                if let Ok(mut q) = queue.lock() {
-                    if gen_arc.load(AtomicOrdering::Acquire) == my_gen {
-                        q.push_back(TabReloadResult {
-                            tab_id,
-                            gen: my_gen,
-                            location: loc,
-                            payload,
-                        });
-                    }
-                }
                 if gen_arc.load(AtomicOrdering::Acquire) == my_gen && alive.load(AtomicOrdering::Acquire) {
+                    let payload = {
+                        let _com = ComGuard::init_sta();
+                        load_location_payload(&loc, refresh_drives)
+                    };
+                    if gen_arc.load(AtomicOrdering::Acquire) == my_gen && alive.load(AtomicOrdering::Acquire) {
+                        let mut q = lock_recover(&queue);
+                        if gen_arc.load(AtomicOrdering::Acquire) == my_gen {
+                            q.push_back(TabReloadResult {
+                                tab_id,
+                                gen: my_gen,
+                                location: loc,
+                                payload,
+                            });
+                        }
+                    }
+                }
+                // Release worker slot before posting WM_TAB_RELOAD_DONE so deferred reloads can start immediately.
+                drop(slot_guard);
+                if alive.load(AtomicOrdering::Acquire) {
                     unsafe {
                         let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_TAB_RELOAD_DONE, WPARAM(0), LPARAM(0));
                     }
@@ -1727,16 +1869,8 @@ impl ExplorerApp {
     }
 
     fn apply_ready_reloads(&mut self) -> bool {
-        let ready: Vec<TabReloadResult> = self
-            .pending_reloads
-            .lock()
-            .map(|mut q| q.drain(..).collect())
-            .unwrap_or_default();
-        if ready.is_empty() {
-            return false;
-        }
+        let ready: Vec<TabReloadResult> = lock_recover(&self.pending_reloads).drain(..).collect();
         let mut applied_active = false;
-        let mut dirty_tabs: Vec<usize> = Vec::new();
         let show_hidden = self.show_hidden;
         for item in ready {
             let Some(tab_idx) = self.tabs.iter().position(|t| t.id == item.tab_id) else {
@@ -1762,16 +1896,32 @@ impl ExplorerApp {
                 applied_active = true;
                 self.sanitize_active_tab_ui_state();
             }
-            if self.tabs[tab_idx].reload_dirty && !dirty_tabs.contains(&tab_idx) {
-                dirty_tabs.push(tab_idx);
-            }
         }
         if !self.standby {
-            for tab_idx in dirty_tabs {
+            // Prioritize the active tab first, then background tabs, when draining deferred reloads.
+            let mut dirty_order: Vec<usize> = Vec::new();
+            if self
+                .tabs
+                .get(self.active_tab)
+                .is_some_and(|t| t.reload_dirty && !t.reload_in_flight)
+            {
+                dirty_order.push(self.active_tab);
+            }
+            for (idx, tab) in self.tabs.iter().enumerate() {
+                if idx != self.active_tab && tab.reload_dirty && !tab.reload_in_flight {
+                    dirty_order.push(idx);
+                }
+            }
+            for tab_idx in dirty_order {
+                if self.reload_workers.active_count() >= self.reload_workers.max_concurrent() {
+                    break;
+                }
                 if let Some(tab) = self.tabs.get_mut(tab_idx) {
                     if tab.reload_dirty && !tab.reload_in_flight {
+                        let refresh_drives =
+                            tab.reload_dirty_refresh_drives || matches!(tab.location, Location::ThisPc);
                         tab.reload_dirty = false;
-                        let refresh_drives = matches!(tab.location, Location::ThisPc);
+                        tab.reload_dirty_refresh_drives = false;
                         self.start_tab_reload(tab_idx, false, refresh_drives);
                     }
                 }
@@ -1781,11 +1931,7 @@ impl ExplorerApp {
     }
 
     fn apply_ready_archive_ops(&mut self) -> bool {
-        let ready: Vec<ArchiveOpResult> = self
-            .pending_archive_ops
-            .lock()
-            .map(|mut q| q.drain(..).collect())
-            .unwrap_or_default();
+        let ready: Vec<ArchiveOpResult> = lock_recover(&self.pending_archive_ops).drain(..).collect();
         if ready.is_empty() {
             return false;
         }
@@ -1874,18 +2020,21 @@ impl ExplorerApp {
         }
         self.standby = true;
         self.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel);
+        self.backdrop_dirty = false;
         self.archive_gen.fetch_add(1, AtomicOrdering::AcqRel);
         for tab in &mut self.tabs {
             tab.invalidate_reload();
+            tab.reload_dirty = false;
+            tab.reload_dirty_refresh_drives = false;
         }
-        if let Ok(mut g) = self.pending_backdrop.lock() {
-            *g = None;
-        }
-        if let Ok(mut q) = self.pending_reloads.lock() {
+        *lock_recover(&self.pending_backdrop) = None;
+        {
+            let mut q = lock_recover(&self.pending_reloads);
             q.clear();
             q.shrink_to_fit();
         }
-        if let Ok(mut q) = self.pending_archive_ops.lock() {
+        {
+            let mut q = lock_recover(&self.pending_archive_ops);
             q.clear();
             q.shrink_to_fit();
         }
@@ -2061,11 +2210,7 @@ impl ExplorerApp {
     }
 
     fn process_ipc_queue(&mut self) {
-        let cmds: Vec<IpcCommand> = self
-            .ipc_queue
-            .lock()
-            .map(|mut q| q.drain(..).collect())
-            .unwrap_or_default();
+        let cmds: Vec<IpcCommand> = lock_recover(&self.ipc_queue).drain(..).collect();
         if cmds.is_empty() {
             return;
         }
@@ -4718,7 +4863,8 @@ impl ExplorerApp {
                 if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
                     return;
                 }
-                if let Ok(mut q) = queue.lock() {
+                {
+                    let mut q = lock_recover(&queue);
                     if gen_arc.load(AtomicOrdering::Acquire) == my_gen {
                         q.push_back(ArchiveOpResult {
                             gen: my_gen,
@@ -4783,7 +4929,8 @@ impl ExplorerApp {
                 if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
                     return;
                 }
-                if let Ok(mut q) = queue.lock() {
+                {
+                    let mut q = lock_recover(&queue);
                     if gen_arc.load(AtomicOrdering::Acquire) == my_gen {
                         q.push_back(ArchiveOpResult {
                             gen: my_gen,
@@ -6107,9 +6254,13 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 if let Some(app) = guard.as_mut() {
                     app.window_alive.store(false, AtomicOrdering::Release);
                     app.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel);
+                    app.backdrop_dirty = false;
                     app.archive_gen.fetch_add(1, AtomicOrdering::AcqRel);
+                    app.watcher = None;
                     for tab in &mut app.tabs {
                         tab.invalidate_reload();
+                        tab.reload_dirty = false;
+                        tab.reload_dirty_refresh_drives = false;
                     }
                 }
             }
@@ -6407,11 +6558,18 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
 }
 
 fn run_smoke_test() -> i32 {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    let _com = ComGuard::init_sta();
+    struct HwndGuard(HWND);
+    impl Drop for HwndGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
     }
     let res = (|| -> Result<(), String> {
         let hwnd = create_main_window(false).map_err(|e| format!("create_main_window: {e}"))?;
+        let _hwnd_guard = HwndGuard(hwnd);
         let mut app = ExplorerApp::new(hwnd, Location::ThisPc, true, false)
             .map_err(|e| format!("ExplorerApp::new: {e}"))?;
 
@@ -6445,15 +6603,10 @@ fn run_smoke_test() -> i32 {
 
         println!("SMOKE_OK macexplorer drives={drive_count} entries={entry_count}");
 
+        // Drop ExplorerApp (all DirectWrite/D3D11/WIC/Shell COM interfaces) before _hwnd_guard and _com.
         drop(app);
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
         Ok(())
     })();
-    unsafe {
-        CoUninitialize();
-    }
     match res {
         Ok(()) => 0,
         Err(e) => {
@@ -6550,19 +6703,18 @@ fn main() {
             .unwrap_or(Location::ThisPc)
     };
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    // Declare _com BEFORE _app_cleanup so reverse drop order guarantees ExplorerApp
+    // (DirectWrite/D3D11/WIC/Shell COM interfaces) is always dropped before CoUninitialize().
+    let _com = ComGuard::init_sta();
+    let _app_cleanup = AppTlsCleanupGuard;
 
     // Create window hidden first so DComp commits frame 1 before ShowWindow (zero ghost frame).
     let Ok(hwnd) = create_main_window(true) else {
-        unsafe { CoUninitialize() };
         return;
     };
     let Ok(mut app) = ExplorerApp::new(hwnd, initial_loc, false, req_standby) else {
         unsafe {
             let _ = DestroyWindow(hwnd);
-            CoUninitialize();
         }
         return;
     };
@@ -6596,12 +6748,8 @@ fn main() {
         }
     }
 
-    APP.with(|cell| {
-        *cell.borrow_mut() = None;
-    });
-    unsafe {
-        CoUninitialize();
-    }
+    // Explicitly clear APP before _com drops (also guarded by _app_cleanup on any early return).
+    clear_thread_local_app();
 }
 
 #[cfg(test)]
@@ -7085,5 +7233,73 @@ mod tests {
         assert_eq!(sanitize_cli_path_arg("中"), "中");
         assert_eq!(sanitize_cli_path_arg("🎉"), "🎉");
         assert_eq!(sanitize_cli_path_arg(r"C:\测试🎉"), r"C:\测试🎉");
+    }
+
+    #[test]
+    fn com_uninit_gating_only_allows_s_ok_and_s_false() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY, RPC_E_CHANGED_MODE};
+
+        assert!(should_uninitialize_com(S_OK));
+        assert!(should_uninitialize_com(S_FALSE));
+        assert!(!should_uninitialize_com(RPC_E_CHANGED_MODE));
+        assert!(!should_uninitialize_com(E_OUTOFMEMORY));
+        assert!(!should_uninitialize_com(E_INVALIDARG));
+    }
+
+    #[test]
+    fn worker_slot_pool_caps_rapid_reload_and_backdrop_concurrency() {
+        // Reload concurrency cap (MAX_CONCURRENT_RELOAD_WORKERS = 4)
+        let reload_pool = WorkerSlotPool::new(MAX_CONCURRENT_RELOAD_WORKERS);
+        let mut held = Vec::new();
+        for i in 1..=MAX_CONCURRENT_RELOAD_WORKERS {
+            let g = reload_pool.try_acquire().expect("slot available");
+            assert_eq!(reload_pool.active_count(), i);
+            held.push(g);
+        }
+        // Rapid navigation / F5 storm beyond cap cannot acquire additional slots
+        for _ in 0..32 {
+            assert!(reload_pool.try_acquire().is_none());
+        }
+        assert_eq!(reload_pool.active_count(), MAX_CONCURRENT_RELOAD_WORKERS);
+
+        // Dropping one RAII guard immediately frees a slot for the deferred reload
+        held.pop();
+        assert_eq!(reload_pool.active_count(), MAX_CONCURRENT_RELOAD_WORKERS - 1);
+        let reused = reload_pool.try_acquire().expect("slot reclaimed");
+        assert_eq!(reload_pool.active_count(), MAX_CONCURRENT_RELOAD_WORKERS);
+        drop(reused);
+        drop(held);
+        assert_eq!(reload_pool.active_count(), 0);
+
+        // Backdrop concurrency cap (MAX_CONCURRENT_BACKDROP_WORKERS = 2)
+        let backdrop_pool = WorkerSlotPool::new(MAX_CONCURRENT_BACKDROP_WORKERS);
+        let b1 = backdrop_pool.try_acquire().expect("backdrop slot 1");
+        let b2 = backdrop_pool.try_acquire().expect("backdrop slot 2");
+        assert!(backdrop_pool.try_acquire().is_none());
+        drop(b1);
+        assert_eq!(backdrop_pool.active_count(), 1);
+        let b3 = backdrop_pool.try_acquire().expect("backdrop slot reclaimed");
+        assert_eq!(backdrop_pool.active_count(), 2);
+        drop(b2);
+        drop(b3);
+        assert_eq!(backdrop_pool.active_count(), 0);
+    }
+
+    #[test]
+    fn lock_recover_returns_inner_data_after_mutex_poison() {
+        let m = Arc::new(Mutex::new(vec![1u32, 2u32]));
+        let m2 = m.clone();
+        let _ = std::thread::Builder::new()
+            .name("poison-test".into())
+            .spawn(move || {
+                let mut g = m2.lock().unwrap();
+                g.push(3);
+                panic!("intentional poison");
+            })
+            .expect("spawn poison test")
+            .join();
+        assert!(m.lock().is_err());
+        let recovered = lock_recover(&m);
+        assert_eq!(*recovered, vec![1u32, 2u32, 3u32]);
     }
 }
