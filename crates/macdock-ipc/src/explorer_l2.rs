@@ -23,10 +23,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::restore::{
-    format_reg_expand_sz_hex, format_reg_sz_escaped, has_reparse_point_in_chain,
-    is_allowed_restore_target, read_reg_value, sanitize_delegate_execute_value,
-    sanitize_explorer_command_value, write_file_atomic_no_reparse, write_reg_value, FileLock,
-    RegEntrySnapshot, RegRoot, RegValue, RegView, RestoreManifest,
+    encode_reg_utf16le_bom, format_reg_expand_sz_hex, format_reg_sz_escaped,
+    has_reparse_point_in_chain, is_allowed_restore_target, read_reg_value,
+    sanitize_delegate_execute_value, sanitize_explorer_command_value, write_file_atomic_no_reparse,
+    write_reg_value, FileLock, RegEntrySnapshot, RegRoot, RegValue, RegView, RestoreManifest,
 };
 
 pub const EXPLORER_DIR_COMMAND_SUBKEY: &str = r"Software\Classes\Directory\shell\open\command";
@@ -818,9 +818,11 @@ pub fn generate_offline_explorer_recovery_reg() -> String {
     lines.join("\r\n")
 }
 
-/// Writes the UTF-8 offline Explorer L2 recovery `.reg` script atomically to `path`, rejecting reparse points.
+/// Writes the offline Explorer L2 recovery `.reg` script as UTF-16LE with BOM atomically to `path`,
+/// rejecting reparse points.
 pub fn write_offline_explorer_recovery_reg(path: &Path) -> std::io::Result<()> {
-    write_file_atomic_no_reparse(path, generate_offline_explorer_recovery_reg().as_bytes())
+    let encoded = encode_reg_utf16le_bom(&generate_offline_explorer_recovery_reg());
+    write_file_atomic_no_reparse(path, &encoded)
 }
 
 fn format_offline_reg_value_line(value_name: &str, val: &RegValue) -> String {
@@ -890,13 +892,15 @@ pub fn generate_offline_explorer_recovery_reg_from_manifest(manifest: &RestoreMa
     lines.join("\r\n")
 }
 
-/// Writes the manifest-synchronized offline Explorer L2 recovery `.reg` script atomically to `path`.
+/// Writes the manifest-synchronized offline Explorer L2 recovery `.reg` script as UTF-16LE with BOM
+/// atomically to `path`, rejecting reparse points.
 pub fn write_offline_explorer_recovery_reg_from_manifest(
     path: &Path,
     manifest: &RestoreManifest,
 ) -> std::io::Result<()> {
     let body = generate_offline_explorer_recovery_reg_from_manifest(manifest);
-    write_file_atomic_no_reparse(path, body.as_bytes())
+    let encoded = encode_reg_utf16le_bom(&body);
+    write_file_atomic_no_reparse(path, &encoded)
 }
 
 /// Generates a UTF-8 `.cmd` offline recovery script that cleanly deletes MacDock's HKCU
@@ -1935,11 +1939,20 @@ mod tests {
         assert!(!cmd.to_ascii_lowercase().contains("winlogon"));
         assert!(cmd.is_ascii());
 
-        // Verify write_offline_explorer_recovery_reg writes exact UTF-8 content
+        // Verify write_offline_explorer_recovery_reg writes exact UTF-16LE with BOM content
         let dir = unique_temp_dir("offline_write");
         let reg_path = dir.join("nested").join(OFFLINE_EXPLORER_RECOVERY_REG_FILENAME);
         write_offline_explorer_recovery_reg(&reg_path).expect("write offline .reg");
-        let written = fs::read_to_string(&reg_path).expect("read written .reg");
+        let raw_bytes = fs::read(&reg_path).expect("read written .reg bytes");
+        assert!(raw_bytes.starts_with(&[0xFF, 0xFE]), "must start with UTF-16LE BOM");
+        assert_eq!(raw_bytes.len() % 2, 0, "UTF-16LE byte length must be even");
+        let u16s: Vec<u16> = raw_bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let written = String::from_utf16(&u16s).expect("valid UTF-16LE .reg");
         assert_eq!(written, reg);
 
         let _ = fs::remove_dir_all(&dir);
@@ -2298,5 +2311,49 @@ mod tests {
         assert!(reg.contains(
             r"[-HKEY_CURRENT_USER\Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open\command]"
         ));
+    }
+
+    #[test]
+    fn offline_recovery_reg_utf16le_preserves_chinese_username_paths_losslessly() {
+        let mut manifest = RestoreManifest::default();
+        let cn_cmd = r#""C:\Users\张三\AppData\Local\Programs\FilesApp\Files.exe" "%1""#;
+        manifest.record_once(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: EXPLORER_DIR_COMMAND_SUBKEY.into(),
+            value_name: EXPLORER_DEFAULT_VALUE_NAME.into(),
+            previous: RegValue::Sz(cn_cmd.into()),
+        });
+        manifest.record_once(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: EXPLORER_DIR_COMMAND_SUBKEY.into(),
+            value_name: EXPLORER_DELEGATE_EXECUTE_VALUE_NAME.into(),
+            previous: RegValue::Sz(String::new()),
+        });
+
+        let dir = unique_temp_dir("offline_cn_utf16");
+        let reg_path = dir.join(OFFLINE_EXPLORER_RECOVERY_REG_FILENAME);
+        write_offline_explorer_recovery_reg_from_manifest(&reg_path, &manifest)
+            .expect("write Chinese manifest .reg");
+
+        let raw = fs::read(&reg_path).expect("read .reg bytes");
+        assert!(raw.starts_with(&[0xFF, 0xFE]), "UTF-16LE BOM required for Chinese paths");
+        assert_eq!(raw.len() % 2, 0);
+        let u16s: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let decoded = String::from_utf16(&u16s).expect("valid UTF-16LE");
+        assert!(decoded.starts_with("Windows Registry Editor Version 5.00\r\n"));
+        assert!(decoded.contains(
+            r#"@="\"C:\\Users\\张三\\AppData\\Local\\Programs\\FilesApp\\Files.exe\" \"%1\"""#
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
