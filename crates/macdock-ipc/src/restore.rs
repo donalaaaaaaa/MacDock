@@ -721,6 +721,32 @@ fn split_command_executable(raw: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Escapes a string value for a Windows Registry Editor Version 5.00 `.reg` `REG_SZ` entry.
+pub(crate) fn format_reg_sz_escaped(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Formats a `REG_EXPAND_SZ` string as a Windows Registry Editor Version 5.00 `hex(2):` UTF-16LE
+/// NUL-terminated byte sequence (pure ASCII for universal `regedit.exe` / `reg import` compatibility).
+pub(crate) fn format_reg_expand_sz_hex(s: &str) -> String {
+    let mut bytes = Vec::with_capacity((s.len() + 1) * 2);
+    for unit in s.encode_utf16().chain(std::iter::once(0u16)) {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let hex_bytes: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("hex(2):{}", hex_bytes.join(","))
+}
+
 /// Sanitizes an HKCU Explorer L2 `(default)` command value read from `restore_manifest.json`.
 /// Rejects `REG_DWORD`, script/LOLBin interpreters, shell metacharacters, UNC paths, traversal,
 /// arbitrary `%VAR%` expansions, and MacExplorer itself — clearing unsafe values to `RegValue::Absent`.
@@ -735,10 +761,42 @@ pub(crate) fn sanitize_explorer_command_value(val: &RegValue) -> RegValue {
             let Some((exe, args)) = split_command_executable(raw) else {
                 return RegValue::Absent;
             };
+            if has_disallowed_percent_expansion(args) {
+                return RegValue::Absent;
+            }
             let exe_norm = exe.replace('/', "\\").to_ascii_lowercase();
             let is_stock_explorer =
                 exe_norm == r"%systemroot%\explorer.exe" || exe_norm == r"%windir%\explorer.exe";
-            if !is_stock_explorer || has_disallowed_percent_expansion(args) {
+            if is_stock_explorer {
+                return RegValue::ExpandSz(raw.clone());
+            }
+            // Also permit ACL-protected %ProgramFiles%\... and %ProgramFiles(x86)%\... .exe handlers
+            // while still rejecting %TEMP%, %LOCALAPPDATA%, LOLBins, wildcards, and streams.
+            let is_trusted_pf_root = exe_norm.starts_with(r"%programfiles%\")
+                || exe_norm.starts_with(r"%programfiles(x86)%\");
+            if !is_trusted_pf_root {
+                return RegValue::Absent;
+            }
+            if exe
+                .chars()
+                .any(|c| matches!(c, '?' | '*' | '"' | ':'))
+            {
+                return RegValue::Absent;
+            }
+            // Reject any additional `%` after the leading trusted Program Files variable.
+            let after_root = exe_norm
+                .strip_prefix(r"%programfiles%\")
+                .or_else(|| exe_norm.strip_prefix(r"%programfiles(x86)%\"))
+                .unwrap_or_default();
+            if after_root.is_empty() || after_root.contains('%') {
+                return RegValue::Absent;
+            }
+            let base = after_root.rsplit('\\').next().unwrap_or_default();
+            if !base.ends_with(".exe")
+                || FORBIDDEN_COMMAND_INTERPRETERS
+                    .iter()
+                    .any(|&bad| base.eq_ignore_ascii_case(bad))
+            {
                 return RegValue::Absent;
             }
             RegValue::ExpandSz(raw.clone())
@@ -1324,5 +1382,43 @@ mod tests {
         );
         assert_eq!(normalize_final_path_str(r"\\?\UNC\attacker\share\file"), None);
         assert_eq!(normalize_final_path_str(r"\\attacker\share\file"), None);
+    }
+
+    #[test]
+    fn sanitize_explorer_expand_sz_allows_program_files_and_blocks_user_vars_and_lolbins() {
+        let dir_key = r"Software\Classes\Directory\shell\open\command";
+        let pf_fm = RegValue::ExpandSz(r#""%ProgramFiles%\Files.exe" "%1""#.into());
+        assert_eq!(
+            sanitize_restore_entry_value(RegRoot::Hkcu, dir_key, "", &pf_fm, false),
+            Some(pf_fm)
+        );
+        let pf86_fm = RegValue::ExpandSz(r#""%ProgramFiles(x86)%\TotalCmd\TOTALCMD.EXE" "%1""#.into());
+        assert_eq!(
+            sanitize_restore_entry_value(RegRoot::Hkcu, dir_key, "", &pf86_fm, false),
+            Some(pf86_fm)
+        );
+        for blocked in [
+            RegValue::ExpandSz(r#""%ProgramFiles%\MacDock\MacExplorer.exe" "%1""#.into()),
+            RegValue::ExpandSz(r#""%ProgramFiles%\cmd.exe" /c calc"#.into()),
+            RegValue::ExpandSz(r#""%ProgramFiles%\%TEMP%\evil.exe" "%1""#.into()),
+            RegValue::ExpandSz(r#""%LOCALAPPDATA%\Programs\evil.exe" "%1""#.into()),
+            RegValue::ExpandSz(r#""%ProgramFiles%\Files.exe" "%TEMP%""#.into()),
+        ] {
+            assert_eq!(
+                sanitize_restore_entry_value(RegRoot::Hkcu, dir_key, "", &blocked, false),
+                Some(RegValue::Absent),
+                "expected {blocked:?} to be sanitized to Absent"
+            );
+        }
+    }
+
+    #[test]
+    fn reg_value_formatters_escape_sz_and_encode_expand_sz_utf16le() {
+        assert_eq!(
+            format_reg_sz_escaped(r#""C:\Tools\FM.exe" "%1""#),
+            r#""\"C:\\Tools\\FM.exe\" \"%1\"""#
+        );
+        assert_eq!(format_reg_sz_escaped(""), r#""""#);
+        assert_eq!(format_reg_expand_sz_hex("A"), "hex(2):41,00,00,00");
     }
 }

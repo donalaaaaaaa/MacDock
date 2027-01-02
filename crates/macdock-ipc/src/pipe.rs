@@ -4,15 +4,17 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE,
-    ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FALSE, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_INVALID_NAME, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -627,14 +629,28 @@ unsafe fn create_named_pipe_with_dacl(
     (INVALID_HANDLE_VALUE, GetLastError())
 }
 
+fn pipe_win32_error_to_io(err: WIN32_ERROR, pipe_name: &str) -> io::Error {
+    let kind = match err {
+        ERROR_ACCESS_DENIED => io::ErrorKind::PermissionDenied,
+        ERROR_PIPE_BUSY => io::ErrorKind::AddrInUse,
+        ERROR_INVALID_NAME => io::ErrorKind::InvalidInput,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(
+        kind,
+        format!("CreateNamedPipeW failed for {pipe_name} (win32 error {})", err.0),
+    )
+}
+
 /// Create the exclusive pipe instance with owner-only DACL and dynamic IL SACL matching the
 /// server token's integrity level, retrying boundedly on transient `ERROR_ACCESS_DENIED` /
 /// `ERROR_PIPE_BUSY` (e.g. during UAC elevation handover).
 unsafe fn create_hardened_pipe_with_retry(
+    pipe_name: &str,
     wname: &[u16],
     stop_h: HANDLE,
     stop_bg: &AtomicBool,
-) -> HANDLE {
+) -> io::Result<HANDLE> {
     let sid = current_user_sid_string();
     let il = current_process_integrity_level();
     let sddl_with_ml = build_pipe_sddl(sid.as_deref(), Some(il));
@@ -647,22 +663,30 @@ unsafe fn create_hardened_pipe_with_retry(
         None
     };
 
+    let mut last_err = ERROR_ACCESS_DENIED;
     for attempt in 0..=PIPE_CREATE_MAX_RETRIES {
         if stop_bg.load(Ordering::Acquire) {
-            return INVALID_HANDLE_VALUE;
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("pipe server startup cancelled for {pipe_name}"),
+            ));
         }
         let (h, err) =
             create_named_pipe_with_dacl(wname, sd_with_ml.as_ref(), sd_dacl_only.as_ref());
         if h != INVALID_HANDLE_VALUE && !h.0.is_null() {
-            return h;
+            return Ok(h);
         }
+        last_err = err;
         if (err == ERROR_ACCESS_DENIED || err == ERROR_PIPE_BUSY)
             && attempt < PIPE_CREATE_MAX_RETRIES
         {
             if !stop_h.0.is_null() {
                 let wait = WaitForSingleObject(stop_h, PIPE_CREATE_RETRY_DELAY_MS);
                 if wait == WAIT_OBJECT_0 || stop_bg.load(Ordering::Acquire) {
-                    return INVALID_HANDLE_VALUE;
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        format!("pipe server startup cancelled for {pipe_name}"),
+                    ));
                 }
             } else {
                 thread::sleep(Duration::from_millis(PIPE_CREATE_RETRY_DELAY_MS as u64));
@@ -671,7 +695,7 @@ unsafe fn create_hardened_pipe_with_retry(
         }
         break;
     }
-    INVALID_HANDLE_VALUE
+    Err(pipe_win32_error_to_io(last_err, pipe_name))
 }
 
 /// Attempt to send one JSON command to an already-running instance via Named Pipe.
@@ -749,36 +773,65 @@ pub fn try_send(pipe_name: &str, cmd: &IpcCommand, timeout_ms: u32) -> io::Resul
 
 pub struct PipeServer {
     stop: Arc<AtomicBool>,
+    listening: Arc<AtomicBool>,
+    startup_error: Arc<Mutex<Option<String>>>,
     stop_event: isize,
     worker: Option<JoinHandle<()>>,
 }
 
 impl PipeServer {
-    /// Start a background Named Pipe listener delivering parsed `IpcCommand`s to `handler`.
-    /// Uses an owner-only DACL (`SECURITY_ATTRIBUTES`), `FILE_FLAG_FIRST_PIPE_INSTANCE`,
-    /// `PIPE_REJECT_REMOTE_CLIENTS`, bounded UAC handover retry, chunked reading up to 64 KB,
-    /// and overlapped I/O paired with a stop event so shutdown never races or deadlocks.
-    pub fn start<F>(pipe_name: String, mut handler: F) -> Self
+    fn spawn_inner<F>(
+        pipe_name: String,
+        mut handler: F,
+        startup_tx: Option<mpsc::SyncSender<io::Result<()>>>,
+    ) -> Self
     where
         F: FnMut(IpcCommand) + Send + 'static,
     {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let listening = Arc::new(AtomicBool::new(false));
+        let listening_bg = listening.clone();
+        let startup_error = Arc::new(Mutex::new(None));
+        let startup_error_bg = startup_error.clone();
         let stop_event = unsafe { CreateEventW(None, true, false, None) }
             .map(|h| h.0 as isize)
             .unwrap_or(0);
         let name_bg = pipe_name;
         let worker = thread::spawn(move || unsafe {
-            let wname = wide_z(&name_bg);
-            let stop_h = HANDLE(stop_event as *mut c_void);
-            let Ok(io_ev) = CreateEventW(None, true, false, None) else {
-                return;
+            let report_startup_err = |err: io::Error| {
+                if let Ok(mut slot) = startup_error_bg.lock() {
+                    *slot = Some(err.to_string());
+                }
+                if let Some(tx) = startup_tx.as_ref() {
+                    let _ = tx.send(Err(err));
+                }
             };
 
-            let h = create_hardened_pipe_with_retry(&wname, stop_h, &stop_bg);
-            if h == INVALID_HANDLE_VALUE || h.0.is_null() {
-                let _ = CloseHandle(io_ev);
-                return;
+            let wname = wide_z(&name_bg);
+            let stop_h = HANDLE(stop_event as *mut c_void);
+            let io_ev = match CreateEventW(None, true, false, None) {
+                Ok(ev) => ev,
+                Err(e) => {
+                    report_startup_err(io::Error::other(format!(
+                        "CreateEventW failed for {name_bg}: {e}"
+                    )));
+                    return;
+                }
+            };
+
+            let h = match create_hardened_pipe_with_retry(&name_bg, &wname, stop_h, &stop_bg) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    let _ = CloseHandle(io_ev);
+                    report_startup_err(err);
+                    return;
+                }
+            };
+
+            listening_bg.store(true, Ordering::Release);
+            if let Some(tx) = startup_tx {
+                let _ = tx.send(Ok(()));
             }
 
             'server: while !stop_bg.load(Ordering::Acquire) {
@@ -873,14 +926,61 @@ impl PipeServer {
                 let _ = DisconnectNamedPipe(h);
             }
 
+            listening_bg.store(false, Ordering::Release);
             let _ = CloseHandle(h);
             let _ = CloseHandle(io_ev);
         });
         Self {
             stop,
+            listening,
+            startup_error,
             stop_event,
             worker: Some(worker),
         }
+    }
+
+    /// Start a background Named Pipe listener delivering parsed `IpcCommand`s to `handler`.
+    /// Uses an owner-only DACL (`SECURITY_ATTRIBUTES`), `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+    /// `PIPE_REJECT_REMOTE_CLIENTS`, bounded UAC handover retry, chunked reading up to 64 KB,
+    /// and overlapped I/O paired with a stop event so shutdown never races or deadlocks.
+    ///
+    /// Callers that want synchronous bind error propagation should prefer [`PipeServer::try_start`];
+    /// callers using `start` can inspect [`PipeServer::is_listening`] and [`PipeServer::last_error`].
+    pub fn start<F>(pipe_name: String, handler: F) -> Self
+    where
+        F: FnMut(IpcCommand) + Send + 'static,
+    {
+        Self::spawn_inner(pipe_name, handler, None)
+    }
+
+    /// Start a background Named Pipe listener and wait for the pipe bind handshake to complete,
+    /// surfacing fatal pipe-creation or DACL/bind failures directly to the caller as `io::Error`.
+    pub fn try_start<F>(pipe_name: String, handler: F) -> io::Result<Self>
+    where
+        F: FnMut(IpcCommand) + Send + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let server = Self::spawn_inner(pipe_name, handler, Some(tx));
+        match rx.recv() {
+            Ok(Ok(())) => Ok(server),
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                let msg = server
+                    .last_error()
+                    .unwrap_or_else(|| "pipe server worker exited before binding".to_string());
+                Err(io::Error::other(msg))
+            }
+        }
+    }
+
+    /// Returns `true` while the Named Pipe is bound and actively accepting client connections.
+    pub fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::Acquire)
+    }
+
+    /// Returns the fatal startup/bind error message if pipe creation failed.
+    pub fn last_error(&self) -> Option<String> {
+        self.startup_error.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -1159,5 +1259,37 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("recv multi-chunk command");
         assert_eq!(got, large_cmd);
+    }
+
+    #[test]
+    fn pipe_win32_error_mapping_preserves_kind_and_context() {
+        let e_denied = pipe_win32_error_to_io(ERROR_ACCESS_DENIED, r"\\.\pipe\Test");
+        assert_eq!(e_denied.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e_denied.to_string().contains(r"\\.\pipe\Test"));
+
+        let e_busy = pipe_win32_error_to_io(ERROR_PIPE_BUSY, r"\\.\pipe\TestBusy");
+        assert_eq!(e_busy.kind(), io::ErrorKind::AddrInUse);
+
+        let e_name = pipe_win32_error_to_io(ERROR_INVALID_NAME, "not_a_pipe");
+        assert_eq!(e_name.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn try_start_surfaces_invalid_pipe_name_error_and_reports_listening_on_valid_pipe() {
+        let err = PipeServer::try_start("invalid_pipe_without_prefix".into(), |_| {})
+            .err()
+            .expect("invalid pipe name must fail try_start");
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied | io::ErrorKind::Other
+            ),
+            "unexpected error kind: {err:?}"
+        );
+
+        let pname = format!(r"\\.\pipe\MacDock.TestTryStart.{}", std::process::id());
+        let srv = PipeServer::try_start(pname, |_| {}).expect("valid pipe should bind");
+        assert!(srv.is_listening());
+        assert!(srv.last_error().is_none());
     }
 }

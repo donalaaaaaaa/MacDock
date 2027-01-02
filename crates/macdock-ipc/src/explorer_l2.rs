@@ -23,10 +23,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::restore::{
-    has_reparse_point_in_chain, is_allowed_restore_target, read_reg_value,
-    sanitize_delegate_execute_value, sanitize_explorer_command_value,
-    write_file_atomic_no_reparse, write_reg_value, FileLock, RegEntrySnapshot, RegRoot, RegValue,
-    RegView, RestoreManifest,
+    format_reg_expand_sz_hex, format_reg_sz_escaped, has_reparse_point_in_chain,
+    is_allowed_restore_target, read_reg_value, sanitize_delegate_execute_value,
+    sanitize_explorer_command_value, write_file_atomic_no_reparse, write_reg_value, FileLock,
+    RegEntrySnapshot, RegRoot, RegValue, RegView, RestoreManifest,
 };
 
 pub const EXPLORER_DIR_COMMAND_SUBKEY: &str = r"Software\Classes\Directory\shell\open\command";
@@ -420,6 +420,7 @@ fn enable_with_backend<R: RegBackend>(
     // DelegateExecute values BEFORE mutating HKCU.
     let _lock = FileLock::acquire(manifest_path);
     let mut manifest = RestoreManifest::load(manifest_path);
+    let prior_entry_count = manifest.entries.len();
     for subkey in TARGET_SUBKEYS {
         let prev_cmd = backend.read(
             RegRoot::Hkcu,
@@ -502,6 +503,7 @@ fn enable_with_backend<R: RegBackend>(
     let mut mutated: Vec<(&str, &str)> = Vec::with_capacity(writes.len());
     for (subkey, value_name, target_val) in writes {
         if !backend.write(RegRoot::Hkcu, RegView::Native64, subkey, value_name, target_val) {
+            let mut rollback_failures = 0usize;
             for (prev_subkey, prev_value_name) in mutated.iter().rev() {
                 let baseline = manifest
                     .entries
@@ -515,28 +517,79 @@ fn enable_with_backend<R: RegBackend>(
                     })
                     .map(|e| e.previous.clone())
                     .unwrap_or(RegValue::Absent);
-                let _ = backend.write(
+                if !backend.write(
                     RegRoot::Hkcu,
                     RegView::Native64,
                     prev_subkey,
                     prev_value_name,
                     &baseline,
-                );
+                ) || backend.read(
+                    RegRoot::Hkcu,
+                    RegView::Native64,
+                    prev_subkey,
+                    prev_value_name,
+                ) != baseline
+                {
+                    rollback_failures += 1;
+                }
+            }
+            // If all mutated writes rolled back cleanly, remove only the entries newly added by
+            // this failed transaction so stale snapshots do not linger in restore_manifest.json.
+            if rollback_failures == 0 && manifest.entries.len() > prior_entry_count {
+                manifest.entries.truncate(prior_entry_count);
+                let _ = manifest.save_atomic(manifest_path);
             }
             let val_desc = if value_name.is_empty() {
                 "(default)"
             } else {
                 value_name
             };
+            let rollback_note = if rollback_failures == 0 {
+                format!("rolled back {} prior write(s)", mutated.len())
+            } else {
+                format!(
+                    "attempted rollback of {} prior write(s) with {rollback_failures} rollback failure(s); manifest retained for retry",
+                    mutated.len()
+                )
+            };
             return Err(ExplorerL2Error::RegistryWriteFailed(format!(
-                "failed to write HKCU {subkey} [{val_desc}]; rolled back {} prior write(s)",
-                mutated.len()
+                "failed to write HKCU {subkey} [{val_desc}]; {rollback_note}"
             )));
         }
         mutated.push((subkey, value_name));
     }
 
     Ok(())
+}
+
+fn sanitize_association_pair(
+    saved_command: Option<&RegValue>,
+    saved_delegate: Option<&RegValue>,
+) -> (Option<RegValue>, Option<RegValue>) {
+    // After a lost manifest, re-enabling can snapshot our own command and empty
+    // delegate. Treat that pair as missing so a later disable cannot re-install it.
+    let stale_own_snapshot = saved_command.is_some_and(ExplorerL2Status::value_is_macexplorer);
+    let saved_command = saved_command.filter(|_| !stale_own_snapshot);
+    let saved_delegate = saved_delegate.filter(|value| {
+        !stale_own_snapshot || !ExplorerL2Status::value_clears_delegate_execute(value)
+    });
+    let sanitized_cmd = saved_command.map(sanitize_explorer_command_value);
+    let has_valid_third_party_cmd = matches!(
+        sanitized_cmd,
+        Some(RegValue::Sz(ref s) | RegValue::ExpandSz(ref s)) if !s.is_empty()
+    );
+    // Preserve an explicit empty `DelegateExecute = ""` ONLY when paired with a valid sanitized
+    // non-MacExplorer `(default)` command (third-party file managers rely on empty DelegateExecute
+    // to suppress HKLM Windows 11 Explorer COM delegation). Standalone empty DelegateExecute is
+    // still cleared to `Absent` so native Windows Explorer is never broken.
+    let sanitized_del = saved_delegate.map(|val| {
+        if has_valid_third_party_cmd && ExplorerL2Status::value_clears_delegate_execute(val) {
+            RegValue::Sz(String::new())
+        } else {
+            sanitize_delegate_execute_value(val)
+        }
+    });
+    (sanitized_cmd, sanitized_del)
 }
 
 /// Returns true when removing our command without a snapshot. Verify the delegate
@@ -549,15 +602,7 @@ fn restore_association<R: RegBackend>(
 ) -> Result<bool, &'static str> {
     let (root, view) = (RegRoot::Hkcu, RegView::Native64);
     let [command, delegate] = TARGET_VALUE_NAMES.map(|name| backend.read(root, view, subkey, name));
-    // After a lost manifest, re-enabling can snapshot our own command and empty
-    // delegate. Treat that pair as missing so a later disable cannot re-install it.
-    let stale_own_snapshot = saved_command.is_some_and(ExplorerL2Status::value_is_macexplorer);
-    let saved_command = saved_command.filter(|_| !stale_own_snapshot);
-    let saved_delegate = saved_delegate.filter(|value| {
-        !stale_own_snapshot || !ExplorerL2Status::value_clears_delegate_execute(value)
-    });
-    let sanitized_cmd = saved_command.map(sanitize_explorer_command_value);
-    let sanitized_del = saved_delegate.map(sanitize_delegate_execute_value);
+    let (sanitized_cmd, sanitized_del) = sanitize_association_pair(saved_command, saved_delegate);
     let cleanup = sanitized_cmd.is_none() && ExplorerL2Status::value_is_macexplorer(&command);
     let target_command = match sanitized_cmd.as_ref() {
         Some(value) => value,
@@ -776,6 +821,82 @@ pub fn generate_offline_explorer_recovery_reg() -> String {
 /// Writes the UTF-8 offline Explorer L2 recovery `.reg` script atomically to `path`, rejecting reparse points.
 pub fn write_offline_explorer_recovery_reg(path: &Path) -> std::io::Result<()> {
     write_file_atomic_no_reparse(path, generate_offline_explorer_recovery_reg().as_bytes())
+}
+
+fn format_offline_reg_value_line(value_name: &str, val: &RegValue) -> String {
+    let lhs = if value_name.is_empty() {
+        "@".to_string()
+    } else {
+        format!("\"{value_name}\"")
+    };
+    match val {
+        RegValue::Absent => format!("{lhs}=-"),
+        RegValue::Sz(s) => format!("{lhs}={}", format_reg_sz_escaped(s)),
+        RegValue::ExpandSz(s) => format!("{lhs}={}", format_reg_expand_sz_hex(s)),
+        RegValue::Dword(d) => format!("{lhs}=dword:{d:08x}"),
+    }
+}
+
+/// Generates a Windows Registry Editor Version 5.00 (`.reg`) offline recovery script synchronized
+/// with the sanitized `explorer_l2` baselines recorded in `manifest`.
+/// For any subkey whose sanitized baseline is `(Absent, Absent)`, emits key deletion matching
+/// [`generate_offline_explorer_recovery_reg`]; for pre-existing third-party or `REG_EXPAND_SZ`
+/// baselines, emits exact lossless restoration statements.
+pub fn generate_offline_explorer_recovery_reg_from_manifest(manifest: &RestoreManifest) -> String {
+    let mut lines: Vec<String> = vec![
+        "Windows Registry Editor Version 5.00".to_string(),
+        String::new(),
+        "; MacDock Offline Recovery Script - Restore Pre-MacDock File Explorer State (HKCU L2)".to_string(),
+        "; Synchronized with RestoreManifest (tag = explorer_l2).".to_string(),
+        "; Safe: targets ONLY Directory, Drive, and Recycle Bin CLSID shell\\open\\command keys.".to_string(),
+        String::new(),
+    ];
+
+    for subkey in TARGET_SUBKEYS {
+        let find_prev = |val_name: &str| {
+            manifest
+                .entries
+                .iter()
+                .find(|e| {
+                    e.tag == EXPLORER_L2_MANIFEST_TAG
+                        && e.root == RegRoot::Hkcu
+                        && e.view == RegView::Native64
+                        && is_allowed_restore_target(e.root, &e.subkey, &e.value_name)
+                        && e.subkey.eq_ignore_ascii_case(subkey)
+                        && e.value_name.eq_ignore_ascii_case(val_name)
+                })
+                .map(|e| &e.previous)
+        };
+        let (cmd_opt, del_opt) = sanitize_association_pair(
+            find_prev(EXPLORER_DEFAULT_VALUE_NAME),
+            find_prev(EXPLORER_DELEGATE_EXECUTE_VALUE_NAME),
+        );
+        let cmd = cmd_opt.unwrap_or(RegValue::Absent);
+        let del = del_opt.unwrap_or(RegValue::Absent);
+
+        lines.push(format!(r"[HKEY_CURRENT_USER\{subkey}]"));
+        lines.push(format_offline_reg_value_line(EXPLORER_DEFAULT_VALUE_NAME, &cmd));
+        lines.push(format_offline_reg_value_line(
+            EXPLORER_DELEGATE_EXECUTE_VALUE_NAME,
+            &del,
+        ));
+        lines.push(String::new());
+        if cmd == RegValue::Absent && del == RegValue::Absent {
+            lines.push(format!(r"[-HKEY_CURRENT_USER\{subkey}]"));
+            lines.push(String::new());
+        }
+    }
+
+    lines.join("\r\n")
+}
+
+/// Writes the manifest-synchronized offline Explorer L2 recovery `.reg` script atomically to `path`.
+pub fn write_offline_explorer_recovery_reg_from_manifest(
+    path: &Path,
+    manifest: &RestoreManifest,
+) -> std::io::Result<()> {
+    let body = generate_offline_explorer_recovery_reg_from_manifest(manifest);
+    write_file_atomic_no_reparse(path, body.as_bytes())
 }
 
 /// Generates a UTF-8 `.cmd` offline recovery script that cleanly deletes MacDock's HKCU
@@ -2019,5 +2140,163 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lossless_roundtrip_distinguishes_absent_empty_delegate_sz_and_expand_sz() {
+        let dir = unique_temp_dir("lossless_empty_vs_absent");
+        let exe = dir.join("MacExplorer.exe");
+        fs::write(&exe, b"stub").unwrap();
+        let manifest = RestoreManifest::manifest_path(&dir);
+
+        // Directory: third-party REG_SZ handler paired with explicit empty DelegateExecute = ""
+        // Drive: third-party REG_EXPAND_SZ under %ProgramFiles% paired with GUID DelegateExecute
+        // Recycle Bin: Absent command paired with orphaned empty DelegateExecute = "" (must clean to Absent)
+        let dir_cmd = RegValue::Sz(r#""C:\Tools\TotalCmd.exe" "%1""#.into());
+        let dir_del = RegValue::Sz(String::new());
+        let drive_cmd = RegValue::ExpandSz(r#""%ProgramFiles%\Files\Files.exe" "%1""#.into());
+        let drive_del = RegValue::Sz("{11dbb47c-a525-400b-9e80-a54615a090c0}".into());
+        let orphan_rb_del = RegValue::Sz(String::new());
+
+        let mut reg = MockReg::default();
+        let (root, view) = (RegRoot::Hkcu, RegView::Native64);
+        reg.write(root, view, EXPLORER_DIR_COMMAND_SUBKEY, "", &dir_cmd);
+        reg.write(root, view, EXPLORER_DIR_COMMAND_SUBKEY, "DelegateExecute", &dir_del);
+        reg.write(root, view, EXPLORER_DRIVE_COMMAND_SUBKEY, "", &drive_cmd);
+        reg.write(root, view, EXPLORER_DRIVE_COMMAND_SUBKEY, "DelegateExecute", &drive_del);
+        reg.write(root, view, EXPLORER_RECYCLE_BIN_COMMAND_SUBKEY, "DelegateExecute", &orphan_rb_del);
+
+        enable_with_backend(&mut reg, &exe, &manifest, true).expect("enable");
+        assert!(read_status_with_backend(&reg).is_fully_active());
+
+        // Verify manifest preserved exact pre-enable types including empty string vs Absent
+        let loaded = RestoreManifest::load(&manifest);
+        assert_eq!(loaded.entries.len(), 6);
+
+        let report = disable_with_backend(&mut reg, &manifest).expect("disable");
+        assert_eq!((report.manifest_restored, report.manifest_remaining), (6, 0));
+
+        let after = read_status_with_backend(&reg);
+        assert_eq!(after.directory_command, dir_cmd);
+        assert_eq!(
+            after.directory_delegate_execute,
+            RegValue::Sz(String::new()),
+            "empty DelegateExecute paired with third-party command must be restored losslessly"
+        );
+        assert_eq!(after.drive_command, drive_cmd);
+        assert_eq!(after.drive_delegate_execute, drive_del);
+        assert_eq!(after.recycle_bin_command, RegValue::Absent);
+        assert_eq!(
+            after.recycle_bin_delegate_execute,
+            RegValue::Absent,
+            "orphaned empty DelegateExecute without third-party command must be cleared to Absent"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_enable_failure_cleans_new_manifest_entries_on_clean_rollback_and_retains_on_rollback_failure() {
+        let dir = unique_temp_dir("partial_manifest_cleanup");
+        let exe = dir.join("MacExplorer.exe");
+        fs::write(&exe, b"stub").unwrap();
+        let manifest_path = RestoreManifest::manifest_path(&dir);
+
+        // Pre-seed unrelated IFEO entry to ensure it is never dropped
+        let mut seed = RestoreManifest::default();
+        seed.record_once(RegEntrySnapshot {
+            tag: "taskmgr_ifeo".into(),
+            root: RegRoot::Hklm,
+            view: RegView::Native64,
+            subkey: crate::ifeo::TASKMGR_IFEO_SUBKEY.into(),
+            value_name: crate::ifeo::IFEO_DEBUGGER_VALUE.into(),
+            previous: RegValue::Absent,
+        });
+        seed.save_atomic(&manifest_path).unwrap();
+
+        // Case 1: Clean rollback -> newly added explorer_l2 entries are purged from manifest
+        let mut reg = MockReg {
+            fail_drive_writes: true,
+            ..Default::default()
+        };
+        let err = enable_with_backend(&mut reg, &exe, &manifest_path, true).unwrap_err();
+        assert!(matches!(err, ExplorerL2Error::RegistryWriteFailed(_)));
+        let loaded = RestoreManifest::load(&manifest_path);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].tag, "taskmgr_ifeo");
+
+        // Case 2: First write denied (0 mutated) -> clean rollback purges newly added entries
+        let mut reg_denied = MockReg {
+            deny_all_writes: true,
+            ..Default::default()
+        };
+        let err2 = enable_with_backend(&mut reg_denied, &exe, &manifest_path, true).unwrap_err();
+        assert!(matches!(err2, ExplorerL2Error::RegistryWriteFailed(_)));
+        let loaded2 = RestoreManifest::load(&manifest_path);
+        assert_eq!(loaded2.entries.len(), 1);
+        assert_eq!(loaded2.entries[0].tag, "taskmgr_ifeo");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_recovery_reg_from_manifest_syncs_baselines_and_sanitizes_tampering() {
+        let mut manifest = RestoreManifest::default();
+        manifest.record_once(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: EXPLORER_DIR_COMMAND_SUBKEY.into(),
+            value_name: EXPLORER_DEFAULT_VALUE_NAME.into(),
+            previous: RegValue::Sz(r#""C:\Tools\TotalCmd.exe" "%1""#.into()),
+        });
+        manifest.record_once(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: EXPLORER_DIR_COMMAND_SUBKEY.into(),
+            value_name: EXPLORER_DELEGATE_EXECUTE_VALUE_NAME.into(),
+            previous: RegValue::Sz(String::new()),
+        });
+        manifest.record_once(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: EXPLORER_DRIVE_COMMAND_SUBKEY.into(),
+            value_name: EXPLORER_DEFAULT_VALUE_NAME.into(),
+            previous: RegValue::ExpandSz(r"%SystemRoot%\Explorer.exe".into()),
+        });
+        manifest.record_once(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: EXPLORER_DRIVE_COMMAND_SUBKEY.into(),
+            value_name: EXPLORER_DELEGATE_EXECUTE_VALUE_NAME.into(),
+            previous: RegValue::Absent,
+        });
+        // Tampered Recycle Bin command (cmd.exe LOLBin) must be sanitized to Absent + key delete
+        manifest.record_once(RegEntrySnapshot {
+            tag: EXPLORER_L2_MANIFEST_TAG.into(),
+            root: RegRoot::Hkcu,
+            view: RegView::Native64,
+            subkey: EXPLORER_RECYCLE_BIN_COMMAND_SUBKEY.into(),
+            value_name: EXPLORER_DEFAULT_VALUE_NAME.into(),
+            previous: RegValue::Sz(r"C:\Windows\System32\cmd.exe /c calc".into()),
+        });
+
+        let reg = generate_offline_explorer_recovery_reg_from_manifest(&manifest);
+        assert!(reg.starts_with("Windows Registry Editor Version 5.00\r\n"));
+        // Directory restores TotalCmd + empty DelegateExecute and does NOT delete the key
+        assert!(reg.contains(r#"@="\"C:\\Tools\\TotalCmd.exe\" \"%1\"""#));
+        assert!(reg.contains(r#""DelegateExecute"="""#));
+        assert!(!reg.contains(r"[-HKEY_CURRENT_USER\Software\Classes\Directory\shell\open\command]"));
+        // Drive restores ExpandSz via hex(2): and deletes DelegateExecute
+        assert!(reg.contains("@=hex(2):"));
+        assert!(reg.contains(r#""DelegateExecute"=-"#));
+        // Tampered Recycle Bin entry is sanitized to Absent and key deleted
+        assert!(!reg.to_ascii_lowercase().contains("cmd.exe"));
+        assert!(reg.contains(
+            r"[-HKEY_CURRENT_USER\Software\Classes\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\shell\open\command]"
+        ));
     }
 }

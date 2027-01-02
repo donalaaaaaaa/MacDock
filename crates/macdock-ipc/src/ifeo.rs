@@ -23,7 +23,7 @@ use windows::Win32::UI::Shell::{
 };
 
 use crate::restore::{
-    has_reparse_point_in_chain, is_allowed_restore_target, read_reg_value,
+    format_reg_sz_escaped, has_reparse_point_in_chain, is_allowed_restore_target, read_reg_value,
     write_file_atomic_no_reparse, write_reg_value, FileLock, RegEntrySnapshot, RegRoot, RegValue,
     RegView, RestoreManifest,
 };
@@ -432,6 +432,7 @@ fn enable_with_backend<R: RegBackend>(
     // 1. Write-ahead transactional snapshot of BOTH 64-bit and WOW6432Node views BEFORE mutating HKLM.
     let _lock = FileLock::acquire(manifest_path);
     let mut manifest = RestoreManifest::load(manifest_path);
+    let prior_entry_count = manifest.entries.len();
     for view in BOTH_VIEWS {
         let prev_raw = backend.read(RegRoot::Hklm, view, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE);
         // Never snapshot MacDock's own IFEO shim as the pre-MacDock baseline (e.g. after a lost manifest).
@@ -462,6 +463,10 @@ fn enable_with_backend<R: RegBackend>(
         IFEO_DEBUGGER_VALUE,
         &debugger_val,
     ) {
+        if manifest.entries.len() > prior_entry_count {
+            manifest.entries.truncate(prior_entry_count);
+            let _ = manifest.save_atomic(manifest_path);
+        }
         return Err(IfeoError::RegistryAccessDenied(
             "failed to write 64-bit HKLM IFEO Debugger value".into(),
         ));
@@ -475,6 +480,7 @@ fn enable_with_backend<R: RegBackend>(
         &debugger_val,
     ) {
         // Atomic rollback of 64-bit view if 32-bit view write failed
+        let mut rolled_back_cleanly = false;
         if let Some(snap64) = manifest.entries.iter().find(|e| {
             e.tag == IFEO_MANIFEST_TAG
                 && e.root == RegRoot::Hklm
@@ -484,17 +490,31 @@ fn enable_with_backend<R: RegBackend>(
         }) {
             let safe_prev =
                 sanitize_ifeo_previous_value_with_roots(&snap64.previous, allowed_roots, denied_roots);
-            let _ = backend.write(
+            rolled_back_cleanly = backend.write(
                 snap64.root,
                 snap64.view,
                 &snap64.subkey,
                 &snap64.value_name,
                 &safe_prev,
-            );
+            ) && backend.read(
+                snap64.root,
+                snap64.view,
+                &snap64.subkey,
+                &snap64.value_name,
+            ) == safe_prev;
         }
-        return Err(IfeoError::RegistryWriteFailed(
-            "failed to write WOW6432Node HKLM IFEO Debugger value; rolled back 64-bit view".into(),
-        ));
+        if rolled_back_cleanly && manifest.entries.len() > prior_entry_count {
+            manifest.entries.truncate(prior_entry_count);
+            let _ = manifest.save_atomic(manifest_path);
+        }
+        let note = if rolled_back_cleanly {
+            "rolled back 64-bit view"
+        } else {
+            "64-bit rollback could not be verified; manifest retained for retry"
+        };
+        return Err(IfeoError::RegistryWriteFailed(format!(
+            "failed to write WOW6432Node HKLM IFEO Debugger value; {note}"
+        )));
     }
 
     Ok(())
@@ -526,13 +546,17 @@ fn disable_with_backend<R: RegBackend>(
                 continue;
             }
             let safe_prev = sanitize_ifeo_previous_value(&entry.previous);
-            if backend.write(
+            let wrote = backend.write(
                 entry.root,
                 entry.view,
                 &entry.subkey,
                 &entry.value_name,
                 &safe_prev,
-            ) {
+            );
+            let verified = wrote
+                && backend.read(entry.root, entry.view, &entry.subkey, &entry.value_name)
+                    == safe_prev;
+            if verified {
                 manifest_restored += 1;
             } else {
                 manifest_remaining += 1;
@@ -633,6 +657,60 @@ pub fn write_offline_recovery_reg(path: &Path) -> std::io::Result<()> {
     write_file_atomic_no_reparse(path, generate_offline_recovery_reg().as_bytes())
 }
 
+fn generate_offline_recovery_reg_from_manifest_with_roots(
+    manifest: &RestoreManifest,
+    allowed_roots: &[PathBuf],
+    denied_roots: &[PathBuf],
+) -> String {
+    let mut lines: Vec<String> = vec![
+        "Windows Registry Editor Version 5.00".to_string(),
+        String::new(),
+        "; MacDock Offline Recovery Script - Restore Pre-MacDock Task Manager (IFEO)".to_string(),
+        "; Synchronized with RestoreManifest (tag = taskmgr_ifeo, Native64 + WOW6432Node).".to_string(),
+        String::new(),
+    ];
+    let sections = [
+        (
+            RegView::Native64,
+            r"[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe]",
+        ),
+        (
+            RegView::Wow6432,
+            r"[HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe]",
+        ),
+    ];
+    for (view, header) in sections {
+        let prev = manifest
+            .entries
+            .iter()
+            .find(|e| {
+                e.tag == IFEO_MANIFEST_TAG
+                    && e.root == RegRoot::Hklm
+                    && e.view == view
+                    && is_allowed_restore_target(e.root, &e.subkey, &e.value_name)
+                    && e.subkey.eq_ignore_ascii_case(TASKMGR_IFEO_SUBKEY)
+                    && e.value_name.eq_ignore_ascii_case(IFEO_DEBUGGER_VALUE)
+            })
+            .map(|e| sanitize_ifeo_previous_value_with_roots(&e.previous, allowed_roots, denied_roots))
+            .unwrap_or(RegValue::Absent);
+        lines.push(header.to_string());
+        match prev {
+            RegValue::Sz(s) => lines.push(format!("\"Debugger\"={}", format_reg_sz_escaped(&s))),
+            _ => lines.push(r#""Debugger"=-"#.to_string()),
+        }
+        lines.push(String::new());
+    }
+    lines.join("\r\n")
+}
+
+/// Generates a Windows Registry Editor Version 5.00 (`.reg`) offline IFEO recovery script
+/// synchronized with the sanitized `taskmgr_ifeo` baselines in `manifest`.
+pub fn generate_offline_recovery_reg_from_manifest(manifest: &RestoreManifest) -> String {
+    let allowed = default_allowed_program_roots();
+    let denied = default_denied_user_roots();
+    generate_offline_recovery_reg_from_manifest_with_roots(manifest, &allowed, &denied)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,6 +721,7 @@ mod tests {
         values: HashMap<(u8, u8, String, String), RegValue>,
         fail_wow6432_writes: bool,
         deny_all_writes: bool,
+        ignore_writes: bool,
     }
 
     impl MockReg {
@@ -670,6 +749,9 @@ mod tests {
         fn write(&mut self, root: RegRoot, view: RegView, subkey: &str, value_name: &str, val: &RegValue) -> bool {
             if self.deny_all_writes {
                 return false;
+            }
+            if self.ignore_writes {
+                return true;
             }
             if self.fail_wow6432_writes && view == RegView::Wow6432 {
                 return false;
@@ -851,13 +933,65 @@ mod tests {
 
         let res = enable_with_backend(&mut reg, shim, &tmp, &allowed, &[], false);
         assert!(matches!(res, Err(IfeoError::RegistryWriteFailed(_))));
-        // 64-bit view must have been rolled back to Absent
+        // 64-bit view must have been rolled back to Absent and newly-added manifest entries cleaned up
         assert_eq!(
             reg.read(RegRoot::Hklm, RegView::Native64, TASKMGR_IFEO_SUBKEY, IFEO_DEBUGGER_VALUE),
             RegValue::Absent
         );
+        assert!(RestoreManifest::load(&tmp).entries.is_empty());
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn disable_retains_manifest_entry_when_registry_write_is_silently_ignored() {
+        let tmp = std::env::temp_dir().join(format!(
+            "macdock_ifeo_unverified_{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let allowed = vec![PathBuf::from(r"C:\Program Files")];
+        let shim = Path::new(r"C:\Program Files\MacDock\macdock-ifeo-shim.exe");
+        let mut reg = MockReg::default();
+        enable_with_backend(&mut reg, shim, &tmp, &allowed, &[], false).expect("enable");
+
+        reg.ignore_writes = true;
+        let report = disable_with_backend(&mut reg, &tmp).expect("disable with ignored writes");
+        assert_eq!(report.manifest_restored, 0);
+        assert_eq!(report.manifest_remaining, 2);
+        assert!(report.needs_elevation);
+        assert_eq!(RestoreManifest::load(&tmp).entries.len(), 2);
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn offline_ifeo_recovery_reg_from_manifest_syncs_and_sanitizes() {
+        let allowed = vec![PathBuf::from(r"C:\Program Files")];
+        let denied = vec![PathBuf::from(r"C:\Users\Alice\AppData\Local")];
+        let mut manifest = RestoreManifest::default();
+        manifest.record_once(RegEntrySnapshot {
+            tag: IFEO_MANIFEST_TAG.into(),
+            root: RegRoot::Hklm,
+            view: RegView::Native64,
+            subkey: TASKMGR_IFEO_SUBKEY.into(),
+            value_name: IFEO_DEBUGGER_VALUE.into(),
+            previous: RegValue::Sz(r"C:\Program Files\Sysinternals\procexp.exe".into()),
+        });
+        manifest.record_once(RegEntrySnapshot {
+            tag: IFEO_MANIFEST_TAG.into(),
+            root: RegRoot::Hklm,
+            view: RegView::Wow6432,
+            subkey: TASKMGR_IFEO_SUBKEY.into(),
+            value_name: IFEO_DEBUGGER_VALUE.into(),
+            previous: RegValue::Sz(r"C:\Users\Alice\AppData\Local\evil.exe".into()),
+        });
+
+        let reg = generate_offline_recovery_reg_from_manifest_with_roots(&manifest, &allowed, &denied);
+        assert!(reg.contains(r#""Debugger"="C:\\Program Files\\Sysinternals\\procexp.exe""#));
+        assert!(reg.contains(r#""Debugger"=-"#));
+        assert!(!reg.contains("evil.exe"));
     }
 
     #[test]

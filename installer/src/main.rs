@@ -347,14 +347,46 @@ fn validate_install_dir(path: &Path) -> Result<(), String> {
 }
 
 fn has_cmd_metacharacters(s: &str) -> bool {
-    s.chars()
-        .any(|c| matches!(c, '&' | '|' | '^' | '%' | '!' | '"' | '\r' | '\n' | '\0'))
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '&' | '|' | '^' | '%' | '!' | '"' | '<' | '>' | '\r' | '\n' | '\0'
+        )
+    })
 }
 
 fn system_cmd_exe() -> PathBuf {
     known_folder(&FOLDERID_System)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"))
         .join("cmd.exe")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelfDeletePlan {
+    uninst: PathBuf,
+    install_dir: PathBuf,
+}
+
+impl SelfDeletePlan {
+    /// Spawns a detached, bounded-retry `cmd.exe` self-delete helper right before process exit.
+    ///
+    /// Moving our working directory to `%TEMP%` first ensures this process does not hold an open
+    /// directory handle on `install_dir` that would prevent `rmdir` from removing the empty folder.
+    fn execute(self) {
+        if ensure_path_chain_no_reparse(&self.install_dir).is_err()
+            || ensure_not_reparse_point(&self.uninst).is_err()
+        {
+            return;
+        }
+        let _ = std::env::set_current_dir(std::env::temp_dir());
+        if let Ok(raw) = build_self_delete_cmd_arg(&self.uninst, &self.install_dir) {
+            let _ = Command::new(system_cmd_exe())
+                .current_dir(std::env::temp_dir())
+                .raw_arg(raw)
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .spawn();
+        }
+    }
 }
 
 fn build_self_delete_cmd_arg(uninst: &Path, install_dir: &Path) -> Result<String, String> {
@@ -367,9 +399,11 @@ fn build_self_delete_cmd_arg(uninst: &Path, install_dir: &Path) -> Result<String
     if has_cmd_metacharacters(uninst_str) || has_cmd_metacharacters(dir_str) {
         return Err("路径包含不安全的命令元字符，已跳过自动自删除。".to_string());
     }
+    // Use a bounded retry loop (~15s max) so `Uninstall.exe` is reliably deleted even if AV
+    // scanners or slow process teardown briefly hold a lock after exit.
     // Use `rmdir` WITHOUT `/S` so non-empty directories containing unrelated user files are preserved.
     Ok(format!(
-        "/C ping 127.0.0.1 -n 3 >NUL & del /F /Q \"{uninst_str}\" >NUL 2>&1 & rmdir \"{dir_str}\" >NUL 2>&1"
+        "/C for /L %i in (1,1,15) do (ping 127.0.0.1 -n 2 >NUL & del /F /Q \"{uninst_str}\" >NUL 2>&1 & rmdir \"{dir_str}\" >NUL 2>&1 & if not exist \"{uninst_str}\" (ping 127.0.0.1 -n 2 >NUL & rmdir \"{dir_str}\" >NUL 2>&1 & exit /B 0))"
     ))
 }
 
@@ -1661,7 +1695,10 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
     Ok(())
 }
 
-fn perform_uninstall(explicit_dir: Option<PathBuf>, touch_system: bool) -> Result<(), String> {
+fn perform_uninstall(
+    explicit_dir: Option<PathBuf>,
+    touch_system: bool,
+) -> Result<Option<SelfDeletePlan>, String> {
     let install_dir = explicit_dir
         .or_else(read_existing_install_dir)
         .or_else(|| std::env::current_exe().ok().and_then(|p| resolve_uninstall_fallback_dir(&p)))
@@ -1788,7 +1825,7 @@ fn finish_uninstall(
     touch_system: bool,
     rollback: impl FnOnce(&Path) -> [Option<String>; 2],
     unregister: impl FnOnce(),
-) -> Result<(), String> {
+) -> Result<Option<SelfDeletePlan>, String> {
     if let Some(result) = restore {
         let status = result.map_err(|e| format!("无法运行 MacDock.exe --restore：{e}"))?;
         if !status.success() {
@@ -1815,17 +1852,21 @@ fn finish_uninstall(
         unregister();
     }
 
-    if running_from_inside && ensure_not_reparse_point(install_dir).is_ok() {
-        if let Ok(raw) = build_self_delete_cmd_arg(&uninst, install_dir) {
-            let _ = Command::new(system_cmd_exe())
-                .current_dir(std::env::temp_dir())
-                .raw_arg(raw)
-                .creation_flags(CREATE_NO_WINDOW.0)
-                .spawn();
-        }
-    }
+    // Defer self-deletion until after any interactive completion MessageBox closes and right
+    // before process exit, so the cmd.exe helper does not time out while the dialog is open.
+    let self_delete = if running_from_inside
+        && ensure_path_chain_no_reparse(install_dir).is_ok()
+        && ensure_not_reparse_point(&uninst).is_ok()
+    {
+        Some(SelfDeletePlan {
+            uninst,
+            install_dir: install_dir.to_path_buf(),
+        })
+    } else {
+        None
+    };
 
-    Ok(())
+    Ok(self_delete)
 }
 
 // ============================================================================
@@ -1849,6 +1890,7 @@ struct UiState {
     icon_big: HICON,
     header_brush: HBRUSH,
     divider_brush: HBRUSH,
+    pending_self_delete: std::sync::Arc<std::sync::Mutex<Option<SelfDeletePlan>>>,
 }
 
 impl Drop for UiState {
@@ -1950,6 +1992,13 @@ fn msg_box(owner: HWND, text: &str, title: &str, flags: windows::Win32::UI::Wind
 }
 
 unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        setup_wndproc_inner(hwnd, msg, wp, lp)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wp, lp))
+}
+
+unsafe fn setup_wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut UiState;
     match msg {
         WM_PAINT => {
@@ -2047,8 +2096,8 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_COMMAND => {
             let id = wp.0 & 0xFFFF;
-            // Snapshot Copy HWND fields before invoking any re-entrant Win32 calls (MessageBoxW,
-            // FileOpenDialog, DestroyWindow) so no `&` or `&mut UiState` can alias or dangle.
+            // Snapshot Copy HWND fields and Arc handle before invoking any re-entrant Win32 calls
+            // (MessageBoxW, FileOpenDialog, DestroyWindow) so no `&` or `&mut UiState` can alias or dangle.
             let handles = if ptr.is_null() {
                 None
             } else {
@@ -2061,6 +2110,7 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                     st.h_chk_launch,
                     st.h_btn_install,
                     st.h_btn_uninstall,
+                    std::sync::Arc::clone(&st.pending_self_delete),
                 ))
             };
             if let Some((
@@ -2071,6 +2121,7 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                 h_chk_launch,
                 h_btn_install,
                 h_btn_uninstall,
+                pending_self_delete,
             )) = handles
             {
                 match id {
@@ -2128,7 +2179,12 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
                         );
                         if ans == 6 {
                             match perform_uninstall(None, true) {
-                                Ok(()) => {
+                                Ok(plan) => {
+                                    if let Some(plan) = plan {
+                                        if let Ok(mut guard) = pending_self_delete.lock() {
+                                            *guard = Some(plan);
+                                        }
+                                    }
                                     msg_box(
                                         hwnd,
                                         "MacDock 已成功卸载，Windows 11 原生任务栏已恢复。",
@@ -2167,7 +2223,7 @@ unsafe extern "system" fn setup_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     }
 }
 
-fn run_gui() -> i32 {
+fn run_gui() -> (i32, Option<SelfDeletePlan>) {
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -2176,7 +2232,7 @@ fn run_gui() -> i32 {
         let _ = InitCommonControlsEx(&icc);
 
         let Ok(hinst) = GetModuleHandleW(None) else {
-            return 1;
+            return (1, None);
         };
         let cls = w!("MacDockSetupWindow");
         let hicon_sm = LoadImageW(
@@ -2217,7 +2273,7 @@ fn run_gui() -> i32 {
             hinst,
             None,
         ) else {
-            return 1;
+            return (1, None);
         };
 
         let raw_dpi = GetDpiForWindow(hwnd);
@@ -2263,11 +2319,30 @@ fn run_gui() -> i32 {
         .map(|h| HICON(h.0))
         .unwrap_or_default();
 
+        let cleanup_early = || {
+            let _ = DestroyWindow(hwnd);
+            if !font_title.0.is_null() {
+                let _ = DeleteObject(font_title);
+            }
+            if !font_sub.0.is_null() {
+                let _ = DeleteObject(font_sub);
+            }
+            if !font_ui.0.is_null() {
+                let _ = DeleteObject(font_ui);
+            }
+            if !font_hint.0.is_null() {
+                let _ = DeleteObject(font_hint);
+            }
+            if !icon_big.0.is_null() {
+                let _ = DestroyIcon(icon_big);
+            }
+        };
+
         let existing = read_existing_install_dir();
         let init_dir = default_install_dir();
 
         // Install location label + edit + browse button
-        let lbl_dir = CreateWindowExW(
+        let Ok(lbl_dir) = CreateWindowExW(
             Default::default(),
             w!("STATIC"),
             w!("安装位置："),
@@ -2280,12 +2355,14 @@ fn run_gui() -> i32 {
             HMENU::default(),
             hinst,
             None,
-        )
-        .unwrap();
+        ) else {
+            cleanup_early();
+            return (1, None);
+        };
         set_ctrl_font(lbl_dir, font_ui);
 
         let init_dir_w = to_wide(&init_dir.to_string_lossy());
-        let h_edit_dir = CreateWindowExW(
+        let Ok(h_edit_dir) = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             w!("EDIT"),
             PCWSTR(init_dir_w.as_ptr()),
@@ -2298,11 +2375,13 @@ fn run_gui() -> i32 {
             HMENU(ID_EDIT_DIR as *mut _),
             hinst,
             None,
-        )
-        .unwrap();
+        ) else {
+            cleanup_early();
+            return (1, None);
+        };
         set_ctrl_font(h_edit_dir, font_ui);
 
-        let h_btn_browse = CreateWindowExW(
+        let Ok(h_btn_browse) = CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
             w!("浏览..."),
@@ -2315,11 +2394,13 @@ fn run_gui() -> i32 {
             HMENU(ID_BTN_BROWSE as *mut _),
             hinst,
             None,
-        )
-        .unwrap();
+        ) else {
+            cleanup_early();
+            return (1, None);
+        };
         set_ctrl_font(h_btn_browse, font_ui);
 
-        let mk_check = |id: usize, y: i32, text: PCWSTR, checked: bool| -> HWND {
+        let mk_check = |id: usize, y: i32, text: PCWSTR, checked: bool| -> Option<HWND> {
             let h = CreateWindowExW(
                 Default::default(),
                 w!("BUTTON"),
@@ -2334,7 +2415,7 @@ fn run_gui() -> i32 {
                 hinst,
                 None,
             )
-            .unwrap();
+            .ok()?;
             set_ctrl_font(h, font_ui);
             let _ = SendMessageW(
                 h,
@@ -2342,20 +2423,25 @@ fn run_gui() -> i32 {
                 WPARAM(if checked { BST_CHECKED_VAL } else { BST_UNCHECKED_VAL }),
                 LPARAM(0),
             );
-            h
+            Some(h)
         };
 
-        let h_chk_desktop = mk_check(ID_CHK_DESKTOP, 166, w!("创建桌面快捷方式"), true);
-        let h_chk_startmenu = mk_check(
-            ID_CHK_STARTMENU,
-            194,
-            w!("创建开始菜单程序组（含「恢复原生任务栏」与「卸载」）"),
-            true,
-        );
-        let h_chk_autostart = mk_check(ID_CHK_AUTOSTART, 222, w!("开机自动启动 MacDock"), true);
-        let h_chk_launch = mk_check(ID_CHK_LAUNCH, 250, w!("安装完成后立即启动 MacDock"), true);
+        let (Some(h_chk_desktop), Some(h_chk_startmenu), Some(h_chk_autostart), Some(h_chk_launch)) = (
+            mk_check(ID_CHK_DESKTOP, 166, w!("创建桌面快捷方式"), true),
+            mk_check(
+                ID_CHK_STARTMENU,
+                194,
+                w!("创建开始菜单程序组（含「恢复原生任务栏」与「卸载」）"),
+                true,
+            ),
+            mk_check(ID_CHK_AUTOSTART, 222, w!("开机自动启动 MacDock"), true),
+            mk_check(ID_CHK_LAUNCH, 250, w!("安装完成后立即启动 MacDock"), true),
+        ) else {
+            cleanup_early();
+            return (1, None);
+        };
 
-        let lbl_hint = CreateWindowExW(
+        let Ok(lbl_hint) = CreateWindowExW(
             Default::default(),
             w!("STATIC"),
             w!("安全兜底：随时按 Ctrl+Alt+Shift+Q 或运行「恢复原生任务栏」即可无损恢复系统任务栏。"),
@@ -2368,8 +2454,10 @@ fn run_gui() -> i32 {
             HMENU::default(),
             hinst,
             None,
-        )
-        .unwrap();
+        ) else {
+            cleanup_early();
+            return (1, None);
+        };
         set_ctrl_font(lbl_hint, font_hint);
 
         let install_lbl = if existing.is_some() {
@@ -2377,7 +2465,7 @@ fn run_gui() -> i32 {
         } else {
             w!("立即安装")
         };
-        let h_btn_install = CreateWindowExW(
+        let Ok(h_btn_install) = CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
             install_lbl,
@@ -2390,11 +2478,13 @@ fn run_gui() -> i32 {
             HMENU(ID_BTN_INSTALL as *mut _),
             hinst,
             None,
-        )
-        .unwrap();
+        ) else {
+            cleanup_early();
+            return (1, None);
+        };
         set_ctrl_font(h_btn_install, font_ui);
 
-        let h_btn_uninstall = CreateWindowExW(
+        let Ok(h_btn_uninstall) = CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
             w!("卸载已安装版本"),
@@ -2407,12 +2497,14 @@ fn run_gui() -> i32 {
             HMENU(ID_BTN_UNINSTALL as *mut _),
             hinst,
             None,
-        )
-        .unwrap();
+        ) else {
+            cleanup_early();
+            return (1, None);
+        };
         set_ctrl_font(h_btn_uninstall, font_ui);
         let _ = EnableWindow(h_btn_uninstall, existing.is_some());
 
-        let h_btn_cancel = CreateWindowExW(
+        let Ok(h_btn_cancel) = CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
             w!("取消"),
@@ -2425,10 +2517,13 @@ fn run_gui() -> i32 {
             HMENU(ID_BTN_CANCEL as *mut _),
             hinst,
             None,
-        )
-        .unwrap();
+        ) else {
+            cleanup_early();
+            return (1, None);
+        };
         set_ctrl_font(h_btn_cancel, font_ui);
 
+        let pending_self_delete = std::sync::Arc::new(std::sync::Mutex::new(None));
         let state = Box::new(UiState {
             _hwnd: hwnd,
             dpi,
@@ -2446,6 +2541,7 @@ fn run_gui() -> i32 {
             icon_big,
             header_brush: CreateSolidBrush(COLORREF(0x00FCF6F0)), // soft ice-blue tint (BGR)
             divider_brush: CreateSolidBrush(COLORREF(0x00EBE2D8)),
+            pending_self_delete: std::sync::Arc::clone(&pending_self_delete),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
@@ -2457,8 +2553,9 @@ fn run_gui() -> i32 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        let plan = pending_self_delete.lock().ok().and_then(|mut g| g.take());
+        (0, plan)
     }
-    0
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
@@ -2474,7 +2571,7 @@ fn main() {
     let explicit_dir = arg_value(&args, "--dir").map(PathBuf::from);
     let no_reg = args.iter().any(|a| a == "--no-reg");
 
-    let code = if args.iter().any(|a| a == "--uninstall") {
+    let (code, pending_self_delete) = if args.iter().any(|a| a == "--uninstall") {
         let proceed = if silent {
             true
         } else {
@@ -2487,7 +2584,7 @@ fn main() {
         };
         if proceed {
             match perform_uninstall(explicit_dir, !no_reg) {
-                Ok(()) => {
+                Ok(plan) => {
                     if !silent {
                         msg_box(
                             HWND::default(),
@@ -2496,17 +2593,17 @@ fn main() {
                             MB_OK | MB_ICONINFORMATION,
                         );
                     }
-                    0
+                    (0, plan)
                 }
                 Err(e) => {
                     if !silent {
                         msg_box(HWND::default(), &format!("卸载失败：\n{e}"), "卸载错误", MB_OK | MB_ICONERROR);
                     }
-                    1
+                    (1, None)
                 }
             }
         } else {
-            0
+            (0, None)
         }
     } else if args.iter().any(|a| a == "--install") {
         let opts = InstallOpts {
@@ -2527,13 +2624,13 @@ fn main() {
                         MB_OK | MB_ICONINFORMATION,
                     );
                 }
-                0
+                (0, None)
             }
             Err(e) => {
                 if !silent {
                     msg_box(HWND::default(), &format!("安装失败：\n{e}"), "安装错误", MB_OK | MB_ICONERROR);
                 }
-                1
+                (1, None)
             }
         }
     } else {
@@ -2542,6 +2639,9 @@ fn main() {
 
     unsafe {
         CoUninitialize();
+    }
+    if let Some(plan) = pending_self_delete {
+        plan.execute();
     }
     std::process::exit(code);
 }
@@ -3077,5 +3177,25 @@ mod tests {
             Some(alice_dir),
             Some(admin_prof),
         ));
+    }
+
+    #[test]
+    fn self_delete_cmd_uses_bounded_retry_loop_and_rejects_redirection_metachars() {
+        for bad in [r"C:\Apps\Mac<Dock", r"C:\Apps\Mac>Dock"] {
+            let dir = Path::new(bad);
+            assert!(
+                build_self_delete_cmd_arg(&dir.join("Uninstall.exe"), dir).is_err(),
+                "expected redirection metacharacter rejection for {bad:?}"
+            );
+        }
+
+        let dir = Path::new(r"C:\Program Files (x86)\MacDock");
+        let cmd = build_self_delete_cmd_arg(&dir.join("Uninstall.exe"), dir).unwrap();
+        assert!(cmd.starts_with("/C for /L %i in (1,1,15) do ("));
+        assert!(cmd.contains("\"C:\\Program Files (x86)\\MacDock\\Uninstall.exe\""));
+        assert!(cmd.contains("rmdir \"C:\\Program Files (x86)\\MacDock\""));
+        assert!(cmd.contains("if not exist \"C:\\Program Files (x86)\\MacDock\\Uninstall.exe\""));
+        assert!(cmd.contains("exit /B 0"));
+        assert!(!cmd.contains("rmdir /S"));
     }
 }

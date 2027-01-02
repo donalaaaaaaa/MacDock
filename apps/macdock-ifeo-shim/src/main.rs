@@ -142,7 +142,7 @@ extern "system" {
     fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
     fn GetLastError() -> u32;
-    #[allow(dead_code)]
+    #[cfg(all(not(test), not(debug_assertions)))]
     fn ExitProcess(u_exit_code: u32) -> !;
 }
 
@@ -392,6 +392,9 @@ fn push_ascii(dst: &mut [u16], pos: usize, src: &[u8]) -> Option<usize> {
 
 /// Builds `<dir_of_self>\MacTaskMgr.exe\0` in `out`, returning the slice without the NUL.
 fn build_sibling_mactaskmgr_path<'a>(self_exe: &[u16], out: &'a mut [u16]) -> Option<&'a [u16]> {
+    if self_exe.is_empty() || contains_u16(self_exe, 0) {
+        return None;
+    }
     let mut last_sep = None;
     let mut i = 0;
     while i < self_exe.len() {
@@ -422,9 +425,14 @@ fn build_stock_taskmgr_path<'a>(sys_dir: &[u16], out: &'a mut [u16]) -> Option<&
 }
 
 /// Builds `"<exe_path>" [extra_args]\0` in `out`, returning total length including NUL.
-/// Rejects empty `exe_path`, embedded quotes or NULs in `exe_path`, and embedded NULs in `extra_args`.
+/// Rejects empty `exe_path`, trailing backslash (which would escape the closing quote under
+/// Windows CRT `CommandLineToArgvW`), embedded quotes or NULs in `exe_path`, and embedded NULs in `extra_args`.
 fn build_quoted_cmdline(exe_path: &[u16], extra_args: &[u16], out: &mut [u16]) -> Option<usize> {
-    if exe_path.is_empty() || contains_u16(exe_path, b'"' as u16) || contains_u16(exe_path, 0) {
+    if exe_path.is_empty()
+        || exe_path.last() == Some(&(b'\\' as u16))
+        || contains_u16(exe_path, b'"' as u16)
+        || contains_u16(exe_path, 0)
+    {
         return None;
     }
     let extra = trim_leading_ws(extra_args);
@@ -1059,5 +1067,17 @@ mod tests {
         assert!(!is_regular_file_attrs(0x0020 | FILE_ATTRIBUTE_REPARSE_POINT));
         assert!(is_regular_file_attrs(0x0020)); // FILE_ATTRIBUTE_ARCHIVE
         assert!(is_regular_file_attrs(0x0080)); // FILE_ATTRIBUTE_NORMAL
+    }
+
+    #[test]
+    fn sibling_path_and_quoted_cmdline_reject_embedded_nul_and_trailing_backslash() {
+        let mut path_buf = [0u16; PATH_CAP];
+        let mut bad_self = to_u16(r"C:\Apps\MacDock\shim.exe");
+        bad_self[5] = 0;
+        assert!(build_sibling_mactaskmgr_path(&bad_self, &mut path_buf).is_none());
+
+        let mut cmd_buf = [0u16; CMD_CAP];
+        let trailing_bs = to_u16(r"C:\Program Files\MacDock\");
+        assert!(build_quoted_cmdline(&trailing_bs, &[], &mut cmd_buf).is_none());
     }
 }
