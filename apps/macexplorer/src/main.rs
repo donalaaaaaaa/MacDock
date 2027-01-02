@@ -61,12 +61,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, CS_DBLCLKS, HMENU,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     ICON_BIG, ICON_SMALL, IDC_ARROW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE,
-    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER,
-    WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    SM_CXFRAME, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSCHAR,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_CLIPCHILDREN, WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const WM_IPC_CMD: u32 = WM_APP + 1;
@@ -111,7 +111,6 @@ struct GridMetrics {
     cell_w: f32,
     cell_h: f32,
     gap_x: f32,
-    gap_y: f32,
     pad_x: f32,
     row_stride: f32,
     total_items: usize,
@@ -140,7 +139,6 @@ fn compute_grid_metrics(area_w: f32, dpi: f32, total_items: usize) -> GridMetric
         cell_w,
         cell_h,
         gap_x,
-        gap_y,
         pad_x,
         row_stride,
         total_items,
@@ -579,6 +577,40 @@ impl ExplorerTab {
     }
 }
 
+/// Deferred window visibility transition applied outside `APP.borrow_mut()` so synchronous
+/// Win32 messages (`WM_SHOWWINDOW`, `WM_ACTIVATE`, `WM_SIZE`) never re-enter while borrowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingVisibility {
+    Hide,
+    ShowForeground,
+}
+
+/// Modal Windows shell operations deferred until after `APP.borrow_mut()` is released so nested
+/// Win32 modal message loops cannot drop messages or cause `RefCell` re-entrancy panics.
+enum PendingShellOp {
+    Paste {
+        clip: FileClipboard,
+        dest: PathBuf,
+        before_seq: u32,
+        used_system: bool,
+    },
+    Delete {
+        paths: Vec<PathBuf>,
+        permanent: bool,
+        from_drop_to_recycle: bool,
+    },
+    Transfer {
+        paths: Vec<PathBuf>,
+        dest: PathBuf,
+        is_move: bool,
+        show_dest_name: bool,
+    },
+    EmptyRecycleBin,
+    Properties {
+        path: PathBuf,
+    },
+}
+
 type PendingBackdrop = Arc<Mutex<Option<(u64, isize, f32, wallpaper::WallpaperStrip)>>>;
 
 struct ExplorerApp {
@@ -593,6 +625,9 @@ struct ExplorerApp {
     height: u32,
     smoke_only: bool,
     standby: bool,
+    pending_visibility: Option<PendingVisibility>,
+    pending_shell_op: Option<PendingShellOp>,
+    modal_op_in_flight: bool,
 
     text: DirectWriteCache,
     shell_icons: ShellIconCache,
@@ -665,6 +700,29 @@ fn key_down(vk: u16) -> bool {
 fn is_repeated_delete(vk: u16, key_data: isize) -> bool {
     // WM_KEYDOWN bit 30 distinguishes auto-repeat from a fresh key press.
     vk == VK_DELETE.0 && key_data & (1 << 30) != 0
+}
+
+/// Returns `true` if a `WM_SYSCHAR` character corresponds to an Alt+letter shortcut handled
+/// directly by MacExplorer (e.g. `Alt+D` address bar focus) and should return `LRESULT(0)`
+/// to suppress the default Win32 menu beep without blocking `Alt+Space` system menu.
+fn is_handled_syschar(wp: usize) -> bool {
+    char::from_u32(wp as u32).is_some_and(|ch| ch.eq_ignore_ascii_case(&'d'))
+}
+
+unsafe fn apply_window_visibility(hwnd: HWND, vis: PendingVisibility) {
+    match vis {
+        PendingVisibility::Hide => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        PendingVisibility::ShowForeground => {
+            if IsIconic(hwnd).as_bool() {
+                let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
 }
 
 fn should_accept_backdrop(
@@ -783,6 +841,9 @@ impl ExplorerApp {
             height: h,
             smoke_only,
             standby: start_standby,
+            pending_visibility: None,
+            pending_shell_op: None,
+            modal_op_in_flight: false,
             text: DirectWriteCache::with_capacity(512),
             shell_icons: ShellIconCache::new(),
             show_hidden: false,
@@ -1009,8 +1070,7 @@ impl ExplorerApp {
         if let Ok(mut g) = self.pending_backdrop.lock() {
             *g = None;
         }
-        self.cancel_drag();
-        self.dragging_scrollbar = None;
+        self.cancel_mouse_capture(true);
         self.hover_hit = None;
         self.hover_row = None;
         self.tracking_mouse = false;
@@ -1028,16 +1088,18 @@ impl ExplorerApp {
         self.shell_icons.clear_for_standby();
         self.text.trim_to(0);
         self.surface.clear_texture_cache();
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
+        // Defer ShowWindow(SW_HIDE) until after APP.borrow_mut() is released.
+        self.pending_visibility = Some(PendingVisibility::Hide);
         macdock_glass::gpu::trim_gpu();
         macdock_glass::gpu::trim_process_working_set();
     }
 
     fn wake_for_location(&mut self, loc: Location) {
         self.standby = false;
-        self.dragging_scrollbar = None;
+        if self.pending_visibility == Some(PendingVisibility::Hide) {
+            self.pending_visibility = None;
+        }
+        self.cancel_mouse_capture(true);
         self.hover_hit = None;
         self.hover_row = None;
         self.tracking_mouse = false;
@@ -1217,14 +1279,8 @@ impl ExplorerApp {
             self.render();
         }
         if need_show {
-            unsafe {
-                if IsIconic(self.hwnd).as_bool() {
-                    let _ = PostMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
-                } else {
-                    let _ = ShowWindow(self.hwnd, SW_SHOW);
-                }
-                let _ = SetForegroundWindow(self.hwnd);
-            }
+            // Defer ShowWindow/SetForegroundWindow until after APP.borrow_mut() is released.
+            self.pending_visibility = Some(PendingVisibility::ShowForeground);
         }
     }
 
@@ -1315,6 +1371,27 @@ impl ExplorerApp {
             }
         }
         self.drag_drop_target = None;
+    }
+
+    /// Clear both file-drag and scrollbar-drag capture states, optionally releasing OS mouse capture.
+    fn cancel_mouse_capture(&mut self, release_os_capture: bool) -> bool {
+        let had_drag = self.drag_state.take().is_some();
+        let had_scroll = self.dragging_scrollbar.take().is_some();
+        self.drag_drop_target = None;
+        if release_os_capture && (had_drag || had_scroll) {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        had_drag || had_scroll
+    }
+
+    fn enqueue_shell_op(&mut self, op: PendingShellOp) {
+        if self.modal_op_in_flight || self.pending_shell_op.is_some() {
+            self.set_status("已有文件操作正在进行中");
+            return;
+        }
+        self.pending_shell_op = Some(op);
     }
 
     fn update_drag_target(&mut self) {
@@ -3523,36 +3600,16 @@ impl ExplorerApp {
             self.clipboard_seq = None;
             None
         };
-        let Some(mut clip) = clip else {
+        let Some(clip) = clip else {
             self.set_status("剪贴板为空");
             return;
         };
-        match paste_items(self.hwnd, &clip, &dest) {
-            Ok(0) => self.set_status("所选项目已在目标文件夹中"),
-            Ok(count) => {
-                let skipped = clip.paths.len().saturating_sub(count);
-                if clip.mode == ClipboardMode::Cut {
-                    self.clipboard = None;
-                    self.clipboard_seq = None;
-                    // A shell transfer can take long enough for the user to copy something else.
-                    if clipboard_sequence_number() == before {
-                        if skipped > 0 {
-                            clip.paths.retain(|p| is_already_in_dir(p, &dest));
-                            self.set_file_clipboard(clip);
-                        } else if used_system {
-                            clear_system_clipboard_if_cut(self.hwnd);
-                        }
-                    }
-                }
-                self.refresh_current_on_fs_change();
-                if skipped == 0 {
-                    self.set_status(format!("已粘贴 {count} 项"));
-                } else {
-                    self.set_status(format!("已粘贴 {count} 项，跳过 {skipped} 个同目录项目"));
-                }
-            }
-            Err(e) => self.set_status(e),
-        }
+        self.enqueue_shell_op(PendingShellOp::Paste {
+            clip,
+            dest,
+            before_seq: before,
+            used_system,
+        });
     }
 
     fn action_delete(&mut self, permanent: bool) {
@@ -3564,19 +3621,11 @@ impl ExplorerApp {
             self.set_status("请先选中要删除的项目");
             return;
         }
-        let n = paths.len();
-        match delete_items(self.hwnd, &paths, !permanent) {
-            Ok(()) => {
-                self.tab_mut().selection_mut().clear();
-                self.refresh_current();
-                self.set_status(if permanent {
-                    format!("已永久删除 {n} 项")
-                } else {
-                    format!("已将 {n} 项移至回收站")
-                });
-            }
-            Err(e) => self.set_status(e),
-        }
+        self.enqueue_shell_op(PendingShellOp::Delete {
+            paths,
+            permanent,
+            from_drop_to_recycle: false,
+        });
     }
 
     fn action_recycle_restore_selected(&mut self) {
@@ -3694,16 +3743,7 @@ impl ExplorerApp {
             return;
         }
         self.disarm_confirm();
-        match empty_recycle_bin(self.hwnd) {
-            Ok(()) => {
-                self.refresh_current();
-                self.set_status("已清空回收站");
-            }
-            Err(e) => {
-                self.refresh_current();
-                self.set_status(e);
-            }
-        }
+        self.enqueue_shell_op(PendingShellOp::EmptyRecycleBin);
     }
 
     fn action_properties(&mut self) {
@@ -3720,9 +3760,7 @@ impl ExplorerApp {
                 Location::ThisPc | Location::RecycleBin => None,
             });
         if let Some(p) = target {
-            if !show_properties(self.hwnd, &p) {
-                self.set_status("无法打开属性对话框");
-            }
+            self.enqueue_shell_op(PendingShellOp::Properties { path: p });
         }
     }
 
@@ -3868,25 +3906,20 @@ impl ExplorerApp {
         match self.tab().location.clone() {
             Location::Dir(dest) => {
                 let is_move = key_down(VK_SHIFT.0) && paths_on_same_drive(&paths, &dest);
-                match transfer_items_to_dir(self.hwnd, &paths, &dest, is_move) {
-                    Ok(0) => self.set_status("所选项目已在目标文件夹中"),
-                    Ok(count) => {
-                        self.refresh_current_on_fs_change();
-                        self.set_status(format!(
-                            "已{} {count} 项至当前文件夹",
-                            if is_move { "移动" } else { "复制" },
-                        ));
-                    }
-                    Err(e) => self.set_status(e),
-                }
+                self.enqueue_shell_op(PendingShellOp::Transfer {
+                    paths,
+                    dest,
+                    is_move,
+                    show_dest_name: false,
+                });
             }
-            Location::RecycleBin => match delete_items(self.hwnd, &paths, true) {
-                Ok(()) => {
-                    self.refresh_current();
-                    self.set_status(format!("已将 {} 项移至回收站", paths.len()));
-                }
-                Err(e) => self.set_status(e),
-            },
+            Location::RecycleBin => {
+                self.enqueue_shell_op(PendingShellOp::Delete {
+                    paths,
+                    permanent: false,
+                    from_drop_to_recycle: true,
+                });
+            }
             Location::ThisPc | Location::ZipArchive(_) => {
                 self.set_status("请将外部文件拖放到具体文件夹或回收站中");
             }
@@ -3912,23 +3945,12 @@ impl ExplorerApp {
                 if let Some(drop_target) = self.resolve_drop_target(x, y, &drag.paths) {
                     let target_dir = drop_target.dir().to_path_buf();
                     let is_copy = key_down(VK_CONTROL.0);
-                    match transfer_items_to_dir(self.hwnd, &drag.paths, &target_dir, !is_copy) {
-                        Ok(0) => self.set_status("所选项目已在目标文件夹中"),
-                        Ok(count) => {
-                            self.refresh_current_on_fs_change();
-                            let dest_name = target_dir
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .filter(|s| !s.is_empty())
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| target_dir.to_string_lossy().to_string());
-                            self.set_status(format!(
-                                "已{} {count} 项至「{dest_name}」",
-                                if is_copy { "复制" } else { "移动" },
-                            ));
-                        }
-                        Err(e) => self.set_status(e),
-                    }
+                    self.enqueue_shell_op(PendingShellOp::Transfer {
+                        paths: drag.paths,
+                        dest: target_dir,
+                        is_move: !is_copy,
+                        show_dest_name: true,
+                    });
                 }
             } else if drag.clicked_was_selected && !key_down(VK_CONTROL.0) && !key_down(VK_SHIFT.0) {
                 self.select_row(drag.clicked_row, false, false);
@@ -4022,9 +4044,7 @@ impl ExplorerApp {
                     target.as_ref().map(|e| e.path.as_path()),
                     current_dir.as_deref(),
                 ) {
-                    if !show_properties(self.hwnd, &p) {
-                        self.set_status("无法打开属性对话框");
-                    }
+                    self.enqueue_shell_op(PendingShellOp::Properties { path: p });
                 }
             }
             CtxCmd::Restore => self.action_recycle_restore_selected(),
@@ -4474,13 +4494,16 @@ impl ExplorerApp {
         }
     }
 
-    fn on_keydown(&mut self, vk: u16) {
+    /// Handle `WM_KEYDOWN` / `WM_SYSKEYDOWN`. Returns `true` when the key/shortcut was consumed
+    /// so `WM_SYSKEYDOWN` returns `LRESULT(0)` instead of falling through to `DefWindowProcW`.
+    fn on_keydown(&mut self, vk: u16) -> bool {
         if self.ctx_menu.is_some() {
             if vk == VK_ESCAPE.0 {
                 self.dismiss_ctx_menu();
                 self.render();
+                return true;
             }
-            return;
+            return false;
         }
 
         let ctrl = key_down(VK_CONTROL.0);
@@ -4499,34 +4522,34 @@ impl ExplorerApp {
                         self.set_status(format!("路径不存在：{raw}"));
                     }
                     self.render();
-                    return;
+                    return true;
                 } else if vk == VK_ESCAPE.0 {
                     self.focus = InputFocus::None;
                     self.render();
-                    return;
+                    return true;
                 } else if vk == VK_BACK.0 {
                     buf.pop();
                     self.render();
-                    return;
+                    return true;
                 }
-                return;
+                return false;
             }
             InputFocus::Rename { buf, .. } => {
                 if vk == VK_RETURN.0 {
                     self.commit_rename();
                     self.render();
-                    return;
+                    return true;
                 } else if vk == VK_ESCAPE.0 {
                     self.focus = InputFocus::None;
                     self.set_status("已取消重命名");
                     self.render();
-                    return;
+                    return true;
                 } else if vk == VK_BACK.0 {
                     buf.pop();
                     self.render();
-                    return;
+                    return true;
                 }
-                return;
+                return false;
             }
             InputFocus::SearchBox => {
                 if vk == VK_ESCAPE.0 {
@@ -4534,19 +4557,19 @@ impl ExplorerApp {
                     self.apply_search();
                     self.focus = InputFocus::None;
                     self.render();
-                    return;
+                    return true;
                 } else if vk == VK_BACK.0 {
                     self.tab_mut().search.pop();
                     self.apply_search();
                     self.render();
-                    return;
+                    return true;
                 } else if vk == VK_RETURN.0 {
                     self.focus = InputFocus::None;
                     self.render();
-                    return;
+                    return true;
                 }
                 if !ctrl && !alt {
-                    return;
+                    return false;
                 }
             }
             InputFocus::None => {}
@@ -4558,24 +4581,24 @@ impl ExplorerApp {
                 'T' => {
                     self.open_new_tab(Location::ThisPc);
                     self.render();
-                    return;
+                    return true;
                 }
                 'W' => {
                     let idx = self.active_tab;
                     self.close_tab(idx);
                     self.render();
-                    return;
+                    return true;
                 }
                 'L' => {
                     let cur = self.tab().location.display_path();
                     self.focus = InputFocus::AddressBar { buf: cur };
                     self.render();
-                    return;
+                    return true;
                 }
                 'F' => {
                     self.focus = InputFocus::SearchBox;
                     self.render();
-                    return;
+                    return true;
                 }
                 'A' => {
                     let all: Vec<String> = self
@@ -4589,22 +4612,22 @@ impl ExplorerApp {
                     selected.extend(all);
                     self.disarm_confirm();
                     self.render();
-                    return;
+                    return true;
                 }
                 'C' => {
                     self.action_copy(ClipboardMode::Copy);
                     self.render();
-                    return;
+                    return true;
                 }
                 'X' => {
                     self.action_copy(ClipboardMode::Cut);
                     self.render();
-                    return;
+                    return true;
                 }
                 'V' => {
                     self.action_paste();
                     self.render();
-                    return;
+                    return true;
                 }
                 'H' => {
                     self.disarm_confirm();
@@ -4615,12 +4638,12 @@ impl ExplorerApp {
                         t.rebuild_filter(sh);
                     }
                     self.render();
-                    return;
+                    return true;
                 }
                 'N' if shift => {
                     self.action_new_folder();
                     self.render();
-                    return;
+                    return true;
                 }
                 _ if vk == VK_TAB.0 => {
                     if self.tabs.len() > 1 {
@@ -4632,7 +4655,7 @@ impl ExplorerApp {
                         self.location_changed();
                         self.render();
                     }
-                    return;
+                    return true;
                 }
                 _ => {}
             }
@@ -4645,7 +4668,7 @@ impl ExplorerApp {
                     self.location_changed();
                     self.render();
                 }
-                return;
+                return true;
             }
             if vk == VK_RIGHT.0 {
                 let sh = self.show_hidden;
@@ -4653,21 +4676,23 @@ impl ExplorerApp {
                     self.location_changed();
                     self.render();
                 }
-                return;
+                return true;
             }
             if vk == VK_UP.0 {
                 if let Some(p) = self.tab().location.parent() {
                     self.navigate_current(p);
                     self.render();
                 }
-                return;
+                return true;
             }
             if vk == b'D' as u16 {
                 let cur = self.tab().location.display_path();
                 self.focus = InputFocus::AddressBar { buf: cur };
                 self.render();
-                return;
+                return true;
             }
+            // Leave unhandled Alt combinations (e.g. Alt+F4, Alt+Space) for DefWindowProcW.
+            return false;
         }
 
         match vk {
@@ -4675,10 +4700,12 @@ impl ExplorerApp {
                 self.refresh_current();
                 self.set_status("已刷新");
                 self.render();
+                true
             }
             x if x == VK_F2.0 => {
                 self.begin_rename();
                 self.render();
+                true
             }
             x if x == VK_DELETE.0 => {
                 if matches!(self.tab().location, Location::RecycleBin) {
@@ -4687,6 +4714,7 @@ impl ExplorerApp {
                     self.action_delete(shift);
                 }
                 self.render();
+                true
             }
             x if x == VK_BACK.0 => {
                 if !self.tab().search.is_empty() {
@@ -4697,6 +4725,7 @@ impl ExplorerApp {
                     self.navigate_current(parent);
                     self.render();
                 }
+                true
             }
             x if x == VK_ESCAPE.0 => {
                 if self.drag_state.is_some() {
@@ -4712,12 +4741,14 @@ impl ExplorerApp {
                     self.tab_mut().selection_mut().clear();
                 }
                 self.render();
+                true
             }
             x if x == VK_RETURN.0 => {
                 if let Some(entry) = self.tab().selected_entries().first().cloned().cloned() {
                     self.activate_entry(&entry);
                     self.render();
                 }
+                true
             }
             x if x == VK_UP.0
                 || x == VK_DOWN.0
@@ -4730,11 +4761,11 @@ impl ExplorerApp {
             {
                 let len = self.tab().filtered.len();
                 if len == 0 {
-                    return;
+                    return true;
                 }
                 let is_grid = self.density == ViewDensity::Grid;
                 if !is_grid && (x == VK_LEFT.0 || x == VK_RIGHT.0) {
-                    return;
+                    return false;
                 }
                 let cols = if is_grid { self.grid_metrics.cols.max(1) } else { 1 };
                 let page_rows = (self.viewport.viewport_height / self.viewport.row_height)
@@ -4763,8 +4794,9 @@ impl ExplorerApp {
                 self.viewport.ensure_row_visible(next / cols);
                 self.tab_mut().scroll_y = self.viewport.scroll_y;
                 self.render();
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -4849,6 +4881,169 @@ fn inset_maximized_client_rect(rect: &mut RECT, cx_frame: i32, cy_frame: i32, pa
     rect.bottom = rect.bottom.saturating_sub(inset_y);
 }
 
+/// Execute a modal Win32 shell operation completely outside `APP.borrow_mut()`, then re-borrow
+/// `APP` to apply the completion state so nested modal message loops never drop messages or panic.
+fn run_deferred_shell_op(hwnd: HWND, op: PendingShellOp) {
+    match op {
+        PendingShellOp::Paste {
+            mut clip,
+            dest,
+            before_seq,
+            used_system,
+        } => {
+            let res = paste_items(hwnd, &clip, &dest);
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.modal_op_in_flight = false;
+                        if !app.window_alive.load(AtomicOrdering::Acquire) {
+                            return;
+                        }
+                        match res {
+                            Ok(0) => app.set_status("所选项目已在目标文件夹中"),
+                            Ok(count) => {
+                                let skipped = clip.paths.len().saturating_sub(count);
+                                if clip.mode == ClipboardMode::Cut {
+                                    app.clipboard = None;
+                                    app.clipboard_seq = None;
+                                    if clipboard_sequence_number() == before_seq {
+                                        if skipped > 0 {
+                                            clip.paths.retain(|p| is_already_in_dir(p, &dest));
+                                            app.set_file_clipboard(clip);
+                                        } else if used_system {
+                                            clear_system_clipboard_if_cut(app.hwnd);
+                                        }
+                                    }
+                                }
+                                app.refresh_current_on_fs_change();
+                                if skipped == 0 {
+                                    app.set_status(format!("已粘贴 {count} 项"));
+                                } else {
+                                    app.set_status(format!("已粘贴 {count} 项，跳过 {skipped} 个同目录项目"));
+                                }
+                            }
+                            Err(e) => app.set_status(e),
+                        }
+                        app.render();
+                    }
+                }
+            });
+        }
+        PendingShellOp::Delete {
+            paths,
+            permanent,
+            from_drop_to_recycle,
+        } => {
+            let n = paths.len();
+            let res = delete_items(hwnd, &paths, !permanent);
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.modal_op_in_flight = false;
+                        if !app.window_alive.load(AtomicOrdering::Acquire) {
+                            return;
+                        }
+                        match res {
+                            Ok(()) => {
+                                if !from_drop_to_recycle {
+                                    app.tab_mut().selection_mut().clear();
+                                }
+                                app.refresh_current();
+                                app.set_status(if permanent {
+                                    format!("已永久删除 {n} 项")
+                                } else {
+                                    format!("已将 {n} 项移至回收站")
+                                });
+                            }
+                            Err(e) => app.set_status(e),
+                        }
+                        app.render();
+                    }
+                }
+            });
+        }
+        PendingShellOp::Transfer {
+            paths,
+            dest,
+            is_move,
+            show_dest_name,
+        } => {
+            let res = transfer_items_to_dir(hwnd, &paths, &dest, is_move);
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.modal_op_in_flight = false;
+                        if !app.window_alive.load(AtomicOrdering::Acquire) {
+                            return;
+                        }
+                        match res {
+                            Ok(0) => app.set_status("所选项目已在目标文件夹中"),
+                            Ok(count) => {
+                                app.refresh_current_on_fs_change();
+                                if show_dest_name {
+                                    let dest_name = dest
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .filter(|s| !s.is_empty())
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| dest.to_string_lossy().to_string());
+                                    app.set_status(format!(
+                                        "已{} {count} 项至「{dest_name}」",
+                                        if is_move { "移动" } else { "复制" },
+                                    ));
+                                } else {
+                                    app.set_status(format!(
+                                        "已{} {count} 项至当前文件夹",
+                                        if is_move { "移动" } else { "复制" },
+                                    ));
+                                }
+                            }
+                            Err(e) => app.set_status(e),
+                        }
+                        app.render();
+                    }
+                }
+            });
+        }
+        PendingShellOp::EmptyRecycleBin => {
+            let res = empty_recycle_bin(hwnd);
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.modal_op_in_flight = false;
+                        if !app.window_alive.load(AtomicOrdering::Acquire) {
+                            return;
+                        }
+                        app.refresh_current();
+                        match res {
+                            Ok(()) => app.set_status("已清空回收站"),
+                            Err(e) => app.set_status(e),
+                        }
+                        app.render();
+                    }
+                }
+            });
+        }
+        PendingShellOp::Properties { path } => {
+            let ok = show_properties(hwnd, &path);
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.modal_op_in_flight = false;
+                        if !app.window_alive.load(AtomicOrdering::Acquire) {
+                            return;
+                        }
+                        if !ok {
+                            app.set_status("无法打开属性对话框");
+                            app.render();
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_CLOSE {
         let _ = DestroyWindow(hwnd);
@@ -4901,6 +5096,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         return LRESULT(0);
     }
+
+    if msg == WM_SYSCHAR && is_handled_syschar(wp.0) {
+        return LRESULT(0);
+    }
+
+    let mut handled_result: Option<LRESULT> = None;
+    let mut pending_vis: Option<PendingVisibility> = None;
+    let mut pending_op: Option<PendingShellOp> = None;
 
     APP.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -4969,16 +5172,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (x, y) = lparam_xy(lp);
                 app.on_rbutton_up(x, y);
             }
-            WM_CAPTURECHANGED => {
-                let was_dragging = app.drag_state.take().is_some();
-                if app.dragging_scrollbar.take().is_some() || was_dragging {
-                    app.drag_drop_target = None;
+            WM_CANCELMODE => {
+                let changed = app.cancel_mouse_capture(true)
+                    || app.ctx_menu.is_some()
+                    || app.danger_confirm.is_some();
+                app.dismiss_ctx_menu();
+                app.disarm_confirm();
+                if changed {
                     app.render();
                 }
+                handled_result = Some(LRESULT(0));
+            }
+            WM_CAPTURECHANGED => {
+                if app.cancel_mouse_capture(false) {
+                    app.render();
+                }
+                handled_result = Some(LRESULT(0));
             }
             WM_KILLFOCUS | WM_ACTIVATE if msg == WM_KILLFOCUS || (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-                if app.drag_state.is_some() || app.ctx_menu.is_some() || app.danger_confirm.is_some() {
-                    app.cancel_drag();
+                let had_modal_ui = app.ctx_menu.is_some() || app.danger_confirm.is_some();
+                let had_capture = app.cancel_mouse_capture(true);
+                if had_capture || had_modal_ui {
                     app.dismiss_ctx_menu();
                     app.disarm_confirm();
                     app.render();
@@ -5004,8 +5218,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let vk = wp.0 as u16;
-                if !is_repeated_delete(vk, lp.0) {
-                    app.on_keydown(vk);
+                let handled = if is_repeated_delete(vk, lp.0) {
+                    true
+                } else {
+                    app.on_keydown(vk)
+                };
+                if msg == WM_SYSKEYDOWN && handled {
+                    handled_result = Some(LRESULT(0));
                 }
             }
             WM_IPC_CMD => {
@@ -5029,15 +5248,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.render();
                 }
             }
-            WM_TIMER => {
-                if wp.0 == TIMER_CONFIRM_RESET {
-                    app.disarm_confirm();
-                    app.render();
-                }
+            WM_TIMER if wp.0 == TIMER_CONFIRM_RESET => {
+                app.disarm_confirm();
+                app.render();
             }
             _ => {}
         }
+        pending_vis = app.pending_visibility.take();
+        if let Some(op) = app.pending_shell_op.take() {
+            app.modal_op_in_flight = true;
+            pending_op = Some(op);
+        }
     });
+
+    if let Some(vis) = pending_vis {
+        apply_window_visibility(hwnd, vis);
+    }
+    if let Some(op) = pending_op {
+        run_deferred_shell_op(hwnd, op);
+    }
+    if let Some(res) = handled_result {
+        return res;
+    }
 
     DefWindowProcW(hwnd, msg, wp, lp)
 }
@@ -5268,19 +5500,27 @@ fn main() {
         app.enter_standby();
     } else {
         app.render();
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-        }
     }
+    let initial_vis = if req_standby {
+        app.pending_visibility.take().or(Some(PendingVisibility::Hide))
+    } else {
+        Some(PendingVisibility::ShowForeground)
+    };
 
+    // Publish APP before applying initial ShowWindow/SetForegroundWindow so startup
+    // WM_SHOWWINDOW / WM_ACTIVATE / WM_SIZE messages are never dropped.
     APP.with(|cell| {
         *cell.borrow_mut() = Some(app);
     });
+    if let Some(vis) = initial_vis {
+        unsafe {
+            apply_window_visibility(hwnd, vis);
+        }
+    }
 
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -5508,5 +5748,13 @@ mod tests {
             &dragged,
             true
         ));
+    }
+
+    #[test]
+    fn handled_syschar_consumes_alt_d_without_blocking_alt_space() {
+        assert!(is_handled_syschar('d' as usize));
+        assert!(is_handled_syschar('D' as usize));
+        assert!(!is_handled_syschar(' ' as usize));
+        assert!(!is_handled_syschar('f' as usize));
     }
 }
