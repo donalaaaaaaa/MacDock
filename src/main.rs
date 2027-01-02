@@ -7169,7 +7169,19 @@ fn explorer_image_supports_recycle_bin(exe: &std::path::Path) -> bool {
     use std::sync::LazyLock;
     use std::time::SystemTime;
     use windows::core::{Owned, PCWSTR};
-    use windows::Win32::System::LibraryLoader::{FindResourceW, LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE};
+    use windows::Win32::System::LibraryLoader::{
+        FindResourceW, LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+    };
+
+    let Some(exe_str) = exe.to_str() else {
+        return false;
+    };
+    if exe_str.is_empty()
+        || config::is_unc_or_device_path(exe_str)
+        || exe_str.chars().any(|c| c.is_control())
+    {
+        return false;
+    }
 
     type CacheKey = (std::path::PathBuf, u64, Option<SystemTime>);
     static CACHE: LazyLock<Mutex<Option<(CacheKey, bool)>>> = LazyLock::new(|| Mutex::new(None));
@@ -7187,7 +7199,14 @@ fn explorer_image_supports_recycle_bin(exe: &std::path::Path) -> bool {
 
     let path: Vec<_> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
     let probe = unsafe {
-        match LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE) {
+        // LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE maps the PE image purely for
+        // resource inspection (no DllMain execution, no DLL import resolution, proper section alignment).
+        // `Owned<HMODULE>` guarantees `FreeLibrary` runs on every return or unwind path.
+        match LoadLibraryExW(
+            PCWSTR(path.as_ptr()),
+            None,
+            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+        ) {
             Ok(module) => {
                 let module = Owned::new(module);
                 Some(!FindResourceW(*module, macdock_ipc::pipe::EXPLORER_RECYCLE_BIN, w!("MACDOCK_FEATURE")).is_invalid())
@@ -7296,7 +7315,22 @@ fn acquire_instance(name: windows::core::PCWSTR) -> windows::core::Result<Option
     Ok((status != windows::Win32::Foundation::ERROR_ALREADY_EXISTS).then_some(handle))
 }
 
+/// Restrict process-wide DLL resolution to `%SystemRoot%\System32` and remove CWD from the legacy
+/// DLL search order. `MacDock.exe` ships with zero sibling DLLs, so this prevents DLL sideloading
+/// from the launch directory or inherited working directory when Shell/COM/DirectWrite/SQLite/WMI
+/// delay-load system libraries.
+fn harden_dll_search_order() {
+    use windows::Win32::System::LibraryLoader::{
+        SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = SetDllDirectoryW(w!(""));
+    }
+}
+
 fn main() {
+    harden_dll_search_order();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--portable") {
         config::enable_portable_mode();

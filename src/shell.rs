@@ -4,10 +4,11 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::{Path, PathBuf};
 
 use tiny_skia::{IntSize, Pixmap};
 use windows::core::{w, Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, GENERIC_READ, HWND, LPARAM, SIZE, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, GENERIC_READ, HINSTANCE, HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDIBits, GetObjectW, SelectObject,
@@ -16,6 +17,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeHighQualityCubic, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::Storage::FileSystem::{
+    GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -27,6 +31,7 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -140,6 +145,13 @@ pub fn has_unsafe_shortcut_reference(parsing: &str) -> bool {
             .filter(|s| !s.is_empty());
         if is_unsafe_shortcut_components(raw_target.as_deref(), raw_icon.as_deref()) {
             return true;
+        }
+        let mut wd_buf = [0u16; 1024];
+        if link.GetWorkingDirectory(&mut wd_buf).is_ok() {
+            let wd = from_wide(&wd_buf);
+            if !wd.is_empty() && crate::config::is_unc_or_device_path(&wd) {
+                return true;
+            }
         }
         if let Ok(store) = link.cast::<IPropertyStore>() {
             if let Some(prop_target) = store_string(&store, &PKEY_LINK_TARGET) {
@@ -803,6 +815,15 @@ impl AppIdentity {
 // ---- Actions & Native Win11 Panel Triggers
 
 fn system_root_dir() -> String {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if n >= 2 && n < buf.len() {
+        let dir = String::from_utf16_lossy(&buf[..n]);
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() && !crate::config::is_unc_or_device_path(trimmed) {
+            return trimmed.to_string();
+        }
+    }
     std::env::var("SystemRoot")
         .or_else(|_| std::env::var("WINDIR"))
         .ok()
@@ -820,11 +841,162 @@ fn system32_exe(name: &str) -> String {
     format!("{}\\System32\\{name}", root.trim_end_matches(['\\', '/']))
 }
 
+/// Win32 `ShellExecuteW` returns an `HINSTANCE` whose integer value is strictly greater than 32 on
+/// success; values `<= 32` are `SE_ERR_*` / Win32 error codes (never check `!= 0`).
+fn is_shell_execute_success(code: isize) -> bool {
+    code > 32
+}
+
+fn shell_execute_result(h: HINSTANCE) -> Result<(), isize> {
+    let code = h.0 as isize;
+    if is_shell_execute_success(code) {
+        Ok(())
+    } else {
+        Err(code)
+    }
+}
+
+fn strip_verbatim_drive_prefix_str(s: &str) -> &str {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        if b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/')
+        {
+            return rest;
+        }
+    }
+    s
+}
+
+/// Validate that a working-directory candidate is a syntactically safe local Windows drive path
+/// (not empty, no control/NUL chars or quotes, not UNC/device/`\\?\UNC\`, no NTFS ADS / URI
+/// scheme, and no `..` traversal components).
+fn is_valid_local_dir_syntax(path: &str) -> bool {
+    if path.is_empty() || path.len() > 2048 || path.chars().any(|c| c.is_control() || c == '"') {
+        return false;
+    }
+    let clean = strip_verbatim_drive_prefix_str(path.trim());
+    if clean.is_empty() || crate::config::is_unc_or_device_path(clean) {
+        return false;
+    }
+    let b = clean.as_bytes();
+    let is_drive = b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/');
+    if !is_drive || clean.get(2..).is_none_or(|rest| rest.contains(':')) {
+        return false;
+    }
+    if clean.split(['\\', '/']).any(|seg| seg == "..") {
+        return false;
+    }
+    true
+}
+
+/// Validate `path` as a local, existing, non-reparse directory whose ancestors above the volume
+/// root are also free of symlinks/junctions (`FILE_ATTRIBUTE_REPARSE_POINT`).
+fn validate_working_dir_with(
+    path: &Path,
+    is_dir: impl Fn(&Path) -> bool,
+    is_reparse: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let raw = path.to_str()?;
+    if !is_valid_local_dir_syntax(raw) {
+        return None;
+    }
+    let clean = strip_verbatim_drive_prefix_str(raw.trim());
+    let clean_path = PathBuf::from(clean);
+    if !is_dir(&clean_path) {
+        return None;
+    }
+    let drive_prefix = clean.get(..3)?;
+    let rest = clean.get(3..).unwrap_or("");
+    let mut current = String::from(drive_prefix);
+    for seg in rest.split(['\\', '/']).filter(|s| !s.is_empty()) {
+        if !current.ends_with(['\\', '/']) {
+            current.push('\\');
+        }
+        current.push_str(seg);
+        if is_reparse(Path::new(&current)) {
+            return None;
+        }
+    }
+    Some(clean_path)
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    let w = wide(&path.to_string_lossy());
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+}
+
+fn validated_local_working_dir(dir: &Path) -> Option<PathBuf> {
+    validate_working_dir_with(dir, |p| p.is_dir(), is_reparse_point)
+}
+
+/// Return a validated local non-reparse system working directory (`%SystemRoot%\System32`,
+/// falling back to `%SystemRoot%`) so child and elevated processes never inherit an untrusted
+/// or UNC current working directory.
+pub(crate) fn safe_system_working_dir() -> Option<PathBuf> {
+    let root = system_root_dir();
+    let trimmed = root.trim_end_matches(['\\', '/']);
+    let sys32 = PathBuf::from(format!("{trimmed}\\System32"));
+    validated_local_working_dir(&sys32)
+        .or_else(|| validated_local_working_dir(Path::new(trimmed)))
+}
+
+fn safe_working_dir_for_target(target: &str) -> Option<PathBuf> {
+    let t = target.trim();
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("ms-settings:")
+        || lower.starts_with("shell:")
+        || lower.ends_with(".lnk")
+        || lower.ends_with(".msc")
+    {
+        return safe_system_working_dir();
+    }
+    if let Some(parent) = Path::new(t).parent() {
+        if let Some(valid) = validated_local_working_dir(parent) {
+            return Some(valid);
+        }
+    }
+    safe_system_working_dir()
+}
+
+fn shell_execute_checked(verb: &str, file: &str, params: Option<&str>, cwd: Option<&Path>) -> bool {
+    let w_verb = wide(verb);
+    let w_file = wide(file);
+    let w_params = params.map(wide);
+    let w_dir = cwd.map(|d| wide(&d.to_string_lossy()));
+    let h = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(w_verb.as_ptr()),
+            PCWSTR(w_file.as_ptr()),
+            w_params.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            w_dir.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
+            SW_SHOWNORMAL,
+        )
+    };
+    match shell_execute_result(h) {
+        Ok(()) => true,
+        Err(code) => {
+            eprintln!("WinBarA: ShellExecuteW({verb}) failed (code {code})");
+            false
+        }
+    }
+}
+
 /// Validate a target passed to `ShellExecuteW` (`launch`) against UNC/NTLM leaks,
 /// dangerous URI schemes (`ms-msdt:`, `search-ms:`, `http:`, `javascript:`, etc.),
 /// arbitrary `shell:` namespaces, control characters, and embedded quotes.
 /// Permits safe local paths / `shell:AppsFolder\<AUMID>` plus Windows `ms-settings:` deep links.
 fn is_safe_launch_target(target: &str) -> bool {
+    if target.chars().any(|c| c.is_control()) {
+        return false;
+    }
     let t = target.trim();
     if crate::config::is_safe_pinned_target(t) {
         return true;
@@ -841,57 +1013,34 @@ fn is_safe_launch_target(target: &str) -> bool {
 }
 
 pub fn launch(target: &str) {
-    let target = target.trim();
-    if !is_safe_launch_target(target) || has_unsafe_shortcut_reference(target) {
+    if !is_safe_launch_target(target) {
         return;
     }
-    unsafe {
-        let open = wide("open");
-        if target.to_ascii_lowercase().starts_with("shell:") {
-            let exe = wide(&system_root_exe("explorer.exe"));
-            let arg = wide(target);
-            ShellExecuteW(
-                HWND::default(),
-                PCWSTR(open.as_ptr()),
-                PCWSTR(exe.as_ptr()),
-                PCWSTR(arg.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        } else {
-            let t = wide(target);
-            ShellExecuteW(
-                HWND::default(),
-                PCWSTR(open.as_ptr()),
-                PCWSTR(t.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
+    let target = target.trim();
+    if has_unsafe_shortcut_reference(target) {
+        return;
+    }
+    if target.to_ascii_lowercase().starts_with("shell:") {
+        let exe = system_root_exe("explorer.exe");
+        let cwd = safe_system_working_dir();
+        let _ = shell_execute_checked("open", &exe, Some(target), cwd.as_deref());
+    } else {
+        let cwd = safe_working_dir_for_target(target);
+        let _ = shell_execute_checked("open", target, None, cwd.as_deref());
     }
 }
 
 pub fn launch_elevated(target: &str) {
-    let target = target.trim();
-    if !crate::config::is_safe_pinned_target(target)
-        || target.to_ascii_lowercase().starts_with("shell:")
-        || has_unsafe_shortcut_reference(target)
-    {
+    if !crate::config::is_safe_pinned_target(target) {
         return;
     }
-    unsafe {
-        let verb = wide("runas");
-        let t = wide(target);
-        ShellExecuteW(
-            HWND::default(),
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(t.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
+    let target = target.trim();
+    if target.to_ascii_lowercase().starts_with("shell:") || has_unsafe_shortcut_reference(target) {
+        return;
     }
+    // Always pin elevated processes to a verified system directory rather than inheriting CWD.
+    let cwd = safe_system_working_dir();
+    let _ = shell_execute_checked("runas", target, None, cwd.as_deref());
 }
 
 fn raise_window(h: HWND) {
@@ -988,40 +1137,34 @@ pub fn open_run_dialog() {
 }
 
 fn launch_with_args(exe: &str, args: &str) {
-    let exe = exe.trim();
-    if !crate::config::is_safe_pinned_target(exe)
-        || exe.to_ascii_lowercase().starts_with("shell:")
-        || args.chars().any(|c| c.is_control())
-    {
+    if !crate::config::is_safe_pinned_target(exe) || args.chars().any(|c| c.is_control()) {
         return;
     }
-    unsafe {
-        let open = wide("open");
-        let e = wide(exe);
-        let a = wide(args);
-        ShellExecuteW(
-            HWND::default(),
-            PCWSTR(open.as_ptr()),
-            PCWSTR(e.as_ptr()),
-            PCWSTR(a.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
+    let exe = exe.trim();
+    if exe.to_ascii_lowercase().starts_with("shell:") || has_unsafe_shortcut_reference(exe) {
+        return;
     }
+    let cwd = safe_working_dir_for_target(exe);
+    let _ = shell_execute_checked("open", exe, Some(args), cwd.as_deref());
 }
 
 /// Fast direct `CreateProcessW` launcher for local companion `.exe` binaries (avoids `ShellExecuteW`
 /// Shell/DDE/association latency). Falls back to `ShellExecuteW` only if direct spawn fails.
 pub fn spawn_exe_direct(exe: &str, raw_args: Option<&str>) {
     use std::os::windows::process::CommandExt;
-    let exe = exe.trim();
     if !crate::config::is_safe_pinned_target(exe)
-        || exe.to_ascii_lowercase().starts_with("shell:")
         || raw_args.is_some_and(|a| a.chars().any(|c| c.is_control()))
     {
         return;
     }
+    let exe = exe.trim();
+    if exe.to_ascii_lowercase().starts_with("shell:") || has_unsafe_shortcut_reference(exe) {
+        return;
+    }
     let mut cmd = std::process::Command::new(exe);
+    if let Some(cwd) = safe_working_dir_for_target(exe) {
+        cmd.current_dir(cwd);
+    }
     if let Some(a) = raw_args.filter(|s| !s.is_empty()) {
         cmd.raw_arg(a);
     }
@@ -1565,19 +1708,8 @@ pub fn empty_recycle_bin_with_confirm(hwnd: HWND) -> bool {
 /// Escape hatch: open the native Windows Recycle Bin in stock `explorer.exe`.
 pub fn open_native_recycle_bin() {
     let exe = system_root_exe("explorer.exe");
-    let w_open = wide("open");
-    let w_exe = wide(&exe);
-    let w_args = wide("shell:RecycleBinFolder");
-    unsafe {
-        let _ = ShellExecuteW(
-            HWND::default(),
-            PCWSTR(w_open.as_ptr()),
-            PCWSTR(w_exe.as_ptr()),
-            PCWSTR(w_args.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    let cwd = safe_system_working_dir();
+    let _ = shell_execute_checked("open", &exe, Some("shell:RecycleBinFolder"), cwd.as_deref());
 }
 
 #[cfg(test)]
@@ -1773,5 +1905,100 @@ mod tests {
         assert_eq!(parse_mrt_qualifier_num("中文.targetsize-48_altform-unplated", "targetsize-"), Some(48));
         assert_eq!(parse_mrt_qualifier_num("图标🚀.scale-200", "scale-"), Some(200));
         assert_eq!(parse_mrt_qualifier_num("targetsize-中文", "targetsize-"), None);
+    }
+
+    #[test]
+    fn shell_execute_status_classification_requires_strictly_greater_than_32() {
+        assert!(!is_shell_execute_success(-1));
+        assert!(!is_shell_execute_success(0));
+        assert!(!is_shell_execute_success(2)); // ERROR_FILE_NOT_FOUND
+        assert!(!is_shell_execute_success(5)); // SE_ERR_ACCESSDENIED
+        assert!(!is_shell_execute_success(31)); // SE_ERR_NOASSOC
+        assert!(!is_shell_execute_success(32)); // SE_ERR_DLLNOTFOUND boundary
+        assert!(is_shell_execute_success(33));
+        assert!(is_shell_execute_success(42));
+        assert!(is_shell_execute_success(0x1000_0000));
+
+        assert_eq!(shell_execute_result(HINSTANCE(32 as *mut c_void)), Err(32));
+        assert_eq!(shell_execute_result(HINSTANCE(33 as *mut c_void)), Ok(()));
+    }
+
+    #[test]
+    fn working_dir_validation_rejects_unc_traversal_reparse_and_control_chars() {
+        let ok = validate_working_dir_with(
+            Path::new(r"C:\Windows\System32"),
+            |_| true,
+            |_| false,
+        );
+        assert_eq!(ok, Some(PathBuf::from(r"C:\Windows\System32")));
+
+        let verbatim_ok = validate_working_dir_with(
+            Path::new(r"\\?\C:\Program Files\MacDock"),
+            |_| true,
+            |_| false,
+        );
+        assert_eq!(verbatim_ok, Some(PathBuf::from(r"C:\Program Files\MacDock")));
+
+        // Reject non-directories
+        assert!(validate_working_dir_with(Path::new(r"C:\Windows\System32"), |_| false, |_| false).is_none());
+
+        // Reject reparse point on target or any ancestor
+        assert!(validate_working_dir_with(
+            Path::new(r"C:\Users\alice\Link\App"),
+            |_| true,
+            |p| p == Path::new(r"C:\Users\alice\Link"),
+        )
+        .is_none());
+        assert!(validate_working_dir_with(
+            Path::new(r"C:\Users\alice\App"),
+            |_| true,
+            |p| p == Path::new(r"C:\Users\alice\App"),
+        )
+        .is_none());
+
+        // Reject UNC, verbatim UNC, device paths, relative paths, traversal, ADS, quotes, control/NUL chars
+        for bad in [
+            "",
+            r"\\attacker\share\dir",
+            r"//attacker/share/dir",
+            r"\\?\UNC\attacker\share\dir",
+            r"\??\C:\Windows",
+            r"file://attacker/share",
+            r"relative\dir",
+            r"C:\Windows\..\Temp",
+            r"C:\Windows:ads",
+            "C:\\Windows\\System32\0",
+            "C:\\Windows\\System32\r\n",
+            "C:\\Windows\\\"System32",
+        ] {
+            assert!(
+                validate_working_dir_with(Path::new(bad), |_| true, |_| false).is_none(),
+                "expected invalid working dir: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn launch_target_validation_rejects_nul_control_chars_and_dangerous_schemes() {
+        for bad in [
+            "C:\\Windows\\notepad.exe\0",
+            "C:\\Windows\\notepad.exe\r\n",
+            "\nC:\\Windows\\notepad.exe",
+            "ms-settings:network-wifi\0",
+            "ms-settings:network-wifi\r\n",
+            "\tms-settings:bluetooth",
+            "vbscript:msgbox(1)",
+            "file:///C:/Windows/System32/calc.exe",
+            r"file:\\attacker\share\evil.exe",
+            "ms-officecmd:ofe|u|https://evil.example/doc",
+            r"\\?\UNC\attacker\share\evil.exe",
+            r"\??\C:\Windows\System32\cmd.exe",
+            "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        ] {
+            assert!(
+                !is_safe_launch_target(bad),
+                "expected dangerous launch target to be rejected: {bad:?}"
+            );
+        }
     }
 }

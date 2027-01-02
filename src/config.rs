@@ -118,11 +118,11 @@ pub fn is_unc_or_device_path(s: &str) -> bool {
 /// UNC/NTLM leaks, disallowed URI schemes, control-character injection, quote breakout,
 /// and shell switch injection.
 pub fn is_safe_pinned_target(target: &str) -> bool {
-    let t = target.trim();
-    if t.is_empty() || t.len() > 2048 {
+    if target.chars().any(|c| c.is_control() || c == '"') {
         return false;
     }
-    if t.chars().any(|c| c.is_control() || c == '"') {
+    let t = target.trim();
+    if t.is_empty() || t.len() > 2048 {
         return false;
     }
     if is_unc_or_device_path(t) {
