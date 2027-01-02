@@ -460,6 +460,22 @@ fn row_in_view(viewport: &VirtualViewport, row: usize) -> bool {
     (visible.first..visible.end).contains(&row)
 }
 
+/// Decode a Win32 `WM_CHAR` UTF-16 code unit, pairing high+low surrogates cleanly (e.g. emoji /
+/// supplementary CJK) and ignoring unpaired surrogates without panicking.
+fn decode_wm_char(pending_high_surrogate: &mut Option<u16>, code_unit: u16) -> Option<char> {
+    if (0xD800..=0xDBFF).contains(&code_unit) {
+        *pending_high_surrogate = Some(code_unit);
+        return None;
+    }
+    if (0xDC00..=0xDFFF).contains(&code_unit) {
+        let high = pending_high_surrogate.take()?;
+        let combined = 0x1_0000 + (((high as u32 - 0xD800) << 10) | (code_unit as u32 - 0xDC00));
+        return char::from_u32(combined);
+    }
+    *pending_high_surrogate = None;
+    char::from_u32(code_unit as u32)
+}
+
 fn edit_search(search: &mut String, focused: &mut bool, ch: char) -> bool {
     match ch {
         '\u{1b}' => search.clear(),
@@ -475,6 +491,83 @@ fn edit_search(search: &mut String, focused: &mut bool, ch: char) -> bool {
     }
     *focused = ch != '\u{1b}';
     true
+}
+
+/// Prune vanished group keys from `expanded_groups` on refresh so long-running sessions never leak memory.
+fn prune_expanded_groups(expanded_groups: &mut HashSet<String>, groups: &[ProcessGroup]) {
+    if expanded_groups.is_empty() || groups.is_empty() {
+        return;
+    }
+    let live_keys: HashSet<&str> = groups.iter().map(|g| g.key.as_str()).collect();
+    expanded_groups.retain(|k| live_keys.contains(k.as_str()));
+    let cap_limit = expanded_groups.len().saturating_mul(4).max(32);
+    if expanded_groups.capacity() > cap_limit {
+        expanded_groups.shrink_to_fit();
+    }
+}
+
+/// Normalize a chart sample `value` against `max_v` into `[0.0, 1.0]`, sanitizing `NaN`, `±Inf`,
+/// negative, and zero/subnormal inputs cleanly.
+fn normalize_chart_value(value: f32, max_v: f32) -> f32 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0.0;
+    }
+    if !max_v.is_finite() || max_v <= 1e-5 {
+        return 0.0;
+    }
+    let ratio = value / max_v;
+    if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Compute a finite Y coordinate inside `[gy + 1, gy + max(gh - 1, 1)]` for a chart value.
+fn chart_point_y(gy: f32, gh: f32, value: f32, max_v: f32) -> f32 {
+    let safe_gy = if gy.is_finite() { gy } else { 0.0 };
+    let safe_gh = if gh.is_finite() { gh.max(0.0) } else { 0.0 };
+    let top = safe_gy + 1.0;
+    let span = (safe_gh - 2.0).max(0.0);
+    top + span * (1.0 - normalize_chart_value(value, max_v))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PerfQuadLayout {
+    pad: f32,
+    gap: f32,
+    cw: f32,
+    ch: f32,
+    axis_w: f32,
+    chart_w: f32,
+    chart_h: f32,
+}
+
+/// Compute clamped 2x2 Performance-tab quadrant & chart dimensions so tiny window resizes never
+/// produce negative sizes or charts overflowing their quadrant bounds.
+fn compute_perf_quad_layout(body: RectF, dpi: f32) -> Option<PerfQuadLayout> {
+    let safe_dpi = if dpi.is_finite() && dpi > 0.0 { dpi } else { 1.0 };
+    let body_w = if body.w.is_finite() { body.w.max(0.0) } else { 0.0 };
+    let body_h = if body.h.is_finite() { body.h.max(0.0) } else { 0.0 };
+    let pad = (10.0 * safe_dpi).round();
+    let gap = (20.0 * safe_dpi).round();
+    let cw = ((body_w - gap) * 0.5).floor().max(0.0);
+    let ch = ((body_h - pad * 2.0 - gap) * 0.5).floor().max(0.0);
+    if cw < 1.0 || ch < 1.0 {
+        return None;
+    }
+    let axis_w = (32.0 * safe_dpi).round();
+    let chart_w = (cw - axis_w - (4.0 * safe_dpi).round()).max(0.0);
+    let chart_h = (ch - (54.0 * safe_dpi).round()).max(0.0);
+    Some(PerfQuadLayout {
+        pad,
+        gap,
+        cw,
+        ch,
+        axis_w,
+        chart_w,
+        chart_h,
+    })
 }
 
 struct TaskMgrApp {
@@ -503,6 +596,7 @@ struct TaskMgrApp {
     sort_desc: bool,
     search: String,
     search_focused: bool,
+    pending_high_surrogate: Option<u16>,
 
     sampler: SystemSampler,
     gpu_sampler: GpuSampler,
@@ -1183,6 +1277,7 @@ impl TaskMgrApp {
             sort_desc: true,
             search: String::new(),
             search_focused: false,
+            pending_high_surrogate: None,
             sampler,
             gpu_sampler: GpuSampler::new(),
             net_sampler: NetworkSampler::new(),
@@ -1319,6 +1414,7 @@ impl TaskMgrApp {
             }
         }
         self.ctx_menu = None;
+        self.pending_high_surrogate = None;
         self.hover_row = None;
         self.hover_hit = None;
         self.tracking_mouse = false;
@@ -1525,10 +1621,7 @@ impl TaskMgrApp {
         let desc = self.sort_desc;
 
         // Prune dead expanded group keys so long-running sessions don't leak memory
-        if !self.expanded_groups.is_empty() && !self.groups.is_empty() {
-            let live_keys: HashSet<&str> = self.groups.iter().map(|g| g.key.as_str()).collect();
-            self.expanded_groups.retain(|k| live_keys.contains(k.as_str()));
-        }
+        prune_expanded_groups(&mut self.expanded_groups, &self.groups);
 
         match self.tab {
             Tab::Processes => {
@@ -1843,8 +1936,11 @@ impl TaskMgrApp {
             HistKind::Io => self.io_hist.as_slice(),
             HistKind::None => &[],
         };
-        self.surface
-            .push_sparkline(x, y, w, h, hist, max_v, thickness, stroke, fill);
+        if w.is_finite() && h.is_finite() && w > 2.0 && h > 2.0 {
+            let safe_max = if max_v.is_finite() && max_v > 1e-5 { max_v } else { 1.0 };
+            self.surface
+                .push_sparkline(x, y, w, h, hist, safe_max, thickness, stroke, fill);
+        }
         hist.last().copied()
     }
 
@@ -2093,7 +2189,7 @@ impl TaskMgrApp {
 
         // ---- 2. Open Borderless 4-Column KPI Strip (unified neutral silver/slate; semantic shift only >= 80% / >= 92%)
         let kpi_y = title_h + (6.0 * dpi).round();
-        let kpi_w = ((w - pad * 2.0) / 4.0).floor();
+        let kpi_w = ((w - pad * 2.0).max(0.0) / 4.0).floor();
         let io_max = self.io_hist.max_val(10.0);
         let (cpu_val_rgb, cpu_stroke, cpu_fill) = pal.metric_chart(self.summary.cpu_pct, false);
         let (ram_val_rgb, ram_stroke, ram_fill) = pal.metric_chart(self.summary.ram_pct, false);
@@ -2188,10 +2284,10 @@ impl TaskMgrApp {
             self.draw_text(&sub, font_xs, 400, lx, r.y + (43.0 * dpi).round(), muted, 0.88);
 
             let sp_w = (r.w * 0.36).min(88.0 * dpi);
-            if sp_w > 32.0 * dpi {
+            let sp_h = (r.h - (24.0 * dpi).round()).max(0.0);
+            if sp_w > 32.0 * dpi && sp_h > 4.0 {
                 let sp_x = r.x + r.w - sp_w - (14.0 * dpi).round();
                 let sp_y = r.y + (12.0 * dpi).round();
-                let sp_h = r.h - (24.0 * dpi).round();
                 self.push_history_sparkline(hist_kind, sp_x, sp_y, sp_w, sp_h, max_v, 1.5 * dpi, stroke, Some(fill));
             }
             self.hit_spots.push((HitId::Kpi(idx), r));
@@ -2207,7 +2303,7 @@ impl TaskMgrApp {
         let body_r = RectF {
             x: pad,
             y: body_y + 1.0,
-            w: w - pad * 2.0,
+            w: (w - pad * 2.0).max(0.0),
             h: body_h,
         };
         match self.tab {
@@ -2493,7 +2589,7 @@ impl TaskMgrApp {
         let hdr_h = (32.0 * dpi).round();
         let row_h = (30.0 * dpi).round();
         let sb_w = (12.0 * dpi).round();
-        let inner_w = body.w - sb_w;
+        let inner_w = (body.w - sb_w).max(0.0);
 
         let cols = [
             (SortCol::Name, "名称", 0.40, false),
@@ -2844,10 +2940,13 @@ impl TaskMgrApp {
 
     fn render_performance_tab(&mut self, body: RectF) {
         let dpi = self.dpi;
-        let pad = (10.0 * dpi).round();
-        let gap = (20.0 * dpi).round();
-        let cw = ((body.w - gap) * 0.5).floor();
-        let ch = ((body.h - pad * 2.0 - gap) * 0.5).floor();
+        let Some(layout) = compute_perf_quad_layout(body, dpi) else {
+            return;
+        };
+        let pad = layout.pad;
+        let gap = layout.gap;
+        let cw = layout.cw;
+        let ch = layout.ch;
         let pal = self.palette();
         let ink = pal.ink;
         let muted = pal.muted;
@@ -2857,26 +2956,31 @@ impl TaskMgrApp {
         let io_max = self.io_hist.max_val(10.0);
 
         // Open 2x2 quadrants separated by thin hairlines (no heavy box borders!)
-        self.surface.push_rrect(
-            body.x + cw + (gap * 0.5).round(),
-            body.y + pad,
-            1.0,
-            body.h - pad * 2.0,
-            0.0,
-            self.subtle(0.09),
-            0.0,
-            0.0,
-        );
-        self.surface.push_rrect(
-            body.x,
-            body.y + pad + ch + (gap * 0.5).round(),
-            body.w,
-            1.0,
-            0.0,
-            self.subtle(0.09),
-            0.0,
-            0.0,
-        );
+        let v_div_h = (body.h - pad * 2.0).max(0.0);
+        if v_div_h > 0.0 {
+            self.surface.push_rrect(
+                body.x + cw + (gap * 0.5).round(),
+                body.y + pad,
+                1.0,
+                v_div_h,
+                0.0,
+                self.subtle(0.09),
+                0.0,
+                0.0,
+            );
+        }
+        if body.w > 0.0 {
+            self.surface.push_rrect(
+                body.x,
+                body.y + pad + ch + (gap * 0.5).round(),
+                body.w,
+                1.0,
+                0.0,
+                self.subtle(0.09),
+                0.0,
+                0.0,
+            );
+        }
 
         let (cpu_val_rgb, cpu_stroke, cpu_fill) = pal.metric_chart(self.summary.cpu_pct, true);
         let (ram_val_rgb, ram_stroke, ram_fill) = pal.metric_chart(self.summary.ram_pct, true);
@@ -2990,11 +3094,14 @@ impl TaskMgrApp {
                 continue;
             }
 
-            let axis_w = (32.0 * dpi).round();
+            let axis_w = layout.axis_w;
+            let gw = layout.chart_w;
+            let gh = layout.chart_h;
+            if gw < 8.0 || gh < 8.0 {
+                continue;
+            }
             let gx = x + axis_w;
             let gy = y + (46.0 * dpi).round();
-            let gw = (cw - axis_w - (4.0 * dpi).round()).max(20.0);
-            let gh = (ch - (54.0 * dpi).round()).max(24.0);
 
             self.draw_text_right(y_top, font_axis, 400, gx - (6.0 * dpi).round(), gy - 2.0, muted, 0.78);
             self.draw_text_right(y_mid, font_axis, 400, gx - (6.0 * dpi).round(), gy + gh * 0.5 - (6.0 * dpi).round(), muted, 0.78);
@@ -3017,7 +3124,7 @@ impl TaskMgrApp {
                 Some(fill),
             );
             if let Some(last_v) = last_v {
-                let ny = (gy + 1.0) + (gh - 2.0) * (1.0 - (last_v / max_v.max(1e-5)).clamp(0.0, 1.0));
+                let ny = chart_point_y(gy, gh, last_v, max_v);
                 let glow = (10.0 * dpi).round();
                 let dot = (5.0 * dpi).round();
                 self.surface
@@ -3041,7 +3148,7 @@ impl TaskMgrApp {
         let hdr_h = (32.0 * dpi).round();
         let row_h = (32.0 * dpi).round();
         let sb_w = (12.0 * dpi).round();
-        let inner_w = body.w - sb_w;
+        let inner_w = (body.w - sb_w).max(0.0);
         let pal = self.palette();
         let ink = pal.ink;
         let muted = pal.muted;
@@ -3127,7 +3234,7 @@ impl TaskMgrApp {
         let hdr_h = (32.0 * dpi).round();
         let row_h = (30.0 * dpi).round();
         let sb_w = (12.0 * dpi).round();
-        let inner_w = body.w - sb_w;
+        let inner_w = (body.w - sb_w).max(0.0);
         let pal = self.palette();
         let ink = pal.ink;
         let muted = pal.muted;
@@ -3210,7 +3317,7 @@ impl TaskMgrApp {
         let hdr_h = (32.0 * dpi).round();
         let row_h = (28.0 * dpi).round();
         let sb_w = (12.0 * dpi).round();
-        let inner_w = body.w - sb_w;
+        let inner_w = (body.w - sb_w).max(0.0);
 
         let cols = [
             (SortCol::Name, "名称", 0.21, false),
@@ -3669,8 +3776,7 @@ impl TaskMgrApp {
     }
 
     fn trigger_trim_selected(&mut self, targets: &[(u32, Option<u64>)]) {
-        let (cnt, freed) = if targets.len() == 1 {
-            let (pid, expected_ctime) = targets[0];
+        let (cnt, freed) = if let &[(pid, expected_ctime)] = targets {
             match trim_process_memory_verified(pid, expected_ctime) {
                 Some(b) => (1, b),
                 None => (0, 0),
@@ -4645,7 +4751,7 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 app.render();
             }
             WM_CHAR if !app.standby => {
-                if let Some(ch) = char::from_u32(wp.0 as u32) {
+                if let Some(ch) = decode_wm_char(&mut app.pending_high_surrogate, wp.0 as u16) {
                     if ch == '\u{1b}' && app.ctx_menu.take().is_some() {
                         app.render();
                     } else if edit_search(&mut app.search, &mut app.search_focused, ch) {
@@ -5577,5 +5683,99 @@ mod tests {
         assert!(contains_ci("C:\\Program Files\\Chrome.EXE", "chrome"));
         assert!(!contains_ci("svchost.exe", "explorer"));
         assert!(contains_ci("任务管理器.exe", "管理"));
+    }
+
+    #[test]
+    fn chart_scaling_and_tiny_window_layout_sanitize_nan_zero_inf_and_extreme_values() {
+        // Zero, negative, NaN, and Inf values clamp cleanly into [0.0, 1.0].
+        assert_eq!(normalize_chart_value(0.0, 100.0), 0.0);
+        assert_eq!(normalize_chart_value(-50.0, 100.0), 0.0);
+        assert_eq!(normalize_chart_value(f32::NAN, 100.0), 0.0);
+        assert_eq!(normalize_chart_value(f32::INFINITY, 100.0), 0.0);
+        assert_eq!(normalize_chart_value(50.0, 0.0), 0.0);
+        assert_eq!(normalize_chart_value(50.0, -10.0), 0.0);
+        assert_eq!(normalize_chart_value(50.0, f32::NAN), 0.0);
+        assert_eq!(normalize_chart_value(50.0, f32::INFINITY), 0.0);
+        assert!((normalize_chart_value(50.0, 100.0) - 0.5).abs() < 1e-6);
+        assert_eq!(normalize_chart_value(f32::MAX, 100.0), 1.0);
+
+        // chart_point_y always returns a finite coordinate within [gy + 1, gy + gh - 1].
+        for (val, max_v) in [
+            (0.0, 100.0),
+            (100.0, 100.0),
+            (f32::NAN, 100.0),
+            (f32::INFINITY, f32::INFINITY),
+            (f32::MAX, 1e-4),
+            (-10.0, 0.0),
+        ] {
+            let y = chart_point_y(50.0, 120.0, val, max_v);
+            assert!(y.is_finite());
+            assert!((51.0..=169.0).contains(&y), "y={y} out of bounds for val={val}, max={max_v}");
+        }
+        // Degenerate height (gh = 0 or NaN) stays finite without inverting.
+        assert!(chart_point_y(10.0, 0.0, 50.0, 100.0).is_finite());
+        assert!(chart_point_y(f32::NAN, f32::NAN, f32::NAN, f32::NAN).is_finite());
+
+        // Tiny window resize returns None or strictly non-negative, non-overflowing chart bounds.
+        assert!(compute_perf_quad_layout(RectF { x: 0.0, y: 0.0, w: 16.0, h: 16.0 }, 1.0).is_none());
+        assert!(compute_perf_quad_layout(RectF { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 2.0).is_none());
+        let cramped = compute_perf_quad_layout(RectF { x: 0.0, y: 0.0, w: 80.0, h: 100.0 }, 1.0).unwrap();
+        assert!(cramped.cw >= 1.0 && cramped.ch >= 1.0);
+        assert!(cramped.chart_w <= cramped.cw);
+        assert!(cramped.chart_h <= cramped.ch);
+        assert_eq!(cramped.chart_w, 0.0);
+        assert_eq!(cramped.chart_h, 0.0);
+
+        let normal = compute_perf_quad_layout(RectF { x: 18.0, y: 120.0, w: 1000.0, h: 500.0 }, 1.0).unwrap();
+        assert!(normal.chart_w > 100.0 && normal.chart_w < normal.cw);
+        assert!(normal.chart_h > 100.0 && normal.chart_h < normal.ch);
+    }
+
+    #[test]
+    fn wm_char_surrogate_pair_and_utf8_search_editing_never_panic() {
+        let mut pending = None;
+        let mut search = String::new();
+        let mut focused = false;
+
+        // High surrogate (0xD83D) followed by low surrogate (0xDE80) -> '🚀'.
+        assert_eq!(decode_wm_char(&mut pending, 0xD83D), None);
+        assert_eq!(decode_wm_char(&mut pending, 0xDE80), Some('🚀'));
+        assert_eq!(pending, None);
+
+        // Unpaired low surrogate is ignored cleanly.
+        assert_eq!(decode_wm_char(&mut pending, 0xDE80), None);
+        // Unpaired high surrogate followed by CJK '微' (0x5FAE) drops orphan and yields '微'.
+        assert_eq!(decode_wm_char(&mut pending, 0xD83D), None);
+        assert_eq!(decode_wm_char(&mut pending, '微' as u16), Some('微'));
+
+        assert!(edit_search(&mut search, &mut focused, '微'));
+        assert!(edit_search(&mut search, &mut focused, '🚀'));
+        assert_eq!(search, "微🚀");
+        assert!(edit_search(&mut search, &mut focused, '\u{8}'));
+        assert_eq!(search, "微");
+    }
+
+    #[test]
+    fn prune_expanded_groups_drops_vanished_keys_and_preserves_live_ones() {
+        let procs = vec![
+            sample_proc(10, "chrome.exe", 1.0, 100, 4),
+            sample_proc(11, "chrome.exe", 1.0, 100, 4),
+            sample_proc(20, "code.exe", 0.5, 50, 2),
+        ];
+        let groups = group_processes(&procs, &HashSet::new());
+
+        let mut expanded = HashSet::new();
+        expanded.insert("chrome.exe".to_string());
+        for i in 0..100 {
+            expanded.insert(format!("vanished_{i}.exe"));
+        }
+        prune_expanded_groups(&mut expanded, &groups);
+        assert_eq!(expanded.len(), 1);
+        assert!(expanded.contains("chrome.exe"));
+        assert!(expanded.capacity() <= 32);
+
+        // Empty groups snapshot (e.g. transient query failure) does not wipe user state.
+        prune_expanded_groups(&mut expanded, &[]);
+        assert!(expanded.contains("chrome.exe"));
     }
 }

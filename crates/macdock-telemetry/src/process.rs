@@ -113,13 +113,16 @@ fn decode_unicode_string_in_buf(buf: &[u8], us: UnicodeString) -> Option<String>
     let rel = str_start - buf_start;
     let rel_end = rel.checked_add(byte_len)?;
     let slice = buf.get(rel..rel_end)?;
-    let units: Vec<u16> = slice
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| u16::from_ne_bytes(c))
-        .collect();
-    Some(String::from_utf16_lossy(&units))
+    let decoded: String = char::decode_utf16(
+        slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_ne_bytes(c)),
+    )
+    .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+    .collect();
+    Some(decoded)
 }
 
 /// Compute the next bounded buffer size for `NtQuerySystemInformation(SystemProcessInformation)`,
@@ -136,13 +139,13 @@ pub(crate) fn next_process_buffer_size(current_len: usize, needed: u32) -> Optio
     (target > current_len).then_some(target)
 }
 
-/// Parse a raw `NtQuerySystemInformation(SystemProcessInformation)` byte buffer safely using
-/// `ptr::read_unaligned`, `checked_add`, and strict buffer bounds checks.
-pub(crate) fn parse_system_process_buffer(buf: &[u8]) -> Vec<ParsedSystemProcess> {
-    let mut out = Vec::new();
+/// Stream-parse a raw `NtQuerySystemInformation(SystemProcessInformation)` byte buffer safely
+/// using `ptr::read_unaligned`, `checked_add`, and strict buffer bounds checks without allocating
+/// an intermediate `Vec<ParsedSystemProcess>`.
+pub(crate) fn visit_system_process_buffer(buf: &[u8], mut on_proc: impl FnMut(ParsedSystemProcess)) {
     let entry_size = std::mem::size_of::<SystemProcessInfo64>();
     if buf.len() < entry_size {
-        return out;
+        return;
     }
     let mut offset = 0usize;
     while let Some(entry_end) = offset.checked_add(entry_size) {
@@ -166,7 +169,7 @@ pub(crate) fn parse_system_process_buffer(buf: &[u8]) -> Vec<ParsedSystemProcess
         let io_bytes = (info.read_transfer_count.max(0) as u64)
             .saturating_add(info.write_transfer_count.max(0) as u64);
 
-        out.push(ParsedSystemProcess {
+        on_proc(ParsedSystemProcess {
             pid,
             parent_pid,
             name,
@@ -197,6 +200,14 @@ pub(crate) fn parse_system_process_buffer(buf: &[u8]) -> Vec<ParsedSystemProcess
         }
         offset = next_off;
     }
+}
+
+/// Parse a raw `NtQuerySystemInformation(SystemProcessInformation)` byte buffer safely using
+/// `ptr::read_unaligned`, `checked_add`, and strict buffer bounds checks.
+#[cfg(test)]
+pub(crate) fn parse_system_process_buffer(buf: &[u8]) -> Vec<ParsedSystemProcess> {
+    let mut out = Vec::new();
+    visit_system_process_buffer(buf, |proc_info| out.push(proc_info));
     out
 }
 
@@ -308,6 +319,7 @@ pub struct SystemSampler {
     buf: Vec<u8>,
     logical_cores: u32,
     prev_procs: HashMap<u32, PrevProcSample>,
+    next_prev_scratch: HashMap<u32, PrevProcSample>,
     prev_sys: Option<PrevSysTimes>,
     prev_at: Option<Instant>,
 }
@@ -327,6 +339,7 @@ impl SystemSampler {
             buf: vec![0u8; INITIAL_SYS_PROC_BUF],
             logical_cores: cores,
             prev_procs: HashMap::with_capacity(512),
+            next_prev_scratch: HashMap::with_capacity(512),
             prev_sys: None,
             prev_at: None,
         }
@@ -334,10 +347,11 @@ impl SystemSampler {
 
     /// Release oversized buffer and previous-sample map capacity while parked in standby.
     pub fn shrink_for_standby(&mut self) {
-        self.buf.clear();
-        self.buf.shrink_to_fit();
+        self.buf = Vec::new();
         self.prev_procs.clear();
         self.prev_procs.shrink_to_fit();
+        self.next_prev_scratch.clear();
+        self.next_prev_scratch.shrink_to_fit();
         self.prev_sys = None;
         self.prev_at = None;
     }
@@ -386,7 +400,7 @@ impl SystemSampler {
             };
 
         let mut processes = Vec::with_capacity(self.prev_procs.len().max(256));
-        let mut next_prev = HashMap::with_capacity(self.prev_procs.len().max(256));
+        self.next_prev_scratch.clear();
         let mut total_threads = 0u32;
         let mut total_handles = 0u32;
         let mut total_io_bps = 0u64;
@@ -425,9 +439,12 @@ impl SystemSampler {
                 } else {
                     self.buf.len()
                 };
-                for info in parse_system_process_buffer(&self.buf[..valid_len]) {
+                let prev_procs = &self.prev_procs;
+                let next_prev = &mut self.next_prev_scratch;
+                let logical_cores = self.logical_cores;
+                visit_system_process_buffer(&self.buf[..valid_len], |info| {
                     let pid = info.pid;
-                    let (p_cpu, p_io_bps) = if let Some(prev) = self.prev_procs.get(&pid) {
+                    let (p_cpu, p_io_bps) = if let Some(prev) = prev_procs.get(&pid) {
                         if prev.create_time == info.create_time {
                             compute_proc_deltas(
                                 prev.cpu_100ns,
@@ -435,7 +452,7 @@ impl SystemSampler {
                                 prev.io_bytes,
                                 info.io_bytes,
                                 dt_secs,
-                                self.logical_cores,
+                                logical_cores,
                                 pid == 0,
                             )
                         } else {
@@ -476,13 +493,18 @@ impl SystemSampler {
                             session_id: info.session_id,
                         });
                     }
-                }
+                });
             }
         }
 
         // Preserve previous CPU/IO baselines if NtQuerySystemInformation failed transiently.
         if query_succeeded {
-            self.prev_procs = next_prev;
+            std::mem::swap(&mut self.prev_procs, &mut self.next_prev_scratch);
+            self.next_prev_scratch.clear();
+            let shrink_threshold = self.prev_procs.len().saturating_mul(4).max(1024);
+            if self.next_prev_scratch.capacity() > shrink_threshold {
+                self.next_prev_scratch.shrink_to(self.prev_procs.len().max(256));
+            }
             self.prev_at = Some(now);
         }
 
@@ -922,9 +944,20 @@ mod tests {
     fn system_sampler_standby_shrink_clears_buffers_and_baselines() {
         let mut s = SystemSampler::new();
         let _ = s.sample();
+        let cap_after_first = s.buf.capacity();
+        let ptr_after_first = s.buf.as_ptr();
+        let _ = s.sample();
+        // Scratch buffer is reused across 1 Hz ticks without reallocating when already sized.
+        assert!(s.buf.capacity() >= cap_after_first);
+        if s.buf.capacity() == cap_after_first {
+            assert_eq!(s.buf.as_ptr(), ptr_after_first);
+        }
+
         s.shrink_for_standby();
         assert!(s.buf.is_empty());
+        assert_eq!(s.buf.capacity(), 0);
         assert!(s.prev_procs.is_empty());
+        assert!(s.next_prev_scratch.is_empty());
         assert!(s.prev_sys.is_none());
         assert!(s.prev_at.is_none());
     }

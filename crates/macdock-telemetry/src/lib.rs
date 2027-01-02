@@ -41,7 +41,12 @@ impl HistoryRing {
     }
 
     pub fn max_val(&self, floor: f32) -> f32 {
-        self.buf.iter().copied().fold(floor, f32::max)
+        let init = if floor.is_finite() { floor } else { 0.0 };
+        self.buf
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(init, f32::max)
     }
 
     /// Fill the entire ring buffer with a sanitized value (non-finite inputs become `0.0`).
@@ -79,5 +84,8 @@ mod tests {
         assert_eq!(ring.as_slice(), &[42.5, 42.5, 42.5, 42.5]);
         ring.fill(f32::NEG_INFINITY);
         assert_eq!(ring.as_slice(), &[0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(ring.max_val(f32::NAN), 0.0);
+        assert_eq!(ring.max_val(f32::INFINITY), 0.0);
+        assert_eq!(ring.max_val(f32::NEG_INFINITY), 0.0);
     }
 }

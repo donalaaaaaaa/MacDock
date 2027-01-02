@@ -222,33 +222,33 @@ fn extract_debugger_exe_token(raw: &str) -> Option<&str> {
         return None;
     }
     if let Some(rest) = s.strip_prefix('"') {
-        let end_quote = rest.find('"')?;
-        let token = rest[..end_quote].trim();
-        if token.is_empty() {
-            None
-        } else {
-            Some(token)
-        }
-    } else {
-        if s.contains('"') {
-            return None;
-        }
-        let lower = s.to_ascii_lowercase();
-        if lower.ends_with(".exe") {
-            return Some(s);
-        }
-        let mut search_from = 0;
-        while let Some(rel_idx) = lower[search_from..].find(".exe") {
-            let end = search_from + rel_idx + 4;
-            if let Some(next_ch) = s[end..].chars().next() {
-                if next_ch.is_ascii_whitespace() {
-                    return Some(&s[..end]);
-                }
-            }
-            search_from = end;
-        }
-        None
+        let (quoted, _) = rest.split_once('"')?;
+        let token = quoted.trim();
+        return (!token.is_empty()).then_some(token);
     }
+    if s.contains('"') {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        return Some(s);
+    }
+    let mut search_from = 0usize;
+    while let Some(tail) = lower.get(search_from..) {
+        let Some(rel_idx) = tail.find(".exe") else {
+            break;
+        };
+        let Some(end) = search_from.checked_add(rel_idx).and_then(|idx| idx.checked_add(4)) else {
+            break;
+        };
+        if let Some(after) = s.get(end..) {
+            if after.chars().next().is_some_and(|ch| ch.is_ascii_whitespace()) {
+                return s.get(..end);
+            }
+        }
+        search_from = end;
+    }
+    None
 }
 
 fn normalize_windows_path_lower(path: &Path) -> String {
@@ -1632,5 +1632,44 @@ mod tests {
             let s = root.to_string_lossy();
             assert!(is_local_drive_abs_path(&s), "expected local drive root, got {s}");
         }
+    }
+
+    #[test]
+    fn extract_debugger_exe_token_handles_utf8_cjk_emoji_and_edge_cases_without_panicking() {
+        // Quoted CJK + emoji paths with trailing arguments.
+        assert_eq!(
+            extract_debugger_exe_token(r#"  "C:\Program Files\中文目录🚀\macdock-ifeo-shim.exe" --flag  "#),
+            Some(r"C:\Program Files\中文目录🚀\macdock-ifeo-shim.exe")
+        );
+        // Unquoted CJK path ending with .EXE.
+        assert_eq!(
+            extract_debugger_exe_token(r"C:\Program Files\任务管理器\macdock-ifeo-shim.EXE"),
+            Some(r"C:\Program Files\任务管理器\macdock-ifeo-shim.EXE")
+        );
+        // Unquoted path containing `.exe` in a parent directory name followed by real `.exe` and args.
+        assert_eq!(
+            extract_debugger_exe_token(r"C:\Program Files\中文.exe目录\macdock-ifeo-shim.exe --bypass-stock"),
+            Some(r"C:\Program Files\中文.exe目录\macdock-ifeo-shim.exe")
+        );
+        // `.exe` immediately followed by multi-byte UTF-8 char (not whitespace) must not match as delimiter.
+        assert_eq!(
+            extract_debugger_exe_token(r"C:\Program Files\app.exe🚀 --arg"),
+            None
+        );
+        // Unterminated quote, empty quotes, embedded quote in unquoted command, or non-exe command -> None.
+        assert_eq!(extract_debugger_exe_token(r#""C:\Program Files\中文\shim.exe"#), None);
+        assert_eq!(extract_debugger_exe_token(r#""   ""#), None);
+        assert_eq!(extract_debugger_exe_token(r#"C:\Program Files\shim.exe "arg""#), None);
+        assert_eq!(extract_debugger_exe_token(r"C:\Program Files\中文\shim.bat --arg"), None);
+
+        // Full validation with UTF-8 subdirectory under Program Files.
+        let roots = vec![PathBuf::from(r"C:\Program Files")];
+        assert_eq!(
+            parse_trusted_ifeo_shim_path_with_roots(
+                r"C:\Program Files\MacDock中文\macdock-ifeo-shim.exe --arg",
+                &roots
+            ),
+            Some(PathBuf::from(r"C:\Program Files\MacDock中文\macdock-ifeo-shim.exe"))
+        );
     }
 }
