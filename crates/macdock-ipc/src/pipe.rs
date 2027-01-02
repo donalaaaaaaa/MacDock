@@ -631,6 +631,7 @@ unsafe fn create_named_pipe_with_dacl(
         )
     };
 
+    let mut first_err = None;
     if let Some(sd) = sd_with_ml {
         let h = try_create(Some(sd));
         if h != INVALID_HANDLE_VALUE && !h.0.is_null() {
@@ -640,11 +641,12 @@ unsafe fn create_named_pipe_with_dacl(
         if err == ERROR_ACCESS_DENIED || err == ERROR_PIPE_BUSY {
             return (INVALID_HANDLE_VALUE, err);
         }
+        first_err = Some(err);
     }
 
     // Fail closed: never create a Named Pipe with a default/null DACL if SDDL parsing failed.
     let Some(sd) = sd_dacl_only else {
-        return (INVALID_HANDLE_VALUE, ERROR_ACCESS_DENIED);
+        return (INVALID_HANDLE_VALUE, first_err.unwrap_or(ERROR_ACCESS_DENIED));
     };
     let h = try_create(Some(sd));
     if h != INVALID_HANDLE_VALUE && !h.0.is_null() {
@@ -811,6 +813,19 @@ pub fn try_send(pipe_name: &str, cmd: &IpcCommand, timeout_ms: u32) -> io::Resul
     }
 }
 
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
 pub struct PipeServer {
     stop: Arc<AtomicBool>,
     listening: Arc<AtomicBool>,
@@ -820,13 +835,28 @@ pub struct PipeServer {
 }
 
 impl PipeServer {
-    fn spawn_inner<F>(
+    fn failed_startup(err: io::Error) -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(true)),
+            listening: Arc::new(AtomicBool::new(false)),
+            startup_error: Arc::new(Mutex::new(Some(err.to_string()))),
+            stop_event: 0,
+            worker: None,
+        }
+    }
+
+    fn spawn_with_spawner<F, S, C>(
         pipe_name: String,
         mut handler: F,
         startup_tx: Option<mpsc::SyncSender<io::Result<()>>>,
-    ) -> Self
+        stop_event: isize,
+        spawn_fn: S,
+        close_event: C,
+    ) -> io::Result<Self>
     where
         F: FnMut(IpcCommand) + Send + 'static,
+        S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>,
+        C: FnOnce(isize),
     {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
@@ -834,11 +864,8 @@ impl PipeServer {
         let listening_bg = listening.clone();
         let startup_error = Arc::new(Mutex::new(None));
         let startup_error_bg = startup_error.clone();
-        let stop_event = unsafe { CreateEventW(None, true, false, None) }
-            .map(|h| h.0 as isize)
-            .unwrap_or(0);
         let name_bg = pipe_name;
-        let worker = thread::spawn(move || unsafe {
+        let worker = match spawn_fn(Box::new(move || unsafe {
             let report_startup_err = |err: io::Error| {
                 if let Ok(mut slot) = startup_error_bg.lock() {
                     *slot = Some(err.to_string());
@@ -850,8 +877,8 @@ impl PipeServer {
 
             let wname = wide_z(&name_bg);
             let stop_h = HANDLE(stop_event as *mut c_void);
-            let io_ev = match CreateEventW(None, true, false, None) {
-                Ok(ev) => ev,
+            let io_ev_guard = match CreateEventW(None, true, false, None) {
+                Ok(ev) => OwnedHandle(ev),
                 Err(e) => {
                     report_startup_err(io::Error::other(format!(
                         "CreateEventW failed for {name_bg}: {e}"
@@ -859,15 +886,16 @@ impl PipeServer {
                     return;
                 }
             };
+            let io_ev = io_ev_guard.0;
 
-            let h = match create_hardened_pipe_with_retry(&name_bg, &wname, stop_h, &stop_bg) {
-                Ok(handle) => handle,
+            let h_guard = match create_hardened_pipe_with_retry(&name_bg, &wname, stop_h, &stop_bg) {
+                Ok(handle) => OwnedHandle(handle),
                 Err(err) => {
-                    let _ = CloseHandle(io_ev);
                     report_startup_err(err);
                     return;
                 }
             };
+            let h = h_guard.0;
 
             listening_bg.store(true, Ordering::Release);
             if let Some(tx) = startup_tx {
@@ -987,16 +1015,54 @@ impl PipeServer {
             }
 
             listening_bg.store(false, Ordering::Release);
-            let _ = CloseHandle(h);
-            let _ = CloseHandle(io_ev);
-        });
-        Self {
+            drop(h_guard);
+            drop(io_ev_guard);
+        })) {
+            Ok(handle) => handle,
+            Err(err) => {
+                if stop_event != 0 {
+                    close_event(stop_event);
+                }
+                return Err(err);
+            }
+        };
+        Ok(Self {
             stop,
             listening,
             startup_error,
             stop_event,
             worker: Some(worker),
-        }
+        })
+    }
+
+    fn spawn_inner<F>(
+        pipe_name: String,
+        handler: F,
+        startup_tx: Option<mpsc::SyncSender<io::Result<()>>>,
+    ) -> io::Result<Self>
+    where
+        F: FnMut(IpcCommand) + Send + 'static,
+    {
+        let stop_event = unsafe { CreateEventW(None, true, false, None) }
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+        Self::spawn_with_spawner(
+            pipe_name,
+            handler,
+            startup_tx,
+            stop_event,
+            |work| {
+                thread::Builder::new()
+                    .name("macdock-ipc-pipe".into())
+                    .spawn(work)
+            },
+            |raw| unsafe {
+                let h = HANDLE(raw as *mut c_void);
+                if !h.0.is_null() {
+                    let _ = CloseHandle(h);
+                }
+            },
+        )
     }
 
     /// Start a background Named Pipe listener delivering parsed `IpcCommand`s to `handler`.
@@ -1010,17 +1076,20 @@ impl PipeServer {
     where
         F: FnMut(IpcCommand) + Send + 'static,
     {
-        Self::spawn_inner(pipe_name, handler, None)
+        match Self::spawn_inner(pipe_name, handler, None) {
+            Ok(server) => server,
+            Err(err) => Self::failed_startup(err),
+        }
     }
 
     /// Start a background Named Pipe listener and wait for the pipe bind handshake to complete,
-    /// surfacing fatal pipe-creation or DACL/bind failures directly to the caller as `io::Error`.
+    /// surfacing fatal pipe-creation, thread-spawn, or DACL/bind failures directly to the caller as `io::Error`.
     pub fn try_start<F>(pipe_name: String, handler: F) -> io::Result<Self>
     where
         F: FnMut(IpcCommand) + Send + 'static,
     {
         let (tx, rx) = mpsc::sync_channel(1);
-        let server = Self::spawn_inner(pipe_name, handler, Some(tx));
+        let server = Self::spawn_inner(pipe_name, handler, Some(tx))?;
         match rx.recv() {
             Ok(Ok(())) => Ok(server),
             Ok(Err(err)) => Err(err),
@@ -1388,5 +1457,56 @@ mod tests {
         };
         let err = try_send(r"\\.\pipe\MacDock.NeverOpened", &huge, 10).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn spawn_failure_closes_stop_event_and_never_panics() {
+        let mut closed_handles = Vec::new();
+        let fake_event: isize = 0x1234;
+        let err = PipeServer::spawn_with_spawner(
+            r"\\.\pipe\MacDock.TestSpawnFail".into(),
+            |_| {},
+            None,
+            fake_event,
+            |_work| {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "simulated OS thread exhaustion",
+                ))
+            },
+            |raw| closed_handles.push(raw),
+        )
+        .err()
+        .expect("spawn failure must propagate io::Error");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            closed_handles,
+            vec![fake_event],
+            "stop_event handle must be closed exactly once on thread spawn failure"
+        );
+
+        // Zero stop_event (if CreateEventW itself failed) must not invoke CloseHandle.
+        let mut closed_zero = false;
+        let err_zero = PipeServer::spawn_with_spawner(
+            r"\\.\pipe\MacDock.TestSpawnFailZero".into(),
+            |_| {},
+            None,
+            0,
+            |_work| Err(io::Error::other("simulated spawn failure")),
+            |_| closed_zero = true,
+        )
+        .err()
+        .expect("spawn failure must propagate io::Error");
+        assert!(!closed_zero);
+
+        // Fallback PipeServer produced by `PipeServer::start` on spawn failure is inactive and drop-safe.
+        let failed = PipeServer::failed_startup(err_zero);
+        assert!(!failed.is_listening());
+        assert_eq!(failed.stop_event, 0);
+        assert!(failed.worker.is_none());
+        assert!(failed
+            .last_error()
+            .is_some_and(|m| m.contains("simulated spawn failure")));
+        drop(failed);
     }
 }

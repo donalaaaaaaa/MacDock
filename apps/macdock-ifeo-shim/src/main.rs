@@ -191,9 +191,9 @@ fn ascii_lower(c: u16) -> u16 {
 }
 
 fn trim_leading_ws(mut s: &[u16]) -> &[u16] {
-    while let Some(&first) = s.first() {
+    while let Some((&first, rest)) = s.split_first() {
         if is_space(first) {
-            s = &s[1..];
+            s = rest;
         } else {
             break;
         }
@@ -205,23 +205,33 @@ fn trim_leading_ws(mut s: &[u16]) -> &[u16] {
 /// Returns `(token_without_outer_quotes, remaining_trimmed)`.
 fn split_first_token(cmd: &[u16]) -> (&[u16], &[u16]) {
     let s = trim_leading_ws(cmd);
-    if s.is_empty() {
+    let Some((&first, after_first)) = s.split_first() else {
         return (&[], &[]);
-    }
-    if s[0] == b'"' as u16 {
-        let mut i = 1;
-        while i < s.len() && s[i] != b'"' as u16 {
+    };
+    if first == b'"' as u16 {
+        let mut i = 0;
+        while let Some(&ch) = after_first.get(i) {
+            if ch == b'"' as u16 {
+                break;
+            }
             i += 1;
         }
-        let token = &s[1..i];
-        let rest_start = if i < s.len() { i + 1 } else { i };
-        (token, trim_leading_ws(&s[rest_start..]))
+        let token = after_first.get(..i).unwrap_or(&[]);
+        let rest_start = if i < after_first.len() { i + 1 } else { i };
+        let rest = after_first.get(rest_start..).unwrap_or(&[]);
+        (token, trim_leading_ws(rest))
     } else {
         let mut i = 0;
-        while i < s.len() && !is_space(s[i]) {
+        while let Some(&ch) = s.get(i) {
+            if is_space(ch) {
+                break;
+            }
             i += 1;
         }
-        (&s[..i], trim_leading_ws(&s[i..]))
+        (
+            s.get(..i).unwrap_or(&[]),
+            trim_leading_ws(s.get(i..).unwrap_or(&[])),
+        )
     }
 }
 
@@ -229,59 +239,53 @@ fn eq_ascii_ci(slice: &[u16], ascii: &[u8]) -> bool {
     if slice.len() != ascii.len() {
         return false;
     }
-    let mut i = 0;
-    while i < slice.len() {
-        if ascii_lower(slice[i]) != ascii_lower(ascii[i] as u16) {
+    for (&a, &b) in slice.iter().zip(ascii.iter()) {
+        if ascii_lower(a) != ascii_lower(b as u16) {
             return false;
         }
-        i += 1;
     }
     true
 }
 
 fn ends_with_ascii_ci(slice: &[u16], suffix: &[u8]) -> bool {
-    if slice.len() < suffix.len() {
+    let Some(start) = slice.len().checked_sub(suffix.len()) else {
         return false;
-    }
-    eq_ascii_ci(&slice[slice.len() - suffix.len()..], suffix)
+    };
+    slice
+        .get(start..)
+        .is_some_and(|tail| eq_ascii_ci(tail, suffix))
 }
 
 fn eq_u16_ascii_ci(a: &[u16], b: &[u16]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    let mut i = 0;
-    while i < a.len() {
-        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        if ascii_lower(lhs) != ascii_lower(rhs) {
             return false;
         }
-        i += 1;
     }
     true
 }
 
 fn contains_u16(slice: &[u16], needle: u16) -> bool {
-    let mut i = 0;
-    while i < slice.len() {
-        if slice[i] == needle {
+    for &c in slice {
+        if c == needle {
             return true;
         }
-        i += 1;
     }
     false
 }
 
 fn basename_u16(path: &[u16]) -> &[u16] {
     let mut last_sep = None;
-    let mut i = 0;
-    while i < path.len() {
-        if path[i] == b'\\' as u16 || path[i] == b'/' as u16 {
+    for (i, &c) in path.iter().enumerate() {
+        if c == b'\\' as u16 || c == b'/' as u16 {
             last_sep = Some(i);
         }
-        i += 1;
     }
     match last_sep {
-        Some(idx) => &path[idx + 1..],
+        Some(idx) => path.get(idx + 1..).unwrap_or(&[]),
         None => path,
     }
 }
@@ -327,7 +331,7 @@ fn build_bypass_stock_args(extra_args: &[u16], out: &mut [u16]) -> Option<usize>
         pos = push_ascii(out, pos, b" ")?;
         pos = push_u16s(out, pos, extra)?;
     }
-    out[pos] = 0;
+    *out.get_mut(pos)? = 0;
     Some(pos + 1)
 }
 
@@ -369,11 +373,8 @@ fn push_u16s(dst: &mut [u16], pos: usize, src: &[u16]) -> Option<usize> {
     if end >= dst.len() {
         return None;
     }
-    let mut i = 0;
-    while i < src.len() {
-        dst[pos + i] = src[i];
-        i += 1;
-    }
+    let target = dst.get_mut(pos..end)?;
+    target.copy_from_slice(src);
     Some(end)
 }
 
@@ -382,10 +383,9 @@ fn push_ascii(dst: &mut [u16], pos: usize, src: &[u8]) -> Option<usize> {
     if end >= dst.len() {
         return None;
     }
-    let mut i = 0;
-    while i < src.len() {
-        dst[pos + i] = src[i] as u16;
-        i += 1;
+    let target = dst.get_mut(pos..end)?;
+    for (slot, &b) in target.iter_mut().zip(src.iter()) {
+        *slot = b as u16;
     }
     Some(end)
 }
@@ -396,18 +396,16 @@ fn build_sibling_mactaskmgr_path<'a>(self_exe: &[u16], out: &'a mut [u16]) -> Op
         return None;
     }
     let mut last_sep = None;
-    let mut i = 0;
-    while i < self_exe.len() {
-        if self_exe[i] == b'\\' as u16 || self_exe[i] == b'/' as u16 {
+    for (i, &c) in self_exe.iter().enumerate() {
+        if c == b'\\' as u16 || c == b'/' as u16 {
             last_sep = Some(i);
         }
-        i += 1;
     }
-    let dir_len = last_sep? + 1;
-    let mut pos = push_u16s(out, 0, &self_exe[..dir_len])?;
+    let dir_prefix = self_exe.get(..last_sep?.checked_add(1)?)?;
+    let mut pos = push_u16s(out, 0, dir_prefix)?;
     pos = push_ascii(out, pos, b"MacTaskMgr.exe")?;
-    out[pos] = 0;
-    Some(&out[..pos])
+    *out.get_mut(pos)? = 0;
+    out.get(..pos)
 }
 
 /// Builds `<system_dir>\taskmgr.exe\0` in `out`, returning the slice without the NUL.
@@ -416,12 +414,16 @@ fn build_stock_taskmgr_path<'a>(sys_dir: &[u16], out: &'a mut [u16]) -> Option<&
         return None;
     }
     let mut pos = push_u16s(out, 0, sys_dir)?;
-    if pos > 0 && out[pos - 1] != b'\\' as u16 && out[pos - 1] != b'/' as u16 {
+    if pos > 0
+        && out
+            .get(pos - 1)
+            .is_some_and(|&c| c != b'\\' as u16 && c != b'/' as u16)
+    {
         pos = push_ascii(out, pos, b"\\")?;
     }
     pos = push_ascii(out, pos, b"taskmgr.exe")?;
-    out[pos] = 0;
-    Some(&out[..pos])
+    *out.get_mut(pos)? = 0;
+    out.get(..pos)
 }
 
 /// Builds `"<exe_path>" [extra_args]\0` in `out`, returning total length including NUL.
@@ -446,7 +448,7 @@ fn build_quoted_cmdline(exe_path: &[u16], extra_args: &[u16], out: &mut [u16]) -
         pos = push_ascii(out, pos, b" ")?;
         pos = push_u16s(out, pos, extra)?;
     }
-    out[pos] = 0;
+    *out.get_mut(pos)? = 0;
     Some(pos + 1)
 }
 
@@ -480,20 +482,20 @@ fn resolve_self_exe(buf: &mut [u16; PATH_CAP]) -> Option<&[u16]> {
     if len == 0 || len >= buf.len() - 1 {
         return None;
     }
-    buf[len] = 0;
-    Some(&buf[..len])
+    *buf.get_mut(len)? = 0;
+    buf.get(..len)
 }
 
 fn resolve_stock_taskmgr(buf: &mut [u16; PATH_CAP]) -> Option<&[u16]> {
     let mut sys_dir = [0u16; PATH_CAP];
     let len = unsafe { GetSystemDirectoryW(sys_dir.as_mut_ptr(), (sys_dir.len() - 1) as u32) } as usize;
     if len > 0 && len < sys_dir.len() - 1 {
-        build_stock_taskmgr_path(&sys_dir[..len], buf)
+        build_stock_taskmgr_path(sys_dir.get(..len)?, buf)
     } else {
         let fallback = b"C:\\Windows\\System32\\taskmgr.exe";
         let pos = push_ascii(buf, 0, fallback)?;
-        buf[pos] = 0;
-        Some(&buf[..pos])
+        *buf.get_mut(pos)? = 0;
+        buf.get(..pos)
     }
 }
 
@@ -510,17 +512,23 @@ fn try_launch_mactaskmgr(extra_args: &[u16]) -> bool {
     let Some(target_len) = build_sibling_mactaskmgr_path(self_exe, &mut target_buf).map(|s| s.len()) else {
         return false;
     };
+    let Some(target_slice) = target_buf.get(..target_len) else {
+        return false;
+    };
     // Guard against self-recursion if the shim binary was ever renamed to MacTaskMgr.exe.
-    if eq_u16_ascii_ci(self_exe, &target_buf[..target_len]) {
+    if eq_u16_ascii_ci(self_exe, target_slice) {
         return false;
     }
-    if !file_exists(&target_buf[..=target_len]) {
+    let Some(target_z) = target_buf.get(..=target_len) else {
+        return false;
+    };
+    if !file_exists(target_z) {
         return false;
     }
 
     let mut cmd_buf = [0u16; CMD_CAP];
-    if build_quoted_cmdline(&target_buf[..target_len], extra_args, &mut cmd_buf).is_none()
-        && build_quoted_cmdline(&target_buf[..target_len], &[], &mut cmd_buf).is_none()
+    if build_quoted_cmdline(target_slice, extra_args, &mut cmd_buf).is_none()
+        && build_quoted_cmdline(target_slice, &[], &mut cmd_buf).is_none()
     {
         return false;
     }
@@ -653,11 +661,14 @@ fn launch_stock_taskmgr_bypass(extra_args: &[u16], allow_elevation_fallback: boo
     let Some(stock_len) = resolve_stock_taskmgr(&mut stock_buf).map(|s| s.len()) else {
         return false;
     };
+    let Some(stock_slice) = stock_buf.get(..stock_len) else {
+        return false;
+    };
     let mut cmd_buf = [0u16; CMD_CAP];
     // Never lock the user out of Task Manager if passthrough args exceed CMD_CAP or contain NULs:
     // fall back cleanly to launching stock taskmgr.exe with no extra arguments.
-    if build_quoted_cmdline(&stock_buf[..stock_len], extra_args, &mut cmd_buf).is_none()
-        && build_quoted_cmdline(&stock_buf[..stock_len], &[], &mut cmd_buf).is_none()
+    if build_quoted_cmdline(stock_slice, extra_args, &mut cmd_buf).is_none()
+        && build_quoted_cmdline(stock_slice, &[], &mut cmd_buf).is_none()
     {
         return false;
     }
@@ -741,17 +752,23 @@ fn run_smoke_test() -> u32 {
     let Some(stock_len) = resolve_stock_taskmgr(&mut stock_buf).map(|s| s.len()) else {
         return 15;
     };
-    if !ends_with_ascii_ci(&stock_buf[..stock_len], b"\\taskmgr.exe") {
+    let Some(stock_slice) = stock_buf.get(..stock_len) else {
+        return 16;
+    };
+    if !ends_with_ascii_ci(stock_slice, b"\\taskmgr.exe") {
         return 16;
     }
-    if !file_exists(&stock_buf[..=stock_len]) {
+    let Some(stock_z) = stock_buf.get(..=stock_len) else {
+        return 17;
+    };
+    if !file_exists(stock_z) {
         return 17;
     }
 
     // 5. Verify quoted command line assembly and elevation fallback predicate
     let mut cmd_buf = [0u16; CMD_CAP];
     let sample_arg: [u16; 2] = [b'/' as u16, b'7' as u16];
-    if build_quoted_cmdline(&stock_buf[..stock_len], &sample_arg, &mut cmd_buf).is_none() {
+    if build_quoted_cmdline(stock_slice, &sample_arg, &mut cmd_buf).is_none() {
         return 18;
     }
     if !should_fallback_to_elevated_shim(false, ERROR_ELEVATION_REQUIRED, false)
@@ -1079,5 +1096,61 @@ mod tests {
         let mut cmd_buf = [0u16; CMD_CAP];
         let trailing_bs = to_u16(r"C:\Program Files\MacDock\");
         assert!(build_quoted_cmdline(&trailing_bs, &[], &mut cmd_buf).is_none());
+    }
+
+    #[test]
+    fn boundary_and_malformed_slices_never_panic() {
+        // Empty and whitespace-only inputs
+        assert_eq!(trim_leading_ws(&[]), &[]);
+        assert_eq!(trim_leading_ws(&to_u16("   \t  ")), &[]);
+        assert_eq!(split_first_token(&[]), (&[][..], &[][..]));
+        assert_eq!(split_first_token(&to_u16("   \t ")), (&[][..], &[][..]));
+
+        // Single opening quote / unclosed quoted token / empty quoted token
+        let single_quote = to_u16("\"");
+        assert_eq!(split_first_token(&single_quote), (&[][..], &[][..]));
+        let unclosed = to_u16("\"C:\\Program Files\\taskmgr.exe");
+        let (tok, rest) = split_first_token(&unclosed);
+        assert_eq!(from_u16(tok), r"C:\Program Files\taskmgr.exe");
+        assert!(rest.is_empty());
+
+        // basename_u16 on empty, no separator, and trailing separator
+        assert_eq!(basename_u16(&[]), &[]);
+        assert_eq!(from_u16(basename_u16(&to_u16("taskmgr.exe"))), "taskmgr.exe");
+        assert_eq!(basename_u16(&to_u16("C:\\Windows\\")), &[]);
+        assert_eq!(basename_u16(&to_u16("/")), &[]);
+
+        // ends_with_ascii_ci when suffix is longer than slice or empty
+        assert!(!ends_with_ascii_ci(&[], b"taskmgr.exe"));
+        assert!(!ends_with_ascii_ci(&to_u16("ab"), b"abc"));
+        assert!(ends_with_ascii_ci(&[], b""));
+
+        // push_u16s / push_ascii exact capacity, off-by-one overflow, and usize::MAX overflow
+        let mut exact = [0u16; 4]; // room for 3 units + NUL
+        assert_eq!(push_ascii(&mut exact, 0, b"abc"), Some(3));
+        assert_eq!(push_ascii(&mut exact, 0, b"abcd"), None); // no room for NUL
+        assert_eq!(push_ascii(&mut exact, usize::MAX, b"a"), None);
+        assert_eq!(push_u16s(&mut exact, 0, &[1, 2, 3]), Some(3));
+        assert_eq!(push_u16s(&mut exact, 0, &[1, 2, 3, 4]), None);
+        assert_eq!(push_u16s(&mut exact, usize::MAX, &[1]), None);
+        assert_eq!(push_ascii(&mut [], 0, b""), None);
+
+        // build_bypass_stock_args exact-fit vs off-by-one buffer
+        let exact_len = BYPASS_STOCK_FLAG.len() + 1; // flag + NUL
+        let mut exact_buf = vec![0u16; exact_len];
+        assert_eq!(build_bypass_stock_args(&[], &mut exact_buf), Some(exact_len));
+        let mut short_buf = vec![0u16; exact_len - 1];
+        assert!(build_bypass_stock_args(&[], &mut short_buf).is_none());
+
+        // build_sibling_mactaskmgr_path with no separator or tiny output buffer
+        let mut tiny = [0u16; 4];
+        assert!(build_sibling_mactaskmgr_path(&to_u16("shim.exe"), &mut tiny).is_none());
+        assert!(build_sibling_mactaskmgr_path(&to_u16(r"C:\MacDock\shim.exe"), &mut tiny).is_none());
+
+        // build_stock_taskmgr_path with trailing slash already present and tiny buffer
+        let mut stock_out = [0u16; PATH_CAP];
+        let s = build_stock_taskmgr_path(&to_u16(r"C:\Windows\System32\"), &mut stock_out).unwrap();
+        assert_eq!(from_u16(s), r"C:\Windows\System32\taskmgr.exe");
+        assert!(build_stock_taskmgr_path(&to_u16(r"C:\Windows\System32"), &mut tiny).is_none());
     }
 }

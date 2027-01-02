@@ -264,7 +264,8 @@ function Test-TaskMgrIfeoActive {
         } catch [System.Management.Automation.ItemNotFoundException] {
             continue
         }
-        $debugger = ([string]$item.Debugger).Trim().Trim('"')
+        $debuggerProp = $item.PSObject.Properties["Debugger"]
+        $debugger = if ($null -ne $debuggerProp) { ([string]$debuggerProp.Value).Trim().Trim('"') } else { "" }
         if (-not $debugger) { continue }
         if ($owned -notcontains $debugger) {
             Write-Warning "Skipping IFEO sync: another debugger owns $regPath."

@@ -11,10 +11,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Interface, PCWSTR, PWSTR};
+use windows::core::{w, Interface, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, COLORREF, HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
-    RECT, WPARAM,
+    RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetStockObject, InvalidateRect,
@@ -1443,6 +1443,59 @@ fn stop_running_apps() {
     }
 }
 
+/// Returns `true` iff `CoInitializeEx` incremented the thread's COM refcount and therefore
+/// requires a matching `CoUninitialize()` call (`S_OK` or `S_FALSE`).
+/// Never uninitializes on `RPC_E_CHANGED_MODE` or any other error `HRESULT`.
+#[inline]
+fn com_init_should_uninitialize(hr: HRESULT) -> bool {
+    hr == S_OK || hr == S_FALSE
+}
+
+#[must_use]
+struct ScopedComGuard<F: FnOnce()> {
+    uninit: Option<F>,
+}
+
+impl<F: FnOnce()> ScopedComGuard<F> {
+    fn from_hresult(hr: HRESULT, uninit: F) -> Self {
+        Self {
+            uninit: com_init_should_uninitialize(hr).then_some(uninit),
+        }
+    }
+
+    #[cfg(test)]
+    fn will_uninitialize(&self) -> bool {
+        self.uninit.is_some()
+    }
+}
+
+impl<F: FnOnce()> Drop for ScopedComGuard<F> {
+    fn drop(&mut self) {
+        if let Some(uninit) = self.uninit.take() {
+            uninit();
+        }
+    }
+}
+
+/// RAII STA COM apartment guard. Always declare BEFORE any COM interface (`IShellLinkW`,
+/// `IPersistFile`, `IFileOpenDialog`, `IShellItem`) so every COM object is released before
+/// `CoUninitialize()` executes.
+#[must_use]
+struct ComGuard {
+    _inner: ScopedComGuard<fn()>,
+}
+
+impl ComGuard {
+    fn init_sta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self {
+            _inner: ScopedComGuard::from_hresult(hr, || unsafe {
+                CoUninitialize();
+            }),
+        }
+    }
+}
+
 fn create_shortcut(
     lnk_path: &Path,
     target: &Path,
@@ -1457,6 +1510,7 @@ fn create_shortcut(
         ensure_not_reparse_point(parent)?;
     }
     ensure_not_reparse_point(lnk_path)?;
+    let _com = ComGuard::init_sta();
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| format!("创建 ShellLink 失败: {e}"))?;
@@ -2223,6 +2277,7 @@ fn get_edit_text(ctrl: HWND) -> String {
 }
 
 fn pick_folder_dialog(owner: HWND) -> Option<PathBuf> {
+    let _com = ComGuard::init_sta();
     unsafe {
         let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let opts = dlg.GetOptions().ok()?;
@@ -2938,106 +2993,103 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
 }
 
 fn main() {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
-    let args: Vec<String> = std::env::args().collect();
-    let silent_hint = args.iter().skip(1).any(|a| a == "--silent");
+    let (code, pending_self_delete) = {
+        let _com = ComGuard::init_sta();
+        let args: Vec<String> = std::env::args().collect();
+        let silent_hint = args.iter().skip(1).any(|a| a == "--silent");
 
-    let (code, pending_self_delete) = match parse_cli_args(&args) {
-        Err(err) => {
-            if !silent_hint {
-                msg_box(
-                    HWND::default(),
-                    &format!("命令行参数错误：\n{err}"),
-                    "参数错误",
-                    MB_OK | MB_ICONERROR,
-                );
-            }
-            (2, None)
-        }
-        Ok(CliCommand::Gui) => run_gui(),
-        Ok(CliCommand::Uninstall {
-            explicit_dir,
-            silent,
-            no_reg,
-        }) => {
-            let proceed = if silent {
-                true
-            } else {
-                msg_box(
-                    HWND::default(),
-                    "确定要卸载 MacDock 并恢复 Windows 11 原生任务栏吗？",
-                    "卸载 MacDock",
-                    MB_YESNO | MB_ICONQUESTION,
-                ) == 6
-            };
-            if proceed {
-                match perform_uninstall(explicit_dir, !no_reg) {
-                    Ok(plan) => {
-                        if !silent {
-                            msg_box(
-                                HWND::default(),
-                                "MacDock 已成功卸载，Windows 11 原生任务栏已恢复。",
-                                "卸载完成",
-                                MB_OK | MB_ICONINFORMATION,
-                            );
-                        }
-                        (0, plan)
-                    }
-                    Err(e) => {
-                        if !silent {
-                            msg_box(HWND::default(), &format!("卸载失败：\n{e}"), "卸载错误", MB_OK | MB_ICONERROR);
-                        }
-                        (1, None)
-                    }
+        match parse_cli_args(&args) {
+            Err(err) => {
+                if !silent_hint {
+                    msg_box(
+                        HWND::default(),
+                        &format!("命令行参数错误：\n{err}"),
+                        "参数错误",
+                        MB_OK | MB_ICONERROR,
+                    );
                 }
-            } else {
-                (0, None)
+                (2, None)
             }
-        }
-        Ok(CliCommand::Install {
-            explicit_dir,
-            silent,
-            no_reg,
-            desktop_shortcut,
-            startmenu_shortcuts,
-            autostart,
-            launch_after,
-        }) => {
-            let opts = InstallOpts {
-                dir: explicit_dir.unwrap_or_else(default_install_dir),
+            Ok(CliCommand::Gui) => run_gui(),
+            Ok(CliCommand::Uninstall {
+                explicit_dir,
+                silent,
+                no_reg,
+            }) => {
+                let proceed = if silent {
+                    true
+                } else {
+                    msg_box(
+                        HWND::default(),
+                        "确定要卸载 MacDock 并恢复 Windows 11 原生任务栏吗？",
+                        "卸载 MacDock",
+                        MB_YESNO | MB_ICONQUESTION,
+                    ) == 6
+                };
+                if proceed {
+                    match perform_uninstall(explicit_dir, !no_reg) {
+                        Ok(plan) => {
+                            if !silent {
+                                msg_box(
+                                    HWND::default(),
+                                    "MacDock 已成功卸载，Windows 11 原生任务栏已恢复。",
+                                    "卸载完成",
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                            (0, plan)
+                        }
+                        Err(e) => {
+                            if !silent {
+                                msg_box(HWND::default(), &format!("卸载失败：\n{e}"), "卸载错误", MB_OK | MB_ICONERROR);
+                            }
+                            (1, None)
+                        }
+                    }
+                } else {
+                    (0, None)
+                }
+            }
+            Ok(CliCommand::Install {
+                explicit_dir,
+                silent,
+                no_reg,
                 desktop_shortcut,
                 startmenu_shortcuts,
                 autostart,
                 launch_after,
-                register_windows: !no_reg,
-            };
-            match perform_install(&opts) {
-                Ok(()) => {
-                    if !silent {
-                        msg_box(
-                            HWND::default(),
-                            &format!("MacDock v{APP_VERSION} 已安装到：\n{}", opts.dir.display()),
-                            "安装完成",
-                            MB_OK | MB_ICONINFORMATION,
-                        );
+            }) => {
+                let opts = InstallOpts {
+                    dir: explicit_dir.unwrap_or_else(default_install_dir),
+                    desktop_shortcut,
+                    startmenu_shortcuts,
+                    autostart,
+                    launch_after,
+                    register_windows: !no_reg,
+                };
+                match perform_install(&opts) {
+                    Ok(()) => {
+                        if !silent {
+                            msg_box(
+                                HWND::default(),
+                                &format!("MacDock v{APP_VERSION} 已安装到：\n{}", opts.dir.display()),
+                                "安装完成",
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        }
+                        (0, None)
                     }
-                    (0, None)
-                }
-                Err(e) => {
-                    if !silent {
-                        msg_box(HWND::default(), &format!("安装失败：\n{e}"), "安装错误", MB_OK | MB_ICONERROR);
+                    Err(e) => {
+                        if !silent {
+                            msg_box(HWND::default(), &format!("安装失败：\n{e}"), "安装错误", MB_OK | MB_ICONERROR);
+                        }
+                        (1, None)
                     }
-                    (1, None)
                 }
             }
         }
     };
 
-    unsafe {
-        CoUninitialize();
-    }
     if let Some(plan) = pending_self_delete {
         plan.execute();
     }
@@ -3843,5 +3895,75 @@ mod tests {
         pe[60..64].copy_from_slice(&64u32.to_le_bytes());
         pe[64..68].copy_from_slice(b"PE\0\0");
         assert!(verify_payload_binary("MacDock.exe", &pe, true).is_ok());
+    }
+
+    #[test]
+    fn com_guard_uninitializes_only_on_s_ok_or_s_false_and_after_com_objects_drop() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        assert!(com_init_should_uninitialize(S_OK));
+        assert!(com_init_should_uninitialize(S_FALSE));
+        assert!(!com_init_should_uninitialize(RPC_E_CHANGED_MODE));
+        assert!(!com_init_should_uninitialize(HRESULT(0x8007_000Eu32 as i32))); // E_OUTOFMEMORY
+
+        // S_OK: calls uninit exactly once on drop
+        let s_ok_calls = Rc::new(RefCell::new(0usize));
+        {
+            let calls = Rc::clone(&s_ok_calls);
+            let guard = ScopedComGuard::from_hresult(S_OK, move || *calls.borrow_mut() += 1);
+            assert!(guard.will_uninitialize());
+        }
+        assert_eq!(*s_ok_calls.borrow(), 1);
+
+        // S_FALSE: calls uninit exactly once on drop (matching incremented refcount)
+        let s_false_calls = Rc::new(RefCell::new(0usize));
+        {
+            let calls = Rc::clone(&s_false_calls);
+            let guard = ScopedComGuard::from_hresult(S_FALSE, move || *calls.borrow_mut() += 1);
+            assert!(guard.will_uninitialize());
+        }
+        assert_eq!(*s_false_calls.borrow(), 1);
+
+        // RPC_E_CHANGED_MODE: NEVER calls CoUninitialize
+        let changed_mode_calls = Rc::new(RefCell::new(0usize));
+        {
+            let calls = Rc::clone(&changed_mode_calls);
+            let guard =
+                ScopedComGuard::from_hresult(RPC_E_CHANGED_MODE, move || *calls.borrow_mut() += 1);
+            assert!(!guard.will_uninitialize());
+        }
+        assert_eq!(*changed_mode_calls.borrow(), 0);
+
+        // Verify COM objects created inside the guard scope drop strictly BEFORE CoUninitialize
+        struct MockComObject {
+            label: &'static str,
+            log: Rc<RefCell<Vec<&'static str>>>,
+        }
+        impl Drop for MockComObject {
+            fn drop(&mut self) {
+                self.log.borrow_mut().push(self.label);
+            }
+        }
+
+        let drop_log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+        {
+            let log_com = Rc::clone(&drop_log);
+            let _com = ScopedComGuard::from_hresult(S_OK, move || {
+                log_com.borrow_mut().push("CoUninitialize");
+            });
+            let _shell_link = MockComObject {
+                label: "IShellLinkW",
+                log: Rc::clone(&drop_log),
+            };
+            let _persist_file = MockComObject {
+                label: "IPersistFile",
+                log: Rc::clone(&drop_log),
+            };
+        }
+        assert_eq!(
+            *drop_log.borrow(),
+            vec!["IPersistFile", "IShellLinkW", "CoUninitialize"]
+        );
     }
 }
