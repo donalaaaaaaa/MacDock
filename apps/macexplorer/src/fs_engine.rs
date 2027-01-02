@@ -15,7 +15,7 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
@@ -1295,27 +1295,122 @@ pub(crate) fn breadcrumbs(loc: &Location) -> Vec<(String, Location)> {
     crumbs
 }
 
+/// Maximum concurrent `DirWatcher` worker threads allowed at once (prevents thread accumulation
+/// if rapid folder/tab switching occurs across slow or unresponsive drives).
+const MAX_CONCURRENT_WATCHERS: usize = 4;
+static ACTIVE_WATCHER_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Atomically acquire a watcher slot if `counter < max`.
+fn try_acquire_watcher_slot(counter: &AtomicUsize, max: usize) -> bool {
+    let mut cur = counter.load(AtomicOrdering::Acquire);
+    while cur < max {
+        match counter.compare_exchange_weak(
+            cur,
+            cur + 1,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
+/// RAII guard that releases a watcher thread slot on worker exit or spawn failure.
+struct WatcherSlotGuard(&'static AtomicUsize);
+
+impl WatcherSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        if try_acquire_watcher_slot(&ACTIVE_WATCHER_THREADS, MAX_CONCURRENT_WATCHERS) {
+            Some(Self(&ACTIVE_WATCHER_THREADS))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for WatcherSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::AcqRel);
+    }
+}
+
+/// Reference-countable RAII wrapper for a Win32 manual-reset event `HANDLE`.
+/// Shared via `Arc` between `DirWatcher` and its worker thread so `Drop` can signal and detach
+/// without blocking the UI thread or causing a handle use-after-close.
+struct EventHandle(isize);
+
+impl EventHandle {
+    fn raw(&self) -> HANDLE {
+        HANDLE(self.0 as *mut c_void)
+    }
+
+    fn signal(&self) {
+        let h = self.raw();
+        if !h.0.is_null() {
+            unsafe {
+                let _ = SetEvent(h);
+            }
+        }
+    }
+}
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        let h = self.raw();
+        if !h.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverlappedWatchOutcome {
+    Notify,
+    Stop,
+}
+
+/// Classify the result of `GetOverlappedResult` for `ReadDirectoryChangesW`.
+/// On buffer overflow Windows may signal either `Ok(())` (with 0 bytes) or `ERROR_NOTIFY_ENUM_DIR`;
+/// both should trigger a refresh, while fatal errors (e.g. deleted/unmounted directory) stop watching.
+fn classify_overlapped_watch_result(res: &windows::core::Result<()>) -> OverlappedWatchOutcome {
+    match res {
+        Ok(()) => OverlappedWatchOutcome::Notify,
+        Err(e) if e.code() == ERROR_NOTIFY_ENUM_DIR.to_hresult() => OverlappedWatchOutcome::Notify,
+        Err(_) => OverlappedWatchOutcome::Stop,
+    }
+}
+
 /// Background live directory watcher using overlapped `ReadDirectoryChangesW` with clean instant cancellation.
 pub(crate) struct DirWatcher {
     stop_flag: Arc<AtomicBool>,
-    stop_event: isize,
+    stop_event: Arc<EventHandle>,
     worker: Option<JoinHandle<()>>,
     pub(crate) watched_dir: PathBuf,
 }
 
 impl DirWatcher {
     pub(crate) fn start(dir: PathBuf, notify_hwnd: HWND, notify_msg: u32) -> Option<Self> {
-        let stop_event = unsafe { CreateEventW(None, true, false, None).ok()? };
+        let slot_guard = WatcherSlotGuard::try_acquire()?;
+        let stop_event_raw = unsafe { CreateEventW(None, true, false, None).ok()? };
+        let stop_event = Arc::new(EventHandle(stop_event_raw.0 as isize));
+        let stop_event_bg = stop_event.clone();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_bg = stop_flag.clone();
-        let stop_ev_raw = stop_event.0 as isize;
         let hwnd_raw = notify_hwnd.0 as isize;
         let dir_bg = dir.clone();
 
         let worker = thread::Builder::new()
             .name("macexplorer-watch".into())
             .spawn(move || unsafe {
-                let wdir = wide_z(&dir_bg.to_string_lossy());
+                let _slot_guard = slot_guard;
+                if stop_flag_bg.load(AtomicOrdering::Acquire) {
+                    return;
+                }
+                let wdir = win32_long_path_wide_z(&dir_bg.to_string_lossy());
                 let Ok(dir_h) = CreateFileW(
                     PCWSTR(wdir.as_ptr()),
                     FILE_LIST_DIRECTORY.0,
@@ -1330,13 +1425,17 @@ impl DirWatcher {
                 if dir_h == INVALID_HANDLE_VALUE || dir_h.0.is_null() {
                     return;
                 }
+                if stop_flag_bg.load(AtomicOrdering::Acquire) {
+                    let _ = CloseHandle(dir_h);
+                    return;
+                }
                 let Ok(io_ev) = CreateEventW(None, true, false, None) else {
                     let _ = CloseHandle(dir_h);
                     return;
                 };
 
                 let mut buf = [0u8; 16384];
-                let stop_h = HANDLE(stop_ev_raw as *mut c_void);
+                let stop_h = stop_event_bg.raw();
                 let filter = FILE_NOTIFY_CHANGE_FILE_NAME
                     | FILE_NOTIFY_CHANGE_DIR_NAME
                     | FILE_NOTIFY_CHANGE_SIZE
@@ -1388,39 +1487,31 @@ impl DirWatcher {
                     }
                     let mut bytes = 0u32;
                     let ov_res = GetOverlappedResult(dir_h, &ov, &mut bytes, false);
-                    // On buffer overflow, Windows signals either `Ok(())` with `bytes == 0`
-                    // or `ERROR_NOTIFY_ENUM_DIR`; still post a refresh so updates are never dropped.
-                    let should_notify = match ov_res {
-                        Ok(()) => true,
-                        Err(ref e) if e.code() == ERROR_NOTIFY_ENUM_DIR.to_hresult() => true,
-                        Err(_) => false,
-                    };
-                    if should_notify && !stop_flag_bg.load(AtomicOrdering::Acquire) {
-                        let target = HWND(hwnd_raw as *mut c_void);
-                        if !target.0.is_null() {
-                            let _ = PostMessageW(target, notify_msg, WPARAM(0), LPARAM(0));
+                    match classify_overlapped_watch_result(&ov_res) {
+                        OverlappedWatchOutcome::Notify => {
+                            if !stop_flag_bg.load(AtomicOrdering::Acquire) {
+                                let target = HWND(hwnd_raw as *mut c_void);
+                                if !target.0.is_null() {
+                                    let _ = PostMessageW(target, notify_msg, WPARAM(0), LPARAM(0));
+                                }
+                                // Coalesce burst writes briefly while remaining instantly cancellable on drop.
+                                if WaitForSingleObject(stop_h, 120) == WAIT_OBJECT_0 {
+                                    break;
+                                }
+                            }
                         }
-                        // Coalesce burst writes briefly while remaining instantly cancellable on drop.
-                        if WaitForSingleObject(stop_h, 120) == WAIT_OBJECT_0 {
-                            break;
-                        }
+                        OverlappedWatchOutcome::Stop => break,
                     }
                 }
 
                 let _ = CloseHandle(io_ev);
                 let _ = CloseHandle(dir_h);
-            });
-
-        let Ok(worker) = worker else {
-            unsafe {
-                let _ = CloseHandle(stop_event);
-            }
-            return None;
-        };
+            })
+            .ok()?;
 
         Some(Self {
             stop_flag,
-            stop_event: stop_ev_raw,
+            stop_event,
             worker: Some(worker),
             watched_dir: dir,
         })
@@ -1430,19 +1521,13 @@ impl DirWatcher {
 impl Drop for DirWatcher {
     fn drop(&mut self) {
         self.stop_flag.store(true, AtomicOrdering::Release);
-        unsafe {
-            let h = HANDLE(self.stop_event as *mut c_void);
-            if !h.0.is_null() {
-                let _ = SetEvent(h);
-            }
-        }
+        self.stop_event.signal();
         if let Some(j) = self.worker.take() {
-            let _ = j.join();
-        }
-        unsafe {
-            let h = HANDLE(self.stop_event as *mut c_void);
-            if !h.0.is_null() {
-                let _ = CloseHandle(h);
+            // Never block the UI thread waiting on a stalled drive or exit shutdown:
+            // join immediately only if already finished; otherwise detach cleanly while
+            // the worker retains its Arc<EventHandle> and WatcherSlotGuard until exit.
+            if j.is_finished() {
+                let _ = j.join();
             }
         }
     }
@@ -3626,5 +3711,41 @@ mod tests {
         let _ = resolve_user_location("%%");
         let _ = resolve_user_location("%未闭合变量🎉");
         assert_eq!(resolve_user_location(r"\\attacker\share\中文"), None);
+    }
+
+    #[test]
+    fn dir_watcher_slot_cap_and_overlapped_result_transitions() {
+        // Bounded watcher slot acquisition prevents unbounded thread accumulation on rapid switches
+        let counter = AtomicUsize::new(0);
+        for expected in 1..=MAX_CONCURRENT_WATCHERS {
+            assert!(try_acquire_watcher_slot(&counter, MAX_CONCURRENT_WATCHERS));
+            assert_eq!(counter.load(AtomicOrdering::Acquire), expected);
+        }
+        // Further acquisitions are rejected once cap is reached
+        assert!(!try_acquire_watcher_slot(&counter, MAX_CONCURRENT_WATCHERS));
+        assert_eq!(counter.load(AtomicOrdering::Acquire), MAX_CONCURRENT_WATCHERS);
+
+        // Releasing one slot allows a subsequent acquisition
+        counter.fetch_sub(1, AtomicOrdering::AcqRel);
+        assert!(try_acquire_watcher_slot(&counter, MAX_CONCURRENT_WATCHERS));
+        assert_eq!(counter.load(AtomicOrdering::Acquire), MAX_CONCURRENT_WATCHERS);
+
+        // Overlapped watch result classification
+        assert_eq!(
+            classify_overlapped_watch_result(&Ok(())),
+            OverlappedWatchOutcome::Notify
+        );
+        let overflow_err: windows::core::Result<()> =
+            Err(windows::core::Error::from(ERROR_NOTIFY_ENUM_DIR.to_hresult()));
+        assert_eq!(
+            classify_overlapped_watch_result(&overflow_err),
+            OverlappedWatchOutcome::Notify
+        );
+        let fatal_err: windows::core::Result<()> =
+            Err(windows::core::Error::from(ERROR_PATH_NOT_FOUND.to_hresult()));
+        assert_eq!(
+            classify_overlapped_watch_result(&fatal_err),
+            OverlappedWatchOutcome::Stop
+        );
     }
 }
