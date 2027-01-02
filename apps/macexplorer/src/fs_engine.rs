@@ -21,17 +21,19 @@ use std::thread::{self, JoinHandle};
 
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GlobalFree, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, FILETIME, HANDLE, HGLOBAL, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, SYSTEMTIME, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, GlobalFree, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, ERROR_PATH_NOT_FOUND,
+    FILETIME, HANDLE, HGLOBAL, HWND, INVALID_HANDLE_VALUE, LPARAM, SYSTEMTIME, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FileTimeToLocalFileTime, FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic,
-    FindExSearchNameMatch, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDriveStringsW, GetVolumeInformationW,
-    MoveFileW, ReadDirectoryChangesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, WIN32_FIND_DATAW,
+    CreateFileW, DeleteFileW, FileTimeToLocalFileTime, FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic,
+    FindExSearchNameMatch, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetLogicalDriveStringsW,
+    GetVolumeInformationW, MoveFileW, ReadDirectoryChangesW, RemoveDirectoryW, SetFileAttributesW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
@@ -223,7 +225,7 @@ pub struct FileClipboard {
     pub paths: Vec<PathBuf>,
 }
 
-fn wide_z(s: &str) -> Vec<u16> {
+pub(crate) fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
@@ -253,10 +255,22 @@ pub fn normalize_dir_path(p: &Path) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
-/// Strict bounds for pure-Rust ZIP central directory preview to prevent OOM/hang on crafted archives.
+/// Strict bounds for pure-Rust ZIP central directory preview & extraction to prevent OOM/zip-bomb DoS.
 pub const MAX_ZIP_PREVIEW_ENTRIES: usize = 10_000;
 pub const MAX_ZIP_CENTRAL_DIR_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ZIP_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Maximum number of entries allowed during ZIP extraction.
+pub const MAX_ZIP_EXTRACT_ENTRIES: usize = 10_000;
+/// Maximum uncompressed size allowed for a single extracted ZIP entry (512 MiB).
+pub const MAX_ZIP_EXTRACT_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum total uncompressed size across all entries in a single ZIP extraction (2 GiB).
+pub const MAX_ZIP_EXTRACT_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum allowed uncompressed/compressed ratio for entries >= `ZIP_RATIO_CHECK_MIN_UNCOMP_BYTES`.
+pub const MAX_ZIP_COMPRESSION_RATIO: u64 = 100;
+/// Minimum uncompressed entry size before enforcing the compression ratio cap (1 MiB).
+pub const ZIP_RATIO_CHECK_MIN_UNCOMP_BYTES: u64 = 1024 * 1024;
+/// Maximum `.lnk` shortcut file size inspected for remote/UNC targets (256 KiB).
+pub const MAX_LNK_INSPECT_BYTES: usize = 256 * 1024;
 
 /// Returns `true` for remote UNC paths (`\\server\share`, `//server/share`) and Win32/NT device paths
 /// (`\\?\...`, `\\.\...`, `\??\...`) that could trigger involuntary SMB/NTLM authentication or device probing.
@@ -279,6 +293,163 @@ pub fn is_unc_or_device_str(raw: &str) -> bool {
 /// Returns `true` if `path` is a remote UNC or Win32/NT device path.
 pub fn is_unc_or_device_path(path: &Path) -> bool {
     is_unc_or_device_str(&path.to_string_lossy())
+}
+
+fn contains_ascii_ci_bytes(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    for i in 0..=(haystack.len() - needle_lower.len()) {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i + 1..i + needle_lower.len()]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_utf16le_ci_ascii(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let need_bytes = needle_lower.len() * 2;
+    if need_bytes == 0 || need_bytes > haystack.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    for i in 0..=(haystack.len() - need_bytes) {
+        if haystack[i].to_ascii_lowercase() == first && haystack[i + 1] == 0 {
+            let mut matched = true;
+            for (k, &n) in needle_lower.iter().enumerate().skip(1) {
+                let off = i + k * 2;
+                if haystack[off].to_ascii_lowercase() != n || haystack[off + 1] != 0 {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_unc_host_start_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'?' | b'[' | b'_')
+}
+
+fn payload_has_unc_or_remote_uri(payload: &[u8]) -> bool {
+    // Check explicit remote URI schemes and NT device prefix in both ASCII and UTF-16LE.
+    for pat in [
+        &b"\\??\\"[..],
+        &b"/??/"[..],
+        &b"http://"[..],
+        &b"https://"[..],
+        &b"file://"[..],
+        &b"dav://"[..],
+        &b"ftp://"[..],
+    ] {
+        if contains_ascii_ci_bytes(payload, pat) || contains_utf16le_ci_ascii(payload, pat) {
+            return true;
+        }
+    }
+    // Check UNC / Win32 device prefixes (`\\host`, `//host`, `\\?\`, `\\.\`) in ASCII.
+    for w in payload.windows(3) {
+        if ((w[0] == b'\\' && w[1] == b'\\') || (w[0] == b'/' && w[1] == b'/')) && is_unc_host_start_byte(w[2]) {
+            return true;
+        }
+    }
+    // Check UNC / Win32 device prefixes in UTF-16LE (6 bytes: slash, 0, slash, 0, host_char, 0).
+    for w in payload.windows(6) {
+        if w[1] == 0
+            && w[3] == 0
+            && w[5] == 0
+            && ((w[0] == b'\\' && w[2] == b'\\') || (w[0] == b'/' && w[2] == b'/'))
+            && is_unc_host_start_byte(w[4])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspect raw `.lnk` (MS-SHLLINK) bytes without invoking Windows Shell/COM.
+/// Returns `true` if the shortcut is malformed/oversized or references any UNC, network share,
+/// device path, or remote URI that could trigger outbound SMB/NTLM authentication.
+pub fn lnk_bytes_reference_remote_path(bytes: &[u8]) -> bool {
+    // MS-SHLLINK fixed header is 76 bytes: HeaderSize == 0x4C + ShellLink CLSID.
+    const LNK_HEADER_SIZE: usize = 76;
+    const LNK_CLSID: [u8; 16] = [
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+    ];
+    if bytes.len() < LNK_HEADER_SIZE || bytes.len() > MAX_LNK_INSPECT_BYTES {
+        return true;
+    }
+    let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if header_size != LNK_HEADER_SIZE as u32 || bytes[4..20] != LNK_CLSID {
+        return true;
+    }
+    let link_flags = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let mut off = LNK_HEADER_SIZE;
+
+    // HasLinkTargetIDList (0x01)
+    if (link_flags & 0x01) != 0 {
+        if off + 2 > bytes.len() {
+            return true;
+        }
+        let idlist_size = u16::from_le_bytes([bytes[off], bytes[off + 1]]) as usize;
+        let Some(next) = off.checked_add(2).and_then(|v| v.checked_add(idlist_size)) else {
+            return true;
+        };
+        if next > bytes.len() {
+            return true;
+        }
+        off = next;
+    }
+
+    // HasLinkInfo (0x02): check CommonNetworkRelativeLinkAndPathSuffix (bit 1 = 0x02)
+    if (link_flags & 0x02) != 0 {
+        if off + 12 > bytes.len() {
+            return true;
+        }
+        let link_info_size = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
+        let link_info_flags = u32::from_le_bytes([bytes[off + 8], bytes[off + 9], bytes[off + 10], bytes[off + 11]]);
+        if link_info_size < 12 || off.checked_add(link_info_size).is_none_or(|end| end > bytes.len()) {
+            return true;
+        }
+        if (link_info_flags & 0x02) != 0 {
+            return true;
+        }
+    }
+
+    // Scan everything after the fixed 76-byte header for UNC/device/remote URI patterns
+    // (covers LinkTargetIDList, LinkInfo, StringData IconLocation/WorkingDir, and ExtraData blocks).
+    payload_has_unc_or_remote_uri(&bytes[LNK_HEADER_SIZE..])
+}
+
+/// Returns `true` only if `path` is a regular local `.lnk` file (not UNC/device, not a reparse point)
+/// whose binary Shell Link payload does not reference remote/UNC/network paths.
+pub fn is_safe_local_lnk(path: &Path) -> bool {
+    if is_unc_or_device_path(path) || has_control_chars(path) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file()
+        || (meta.file_attributes() & FILE_ATTR_REPARSE_POINT) != 0
+        || meta.len() == 0
+        || meta.len() > MAX_LNK_INSPECT_BYTES as u64
+    {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    !lnk_bytes_reference_remote_path(&bytes)
 }
 
 /// Parse user-entered path text into a `Location` (supports `%USERPROFILE%`, `~`, `此电脑`, `回收站`, drive letters, dirs, `.zip`).
@@ -684,12 +855,52 @@ pub fn is_zip_symlink_or_special(version_made_by_os: u8, external_attrs: u32) ->
     false
 }
 
-/// Pure-Rust zero-dependency ZIP central directory reader for instant archive preview.
-pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
-    scan_zip_central_directory(zip_path).map(|(entries, _)| entries)
+/// Validate per-entry and cumulative uncompressed size + compression ratio limits (zip-bomb DoS guard).
+pub fn validate_zip_entry_sizes(
+    comp_size: u64,
+    uncomp_size: u64,
+    total_uncomp: &mut u64,
+) -> Result<(), String> {
+    if comp_size == 0 && uncomp_size > 0 {
+        return Err("压缩包包含异常零压缩体积条目（疑似压缩炸弹），已中止解压".to_string());
+    }
+    if uncomp_size > MAX_ZIP_EXTRACT_ENTRY_BYTES {
+        return Err("压缩包单个条目解压体积超限，已中止解压".to_string());
+    }
+    if uncomp_size >= ZIP_RATIO_CHECK_MIN_UNCOMP_BYTES && uncomp_size / comp_size > MAX_ZIP_COMPRESSION_RATIO {
+        return Err("压缩包压缩比异常（疑似压缩炸弹），已中止解压".to_string());
+    }
+    let Some(next_total) = total_uncomp.checked_add(uncomp_size) else {
+        return Err("压缩包总解压体积溢出，已中止解压".to_string());
+    };
+    if next_total > MAX_ZIP_EXTRACT_TOTAL_BYTES {
+        return Err("压缩包总解压体积超限，已中止解压".to_string());
+    }
+    *total_uncomp = next_total;
+    Ok(())
 }
 
-fn scan_zip_central_directory(zip_path: &Path) -> Result<(Vec<FsEntry>, bool), String> {
+/// Pure-Rust zero-dependency ZIP central directory reader for instant archive preview.
+pub fn enumerate_zip_entries(zip_path: &Path) -> Result<Vec<FsEntry>, String> {
+    scan_zip_central_directory(zip_path, false).map(|(entries, _)| entries)
+}
+
+/// Strict pre-extraction ZIP validation: rejects TAR-ZIP polyglots, truncated/malformed CD records,
+/// LFH/CD mismatches, symlinks/special files, zip-slip paths, and zip-bomb size/count/ratio bombs.
+pub fn validate_zip_archive_for_extract(zip_path: &Path) -> Result<(), String> {
+    let (entries, has_symlink_or_special) = scan_zip_central_directory(zip_path, true)?;
+    if has_symlink_or_special {
+        return Err("压缩包包含符号链接或特殊文件条目，已中止解压".to_string());
+    }
+    if entries.len() > MAX_ZIP_EXTRACT_ENTRIES {
+        return Err("压缩包条目过多，无法完成安全预检，请使用外部程序解压".to_string());
+    }
+    let entry_names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    validate_zip_extract_safe(&entry_names)?;
+    Ok(())
+}
+
+fn scan_zip_central_directory(zip_path: &Path, strict_extract: bool) -> Result<(Vec<FsEntry>, bool), String> {
     if is_unc_or_device_path(zip_path) {
         return Err("已阻止访问远程 UNC 或设备路径".to_string());
     }
@@ -701,6 +912,10 @@ fn scan_zip_central_directory(zip_path: &Path) -> Result<(Vec<FsEntry>, bool), S
     if file_len > MAX_ZIP_FILE_BYTES {
         return Err("ZIP 文件过大，请使用外部程序打开".to_string());
     }
+
+    // Read leading 4 bytes at offset 0 to guard against offset-0 TAR-ZIP polyglots and non-ZIP stubs.
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).map_err(|e| e.to_string())?;
 
     let tail_len = file_len.min(65_557) as usize;
     file.seek(SeekFrom::End(-(tail_len as i64)))
@@ -720,32 +935,75 @@ fn scan_zip_central_directory(zip_path: &Path) -> Result<(Vec<FsEntry>, bool), S
         }
     }
     let eocd = eocd_pos.ok_or_else(|| "未找到 ZIP 目录索引（可能为分卷或非标准格式）".to_string())?;
+    let disk_num = u16::from_le_bytes([tail[eocd + 4], tail[eocd + 5]]);
+    let cd_disk = u16::from_le_bytes([tail[eocd + 6], tail[eocd + 7]]);
+    let disk_entries = u16::from_le_bytes([tail[eocd + 8], tail[eocd + 9]]);
     let total_entries = u16::from_le_bytes([tail[eocd + 10], tail[eocd + 11]]);
     let cd_size = u32::from_le_bytes([tail[eocd + 12], tail[eocd + 13], tail[eocd + 14], tail[eocd + 15]]) as usize;
     let cd_offset = u32::from_le_bytes([tail[eocd + 16], tail[eocd + 17], tail[eocd + 18], tail[eocd + 19]]) as u64;
-    if total_entries == 0xFFFF || cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
+
+    if disk_num != 0 || cd_disk != 0 || disk_entries != total_entries {
+        return Err("不支持分卷或多磁盘 ZIP 压缩包".to_string());
+    }
+    let has_zip64_locator = eocd >= 20 && tail[eocd - 20..eocd - 16] == [0x50, 0x4b, 0x06, 0x07];
+    if has_zip64_locator || total_entries == 0xFFFF || cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF {
         return Err("ZIP64 压缩包暂请使用外部程序打开".to_string());
+    }
+    if strict_extract && (total_entries as usize) > MAX_ZIP_EXTRACT_ENTRIES {
+        return Err("压缩包条目过多，无法完成安全预检，请使用外部程序解压".to_string());
     }
     if cd_size > MAX_ZIP_CENTRAL_DIR_BYTES {
         return Err("ZIP 目录索引过大，请使用外部程序打开".to_string());
     }
-    if cd_offset.saturating_add(cd_size as u64) > file_len {
+    let eocd_file_offset = file_len - tail_len as u64 + eocd as u64;
+    if cd_offset.saturating_add(cd_size as u64) > eocd_file_offset {
         return Err("ZIP 目录索引越界".to_string());
+    }
+
+    // Reject offset-0 TAR-ZIP polyglots and arbitrary prepended payloads:
+    // any archive with data before CD (or any non-empty archive in strict extract mode) must begin with PK\x03\x04.
+    let is_empty_zip = total_entries == 0 && cd_size == 0 && cd_offset == 0;
+    if strict_extract {
+        if is_empty_zip {
+            if magic != [0x50, 0x4b, 0x05, 0x06] {
+                return Err("无效的空 ZIP 文件头（疑似伪装或多格式文件）".to_string());
+            }
+        } else if magic != [0x50, 0x4b, 0x03, 0x04] {
+            return Err("ZIP 文件头无效（已阻止 TAR-ZIP 多格式伪装文件）".to_string());
+        }
+    } else if cd_offset > 0 && magic != [0x50, 0x4b, 0x03, 0x04] {
+        return Err("ZIP 文件头无效（已阻止非标准或多格式文件）".to_string());
     }
 
     file.seek(SeekFrom::Start(cd_offset)).map_err(|e| e.to_string())?;
     let mut cd = vec![0u8; cd_size];
     file.read_exact(&mut cd).map_err(|e| e.to_string())?;
 
-    let mut entries = Vec::with_capacity((total_entries as usize).min(MAX_ZIP_PREVIEW_ENTRIES).min(1024));
+    let cap = if strict_extract {
+        (total_entries as usize).min(MAX_ZIP_EXTRACT_ENTRIES)
+    } else {
+        (total_entries as usize).min(MAX_ZIP_PREVIEW_ENTRIES)
+    };
+    let mut entries = Vec::with_capacity(cap.min(1024));
     let mut has_symlink_or_special = false;
+    let mut total_uncomp: u64 = 0;
     let mut pos = 0usize;
-    while pos + 46 <= cd.len() && entries.len() < MAX_ZIP_PREVIEW_ENTRIES {
+    let entry_limit = if strict_extract {
+        MAX_ZIP_EXTRACT_ENTRIES
+    } else {
+        MAX_ZIP_PREVIEW_ENTRIES
+    };
+
+    while pos < cd.len() && entries.len() < entry_limit {
+        if pos + 46 > cd.len() {
+            return Err("ZIP 目录索引截断或损坏".to_string());
+        }
         if cd[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
-            break;
+            return Err("ZIP 目录索引签名损坏".to_string());
         }
         let version_made_by_os = cd[pos + 5];
         let gp_flags = u16::from_le_bytes([cd[pos + 8], cd[pos + 9]]);
+        let comp_method = u16::from_le_bytes([cd[pos + 10], cd[pos + 11]]);
         let mod_time = u16::from_le_bytes([cd[pos + 12], cd[pos + 13]]);
         let mod_date = u16::from_le_bytes([cd[pos + 14], cd[pos + 15]]);
         let comp_size = u32::from_le_bytes([cd[pos + 20], cd[pos + 21], cd[pos + 22], cd[pos + 23]]) as u64;
@@ -754,18 +1012,70 @@ fn scan_zip_central_directory(zip_path: &Path) -> Result<(Vec<FsEntry>, bool), S
         let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
         let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
         let external_attrs = u32::from_le_bytes([cd[pos + 38], cd[pos + 39], cd[pos + 40], cd[pos + 41]]);
+        let local_header_offset = u32::from_le_bytes([cd[pos + 42], cd[pos + 43], cd[pos + 44], cd[pos + 45]]) as u64;
+
         if is_zip_symlink_or_special(version_made_by_os, external_attrs) {
             has_symlink_or_special = true;
         }
-        let Some(name_start) = pos.checked_add(46) else { break };
-        let Some(name_end) = name_start.checked_add(name_len) else { break };
-        let Some(next_pos) = name_end.checked_add(extra_len).and_then(|v| v.checked_add(comment_len)) else {
-            break;
-        };
+        let name_start = pos.checked_add(46).ok_or_else(|| "ZIP 目录索引偏移溢出".to_string())?;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "ZIP 文件名长度溢出".to_string())?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "ZIP 扩展字段长度溢出".to_string())?;
         if name_end > cd.len() || next_pos > cd.len() {
-            break;
+            return Err("ZIP 目录索引条目截断或越界".to_string());
         }
         let raw_name = &cd[name_start..name_end];
+
+        if strict_extract {
+            validate_zip_entry_sizes(comp_size, uncomp_size, &mut total_uncomp)?;
+
+            // Cross-check Local File Header against Central Directory record to prevent LFH/CD desync attacks.
+            let lfh_end = local_header_offset
+                .checked_add(30)
+                .ok_or_else(|| "ZIP 本地文件头偏移溢出".to_string())?;
+            if lfh_end > cd_offset {
+                return Err("ZIP 本地文件头越界".to_string());
+            }
+            file.seek(SeekFrom::Start(local_header_offset))
+                .map_err(|e| format!("无法读取 ZIP 本地文件头: {e}"))?;
+            let mut lfh = [0u8; 30];
+            file.read_exact(&mut lfh)
+                .map_err(|e| format!("ZIP 本地文件头截断: {e}"))?;
+            if lfh[0..4] != [0x50, 0x4b, 0x03, 0x04] {
+                return Err("ZIP 本地文件头签名无效".to_string());
+            }
+            let lfh_flags = u16::from_le_bytes([lfh[6], lfh[7]]);
+            let lfh_method = u16::from_le_bytes([lfh[8], lfh[9]]);
+            let lfh_comp = u32::from_le_bytes([lfh[18], lfh[19], lfh[20], lfh[21]]) as u64;
+            let lfh_uncomp = u32::from_le_bytes([lfh[22], lfh[23], lfh[24], lfh[25]]) as u64;
+            let lfh_name_len = u16::from_le_bytes([lfh[26], lfh[27]]) as usize;
+            if lfh_flags != gp_flags || lfh_method != comp_method {
+                return Err("ZIP 本地文件头与目录索引标志不一致，已中止解压".to_string());
+            }
+            if (gp_flags & 0x0008) == 0 && (lfh_comp != comp_size || lfh_uncomp != uncomp_size) {
+                return Err("ZIP 本地文件头与目录索引体积不一致，已中止解压".to_string());
+            }
+            if lfh_name_len != name_len {
+                return Err("ZIP 本地文件头与目录索引路径不一致，已中止解压".to_string());
+            }
+            let lfh_name_end = lfh_end
+                .checked_add(lfh_name_len as u64)
+                .ok_or_else(|| "ZIP 本地文件名长度溢出".to_string())?;
+            if lfh_name_end > cd_offset {
+                return Err("ZIP 本地文件名越界".to_string());
+            }
+            let mut lfh_name = vec![0u8; lfh_name_len];
+            file.read_exact(&mut lfh_name)
+                .map_err(|e| format!("ZIP 本地文件名截断: {e}"))?;
+            if lfh_name.as_slice() != raw_name {
+                return Err("ZIP 本地文件头与目录索引路径不匹配，已中止解压".to_string());
+            }
+        }
+
         let is_utf8 = (gp_flags & 0x0800) != 0;
         let name = if is_utf8 {
             String::from_utf8_lossy(raw_name).into_owned()
@@ -813,6 +1123,14 @@ fn scan_zip_central_directory(zip_path: &Path) -> Result<(Vec<FsEntry>, bool), S
         });
 
         pos = next_pos;
+    }
+
+    // Verify full expected entry count and exact central directory consumption
+    // (in preview mode, only when the archive does not exceed the preview cap).
+    if strict_extract || (total_entries as usize) <= MAX_ZIP_PREVIEW_ENTRIES {
+        if entries.len() != total_entries as usize || pos != cd.len() {
+            return Err("ZIP 目录索引条目数量与 EOCD 声明不一致或存在未解析尾部数据".to_string());
+        }
     }
 
     Ok((entries, has_symlink_or_special))
@@ -1440,6 +1758,120 @@ pub fn next_available_zip_path(dest_dir: &Path, paths: &[PathBuf]) -> Result<Pat
     Err("目标压缩包重名数量已达上限".to_string())
 }
 
+/// Action classification for reparse-point-safe recursive removal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SafeRemoveAction {
+    UnlinkReparseDir,
+    UnlinkReparseFile,
+    RecurseDir,
+    DeleteRegularFile,
+}
+
+/// Classify a Win32 file attribute bitmask before any recursion so junctions and symlinks are never traversed.
+pub fn classify_safe_remove_attrs(attrs: u32) -> SafeRemoveAction {
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+    match (is_reparse, is_dir) {
+        (true, true) => SafeRemoveAction::UnlinkReparseDir,
+        (true, false) => SafeRemoveAction::UnlinkReparseFile,
+        (false, true) => SafeRemoveAction::RecurseDir,
+        (false, false) => SafeRemoveAction::DeleteRegularFile,
+    }
+}
+
+/// Recursively remove a file or directory safely:
+/// Checks `FILE_ATTRIBUTE_REPARSE_POINT` BEFORE recursing into any directory so symlinks and
+/// junctions are unlinked directly via `RemoveDirectoryW` / `DeleteFileW` without ever touching their target.
+pub(crate) fn safe_remove_path(path: &Path) -> Result<(), String> {
+    let wpath = wide_z(&path.to_string_lossy());
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wpath.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        let err = std::io::Error::last_os_error();
+        let code = err.raw_os_error().unwrap_or(0) as u32;
+        if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0 {
+            return Ok(());
+        }
+        return Err(format!("无法访问 {}: {err}", path.display()));
+    }
+
+    match classify_safe_remove_attrs(attrs) {
+        SafeRemoveAction::UnlinkReparseDir => {
+            // NEVER recurse into a symlink/junction and NEVER call SetFileAttributesW on it!
+            unsafe { RemoveDirectoryW(PCWSTR(wpath.as_ptr())) }
+                .map_err(|e| format!("无法删除符号链接目录 {}: {e}", path.display()))?;
+        }
+        SafeRemoveAction::UnlinkReparseFile => {
+            unsafe { DeleteFileW(PCWSTR(wpath.as_ptr())) }
+                .map_err(|e| format!("无法删除符号链接文件 {}: {e}", path.display()))?;
+        }
+        SafeRemoveAction::RecurseDir => {
+            let mut pat = path.to_string_lossy().to_string();
+            if !pat.ends_with('\\') {
+                pat.push('\\');
+            }
+            pat.push('*');
+            let wpat = wide_z(&pat);
+            let mut data = WIN32_FIND_DATAW::default();
+            if let Ok(handle) = unsafe {
+                FindFirstFileExW(
+                    PCWSTR(wpat.as_ptr()),
+                    FindExInfoBasic,
+                    &mut data as *mut WIN32_FIND_DATAW as *mut c_void,
+                    FindExSearchNameMatch,
+                    None,
+                    FIND_FIRST_EX_LARGE_FETCH,
+                )
+            } {
+                let mut child_err: Option<String> = None;
+                loop {
+                    let nlen = data
+                        .cFileName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(data.cFileName.len());
+                    let cname = String::from_utf16_lossy(&data.cFileName[..nlen]);
+                    if cname != "." && cname != ".." && !cname.is_empty() {
+                        if let Err(e) = safe_remove_path(&path.join(&cname)) {
+                            child_err = Some(e);
+                            break;
+                        }
+                    }
+                    if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
+                        break;
+                    }
+                }
+                unsafe {
+                    let _ = FindClose(handle);
+                }
+                if let Some(e) = child_err {
+                    return Err(e);
+                }
+            }
+
+            if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+                let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
+                unsafe {
+                    let _ = SetFileAttributesW(PCWSTR(wpath.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(cleared));
+                }
+            }
+            unsafe { RemoveDirectoryW(PCWSTR(wpath.as_ptr())) }
+                .map_err(|e| format!("无法删除目录 {}: {e}", path.display()))?;
+        }
+        SafeRemoveAction::DeleteRegularFile => {
+            if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+                let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
+                unsafe {
+                    let _ = SetFileAttributesW(PCWSTR(wpath.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(cleared));
+                }
+            }
+            unsafe { DeleteFileW(PCWSTR(wpath.as_ptr())) }
+                .map_err(|e| format!("无法删除文件 {}: {e}", path.display()))?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Only a successful exclusive create gives us a directory we may clean up on failure.
 fn create_extract_temp_dir(dest_dir: &Path) -> Result<PathBuf, String> {
     for n in 0..1000 {
@@ -1457,7 +1889,7 @@ fn create_extract_temp_dir(dest_dir: &Path) -> Result<PathBuf, String> {
 }
 
 /// Extract a local `.zip` archive into a non-colliding sibling folder using Windows' built-in
-/// `%SystemRoot%\System32\tar.exe` after pre-scanning central directory entries against Zip-Slip.
+/// `%SystemRoot%\System32\tar.exe` after strict pre-scan against polyglots, Zip-Slip, symlinks, and zip bombs.
 pub fn extract_zip_to_folder(zip_path: &Path) -> Result<PathBuf, String> {
     if is_unc_or_device_path(zip_path) || has_control_chars(zip_path) {
         return Err("已阻止解压远程 UNC、设备或非法路径".to_string());
@@ -1479,16 +1911,9 @@ pub fn extract_zip_to_folder(zip_path: &Path) -> Result<PathBuf, String> {
         return Err("压缩包所在目录无效或为受限路径".to_string());
     }
 
-    // Pre-scan entries to reject zip-slip / symlinks / absolute / UNC paths BEFORE invoking tar.exe
-    let (entries, has_symlink_or_special) = scan_zip_central_directory(zip_path)?;
-    if has_symlink_or_special {
-        return Err("压缩包包含符号链接或特殊文件条目，已中止解压".to_string());
-    }
-    if entries.len() >= MAX_ZIP_PREVIEW_ENTRIES {
-        return Err("压缩包条目过多，无法完成安全预检，请使用外部程序解压".to_string());
-    }
-    let entry_names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-    validate_zip_extract_safe(&entry_names)?;
+    // Strict pre-scan BEFORE invoking tar.exe: rejects TAR-ZIP polyglots, truncated CD,
+    // LFH/CD mismatches, symlinks/special files, zip-slip paths, and zip-bomb size/count/ratio bombs.
+    validate_zip_archive_for_extract(zip_path)?;
 
     let stem = zip_path
         .file_stem()
@@ -1523,7 +1948,7 @@ pub fn extract_zip_to_folder(zip_path: &Path) -> Result<PathBuf, String> {
         Err(e) => Err(format!("无法启动系统解压工具 tar.exe: {e}")),
     };
     if let Err(err) = result {
-        if let Err(e) = std::fs::remove_dir_all(&temp_dir) {
+        if let Err(e) = safe_remove_path(&temp_dir) {
             return Err(format!("临时解压目录「{}」清理失败: {e}。{err}", temp_dir.display()));
         }
         return Err(err);
@@ -2655,5 +3080,286 @@ mod tests {
         // Oversized DROPFILES buffer is rejected cleanly
         let huge = vec![0u8; MAX_CLIPBOARD_BYTES + 1];
         assert_eq!(deserialize_dropfiles_wide(&huge), None);
+    }
+
+    fn build_single_entry_zip(
+        lfh_name: &[u8],
+        cd_name: &[u8],
+        lfh_flags: u16,
+        cd_flags: u16,
+        comp_size: u32,
+        uncomp_size: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut zip = Vec::new();
+        // Local File Header
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&lfh_flags.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // store
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&comp_size.to_le_bytes());
+        zip.extend_from_slice(&uncomp_size.to_le_bytes());
+        zip.extend_from_slice(&(lfh_name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(lfh_name);
+        zip.extend_from_slice(payload);
+
+        let cd_offset = zip.len() as u32;
+        // Central Directory Header
+        zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&cd_flags.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&comp_size.to_le_bytes());
+        zip.extend_from_slice(&uncomp_size.to_le_bytes());
+        zip.extend_from_slice(&(cd_name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // local_header_offset = 0
+        zip.extend_from_slice(cd_name);
+
+        let cd_size = (zip.len() as u32) - cd_offset;
+        // EOCD
+        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip
+    }
+
+    #[test]
+    fn zip_prescan_rejects_truncated_and_malformed_central_directory() {
+        let valid = build_single_entry_zip(b"ok.txt", b"ok.txt", 0, 0, 2, 2, b"hi");
+        let tmp_ok = std::env::temp_dir().join(format!("macexplorer_zip_ok_{}.zip", std::process::id()));
+        std::fs::write(&tmp_ok, &valid).unwrap();
+        assert!(validate_zip_archive_for_extract(&tmp_ok).is_ok());
+        let _ = std::fs::remove_file(&tmp_ok);
+
+        // Corrupt CD signature (PK\x01\x02 -> PK\x99\x99): must return Err, never silently break
+        let mut bad_sig = valid.clone();
+        let cd_off = 30 + b"ok.txt".len() + 2;
+        bad_sig[cd_off + 2] = 0x99;
+        let tmp_sig = std::env::temp_dir().join(format!("macexplorer_zip_badsig_{}.zip", std::process::id()));
+        std::fs::write(&tmp_sig, &bad_sig).unwrap();
+        assert!(enumerate_zip_entries(&tmp_sig).is_err());
+        assert!(validate_zip_archive_for_extract(&tmp_sig).is_err());
+        let _ = std::fs::remove_file(&tmp_sig);
+
+        // EOCD declares 2 entries while CD only contains 1 entry: must return Err
+        let mut mismatch_cnt = valid.clone();
+        let eocd_off = mismatch_cnt.len() - 22;
+        mismatch_cnt[eocd_off + 8..eocd_off + 10].copy_from_slice(&2u16.to_le_bytes());
+        mismatch_cnt[eocd_off + 10..eocd_off + 12].copy_from_slice(&2u16.to_le_bytes());
+        let tmp_cnt = std::env::temp_dir().join(format!("macexplorer_zip_cnt_{}.zip", std::process::id()));
+        std::fs::write(&tmp_cnt, &mismatch_cnt).unwrap();
+        assert!(enumerate_zip_entries(&tmp_cnt).is_err());
+        assert!(validate_zip_archive_for_extract(&tmp_cnt).is_err());
+        let _ = std::fs::remove_file(&tmp_cnt);
+
+        // Truncated CD record (name_len larger than remaining CD bytes): must return Err
+        let mut trunc_cd = valid.clone();
+        trunc_cd[cd_off + 28..cd_off + 30].copy_from_slice(&999u16.to_le_bytes());
+        let tmp_trunc = std::env::temp_dir().join(format!("macexplorer_zip_trunc_{}.zip", std::process::id()));
+        std::fs::write(&tmp_trunc, &trunc_cd).unwrap();
+        assert!(enumerate_zip_entries(&tmp_trunc).is_err());
+        assert!(validate_zip_archive_for_extract(&tmp_trunc).is_err());
+        let _ = std::fs::remove_file(&tmp_trunc);
+    }
+
+    #[test]
+    fn zip_prescan_rejects_tar_zip_polyglot_at_offset_zero() {
+        // Construct a 512-byte ustar TAR header followed by a valid ZIP with adjusted offsets.
+        let mut polyglot = vec![0u8; 512];
+        polyglot[0..8].copy_from_slice(b"evil.txt");
+        polyglot[257..263].copy_from_slice(b"ustar\0");
+        let zip_base = polyglot.len() as u32;
+        let fname = b"safe.txt";
+        let payload = b"ok";
+        // Local file header at offset 512
+        polyglot.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        polyglot.extend_from_slice(&20u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u32.to_le_bytes());
+        polyglot.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        polyglot.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        polyglot.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(fname);
+        polyglot.extend_from_slice(payload);
+
+        let cd_offset = polyglot.len() as u32;
+        polyglot.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        polyglot.extend_from_slice(&20u16.to_le_bytes());
+        polyglot.extend_from_slice(&20u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u32.to_le_bytes());
+        polyglot.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        polyglot.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        polyglot.extend_from_slice(&(fname.len() as u16).to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u32.to_le_bytes());
+        polyglot.extend_from_slice(&zip_base.to_le_bytes());
+        polyglot.extend_from_slice(fname);
+
+        let cd_size = (polyglot.len() as u32) - cd_offset;
+        polyglot.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+        polyglot.extend_from_slice(&1u16.to_le_bytes());
+        polyglot.extend_from_slice(&1u16.to_le_bytes());
+        polyglot.extend_from_slice(&cd_size.to_le_bytes());
+        polyglot.extend_from_slice(&cd_offset.to_le_bytes());
+        polyglot.extend_from_slice(&0u16.to_le_bytes());
+
+        let tmp = std::env::temp_dir().join(format!("macexplorer_polyglot_{}.zip", std::process::id()));
+        std::fs::write(&tmp, &polyglot).unwrap();
+        assert!(enumerate_zip_entries(&tmp).is_err());
+        assert!(validate_zip_archive_for_extract(&tmp).is_err());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn zip_prescan_rejects_lfh_cd_path_and_flags_mismatch() {
+        // LFH claims "../evil.txt" while CD claims "innocent.txt"
+        let mismatch_name = build_single_entry_zip(b"../evil.txt", b"innocent.txt", 0, 0, 2, 2, b"hi");
+        let tmp1 = std::env::temp_dir().join(format!("macexplorer_lfh_name_{}.zip", std::process::id()));
+        std::fs::write(&tmp1, &mismatch_name).unwrap();
+        assert!(validate_zip_archive_for_extract(&tmp1).is_err());
+        let _ = std::fs::remove_file(&tmp1);
+
+        // LFH UTF-8 flag differs from CD flag
+        let mismatch_flags = build_single_entry_zip(b"same.txt", b"same.txt", 0x0800, 0x0000, 2, 2, b"hi");
+        let tmp2 = std::env::temp_dir().join(format!("macexplorer_lfh_flags_{}.zip", std::process::id()));
+        std::fs::write(&tmp2, &mismatch_flags).unwrap();
+        assert!(validate_zip_archive_for_extract(&tmp2).is_err());
+        let _ = std::fs::remove_file(&tmp2);
+    }
+
+    #[test]
+    fn zip_prescan_enforces_zip_bomb_size_count_and_ratio_caps() {
+        // Normal entry passes
+        let mut total = 0u64;
+        assert!(validate_zip_entry_sizes(100_000, 2_000_000, &mut total).is_ok());
+        assert_eq!(total, 2_000_000);
+
+        // Zero compressed size with non-zero uncompressed size is rejected
+        assert!(validate_zip_entry_sizes(0, 1024, &mut total).is_err());
+
+        // Single entry exceeding MAX_ZIP_EXTRACT_ENTRY_BYTES is rejected
+        let mut t2 = 0u64;
+        assert!(validate_zip_entry_sizes(MAX_ZIP_EXTRACT_ENTRY_BYTES, MAX_ZIP_EXTRACT_ENTRY_BYTES + 1, &mut t2).is_err());
+
+        // High compression ratio (>100x for >= 1 MiB entry) is rejected
+        let mut t3 = 0u64;
+        assert!(validate_zip_entry_sizes(1024, 10 * 1024 * 1024, &mut t3).is_err());
+
+        // Cumulative total exceeding MAX_ZIP_EXTRACT_TOTAL_BYTES is rejected
+        let mut t4 = MAX_ZIP_EXTRACT_TOTAL_BYTES - 100;
+        assert!(validate_zip_entry_sizes(200, 200, &mut t4).is_err());
+
+        // Synthetic archive claiming 200 MiB uncompressed from 1 KiB compressed is rejected by full pre-scan
+        let bomb = build_single_entry_zip(b"bomb.bin", b"bomb.bin", 0, 0, 1024, 200 * 1024 * 1024, b"xx");
+        let tmp = std::env::temp_dir().join(format!("macexplorer_zip_bomb_{}.zip", std::process::id()));
+        std::fs::write(&tmp, &bomb).unwrap();
+        assert!(validate_zip_archive_for_extract(&tmp).is_err());
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn reparse_safe_remove_classifies_reparse_points_without_recursion() {
+        assert_eq!(
+            classify_safe_remove_attrs(FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0),
+            SafeRemoveAction::UnlinkReparseDir
+        );
+        assert_eq!(
+            classify_safe_remove_attrs(FILE_ATTRIBUTE_REPARSE_POINT.0),
+            SafeRemoveAction::UnlinkReparseFile
+        );
+        assert_eq!(
+            classify_safe_remove_attrs(FILE_ATTRIBUTE_DIRECTORY.0),
+            SafeRemoveAction::RecurseDir
+        );
+        assert_eq!(
+            classify_safe_remove_attrs(FILE_ATTRIBUTE_READONLY.0),
+            SafeRemoveAction::DeleteRegularFile
+        );
+
+        // Functional smoke test on a nested temp directory
+        let dir = std::env::temp_dir().join(format!("macexplorer_safe_rm_{}", std::process::id()));
+        let nested = dir.join("sub");
+        let _ = safe_remove_path(&dir);
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("a.txt"), b"hello").unwrap();
+        safe_remove_path(&dir).expect("safe_remove_path should remove regular nested tree");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn lnk_inspector_rejects_unc_network_uri_and_malformed_shortcuts() {
+        let make_lnk = |link_flags: u32, payload: &[u8]| -> Vec<u8> {
+            let mut buf = vec![0u8; 76];
+            buf[0..4].copy_from_slice(&76u32.to_le_bytes());
+            buf[4..20].copy_from_slice(&[
+                0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+            ]);
+            buf[20..24].copy_from_slice(&link_flags.to_le_bytes());
+            buf.extend_from_slice(payload);
+            buf
+        };
+
+        // Clean local .lnk (ASCII and UTF-16LE local path)
+        let mut local_u16 = Vec::new();
+        for u in r"C:\Program Files\App\app.exe".encode_utf16() {
+            local_u16.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(!lnk_bytes_reference_remote_path(&make_lnk(0x80, &local_u16)));
+
+        // Malformed / truncated header rejected
+        assert!(lnk_bytes_reference_remote_path(&[]));
+        assert!(lnk_bytes_reference_remote_path(&[0u8; 76]));
+
+        // ASCII UNC path in payload rejected
+        assert!(lnk_bytes_reference_remote_path(&make_lnk(0, br"\\attacker.local\share\evil.ico")));
+
+        // UTF-16LE UNC path in IconLocation rejected
+        let mut unc_u16 = Vec::new();
+        for u in r"\\10.0.0.99\share\icon.ico".encode_utf16() {
+            unc_u16.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(lnk_bytes_reference_remote_path(&make_lnk(0xC0, &unc_u16)));
+
+        // Remote URI (http://, file://) rejected
+        assert!(lnk_bytes_reference_remote_path(&make_lnk(0, b"https://evil.example/a.ico")));
+        assert!(lnk_bytes_reference_remote_path(&make_lnk(0, b"file://server/share/a.ico")));
+
+        // LinkInfo with CommonNetworkRelativeLinkAndPathSuffix (flag 0x02) rejected even without string
+        let mut link_info = vec![0u8; 28];
+        link_info[0..4].copy_from_slice(&28u32.to_le_bytes());
+        link_info[4..8].copy_from_slice(&28u32.to_le_bytes());
+        link_info[8..12].copy_from_slice(&0x02u32.to_le_bytes());
+        assert!(lnk_bytes_reference_remote_path(&make_lnk(0x02, &link_info)));
     }
 }

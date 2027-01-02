@@ -12,14 +12,11 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{
-    E_UNEXPECTED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, FILETIME, HWND, SYSTEMTIME,
-};
+use windows::Win32::Foundation::{E_UNEXPECTED, FILETIME, HWND, SYSTEMTIME};
 use windows::Win32::Storage::FileSystem::{
-    DeleteFileW, FileTimeToLocalFileTime, FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic,
-    FindExSearchNameMatch, GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, MoveFileExW, RemoveDirectoryW,
-    SetFileAttributesW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAGS_AND_ATTRIBUTES, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED,
+    FileTimeToLocalFileTime, FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic, FindExSearchNameMatch,
+    GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, MoveFileExW, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED,
     MOVEFILE_WRITE_THROUGH, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
@@ -29,7 +26,7 @@ use windows::Win32::UI::Shell::{
     SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
 };
 
-use crate::fs_engine::{cmp_ascii_ci, is_reserved_windows_device_name, is_unc_or_device_path};
+use crate::fs_engine::{cmp_ascii_ci, is_reserved_windows_device_name, is_unc_or_device_path, safe_remove_path, wide_z};
 
 /// Maximum accepted `$I` metadata file size (64 KiB) to guard against crafted/corrupt files.
 pub const MAX_RECYCLE_I_BYTES: usize = 64 * 1024;
@@ -42,7 +39,7 @@ const DRIVE_FIXED: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedRecycleMeta {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub version: u64,
     pub original_size: u64,
     pub deleted_filetime: u64,
@@ -63,10 +60,6 @@ pub struct RecycleEntry {
     pub deleted_filetime: u64,
     pub deleted_unix_secs: i64,
     pub deleted_str: String,
-}
-
-fn wide_z(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
 }
 
 /// Convert a Windows FILETIME (100ns ticks since 1601-01-01 UTC) to Unix seconds.
@@ -176,6 +169,7 @@ pub fn parse_recycle_i_bytes(bytes: &[u8]) -> Option<ParsedRecycleMeta> {
     let deleted_str = format_filetime_u64(deleted_filetime);
 
     Some(ParsedRecycleMeta {
+        #[cfg(test)]
         version,
         original_size,
         deleted_filetime,
@@ -503,102 +497,6 @@ pub fn restore_all(entries: &[RecycleEntry]) -> (usize, usize, Option<String>) {
         }
     }
     (ok, fail, first_err)
-}
-
-/// Recursively remove a file or directory safely:
-/// Checks `FILE_ATTRIBUTE_REPARSE_POINT` BEFORE recursing into any directory so symlinks and
-/// junctions are unlinked directly via `RemoveDirectoryW` without ever touching their target.
-fn safe_remove_path(path: &Path) -> Result<(), String> {
-    let wpath = wide_z(&path.to_string_lossy());
-    let attrs = unsafe { GetFileAttributesW(PCWSTR(wpath.as_ptr())) };
-    if attrs == INVALID_FILE_ATTRIBUTES {
-        let err = std::io::Error::last_os_error();
-        let code = err.raw_os_error().unwrap_or(0) as u32;
-        if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0 {
-            return Ok(());
-        }
-        return Err(format!("无法访问 {}: {err}", path.display()));
-    }
-
-    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-
-    if is_reparse {
-        // NEVER recurse into a symlink/junction and NEVER call SetFileAttributesW on it!
-        if is_dir {
-            unsafe { RemoveDirectoryW(PCWSTR(wpath.as_ptr())) }
-                .map_err(|e| format!("无法删除符号链接目录 {}: {e}", path.display()))?;
-        } else {
-            unsafe { DeleteFileW(PCWSTR(wpath.as_ptr())) }
-                .map_err(|e| format!("无法删除符号链接文件 {}: {e}", path.display()))?;
-        }
-        return Ok(());
-    }
-
-    if is_dir {
-        let mut pat = path.to_string_lossy().to_string();
-        if !pat.ends_with('\\') {
-            pat.push('\\');
-        }
-        pat.push('*');
-        let wpat = wide_z(&pat);
-        let mut data = WIN32_FIND_DATAW::default();
-        if let Ok(handle) = unsafe {
-            FindFirstFileExW(
-                PCWSTR(wpat.as_ptr()),
-                FindExInfoBasic,
-                &mut data as *mut WIN32_FIND_DATAW as *mut c_void,
-                FindExSearchNameMatch,
-                None,
-                FIND_FIRST_EX_LARGE_FETCH,
-            )
-        } {
-            let mut child_err: Option<String> = None;
-            loop {
-                let nlen = data
-                    .cFileName
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(data.cFileName.len());
-                let cname = String::from_utf16_lossy(&data.cFileName[..nlen]);
-                if cname != "." && cname != ".." && !cname.is_empty() {
-                    if let Err(e) = safe_remove_path(&path.join(&cname)) {
-                        child_err = Some(e);
-                        break;
-                    }
-                }
-                if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
-                    break;
-                }
-            }
-            unsafe {
-                let _ = FindClose(handle);
-            }
-            if let Some(e) = child_err {
-                return Err(e);
-            }
-        }
-
-        if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
-            let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
-            unsafe {
-                let _ = SetFileAttributesW(PCWSTR(wpath.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(cleared));
-            }
-        }
-        unsafe { RemoveDirectoryW(PCWSTR(wpath.as_ptr())) }
-            .map_err(|e| format!("无法删除目录 {}: {e}", path.display()))?;
-    } else {
-        if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
-            let cleared = attrs & !FILE_ATTRIBUTE_READONLY.0;
-            unsafe {
-                let _ = SetFileAttributesW(PCWSTR(wpath.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(cleared));
-            }
-        }
-        unsafe { DeleteFileW(PCWSTR(wpath.as_ptr())) }
-            .map_err(|e| format!("无法删除文件 {}: {e}", path.display()))?;
-    }
-
-    Ok(())
 }
 
 /// Permanently delete a single Recycle Bin entry (`$R` data + `$I` metadata) with reparse-point safety.

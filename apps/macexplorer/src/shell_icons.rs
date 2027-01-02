@@ -93,6 +93,8 @@ pub enum ShellIconKey {
 }
 
 /// Derive the canonical cache key for a file or folder entry.
+/// Remote UNC and Win32/NT device paths never use `UniquePath` so they always resolve via
+/// local extension attributes without triggering outbound SMB/NTLM connections.
 pub fn icon_key_for_entry(is_dir: bool, path: &Path) -> ShellIconKey {
     if is_dir {
         return ShellIconKey::Folder;
@@ -102,12 +104,35 @@ pub fn icon_key_for_entry(is_dir: bool, path: &Path) -> ShellIconKey {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    if crate::fs_engine::is_unc_or_device_path(path) {
+        return ShellIconKey::Extension(ext);
+    }
     match ext.as_str() {
         "exe" | "ico" | "lnk" | "cur" | "ani" => {
             ShellIconKey::UniquePath(path.to_string_lossy().to_ascii_lowercase())
         }
         _ => ShellIconKey::Extension(ext),
     }
+}
+
+/// Returns `true` only if `path` is safe to pass directly to `SHGetFileInfoW` without
+/// `SHGFI_USEFILEATTRIBUTES` (rejecting UNC/device paths, reparse points, and `.lnk` shortcuts
+/// whose payload references remote/UNC/network paths that could leak NTLM credentials).
+pub fn can_extract_direct_icon(path: &Path) -> bool {
+    if crate::fs_engine::is_unc_or_device_path(path) || crate::fs_engine::has_control_chars(path) {
+        return false;
+    }
+    if crate::fs_engine::is_reparse_point(path) {
+        return false;
+    }
+    let is_lnk = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    if is_lnk {
+        return crate::fs_engine::is_safe_local_lnk(path);
+    }
+    true
 }
 
 /// Bounded LRU map with deterministic recency eviction (`len() <= capacity`).
@@ -312,9 +337,7 @@ mod win_extract {
         }
     }
 
-    fn wide_z(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
+    use crate::fs_engine::wide_z;
 
     fn make_topdown_bgra_bmi(w: u32, h: u32) -> BITMAPINFO {
         BITMAPINFO {
@@ -694,7 +717,7 @@ mod win_extract {
                     )
                 }
                 ShellIconKey::UniquePath(_) => {
-                    let direct = if !crate::fs_engine::is_unc_or_device_path(path) {
+                    let direct = if can_extract_direct_icon(path) {
                         let path_s = path.to_string_lossy();
                         query_shgfi_icon(&path_s, FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_ICON | size_flag)
                     } else {
@@ -729,7 +752,12 @@ mod win_extract {
             if let Some(cached) = self.lru.get(&key) {
                 return cached.clone();
             }
-            let extracted = query_shgfi_icon(root, FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_ICON | SHGFI_LARGEICON)
+            let direct = if kind != DriveKind::Network && !crate::fs_engine::is_unc_or_device_str(root) {
+                query_shgfi_icon(root, FILE_FLAGS_AND_ATTRIBUTES(0), SHGFI_ICON | SHGFI_LARGEICON)
+            } else {
+                None
+            };
+            let extracted = direct
                 .or_else(|| {
                     query_shgfi_icon(
                         "drive",
@@ -915,5 +943,56 @@ mod tests {
         assert_eq!(cache.frame_slots, 4);
         cache.insert(ShellIconKey::Drive(DriveKind::Fixed), 3);
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn unc_and_remote_lnk_paths_are_rejected_for_direct_icon_extraction() {
+        // UNC / device paths must never produce UniquePath keys or pass direct icon extraction.
+        for bad in [
+            r"\\attacker\share\app.exe",
+            r"\\10.0.0.5\c$\shortcut.lnk",
+            "//server/share/icon.ico",
+            r"\\?\C:\Windows\notepad.exe",
+            r"\??\C:\Windows\notepad.exe",
+        ] {
+            let p = Path::new(bad);
+            assert!(
+                matches!(icon_key_for_entry(false, p), ShellIconKey::Extension(_)),
+                "UNC/device path {bad} must downgrade to Extension key"
+            );
+            assert!(
+                !can_extract_direct_icon(p),
+                "UNC/device path {bad} must be rejected for direct icon extraction"
+            );
+        }
+
+        // Local .lnk pointing to UNC icon must be rejected; clean local .lnk is allowed.
+        let dir = std::env::temp_dir().join(format!("macexplorer_lnk_icon_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut base = vec![0u8; 76];
+        base[0..4].copy_from_slice(&76u32.to_le_bytes());
+        base[4..20].copy_from_slice(&[
+            0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+        ]);
+
+        let mut evil_lnk = base.clone();
+        for u in r"\\evil-smb\share\leak.ico".encode_utf16() {
+            evil_lnk.extend_from_slice(&u.to_le_bytes());
+        }
+        let evil_path = dir.join("evil.lnk");
+        std::fs::write(&evil_path, &evil_lnk).unwrap();
+        assert!(!can_extract_direct_icon(&evil_path));
+
+        let mut safe_lnk = base;
+        for u in r"C:\Windows\System32\notepad.exe".encode_utf16() {
+            safe_lnk.extend_from_slice(&u.to_le_bytes());
+        }
+        let safe_path = dir.join("safe.lnk");
+        std::fs::write(&safe_path, &safe_lnk).unwrap();
+        assert!(can_extract_direct_icon(&safe_path));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
