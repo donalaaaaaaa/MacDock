@@ -303,6 +303,7 @@ pub struct GpuSampler {
     d3dkmt_backoff: D3dkmtRetryBackoff,
     prev_proc_running_100ns: HashMap<u32, u64>,
     last_proc_sample: Option<Instant>,
+    consecutive_proc_failures: u32,
 }
 
 impl Default for GpuSampler {
@@ -311,7 +312,14 @@ impl Default for GpuSampler {
     }
 }
 
+/// Maximum consecutive total per-process D3DKMT failures before invalidating cached adapter metadata
+/// (e.g. after a GPU TDR / driver reset).
+const MAX_CONSECUTIVE_PROC_FAILURES: u32 = 3;
+
 /// Compute per-process GPU utilization percentage from consecutive 100ns running-time counters.
+///
+/// Guards against zero/negative/non-finite elapsed intervals, counter resets (`curr <= prev`),
+/// and impossible driver/adapter-reset spikes exceeding `MAX_D3DKMT_NODES * 2` engines at 100%.
 pub(crate) fn compute_gpu_util_pct(prev_running_100ns: u64, curr_running_100ns: u64, elapsed_secs: f64) -> f32 {
     if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 || curr_running_100ns <= prev_running_100ns {
         return 0.0;
@@ -321,7 +329,40 @@ pub(crate) fn compute_gpu_util_pct(prev_running_100ns: u64, curr_running_100ns: 
     if !elapsed_100ns.is_finite() || elapsed_100ns <= 0.0 {
         return 0.0;
     }
-    ((delta_100ns as f64 / elapsed_100ns) * 100.0).clamp(0.0, 100.0) as f32
+    // Suppress impossible counter jumps (e.g. corrupt counter / adapter TDR reset artifact).
+    let max_plausible_100ns = elapsed_100ns * (MAX_D3DKMT_NODES as f64 * 2.0);
+    if !max_plausible_100ns.is_finite() || (delta_100ns as f64) > max_plausible_100ns {
+        return 0.0;
+    }
+    let pct = (delta_100ns as f64 / elapsed_100ns) * 100.0;
+    if pct.is_finite() {
+        pct.clamp(0.0, 100.0) as f32
+    } else {
+        0.0
+    }
+}
+
+/// Update `prev_running` baselines and prune exited/stale PIDs on every tick, even when all
+/// per-process D3DKMT queries fail transiently. Returns `true` if `last_proc_sample` should advance.
+pub(crate) fn update_proc_running_baselines(
+    prev_running: &mut HashMap<u32, u64>,
+    live_pids: &HashSet<u32>,
+    sampled_running: HashMap<u32, u64>,
+    attempted_any: bool,
+) -> bool {
+    let advanced = if !attempted_any || !sampled_running.is_empty() {
+        *prev_running = sampled_running;
+        true
+    } else {
+        // Even on transient query failure, drop PIDs that no longer exist in the live process list.
+        prev_running.retain(|pid, _| live_pids.contains(pid));
+        false
+    };
+    let cap_limit = prev_running.len().saturating_mul(4).max(64);
+    if prev_running.capacity() > cap_limit {
+        prev_running.shrink_to(prev_running.len().max(16));
+    }
+    advanced
 }
 
 impl GpuSampler {
@@ -363,6 +404,7 @@ impl GpuSampler {
             d3dkmt_backoff: D3dkmtRetryBackoff::default(),
             prev_proc_running_100ns: HashMap::new(),
             last_proc_sample: None,
+            consecutive_proc_failures: 0,
         }
     }
 
@@ -377,6 +419,7 @@ impl GpuSampler {
         self.prev_proc_running_100ns.clear();
         self.prev_proc_running_100ns.shrink_to_fit();
         self.last_proc_sample = None;
+        self.consecutive_proc_failures = 0;
     }
 
     fn sample_adapter_memory(&self) -> Option<(u64, u64)> {
@@ -441,6 +484,9 @@ impl GpuSampler {
     pub fn sample_process_gpu(&mut self, pids: &[u32]) -> HashMap<u32, ProcessGpuStats> {
         let mut result = HashMap::new();
         if pids.is_empty() {
+            self.prev_proc_running_100ns.clear();
+            self.last_proc_sample = None;
+            self.consecutive_proc_failures = 0;
             return result;
         }
         let Some(luid) = self.adapter_luid else {
@@ -547,9 +593,20 @@ impl GpuSampler {
             );
         }
 
-        if !attempted_any || !result.is_empty() {
+        if update_proc_running_baselines(&mut self.prev_proc_running_100ns, &seen_pids, next_running, attempted_any) {
             self.last_proc_sample = Some(now);
-            self.prev_proc_running_100ns = next_running;
+            self.consecutive_proc_failures = 0;
+        } else {
+            self.consecutive_proc_failures = self.consecutive_proc_failures.saturating_add(1);
+            if self.consecutive_proc_failures >= MAX_CONSECUTIVE_PROC_FAILURES {
+                // Adapter likely underwent TDR/reset: drop cached WDDM metadata and baselines cleanly.
+                self.d3dkmt_meta = None;
+                self.d3dkmt_backoff.record_failure(now);
+                self.prev_proc_running_100ns.clear();
+                self.prev_proc_running_100ns.shrink_to_fit();
+                self.last_proc_sample = None;
+                self.consecutive_proc_failures = 0;
+            }
         }
         result
     }
@@ -684,6 +741,7 @@ mod tests {
             d3dkmt_backoff: D3dkmtRetryBackoff::default(),
             prev_proc_running_100ns: HashMap::new(),
             last_proc_sample: None,
+            consecutive_proc_failures: 0,
         };
         assert!(!gs.sample().memory_usage_available);
         let stats = gs.sample_process_gpu(&[0, 4, std::process::id(), 999_999]);
@@ -765,6 +823,7 @@ mod tests {
             d3dkmt_backoff: D3dkmtRetryBackoff::default(),
             prev_proc_running_100ns: HashMap::from([(1234, 5_000_000)]),
             last_proc_sample: Some(now),
+            consecutive_proc_failures: 0,
         };
         gs.d3dkmt_backoff.record_failure(now);
         assert!(!gs.d3dkmt_backoff.can_retry(now));
@@ -774,5 +833,57 @@ mod tests {
         assert!(gs.d3dkmt_backoff.can_retry(now));
         assert!(gs.prev_proc_running_100ns.is_empty());
         assert!(gs.last_proc_sample.is_none());
+    }
+
+    #[test]
+    fn gpu_util_pct_suppresses_adapter_reset_spikes_and_non_finite_inputs() {
+        // Impossible counter jump (e.g. u64::MAX / driver reset artifact) -> suppressed to 0.0.
+        assert_eq!(compute_gpu_util_pct(0, u64::MAX, 1.0), 0.0);
+        assert_eq!(compute_gpu_util_pct(1_000, u64::MAX / 2, 1.0), 0.0);
+        // Subnormal / negative / infinite elapsed -> 0.0 without NaN.
+        assert_eq!(compute_gpu_util_pct(0, 5_000_000, -0.5), 0.0);
+        assert_eq!(compute_gpu_util_pct(0, 5_000_000, f64::INFINITY), 0.0);
+        assert_eq!(compute_gpu_util_pct(0, 5_000_000, f64::NEG_INFINITY), 0.0);
+        assert_eq!(compute_gpu_util_pct(0, 5_000_000, 1e-310), 0.0);
+        // Counter reset after TDR (curr < prev) -> 0.0.
+        assert_eq!(compute_gpu_util_pct(900_000_000, 50_000, 1.0), 0.0);
+    }
+
+    #[test]
+    fn stale_pids_are_pruned_across_normal_empty_and_failed_gpu_ticks() {
+        let mut prev = HashMap::from([(100, 1_000), (200, 2_000), (300, 3_000)]);
+
+        // Transient failure (attempted_any=true, sampled empty): still prunes exited PID 300!
+        let live = HashSet::from([100, 200]);
+        assert!(!update_proc_running_baselines(&mut prev, &live, HashMap::new(), true));
+        assert_eq!(prev.len(), 2);
+        assert!(!prev.contains_key(&300));
+        assert!(prev.contains_key(&100));
+        assert!(prev.contains_key(&200));
+
+        // Normal tick with PID 200 exited and PID 400 added -> prunes 200, keeps 100 and 400.
+        let live2 = HashSet::from([100, 400]);
+        let sampled = HashMap::from([(100, 5_000), (400, 1_000)]);
+        assert!(update_proc_running_baselines(&mut prev, &live2, sampled, true));
+        assert_eq!(prev.len(), 2);
+        assert!(!prev.contains_key(&200));
+        assert_eq!(prev.get(&100), Some(&5_000));
+        assert_eq!(prev.get(&400), Some(&1_000));
+
+        // Empty pids list on GpuSampler clears baselines immediately.
+        let mut gs = GpuSampler {
+            adapter: None,
+            adapter_luid: None,
+            memory_query: Mutex::new(PdhMemoryState::default()),
+            d3dkmt_meta: None,
+            d3dkmt_backoff: D3dkmtRetryBackoff::default(),
+            prev_proc_running_100ns: prev,
+            last_proc_sample: Some(Instant::now()),
+            consecutive_proc_failures: 2,
+        };
+        assert!(gs.sample_process_gpu(&[]).is_empty());
+        assert!(gs.prev_proc_running_100ns.is_empty());
+        assert!(gs.last_proc_sample.is_none());
+        assert_eq!(gs.consecutive_proc_failures, 0);
     }
 }

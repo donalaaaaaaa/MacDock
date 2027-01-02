@@ -121,6 +121,7 @@ pub(crate) fn compute_rate_bytes_per_sec(delta_bytes: u64, elapsed_secs: f64) ->
 /// Stateful zero-elevation network sampler tracking interface byte deltas and per-PID socket counts.
 pub struct NetworkSampler {
     prev_octets: HashMap<u64, PrevIfOctets>,
+    next_octets_scratch: HashMap<u64, PrevIfOctets>,
     last_sample: Option<Instant>,
 }
 
@@ -134,6 +135,7 @@ impl NetworkSampler {
     pub fn new() -> Self {
         Self {
             prev_octets: HashMap::new(),
+            next_octets_scratch: HashMap::new(),
             last_sample: None,
         }
     }
@@ -143,6 +145,8 @@ impl NetworkSampler {
     pub fn reset_for_standby(&mut self) {
         self.prev_octets.clear();
         self.prev_octets.shrink_to_fit();
+        self.next_octets_scratch.clear();
+        self.next_octets_scratch.shrink_to_fit();
         self.last_sample = None;
     }
 
@@ -194,6 +198,50 @@ impl NetworkSampler {
         }
     }
 
+    /// Accumulate wraparound-safe RX/TX deltas from currently active `(luid, in_octets, out_octets)`
+    /// samples, deduplicate duplicate LUIDs in the same snapshot, and prune vanished interface LUIDs
+    /// so hot-plug churn never grows `prev_octets` unboundedly.
+    pub(crate) fn update_interface_counters(
+        &mut self,
+        samples: impl IntoIterator<Item = (u64, u64, u64)>,
+        elapsed_secs: f64,
+    ) -> (u64, u64, usize) {
+        self.next_octets_scratch.clear();
+        let mut total_rx_delta: u64 = 0;
+        let mut total_tx_delta: u64 = 0;
+        let mut active_interfaces: usize = 0;
+
+        for (luid_key, in_octets, out_octets) in samples {
+            if self.next_octets_scratch.contains_key(&luid_key) {
+                continue;
+            }
+            active_interfaces += 1;
+            let curr = PrevIfOctets { in_octets, out_octets };
+            if let Some(prev) = self.prev_octets.get(&luid_key) {
+                total_rx_delta =
+                    total_rx_delta.saturating_add(compute_counter_delta(prev.in_octets, curr.in_octets));
+                total_tx_delta =
+                    total_tx_delta.saturating_add(compute_counter_delta(prev.out_octets, curr.out_octets));
+            }
+            self.next_octets_scratch.insert(luid_key, curr);
+        }
+
+        std::mem::swap(&mut self.prev_octets, &mut self.next_octets_scratch);
+        self.next_octets_scratch.clear();
+
+        let cap_limit = self.prev_octets.len().saturating_mul(4).max(32);
+        if self.prev_octets.capacity() > cap_limit {
+            self.prev_octets.shrink_to(self.prev_octets.len().max(8));
+        }
+        if self.next_octets_scratch.capacity() > cap_limit {
+            self.next_octets_scratch.shrink_to(self.prev_octets.len().max(8));
+        }
+
+        let rx_bps = compute_rate_bytes_per_sec(total_rx_delta, elapsed_secs);
+        let tx_bps = compute_rate_bytes_per_sec(total_tx_delta, elapsed_secs);
+        (rx_bps, tx_bps, active_interfaces)
+    }
+
     fn sample_interfaces(&mut self, elapsed_secs: f64) -> Option<(u64, u64, usize)> {
         let mut raw_table: *mut MIB_IF_TABLE2 = ptr::null_mut();
         let status = unsafe { GetIfTable2(&mut raw_table) };
@@ -207,43 +255,21 @@ impl NetworkSampler {
             let num_entries = ((*raw_table).NumEntries as usize).min(MAX_IF_ENTRIES);
             if num_entries == 0 {
                 self.prev_octets.clear();
+                self.next_octets_scratch.clear();
                 return Some((0, 0, 0));
             }
             let base = ptr::addr_of!((*raw_table).Table) as *const MIB_IF_ROW2;
             std::slice::from_raw_parts(base, num_entries)
         };
 
-        let mut next_octets: HashMap<u64, PrevIfOctets> = HashMap::with_capacity(rows.len().min(32));
-        let mut total_rx_delta: u64 = 0;
-        let mut total_tx_delta: u64 = 0;
-        let mut active_interfaces: usize = 0;
-
-        for row in rows {
-            if !is_counted_interface(row) {
-                continue;
-            }
-            active_interfaces += 1;
-
-            let luid_key = unsafe { row.InterfaceLuid.Value };
-            let curr = PrevIfOctets {
-                in_octets: row.InOctets,
-                out_octets: row.OutOctets,
-            };
-
-            if let Some(prev) = self.prev_octets.get(&luid_key) {
-                total_rx_delta =
-                    total_rx_delta.saturating_add(compute_counter_delta(prev.in_octets, curr.in_octets));
-                total_tx_delta =
-                    total_tx_delta.saturating_add(compute_counter_delta(prev.out_octets, curr.out_octets));
-            }
-            next_octets.insert(luid_key, curr);
-        }
-
-        self.prev_octets = next_octets;
-
-        let rx_bps = compute_rate_bytes_per_sec(total_rx_delta, elapsed_secs);
-        let tx_bps = compute_rate_bytes_per_sec(total_tx_delta, elapsed_secs);
-        Some((rx_bps, tx_bps, active_interfaces))
+        let active_samples = rows
+            .iter()
+            .filter(|row| is_counted_interface(row))
+            .map(|row| {
+                let luid_key = unsafe { row.InterfaceLuid.Value };
+                (luid_key, row.InOctets, row.OutOctets)
+            });
+        Some(self.update_interface_counters(active_samples, elapsed_secs))
     }
 }
 
@@ -573,5 +599,50 @@ mod tests {
         }
         parse_udp_v6_pids(u6_unaligned, &mut out);
         assert_eq!(out.get(&4242), Some(&PidNetworkStats { tcp_connections: 2, udp_endpoints: 1 }));
+    }
+
+    #[test]
+    fn vanished_interfaces_are_pruned_and_hotplug_reconnect_causes_no_spike() {
+        let mut sampler = NetworkSampler::new();
+
+        // Tick 1: establish baselines for two interfaces (LUID 10 and 20).
+        let (rx0, tx0, cnt0) = sampler.update_interface_counters([(10, 1_000, 2_000), (20, 5_000, 6_000)], 0.0);
+        assert_eq!((rx0, tx0, cnt0), (0, 0, 2));
+        assert_eq!(sampler.prev_octets.len(), 2);
+
+        // Tick 2: LUID 20 disappears (unplugged), LUID 10 advances by 4000 RX / 2000 TX over 2s.
+        let (rx1, tx1, cnt1) = sampler.update_interface_counters([(10, 5_000, 4_000)], 2.0);
+        assert_eq!((rx1, tx1, cnt1), (2_000, 1_000, 1));
+        assert!(sampler.prev_octets.contains_key(&10));
+        assert!(!sampler.prev_octets.contains_key(&20), "vanished LUID must be pruned");
+
+        // Tick 3: LUID 20 reconnects with reset counters (100/200) -> no negative spike; LUID 10 resets too.
+        let (rx2, tx2, cnt2) = sampler.update_interface_counters([(10, 50, 100), (20, 100, 200)], 1.0);
+        assert_eq!((rx2, tx2, cnt2), (0, 0, 2));
+
+        // Tick 4: duplicate LUID in the same snapshot must not double-count.
+        let (rx3, tx3, cnt3) =
+            sampler.update_interface_counters([(10, 1_050, 1_100), (10, 1_050, 1_100)], 1.0);
+        assert_eq!((rx3, tx3, cnt3), (1_000, 1_000, 1));
+        assert_eq!(sampler.prev_octets.len(), 1);
+    }
+
+    #[test]
+    fn hotplug_churn_keeps_prev_octets_bounded_and_handles_wraparound() {
+        let mut sampler = NetworkSampler::new();
+        // Simulate 200 ephemeral USB/VPN adapters appearing and vanishing.
+        let many: Vec<(u64, u64, u64)> = (1..=200).map(|id| (id, id * 100, id * 200)).collect();
+        let (_, _, cnt) = sampler.update_interface_counters(many, 1.0);
+        assert_eq!(cnt, 200);
+        assert_eq!(sampler.prev_octets.len(), 200);
+
+        // Drop down to 1 active adapter -> vanished 199 LUIDs pruned and capacity bounded.
+        let _ = sampler.update_interface_counters([(1, u32::MAX as u64 - 99, u64::MAX - 49)], 1.0);
+        assert_eq!(sampler.prev_octets.len(), 1);
+        assert!(sampler.prev_octets.capacity() <= 32);
+
+        // Next tick wraps both 32-bit RX and 64-bit TX counters cleanly over 1s.
+        let (rx, tx, active) = sampler.update_interface_counters([(1, 100, 50)], 1.0);
+        assert_eq!((rx, tx, active), (200, 100, 1));
     }
 }
