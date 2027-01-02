@@ -406,6 +406,8 @@ fn load_location_payload(loc: &Location, refresh_drives: bool) -> TabReloadPaylo
 struct ExplorerTab {
     id: u64,
     reload_gen: Arc<AtomicU64>,
+    reload_in_flight: bool,
+    reload_dirty: bool,
     loading: bool,
     pending_select_name: Option<String>,
     location: Location,
@@ -433,6 +435,8 @@ impl ExplorerTab {
         Self {
             id,
             reload_gen: Arc::new(AtomicU64::new(0)),
+            reload_in_flight: false,
+            reload_dirty: false,
             loading: false,
             pending_select_name: None,
             location: loc.clone(),
@@ -559,6 +563,16 @@ impl ExplorerTab {
                 self.cursor_row = Some(self.filtered.len() - 1);
             }
         }
+        if let Some(anc) = self.anchor_row {
+            if self.filtered.is_empty() {
+                self.anchor_row = None;
+            } else if anc >= self.filtered.len() {
+                self.anchor_row = Some(self.filtered.len() - 1);
+            }
+        }
+        if self.filtered.is_empty() {
+            self.scroll_y = 0.0;
+        }
     }
 
     fn prepare_navigate(&mut self, loc: Location, push_history: bool) {
@@ -579,6 +593,8 @@ impl ExplorerTab {
         }
         self.search.clear();
         self.scroll_y = 0.0;
+        self.reload_in_flight = false;
+        self.reload_dirty = false;
         self.pending_select_name = None;
         self.selection_mut().clear();
         self.anchor_row = None;
@@ -735,6 +751,7 @@ struct ExplorerApp {
     next_tab_id: u64,
     pending_reloads: Arc<Mutex<VecDeque<TabReloadResult>>>,
     archive_gen: Arc<AtomicU64>,
+    archive_in_flight: Arc<AtomicBool>,
     pending_archive_ops: Arc<Mutex<VecDeque<ArchiveOpResult>>>,
 }
 
@@ -834,6 +851,57 @@ fn should_accept_tab_reload(
 /// Gate background ZIP extract/compress completions by standby state and generation token.
 fn should_accept_archive_op(standby: bool, ready_gen: u64, current_gen: u64) -> bool {
     !standby && ready_gen == current_gen
+}
+
+/// RAII guard that resets an `AtomicBool` flag to `false` when a background worker exits or panics.
+struct AtomicFlagReset(Arc<AtomicBool>);
+
+impl Drop for AtomicFlagReset {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::Release);
+    }
+}
+
+/// Returns `true` only when no modal Win32 shell operation, queued shell operation, or background
+/// archive worker is active, so `enter_standby()` never hides a parented modal dialog or drops an
+/// active ZIP operation's completion status.
+fn can_enter_standby(
+    modal_op_in_flight: bool,
+    has_pending_shell_op: bool,
+    archive_op_in_flight: bool,
+) -> bool {
+    !modal_op_in_flight && !has_pending_shell_op && !archive_op_in_flight
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FsChangeReloadAction {
+    Ignore,
+    DeferDirty,
+    StartNow,
+}
+
+/// Coalesce `DirWatcher` burst notifications against an in-flight tab reload so bursts do not
+/// cancel in-flight workers (starvation) or spawn unbounded reload threads.
+fn decide_fs_change_reload(is_dir_location: bool, reload_in_flight: bool) -> FsChangeReloadAction {
+    if !is_dir_location {
+        FsChangeReloadAction::Ignore
+    } else if reload_in_flight {
+        FsChangeReloadAction::DeferDirty
+    } else {
+        FsChangeReloadAction::StartNow
+    }
+}
+
+/// Clear `hover_row` if an async reload or search filter shrunk `filtered` past it.
+fn clamp_hover_row(hover_row: Option<usize>, filtered_len: usize) -> Option<usize> {
+    hover_row.filter(|&r| r < filtered_len)
+}
+
+/// Returns `true` if an active inline rename targets a path that no longer exists in `entries`
+/// after an async reload completed.
+fn should_cancel_rename_after_reload(rename_old_path: &Path, entries: &[FsEntry]) -> bool {
+    let target_key = transfer_path_key(rename_old_path);
+    !entries.iter().any(|e| transfer_path_key(&e.path) == target_key)
 }
 
 fn is_valid_drop_dir_paths(
@@ -978,6 +1046,7 @@ impl ExplorerApp {
             next_tab_id: 2,
             pending_reloads: Arc::new(Mutex::new(VecDeque::new())),
             archive_gen: Arc::new(AtomicU64::new(0)),
+            archive_in_flight: Arc::new(AtomicBool::new(false)),
             pending_archive_ops: Arc::new(Mutex::new(VecDeque::new())),
         };
         if !start_standby {
@@ -1164,11 +1233,24 @@ impl ExplorerApp {
         id
     }
 
+    fn sanitize_active_tab_ui_state(&mut self) {
+        let filtered_len = self.tab().filtered.len();
+        self.hover_row = clamp_hover_row(self.hover_row, filtered_len);
+        if !self.tab().loading {
+            if let InputFocus::Rename { ref old_path, .. } = self.focus {
+                if should_cancel_rename_after_reload(old_path, &self.tab().entries) {
+                    self.focus = InputFocus::None;
+                }
+            }
+        }
+    }
+
     /// Start loading `self.tabs[tab_idx]` off the UI thread with generation-ID cancellation.
     /// In `smoke_only` mode (no Win32 message loop), executes synchronously.
     fn start_tab_reload(&mut self, tab_idx: usize, clear_existing: bool, refresh_drives: bool) {
         let Some(tab) = self.tabs.get_mut(tab_idx) else { return };
         let my_gen = tab.invalidate_reload();
+        tab.reload_dirty = false;
         let loc = tab.location.clone();
         let tab_id = tab.id;
 
@@ -1179,6 +1261,9 @@ impl ExplorerApp {
             tab.filtered.clear();
             tab.archive_bytes = 0;
             tab.load_error = None;
+            if tab_idx == self.active_tab {
+                self.hover_row = None;
+            }
         }
 
         if self.smoke_only || (matches!(loc, Location::ThisPc) && !refresh_drives) {
@@ -1188,11 +1273,16 @@ impl ExplorerApp {
             }
             let show_hidden = self.show_hidden;
             if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                tab.reload_in_flight = false;
                 tab.apply_payload(payload, show_hidden);
+            }
+            if tab_idx == self.active_tab {
+                self.sanitize_active_tab_ui_state();
             }
             return;
         }
 
+        tab.reload_in_flight = true;
         if clear_existing {
             tab.loading = true;
         }
@@ -1201,7 +1291,7 @@ impl ExplorerApp {
         let queue = self.pending_reloads.clone();
         let raw_hwnd = self.hwnd.0 as isize;
 
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("macexplorer-reload".into())
             .spawn(move || {
                 if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
@@ -1232,7 +1322,14 @@ impl ExplorerApp {
                         let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_TAB_RELOAD_DONE, WPARAM(0), LPARAM(0));
                     }
                 }
-            });
+            })
+            .is_err()
+        {
+            if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                tab.reload_in_flight = false;
+                tab.loading = false;
+            }
+        }
     }
 
     fn apply_ready_reloads(&mut self) -> bool {
@@ -1245,6 +1342,7 @@ impl ExplorerApp {
             return false;
         }
         let mut applied_active = false;
+        let mut dirty_tabs: Vec<usize> = Vec::new();
         let show_hidden = self.show_hidden;
         for item in ready {
             let Some(tab_idx) = self.tabs.iter().position(|t| t.id == item.tab_id) else {
@@ -1264,9 +1362,25 @@ impl ExplorerApp {
             if let Some(drives) = payload.drives.take() {
                 self.drives = drives;
             }
+            self.tabs[tab_idx].reload_in_flight = false;
             self.tabs[tab_idx].apply_payload(payload, show_hidden);
             if tab_idx == self.active_tab {
                 applied_active = true;
+                self.sanitize_active_tab_ui_state();
+            }
+            if self.tabs[tab_idx].reload_dirty && !dirty_tabs.contains(&tab_idx) {
+                dirty_tabs.push(tab_idx);
+            }
+        }
+        if !self.standby {
+            for tab_idx in dirty_tabs {
+                if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                    if tab.reload_dirty && !tab.reload_in_flight {
+                        tab.reload_dirty = false;
+                        let refresh_drives = matches!(tab.location, Location::ThisPc);
+                        self.start_tab_reload(tab_idx, false, refresh_drives);
+                    }
+                }
             }
         }
         applied_active
@@ -1354,6 +1468,16 @@ impl ExplorerApp {
     }
 
     fn enter_standby(&mut self) {
+        let archive_busy = self.archive_in_flight.load(AtomicOrdering::Acquire);
+        if !can_enter_standby(self.modal_op_in_flight, self.pending_shell_op.is_some(), archive_busy) {
+            self.set_status(if archive_busy {
+                "请等待当前压缩/解压操作完成"
+            } else {
+                "请等待当前文件操作完成"
+            });
+            self.render();
+            return;
+        }
         self.standby = true;
         self.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel);
         self.archive_gen.fetch_add(1, AtomicOrdering::AcqRel);
@@ -1501,10 +1625,20 @@ impl ExplorerApp {
     }
 
     fn refresh_current_on_fs_change(&mut self) {
-        self.cancel_drag();
-        self.disarm_confirm();
-        let refresh_drives = matches!(self.tab().location, Location::ThisPc);
-        self.start_tab_reload(self.active_tab, false, refresh_drives);
+        match decide_fs_change_reload(
+            matches!(self.tab().location, Location::Dir(_)),
+            self.tab().reload_in_flight,
+        ) {
+            FsChangeReloadAction::Ignore => {}
+            FsChangeReloadAction::DeferDirty => {
+                self.tab_mut().reload_dirty = true;
+            }
+            FsChangeReloadAction::StartNow => {
+                self.cancel_drag();
+                self.disarm_confirm();
+                self.start_tab_reload(self.active_tab, false, false);
+            }
+        }
     }
 
     fn apply_search(&mut self) {
@@ -1512,6 +1646,7 @@ impl ExplorerApp {
         self.disarm_confirm();
         let show_hidden = self.show_hidden;
         self.tab_mut().rebuild_filter(show_hidden);
+        self.sanitize_active_tab_ui_state();
     }
 
     fn has_fresh_internal_clipboard(&self) -> bool {
@@ -1640,18 +1775,18 @@ impl ExplorerApp {
         }
     }
 
-    fn draw_text(&mut self, s: &str, px: u32, weight: i32, x: f32, y: f32, rgb: [u8; 3], alpha: f32) -> f32 {
+    fn draw_text(&mut self, s: &str, px: u32, weight: i32, pos: (f32, f32), rgb: [u8; 3], alpha: f32) -> f32 {
         if let Some(m) = self.text.get_or_rasterize(s, px, weight) {
-            self.surface.push_text_ct(&m, x, y, rgb, alpha);
+            self.surface.push_text_ct(&m, pos.0, pos.1, rgb, alpha);
             m.w as f32
         } else {
             0.0
         }
     }
 
-    fn draw_text_right(&mut self, s: &str, px: u32, weight: i32, right_x: f32, y: f32, rgb: [u8; 3], alpha: f32) {
+    fn draw_text_right(&mut self, s: &str, px: u32, weight: i32, right_pos: (f32, f32), rgb: [u8; 3], alpha: f32) {
         if let Some(m) = self.text.get_or_rasterize(s, px, weight) {
-            self.surface.push_text_ct(&m, right_x - m.w as f32, y, rgb, alpha);
+            self.surface.push_text_ct(&m, right_pos.0 - m.w as f32, right_pos.1, rgb, alpha);
         }
     }
 
@@ -2160,7 +2295,7 @@ impl ExplorerApp {
             let crumb_y = addr_r.y + (3.0 * dpi).round();
             for (ci, (lbl, _)) in crumbs.iter().enumerate() {
                 if ci > 0 {
-                    let sep_w = self.draw_text("›", font_sm, 400, cx, crumb_y + (3.0 * dpi).round(), muted, 0.65);
+                    let sep_w = self.draw_text("›", font_sm, 400, (cx, crumb_y + (3.0 * dpi).round()), muted, 0.65);
                     cx += sep_w + (4.0 * dpi).round();
                 }
                 let trunc_lbl = truncate_str(lbl, 22);
@@ -2456,16 +2591,16 @@ impl ExplorerApp {
         self.surface
             .push_rrect(pad, sy, w - pad * 2.0, 1.0, 0.0, self.surface_fill(0.11), 0.0, 0.0);
         let status_left = self.build_status_left();
-        self.draw_text(&status_left, font_xs, 400, pad + (4.0 * dpi).round(), sy + (7.0 * dpi).round(), muted, 0.95);
+        self.draw_text(&status_left, font_xs, 400, (pad + (4.0 * dpi).round(), sy + (7.0 * dpi).round()), muted, 0.95);
 
         if let InputFocus::Rename { ref buf, .. } = self.focus {
             let prompt = format!("重命名: {buf}|  (Enter 确认 / Esc 取消)");
-            self.draw_text_right(&prompt, font_xs, 600, w - pad - (4.0 * dpi).round(), sy + (7.0 * dpi).round(), [96, 185, 255], 1.0);
+            self.draw_text_right(&prompt, font_xs, 600, (w - pad - (4.0 * dpi).round(), sy + (7.0 * dpi).round()), [96, 185, 255], 1.0);
         } else if let Some((ref msg, _)) = self.status_msg {
             let msg_copy = msg.clone();
-            self.draw_text_right(&msg_copy, font_xs, 500, w - pad - (4.0 * dpi).round(), sy + (7.0 * dpi).round(), ink, 0.95);
+            self.draw_text_right(&msg_copy, font_xs, 500, (w - pad - (4.0 * dpi).round(), sy + (7.0 * dpi).round()), ink, 0.95);
         } else if let Some(right_info) = self.build_status_right() {
-            self.draw_text_right(&right_info, font_xs, 400, w - pad - (4.0 * dpi).round(), sy + (7.0 * dpi).round(), muted, 0.85);
+            self.draw_text_right(&right_info, font_xs, 400, (w - pad - (4.0 * dpi).round(), sy + (7.0 * dpi).round()), muted, 0.85);
         }
 
         // =========================================================================
@@ -2750,7 +2885,7 @@ impl ExplorerApp {
         let ix = r.x + (8.0 * dpi).round();
         let iw = r.w - (16.0 * dpi).round();
 
-        self.draw_text("快速访问", font_hdr, 600, ix + (6.0 * dpi).round(), y, muted, 0.85);
+        self.draw_text("快速访问", font_hdr, 600, (ix + (6.0 * dpi).round(), y), muted, 0.85);
         y += (19.0 * dpi).round();
 
         let active_loc = self.tab().location.clone();
@@ -2810,8 +2945,7 @@ impl ExplorerApp {
                 &p.label,
                 font_item,
                 if is_active { 600 } else { 400 },
-                ir.x + (31.0 * dpi).round(),
-                ir.y + (6.0 * dpi).round(),
+                (ir.x + (31.0 * dpi).round(), ir.y + (6.0 * dpi).round()),
                 ink,
                 1.0,
             );
@@ -2824,7 +2958,7 @@ impl ExplorerApp {
         self.surface
             .push_rrect(ix + (4.0 * dpi), y, iw - (8.0 * dpi), 1.0, 0.0, self.surface_fill(0.11), 0.0, 0.0);
         y += (9.0 * dpi).round();
-        self.draw_text("此电脑 · 驱动器", font_hdr, 600, ix + (6.0 * dpi).round(), y, muted, 0.85);
+        self.draw_text("此电脑 · 驱动器", font_hdr, 600, (ix + (6.0 * dpi).round(), y), muted, 0.85);
         y += (19.0 * dpi).round();
 
         let drives = self.drives.clone();
@@ -2899,8 +3033,7 @@ impl ExplorerApp {
                 &truncate_str(&d.display_name, 16),
                 (11.5 * dpi).round() as u32,
                 if is_active { 600 } else { 500 },
-                text_x,
-                dr.y + (5.0 * dpi).round(),
+                (text_x, dr.y + (5.0 * dpi).round()),
                 ink,
                 1.0,
             );
@@ -2924,7 +3057,7 @@ impl ExplorerApp {
             } else {
                 "未就绪".to_string()
             };
-            self.draw_text(&cap_txt, font_sub, 400, bar_x, dr.y + (29.0 * dpi).round(), muted, 0.9);
+            self.draw_text(&cap_txt, font_sub, 400, (bar_x, dr.y + (29.0 * dpi).round()), muted, 0.9);
             self.hit_spots.push((HitId::SidebarDrive(idx), dr));
             y += drv_h + (4.0 * dpi).round();
         }
@@ -2947,7 +3080,7 @@ impl ExplorerApp {
         self.surface.push_scissor(body.x, body.y, body.w, body.h);
 
         let mut y = body.y + pad;
-        self.draw_text("设备和驱动器", font_sec, 600, body.x + pad, y, ink, 1.0);
+        self.draw_text("设备和驱动器", font_sec, 600, (body.x + pad, y), ink, 1.0);
         y += (26.0 * dpi).round();
 
         let inner_w = body.w - pad * 2.0;
@@ -3008,7 +3141,7 @@ impl ExplorerApp {
             } else {
                 format!("{} · {}", d.display_name, d.fs_name)
             };
-            self.draw_text(&truncate_str(&title, 26), font_title, 600, tx, cr.y + (14.0 * dpi).round(), ink, 1.0);
+            self.draw_text(&truncate_str(&title, 26), font_title, 600, (tx, cr.y + (14.0 * dpi).round()), ink, 1.0);
 
             let bar_w = (cr.w - (62.0 * dpi).round()).max(40.0);
             let bar_y = cr.y + (40.0 * dpi).round();
@@ -3031,7 +3164,7 @@ impl ExplorerApp {
             } else {
                 "驱动器未就绪".to_string()
             };
-            self.draw_text(&cap, font_sub, 400, tx, cr.y + (56.0 * dpi).round(), muted, 0.92);
+            self.draw_text(&cap, font_sub, 400, (tx, cr.y + (56.0 * dpi).round()), muted, 0.92);
             self.hit_spots.push((HitId::DriveCard(i), cr));
         }
 
@@ -3040,7 +3173,7 @@ impl ExplorerApp {
 
         // Quick folders section
         if y + (80.0 * dpi) < body.y + body.h {
-            self.draw_text("常用文件夹", font_sec, 600, body.x + pad, y, ink, 1.0);
+            self.draw_text("常用文件夹", font_sec, 600, (body.x + pad, y), ink, 1.0);
             y += (26.0 * dpi).round();
 
             let q_cols = if inner_w >= 620.0 * dpi { 4 } else { 3 };
@@ -3105,8 +3238,7 @@ impl ExplorerApp {
                     &p.label,
                     font_title,
                     500,
-                    qr.x + (42.0 * dpi).round(),
-                    qr.y + (19.0 * dpi).round(),
+                    (qr.x + (42.0 * dpi).round(), qr.y + (19.0 * dpi).round()),
                     ink,
                     1.0,
                 );
@@ -3191,13 +3323,12 @@ impl ExplorerApp {
                     &txt,
                     font_hdr,
                     600,
-                    hr.x + hr.w - (8.0 * dpi).round(),
-                    hr.y + (7.0 * dpi).round(),
+                    (hr.x + hr.w - (8.0 * dpi).round(), hr.y + (7.0 * dpi).round()),
                     hcol,
                     1.0,
                 );
             } else {
-                self.draw_text(&txt, font_hdr, 600, hr.x + (4.0 * dpi).round(), hr.y + (7.0 * dpi).round(), hcol, 1.0);
+                self.draw_text(&txt, font_hdr, 600, (hr.x + (4.0 * dpi).round(), hr.y + (7.0 * dpi).round()), hcol, 1.0);
             }
             self.hit_spots.push((HitId::Sort(key), hr));
             cx += cw;
@@ -3218,8 +3349,7 @@ impl ExplorerApp {
                 &err,
                 (13.0 * dpi).round() as u32,
                 500,
-                list_r.x + (20.0 * dpi).round(),
-                list_r.y + (24.0 * dpi).round(),
+                (list_r.x + (20.0 * dpi).round(), list_r.y + (24.0 * dpi).round()),
                 [248, 128, 128],
                 1.0,
             );
@@ -3243,8 +3373,7 @@ impl ExplorerApp {
                 empty_txt,
                 (13.0 * dpi).round() as u32,
                 400,
-                list_r.x + (20.0 * dpi).round(),
-                list_r.y + (24.0 * dpi).round(),
+                (list_r.x + (20.0 * dpi).round(), list_r.y + (24.0 * dpi).round()),
                 muted,
                 0.85,
             );
@@ -3366,7 +3495,7 @@ impl ExplorerApp {
                     0.0,
                 );
                 let disp = format!("{}|", truncate_str(rbuf, 42));
-                self.draw_text(&disp, font_row, 600, name_x, ty, [255, 255, 255], 1.0);
+                self.draw_text(&disp, font_row, 600, (name_x, ty), [255, 255, 255], 1.0);
             } else {
                 let max_c = ((w0 - 34.0 * dpi) / (7.2 * dpi)).max(10.0) as usize;
                 let name_txt = truncate_str(&entry.name, max_c);
@@ -3374,8 +3503,7 @@ impl ExplorerApp {
                     &name_txt,
                     font_row,
                     if selected { 600 } else { 400 },
-                    name_x,
-                    ty,
+                    (name_x, ty),
                     ink,
                     alpha,
                 );
@@ -3384,7 +3512,7 @@ impl ExplorerApp {
 
             // Col 1: Modified date
             let w1 = (inner_w * cols[1].2).floor();
-            self.draw_text(&entry.modified_str, font_row, 400, rx + (4.0 * dpi).round(), ty, muted, alpha);
+            self.draw_text(&entry.modified_str, font_row, 400, (rx + (4.0 * dpi).round(), ty), muted, alpha);
             rx += w1;
 
             // Col 2: Type label
@@ -3394,8 +3522,7 @@ impl ExplorerApp {
                 &truncate_str(&entry.type_label, max_tc),
                 font_row,
                 400,
-                rx + (4.0 * dpi).round(),
-                ty,
+                (rx + (4.0 * dpi).round(), ty),
                 muted,
                 alpha,
             );
@@ -3412,8 +3539,7 @@ impl ExplorerApp {
                 &size_txt,
                 font_row,
                 400,
-                rx + w3 - (8.0 * dpi).round(),
-                ty,
+                (rx + w3 - (8.0 * dpi).round(), ty),
                 if entry.is_dir { muted } else { ink },
                 alpha,
             );
@@ -3488,7 +3614,7 @@ impl ExplorerApp {
         let sort_key = self.tab().sort_key;
         let sort_desc = self.tab().sort_desc;
         let mut sx = body.x + (8.0 * dpi).round();
-        self.draw_text("排序:", font_hdr, 500, sx, body.y + (7.0 * dpi).round(), muted, 0.78);
+        self.draw_text("排序:", font_hdr, 500, (sx, body.y + (7.0 * dpi).round()), muted, 0.78);
         sx += (36.0 * dpi).round();
         for (key, label) in sort_cols {
             let txt = if sort_key == key {
@@ -3516,8 +3642,7 @@ impl ExplorerApp {
                 &txt,
                 font_hdr,
                 if sort_key == key { 600 } else { 500 },
-                hr.x + (7.0 * dpi).round(),
-                body.y + (7.0 * dpi).round(),
+                (hr.x + (7.0 * dpi).round(), body.y + (7.0 * dpi).round()),
                 if sort_key == key { ink } else { muted },
                 1.0,
             );
@@ -3542,8 +3667,7 @@ impl ExplorerApp {
                 &err,
                 (13.0 * dpi).round() as u32,
                 500,
-                list_r.x + (20.0 * dpi).round(),
-                list_r.y + (20.0 * dpi).round(),
+                (list_r.x + (20.0 * dpi).round(), list_r.y + (20.0 * dpi).round()),
                 [248, 128, 128],
                 1.0,
             );
@@ -3570,8 +3694,7 @@ impl ExplorerApp {
                 empty_txt,
                 (13.0 * dpi).round() as u32,
                 400,
-                list_r.x + (20.0 * dpi).round(),
-                list_r.y + (20.0 * dpi).round(),
+                (list_r.x + (20.0 * dpi).round(), list_r.y + (20.0 * dpi).round()),
                 muted,
                 0.85,
             );
@@ -4145,6 +4268,14 @@ impl ExplorerApp {
             self.set_status("请先选中单个 .zip 压缩包");
             return;
         };
+        if self
+            .archive_in_flight
+            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_err()
+        {
+            self.set_status("已有压缩/解压操作正在进行中");
+            return;
+        }
         let zip_name = zip_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -4158,10 +4289,12 @@ impl ExplorerApp {
         let gen_arc = self.archive_gen.clone();
         let alive = self.window_alive.clone();
         let queue = self.pending_archive_ops.clone();
+        let in_flight = self.archive_in_flight.clone();
         let raw_hwnd = self.hwnd.0 as isize;
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("macexplorer-zip-extract".into())
             .spawn(move || {
+                let _in_flight_guard = AtomicFlagReset(in_flight);
                 let result = extract_zip_to_folder(&zip_path);
                 if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
                     return;
@@ -4184,7 +4317,12 @@ impl ExplorerApp {
                         let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_ARCHIVE_DONE, WPARAM(0), LPARAM(0));
                     }
                 }
-            });
+            })
+            .is_err()
+        {
+            self.archive_in_flight.store(false, AtomicOrdering::Release);
+            self.set_status("无法启动后台解压线程");
+        }
     }
 
     fn action_compress_to_zip(&mut self) {
@@ -4201,6 +4339,14 @@ impl ExplorerApp {
             self.set_status("请先选中要压缩的文件或文件夹");
             return;
         }
+        if self
+            .archive_in_flight
+            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_err()
+        {
+            self.set_status("已有压缩/解压操作正在进行中");
+            return;
+        }
         let my_gen = self.archive_gen.fetch_add(1, AtomicOrdering::AcqRel) + 1;
         let origin_tab_id = self.tab().id;
         self.set_status(format!("正在压缩 {} 项为 ZIP...", paths.len()));
@@ -4208,10 +4354,12 @@ impl ExplorerApp {
         let gen_arc = self.archive_gen.clone();
         let alive = self.window_alive.clone();
         let queue = self.pending_archive_ops.clone();
+        let in_flight = self.archive_in_flight.clone();
         let raw_hwnd = self.hwnd.0 as isize;
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("macexplorer-zip-compress".into())
             .spawn(move || {
+                let _in_flight_guard = AtomicFlagReset(in_flight);
                 let result = compress_paths_to_zip(&paths, &dest_dir);
                 if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
                     return;
@@ -4233,7 +4381,12 @@ impl ExplorerApp {
                         let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_ARCHIVE_DONE, WPARAM(0), LPARAM(0));
                     }
                 }
-            });
+            })
+            .is_err()
+        {
+            self.archive_in_flight.store(false, AtomicOrdering::Release);
+            self.set_status("无法启动后台压缩线程");
+        }
     }
 
     fn on_drop_files(&mut self, hdrop: HDROP) {
@@ -4851,12 +5004,14 @@ impl ExplorerApp {
                 }
             }
             InputFocus::SearchBox | InputFocus::None => {
-                if !key_down(VK_CONTROL.0) && !key_down(VK_MENU.0) && !matches!(self.tab().location, Location::ThisPc) {
-                    if self.tab().search.chars().count() < 48 {
-                        self.tab_mut().search.push(ch);
-                        self.apply_search();
-                        self.render();
-                    }
+                if !key_down(VK_CONTROL.0)
+                    && !key_down(VK_MENU.0)
+                    && !matches!(self.tab().location, Location::ThisPc)
+                    && self.tab().search.chars().count() < 48
+                {
+                    self.tab_mut().search.push(ch);
+                    self.apply_search();
+                    self.render();
                 }
             }
         }
@@ -5260,7 +5415,7 @@ fn run_deferred_shell_op(hwnd: HWND, op: PendingShellOp) {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
                         app.modal_op_in_flight = false;
-                        if !app.window_alive.load(AtomicOrdering::Acquire) {
+                        if !app.window_alive.load(AtomicOrdering::Acquire) || app.standby {
                             return;
                         }
                         match res {
@@ -5304,7 +5459,7 @@ fn run_deferred_shell_op(hwnd: HWND, op: PendingShellOp) {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
                         app.modal_op_in_flight = false;
-                        if !app.window_alive.load(AtomicOrdering::Acquire) {
+                        if !app.window_alive.load(AtomicOrdering::Acquire) || app.standby {
                             return;
                         }
                         match res {
@@ -5337,7 +5492,7 @@ fn run_deferred_shell_op(hwnd: HWND, op: PendingShellOp) {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
                         app.modal_op_in_flight = false;
-                        if !app.window_alive.load(AtomicOrdering::Acquire) {
+                        if !app.window_alive.load(AtomicOrdering::Acquire) || app.standby {
                             return;
                         }
                         match res {
@@ -5375,7 +5530,7 @@ fn run_deferred_shell_op(hwnd: HWND, op: PendingShellOp) {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
                         app.modal_op_in_flight = false;
-                        if !app.window_alive.load(AtomicOrdering::Acquire) {
+                        if !app.window_alive.load(AtomicOrdering::Acquire) || app.standby {
                             return;
                         }
                         app.refresh_current();
@@ -5394,7 +5549,7 @@ fn run_deferred_shell_op(hwnd: HWND, op: PendingShellOp) {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
                         app.modal_op_in_flight = false;
-                        if !app.window_alive.load(AtomicOrdering::Acquire) {
+                        if !app.window_alive.load(AtomicOrdering::Acquire) || app.standby {
                             return;
                         }
                         if !ok {
@@ -5668,7 +5823,8 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
 
     unsafe {
         let hinst = GetModuleHandleW(None)?;
-        let app_icon = LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default();
+        // MAKEINTRESOURCEW(1): integer resource ID 1 (do NOT use ptr::dangling::<u16>() which is 2).
+        let app_icon = LoadIconW(hinst, PCWSTR(std::ptr::without_provenance::<u16>(1))).unwrap_or_default();
         let cls = w!("MacExplorerGlassWnd");
         let wc = WNDCLASSW {
             style: CS_DBLCLKS,
@@ -6204,5 +6360,97 @@ mod tests {
         assert!(is_handled_syschar('D' as usize));
         assert!(!is_handled_syschar(' ' as usize));
         assert!(!is_handled_syschar('f' as usize));
+    }
+
+    #[test]
+    fn async_reload_race_standby_guard_and_stale_selection_clamping() {
+        // Standby is refused while modal shell op, queued shell op, or archive op is active
+        assert!(can_enter_standby(false, false, false));
+        assert!(!can_enter_standby(true, false, false));
+        assert!(!can_enter_standby(false, true, false));
+        assert!(!can_enter_standby(false, false, true));
+
+        // DirWatcher burst coalescing against in-flight reload
+        assert_eq!(decide_fs_change_reload(false, false), FsChangeReloadAction::Ignore);
+        assert_eq!(decide_fs_change_reload(false, true), FsChangeReloadAction::Ignore);
+        assert_eq!(decide_fs_change_reload(true, true), FsChangeReloadAction::DeferDirty);
+        assert_eq!(decide_fs_change_reload(true, false), FsChangeReloadAction::StartNow);
+
+        // Hover row clamping when filtered list shrinks or empties
+        assert_eq!(clamp_hover_row(Some(0), 0), None);
+        assert_eq!(clamp_hover_row(Some(5), 3), None);
+        assert_eq!(clamp_hover_row(Some(2), 3), Some(2));
+        assert_eq!(clamp_hover_row(None, 3), None);
+
+        // Async reload shrinking entry list clamps selected_names, cursor_row, anchor_row, and scroll_y
+        let dir = Location::Dir(PathBuf::from(r"C:\Alpha"));
+        let make_entry = |name: &str| FsEntry {
+            name: name.into(),
+            path: PathBuf::from(format!(r"C:\Alpha\{name}")),
+            is_dir: false,
+            is_hidden: false,
+            size: 100,
+            modified_filetime: 0,
+            modified_str: String::new(),
+            type_label: "文件".into(),
+            icon_glyph: "",
+            icon_accent: [0; 3],
+        };
+        let mut tab = ExplorerTab::new_unloaded(11, dir);
+        tab.apply_payload(
+            TabReloadPayload {
+                entries: vec![make_entry("a.txt"), make_entry("b.txt"), make_entry("c.txt"), make_entry("d.txt")],
+                recycle_entries: Vec::new(),
+                recycle_summary: (0, 0),
+                archive_bytes: 0,
+                load_error: None,
+                drives: None,
+            },
+            false,
+        );
+        tab.selection_mut().insert("a.txt".into());
+        tab.selection_mut().insert("d.txt".into());
+        tab.anchor_row = Some(3);
+        tab.cursor_row = Some(3);
+        tab.scroll_y = 120.0;
+
+        // Shrink list from 4 entries to 1 entry ("a.txt")
+        tab.apply_payload(
+            TabReloadPayload {
+                entries: vec![make_entry("a.txt")],
+                recycle_entries: Vec::new(),
+                recycle_summary: (0, 0),
+                archive_bytes: 0,
+                load_error: None,
+                drives: None,
+            },
+            false,
+        );
+        assert_eq!(tab.filtered.len(), 1);
+        assert!(tab.selected_names.contains("a.txt"));
+        assert!(!tab.selected_names.contains("d.txt"));
+        assert_eq!(tab.cursor_row, Some(0));
+        assert_eq!(tab.anchor_row, Some(0));
+
+        // Rename cancellation check: existing path kept, vanished path cancelled
+        assert!(!should_cancel_rename_after_reload(Path::new(r"C:\Alpha\a.txt"), &tab.entries));
+        assert!(should_cancel_rename_after_reload(Path::new(r"C:\Alpha\d.txt"), &tab.entries));
+
+        // Empty list clears cursor_row, anchor_row, selected_names, and scroll_y
+        tab.apply_payload(
+            TabReloadPayload {
+                entries: Vec::new(),
+                recycle_entries: Vec::new(),
+                recycle_summary: (0, 0),
+                archive_bytes: 0,
+                load_error: None,
+                drives: None,
+            },
+            false,
+        );
+        assert!(tab.selected_names.is_empty());
+        assert_eq!(tab.cursor_row, None);
+        assert_eq!(tab.anchor_row, None);
+        assert_eq!(tab.scroll_y, 0.0);
     }
 }
