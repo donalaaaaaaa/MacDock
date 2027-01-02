@@ -13,7 +13,7 @@ use windows::core::{w, BSTR, GUID, HSTRING, PCSTR, PCWSTR, VARIANT};
 use windows::Devices::Enumeration::DeviceInformation;
 use windows::Devices::Radios::{Radio, RadioKind, RadioState};
 use windows::Foundation::Collections::IIterable;
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, GENERIC_READ, GENERIC_WRITE, HANDLE, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::NetworkManagement::WiFi::{
@@ -39,7 +39,7 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE,
-    REG_DWORD,
+    REG_DWORD, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Wmi::{
     IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
@@ -290,6 +290,37 @@ impl Drop for WlanNotifGuard {
     }
 }
 
+struct WlanMemGuard(*mut c_void);
+
+impl Drop for WlanMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { WlanFreeMemory(self.0 as *const c_void) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+const MAX_WLAN_NETWORKS: usize = 4096;
+const MAX_CM_ID_LIST_CHARS: u32 = 1_048_576;
+
+/// Iterate over strictly NUL-terminated UTF-16 entries in a Win32 `MULTI_SZ` buffer.
+/// Each yielded slice includes its trailing `0u16`, so it is always safe to pass as `PCWSTR`.
+/// Unterminated trailing garbage (no NUL before end-of-slice) is skipped safely.
+fn iter_multi_sz_nul_terminated(buf: &[u16]) -> impl Iterator<Item = &[u16]> {
+    let mut pos = 0usize;
+    std::iter::from_fn(move || {
+        if pos >= buf.len() || buf[pos] == 0 {
+            return None;
+        }
+        let rel_nul = buf[pos..].iter().position(|&c| c == 0)?;
+        let end_incl = pos + rel_nul;
+        let slice = &buf[pos..=end_incl];
+        pos = end_incl + 1;
+        Some(slice)
+    })
+}
+
 fn read_wifi_connection() -> (bool, String) {
     let Some(client) = WlanHandleGuard::open() else {
         return (false, "未连接".to_string());
@@ -310,12 +341,15 @@ fn read_wifi_connection() -> (bool, String) {
                     &mut data_ptr,
                     None,
                 );
-                let name = if rc == 0 && !data_ptr.is_null() {
+                let _mem = WlanMemGuard(data_ptr);
+                let name = if rc == 0
+                    && !data_ptr.is_null()
+                    && (data_size as usize) >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()
+                {
                     let attrs = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
                     let raw = &attrs.strProfileName;
                     let len = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
                     let s = String::from_utf16_lossy(&raw[..len]).trim().to_string();
-                    WlanFreeMemory(data_ptr);
                     if s.is_empty() { "已连接".to_string() } else { s }
                 } else {
                     "已连接".to_string()
@@ -331,27 +365,28 @@ fn read_wifi_connection() -> (bool, String) {
 fn first_wlan_interface(client: HANDLE) -> Option<(GUID, bool)> {
     unsafe {
         let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
-        if WlanEnumInterfaces(client, None, &mut list_ptr) != 0 || list_ptr.is_null() {
+        let rc = WlanEnumInterfaces(client, None, &mut list_ptr);
+        let _mem = WlanMemGuard(list_ptr as *mut c_void);
+        if rc != 0 || list_ptr.is_null() {
             return None;
         }
         let count = (*list_ptr).dwNumberOfItems as usize;
-        let out = if count > 0 {
+        if count > 0 {
             let first = &*(*list_ptr).InterfaceInfo.as_ptr();
             Some((first.InterfaceGuid, first.isState == wlan_interface_state_connected))
         } else {
             None
-        };
-        WlanFreeMemory(list_ptr as *const c_void);
-        out
+        }
     }
 }
 
 unsafe fn read_wlan_networks_on_handle(client: HANDLE, iface_guid: &GUID) -> Vec<WifiNetwork> {
     let mut net_ptr: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
     let rc = WlanGetAvailableNetworkList(client, iface_guid, 0, None, &mut net_ptr);
+    let _mem = WlanMemGuard(net_ptr as *mut c_void);
     let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
     if rc == 0 && !net_ptr.is_null() {
-        let count = (*net_ptr).dwNumberOfItems as usize;
+        let count = ((*net_ptr).dwNumberOfItems as usize).min(MAX_WLAN_NETWORKS);
         let slice = std::slice::from_raw_parts((*net_ptr).Network.as_ptr(), count);
         for n in slice {
             let len = (n.dot11Ssid.uSSIDLength as usize).min(n.dot11Ssid.ucSSID.len());
@@ -386,7 +421,6 @@ unsafe fn read_wlan_networks_on_handle(client: HANDLE, iface_guid: &GUID) -> Vec
                 entry.signal = signal;
             }
         }
-        WlanFreeMemory(net_ptr as *const c_void);
     }
 
     let mut list: Vec<WifiNetwork> = by_ssid.into_values().collect();
@@ -697,6 +731,7 @@ fn read_bluetooth_battery_maps() -> (HashMap<GUID, u8>, HashMap<String, u8>) {
             let mut len = 0u32;
             if CM_Get_Device_ID_List_SizeW(&mut len, enumerator, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS
                 || len < 2
+                || len > MAX_CM_ID_LIST_CHARS
             {
                 continue;
             }
@@ -704,12 +739,7 @@ fn read_bluetooth_battery_maps() -> (HashMap<GUID, u8>, HashMap<String, u8>) {
             if CM_Get_Device_ID_ListW(enumerator, &mut buf, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS {
                 continue;
             }
-            let mut pos = 0usize;
-            while pos < buf.len() && buf[pos] != 0 {
-                let end = buf[pos..].iter().position(|&c| c == 0).map(|o| pos + o).unwrap_or(buf.len());
-                let id_slice = &buf[pos..=end.min(buf.len() - 1)];
-                pos = end + 1;
-
+            for id_slice in iter_multi_sz_nul_terminated(&buf) {
                 let mut devinst = 0u32;
                 if CM_Locate_DevNodeW(&mut devinst, PCWSTR(id_slice.as_ptr()), CM_LOCATE_DEVNODE_PHANTOM) != CR_SUCCESS
                 {
@@ -1083,10 +1113,12 @@ static BRIGHTNESS_WORKER: LazyLock<Arc<BrightnessQueue>> = LazyLock::new(|| {
             let pct = {
                 let (lock, cvar) = &worker_q.pair;
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while g.is_none() {
+                loop {
+                    if let Some(pct) = g.take() {
+                        break pct;
+                    }
                     g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
-                g.take().unwrap()
             };
             if !set_brightness_ioctl(pct) {
                 let ok = cached_svc
@@ -1130,6 +1162,9 @@ static POWRPROF_FNS: LazyLock<(Option<GetOverlayFn>, Option<SetOverlayFn>)> = La
         .map(|fp| std::mem::transmute::<_, GetOverlayFn>(fp));
     let set_fn = GetProcAddress(lib, PCSTR(b"PowerSetActiveOverlayScheme\0".as_ptr()))
         .map(|fp| std::mem::transmute::<_, SetOverlayFn>(fp));
+    if get_fn.is_none() && set_fn.is_none() {
+        let _ = FreeLibrary(lib);
+    }
     (get_fn, set_fn)
 });
 
@@ -1164,18 +1199,19 @@ fn read_dark_mode() -> bool {
             return false;
         }
         let mut val = 1u32;
+        let mut reg_ty = REG_VALUE_TYPE(0);
         let mut size = std::mem::size_of::<u32>() as u32;
         let ok = RegQueryValueExW(
             hk,
             w!("AppsUseLightTheme"),
             None,
-            None,
+            Some(&mut reg_ty),
             Some(&mut val as *mut u32 as *mut u8),
             Some(&mut size),
         )
         .is_ok();
         let _ = RegCloseKey(hk);
-        ok && val == 0
+        ok && reg_ty == REG_DWORD && size == std::mem::size_of::<u32>() as u32 && val == 0
     }
 }
 
@@ -1324,6 +1360,24 @@ mod tests {
             extract_bt_mac_hex("蓝牙-f1:7c:b1:4b:ab:40-耳机"),
             Some("f17cb14bab40".to_string())
         );
+    }
+
+    #[test]
+    fn multi_sz_parser_enforces_nul_termination_and_skips_unterminated_tail() {
+        let valid: Vec<u16> = [b'A' as u16, b'1' as u16, 0, b'B' as u16, 0, 0].to_vec();
+        let items: Vec<&[u16]> = iter_multi_sz_nul_terminated(&valid).collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], &[b'A' as u16, b'1' as u16, 0]);
+        assert_eq!(items[1], &[b'B' as u16, 0]);
+
+        // Unterminated trailing entry has no trailing NUL and must NOT be yielded to PCWSTR FFI
+        let unterminated: Vec<u16> = [b'A' as u16, 0, b'X' as u16, b'Y' as u16].to_vec();
+        let items2: Vec<&[u16]> = iter_multi_sz_nul_terminated(&unterminated).collect();
+        assert_eq!(items2.len(), 1);
+        assert_eq!(items2[0], &[b'A' as u16, 0]);
+
+        assert_eq!(iter_multi_sz_nul_terminated(&[]).count(), 0);
+        assert_eq!(iter_multi_sz_nul_terminated(&[0]).count(), 0);
     }
 
     #[test]

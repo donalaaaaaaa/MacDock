@@ -46,7 +46,7 @@ fn is_bar_class(name: &str) -> bool {
 
 fn is_bar(h: HWND) -> bool {
     let mut buf = [0u16; 32];
-    let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+    let n = (unsafe { GetClassNameW(h, &mut buf) } as usize).min(buf.len());
     is_bar_class(&String::from_utf16_lossy(&buf[..n]))
 }
 

@@ -174,9 +174,9 @@ fn stroke_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, width: 
 }
 
 /// Windows 11 crisp pixel-grid-aligned 4-pane blue Start logo (premultiplied BGRA).
-pub fn start_logo(px: u32) -> Pixmap {
+pub fn start_logo(px: u32) -> Option<Pixmap> {
     let s = px.clamp(24, MAX_ICON_DIM);
-    let mut pm = Pixmap::new(s, s).unwrap();
+    let mut pm = Pixmap::new(s, s)?;
     let pad = ((s as f32) * 0.12).round();
     let gap = ((s as f32) * 0.065).round().max(2.0);
     let cell = (((s as f32) - pad * 2.0 - gap) * 0.5).floor().max(4.0);
@@ -189,16 +189,16 @@ pub fn start_logo(px: u32) -> Pixmap {
     fill_rrect(&mut pm, x0, y0 + cell + gap, cell, cell, rad, Color::from_rgba8(2, 132, 199, 255));
     fill_rrect(&mut pm, x0 + cell + gap, y0 + cell + gap, cell, cell, rad, Color::from_rgba8(14, 165, 233, 255));
     rgba_to_bgra(&mut pm);
-    pm
+    Some(pm)
 }
 
 /// Crisp pixel-grid-aligned macOS / Liquid Glass battery icon:
 /// sleek translucent rounded capsule, D-shaped terminal nub, generous Apple semantic fill bar,
 /// and clean pure-white interior charging bolt (zero muddy halo).
-pub fn battery_icon(w: u32, h: u32, pct: u8, charging: bool, rgb: [u8; 3]) -> Pixmap {
+pub fn battery_icon(w: u32, h: u32, pct: u8, charging: bool, rgb: [u8; 3]) -> Option<Pixmap> {
     let w = w.clamp(24, MAX_ICON_DIM);
     let h = h.clamp(14, MAX_ICON_DIM);
-    let mut pm = Pixmap::new(w, h).unwrap();
+    let mut pm = Pixmap::new(w, h)?;
     let (fw, fh) = (w as f32, h as f32);
 
     let light_ink = (rgb[0] as u32 + rgb[1] as u32 + rgb[2] as u32) > 380;
@@ -294,15 +294,15 @@ pub fn battery_icon(w: u32, h: u32, pct: u8, charging: bool, rgb: [u8; 3]) -> Pi
         }
     }
     rgba_to_bgra(&mut pm);
-    pm
+    Some(pm)
 }
 
 /// Crisp, vivid Bluetooth peripheral battery pill icon (unified macOS / Liquid Glass language):
 /// clean translucent capsule shell + D-shaped nub + generous semantic emerald/amber/red fill bar.
-pub fn bt_battery_icon(w: u32, h: u32, pct: u8, dark: bool) -> Pixmap {
+pub fn bt_battery_icon(w: u32, h: u32, pct: u8, dark: bool) -> Option<Pixmap> {
     let w = w.clamp(22, MAX_ICON_DIM);
     let h = h.clamp(12, MAX_ICON_DIM);
-    let mut pm = Pixmap::new(w, h).unwrap();
+    let mut pm = Pixmap::new(w, h)?;
     let (fw, fh) = (w as f32, h as f32);
 
     let sw = if fh >= 16.0 { 1.15 } else { 1.05 };
@@ -370,14 +370,14 @@ pub fn bt_battery_icon(w: u32, h: u32, pct: u8, dark: bool) -> Pixmap {
     fill_rrect(&mut pm, fx, fy, fill_w, fh_in, (fh_in * 0.28).clamp(1.4, 2.6), fill_col);
 
     rgba_to_bgra(&mut pm);
-    pm
+    Some(pm)
 }
 
 /// Crisp macOS-inspired Liquid Glass Recycle Bin icon (empty vs full with folded paper).
 /// Outputs premultiplied BGRA ready for Direct3D 11 `B8G8R8A8_UNORM` upload.
-pub fn trash_icon(px: u32, full: bool) -> Pixmap {
+pub fn trash_icon(px: u32, full: bool) -> Option<Pixmap> {
     let s = px.clamp(24, MAX_ICON_DIM);
-    let mut pm = Pixmap::new(s, s).unwrap();
+    let mut pm = Pixmap::new(s, s)?;
     let f = s as f32;
 
     // 1. Soft floor shadow under bin base
@@ -565,18 +565,18 @@ pub fn trash_icon(px: u32, full: bool) -> Pixmap {
     }
 
     rgba_to_bgra(&mut pm);
-    pm
+    Some(pm)
 }
 
 /// Simple fallback app tile if an app's icon fails to extract.
-pub fn fallback_app_icon(px: u32) -> Pixmap {
+pub fn fallback_app_icon(px: u32) -> Option<Pixmap> {
     let s = px.clamp(24, MAX_ICON_DIM);
-    let mut pm = Pixmap::new(s, s).unwrap();
+    let mut pm = Pixmap::new(s, s)?;
     let f = s as f32;
     fill_rrect(&mut pm, f * 0.1, f * 0.1, f * 0.8, f * 0.8, f * 0.22, Color::from_rgba8(100, 116, 139, 235));
     fill_rrect(&mut pm, f * 0.28, f * 0.28, f * 0.44, f * 0.44, f * 0.1, Color::from_rgba8(248, 250, 252, 235));
     rgba_to_bgra(&mut pm);
-    pm
+    Some(pm)
 }
 
 #[cfg(test)]
@@ -585,23 +585,23 @@ mod tests {
 
     #[test]
     fn trash_icons_render_distinct_empty_and_full_pixels() {
-        let empty = trash_icon(36, false);
-        let full = trash_icon(36, true);
+        let empty = trash_icon(36, false).expect("empty trash icon");
+        let full = trash_icon(36, true).expect("full trash icon");
         let empty_opaque = empty.data().chunks_exact(4).filter(|px| px[3] > 180).count();
         let full_opaque = full.data().chunks_exact(4).filter(|px| px[3] > 180).count();
         assert!(empty_opaque > 200, "expected crisp empty trash icon, got {empty_opaque}");
         assert!(full_opaque > 200, "expected crisp full trash icon, got {full_opaque}");
         assert_ne!(empty.data(), full.data(), "empty and full trash icons must differ visually");
-        assert_eq!(trash_icon(0, false).width(), 24);
-        assert_eq!(trash_icon(9999, true).width(), MAX_ICON_DIM);
+        assert_eq!(trash_icon(0, false).expect("clamped min trash").width(), 24);
+        assert_eq!(trash_icon(9999, true).expect("clamped max trash").width(), MAX_ICON_DIM);
     }
 
     #[test]
     fn battery_and_bt_battery_icons_render_vivid_pixels() {
-        let b_chg = battery_icon(36, 20, 100, true, [255, 255, 255]);
-        let b_low = battery_icon(36, 20, 12, false, [255, 255, 255]);
-        let bt_ok = bt_battery_icon(30, 17, 75, false);
-        let bt_dark = bt_battery_icon(30, 17, 25, true);
+        let b_chg = battery_icon(36, 20, 100, true, [255, 255, 255]).expect("charging battery");
+        let b_low = battery_icon(36, 20, 12, false, [255, 255, 255]).expect("low battery");
+        let bt_ok = bt_battery_icon(30, 17, 75, false).expect("bt battery light");
+        let bt_dark = bt_battery_icon(30, 17, 25, true).expect("bt battery dark");
         for pm in [&b_chg, &b_low, &bt_ok, &bt_dark] {
             let opaque = pm.data().chunks_exact(4).filter(|px| px[3] > 180).count();
             assert!(opaque > 40, "expected crisp visible battery icon pixels, got {opaque}");
@@ -642,16 +642,16 @@ mod tests {
                 }
             };
             let dark_samples = [
-                battery_icon(36, 20, 100, true, [255, 255, 255]),
-                battery_icon(36, 20, 55, true, [255, 255, 255]),
-                battery_icon(36, 20, 75, false, [255, 255, 255]),
-                battery_icon(36, 20, 15, false, [255, 255, 255]),
+                battery_icon(36, 20, 100, true, [255, 255, 255]).unwrap(),
+                battery_icon(36, 20, 55, true, [255, 255, 255]).unwrap(),
+                battery_icon(36, 20, 75, false, [255, 255, 255]).unwrap(),
+                battery_icon(36, 20, 15, false, [255, 255, 255]).unwrap(),
             ];
             let light_samples = [
-                battery_icon(32, 17, 100, true, [18, 22, 30]),
-                bt_battery_icon(30, 17, 75, false),
-                bt_battery_icon(30, 17, 28, false),
-                bt_battery_icon(30, 17, 12, false),
+                battery_icon(32, 17, 100, true, [18, 22, 30]).unwrap(),
+                bt_battery_icon(30, 17, 75, false).unwrap(),
+                bt_battery_icon(30, 17, 28, false).unwrap(),
+                bt_battery_icon(30, 17, 12, false).unwrap(),
             ];
             for (i, s) in dark_samples.iter().enumerate() {
                 let x = 20 + i as u32 * 124;
@@ -684,9 +684,9 @@ mod tests {
 
     #[test]
     fn icon_generators_clamp_extreme_dimensions() {
-        let logo = start_logo(u32::MAX);
+        let logo = start_logo(u32::MAX).expect("clamped start logo");
         assert_eq!((logo.width(), logo.height()), (MAX_ICON_DIM, MAX_ICON_DIM));
-        let fb = fallback_app_icon(0);
+        let fb = fallback_app_icon(0).expect("clamped fallback icon");
         assert_eq!((fb.width(), fb.height()), (24, 24));
     }
 }

@@ -599,20 +599,22 @@ pub fn capture_live_rect(rect: RECT, blur_radius: usize) -> Option<WallpaperStri
                 for p in v.chunks_exact_mut(4) {
                     p[3] = 255;
                 }
-                Pixmap::from_vec(v, IntSize::from_wh(w, h)?).map(|mut pm| {
-                    let avg_luma = average_luma(&pm);
-                    if blur_radius > 0 {
-                        blur_pixmap_separable(&mut pm, blur_radius);
-                    }
-                    WallpaperStrip {
-                        pixmap: pm,
-                        origin_x: rect.left,
-                        origin_y: rect.top,
-                        screen_w: w,
-                        screen_h: h,
-                        avg_luma,
-                    }
-                })
+                IntSize::from_wh(w, h)
+                    .and_then(|sz| Pixmap::from_vec(v, sz))
+                    .map(|mut pm| {
+                        let avg_luma = average_luma(&pm);
+                        if blur_radius > 0 {
+                            blur_pixmap_separable(&mut pm, blur_radius);
+                        }
+                        WallpaperStrip {
+                            pixmap: pm,
+                            origin_x: rect.left,
+                            origin_y: rect.top,
+                            screen_w: w,
+                            screen_h: h,
+                            avg_luma,
+                        }
+                    })
             } else {
                 None
             };
@@ -798,7 +800,7 @@ fn desktop_host() -> Option<(HWND, RECT)> {
             }
             let v = &mut *(l.0 as *mut Vec<HWND>);
             let mut c = [0u16; 16];
-            let n = GetClassNameW(h, &mut c) as usize;
+            let n = (GetClassNameW(h, &mut c) as usize).min(c.len());
             let name = String::from_utf16_lossy(&c[..n]);
             if (name == "Progman" || name == "WorkerW") && IsWindowVisible(h).as_bool() {
                 v.push(h);

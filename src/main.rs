@@ -487,13 +487,13 @@ struct App {
     pinned_meta: HashMap<String, (shell::AppIdentity, String)>,
     items: Vec<DockItem>,
     first_dock_app: usize,
-    start_logo: Pixmap,
-    start_logo_hi: Pixmap,
+    start_logo: Option<Pixmap>,
+    start_logo_hi: Option<Pixmap>,
     start_logo_px: u32,
-    trash_empty: Pixmap,
-    trash_empty_hi: Pixmap,
-    trash_full: Pixmap,
-    trash_full_hi: Pixmap,
+    trash_empty: Option<Pixmap>,
+    trash_empty_hi: Option<Pixmap>,
+    trash_full: Option<Pixmap>,
+    trash_full_hi: Option<Pixmap>,
     trash_icon_px: u32,
     trash_items: u64,
     trash_bytes: u64,
@@ -1822,7 +1822,7 @@ impl App {
 
     fn cached_icon(&mut self, target: &str, px: u32) -> Option<Arc<Pixmap>> {
         if config::is_unc_or_device_path(target) {
-            return Some(Arc::new(draw::fallback_app_icon(px)));
+            return draw::fallback_app_icon(px).map(Arc::new);
         }
         let k = (target.to_string(), px);
         if let Some(pm) = self.icon_cache.get(&k) {
@@ -1830,7 +1830,7 @@ impl App {
         }
         self.prune_icon_cache_if_needed();
         let pm = shell::extract_icon(target, px)
-            .or_else(|| Some(draw::fallback_app_icon(px)))
+            .or_else(|| draw::fallback_app_icon(px))
             .map(Arc::new);
         self.icon_cache.insert(k, pm.clone());
         pm
@@ -2283,17 +2283,19 @@ impl App {
             );
         }
         if self.dock_start_hover_t < 0.01 {
-            let start_key = draw::hash_key("start_1x", &[self.start_logo.width() as u64]);
-            let sw = self.start_logo.width() as f32;
-            let sh = self.start_logo.height() as f32;
-            self.dock_gpu
-                .push_crisp_pixmap(start_key, &self.start_logo, s_cx - sw * 0.5, center_y - sh * 0.5, 1.0);
-        } else {
+            if let Some(ref start_logo) = self.start_logo {
+                let start_key = draw::hash_key("start_1x", &[start_logo.width() as u64]);
+                let sw = start_logo.width() as f32;
+                let sh = start_logo.height() as f32;
+                self.dock_gpu
+                    .push_crisp_pixmap(start_key, start_logo, s_cx - sw * 0.5, center_y - sh * 0.5, 1.0);
+            }
+        } else if let Some(ref start_logo_hi) = self.start_logo_hi {
             let s_sz = (icon_base * 0.78 * start_scale).round();
-            let start_hi_key = draw::hash_key("start_hi", &[self.start_logo_hi.width() as u64]);
+            let start_hi_key = draw::hash_key("start_hi", &[start_logo_hi.width() as u64]);
             self.dock_gpu.push_pixmap(
                 start_hi_key,
-                &self.start_logo_hi,
+                start_logo_hi,
                 s_cx - s_sz * 0.5,
                 center_y - s_sz * 0.5 - start_lift,
                 s_sz,
@@ -2457,25 +2459,29 @@ impl App {
         }
         if self.dock_trash_hover_t < 0.01 && self.trash_icon_px as f32 <= icon_base.round() {
             let pm = if trash_full_now { &self.trash_full } else { &self.trash_empty };
-            let tkey = draw::hash_key("trash_1x", &[pm.width() as u64, trash_full_now as u64]);
-            let iw = pm.width() as f32;
-            let ih = pm.height() as f32;
-            self.dock_gpu
-                .push_crisp_pixmap(tkey, pm, trash_cx - iw * 0.5, center_y - ih * 0.5 - 1.0 * dpi, 1.0);
+            if let Some(pm) = pm.as_ref() {
+                let tkey = draw::hash_key("trash_1x", &[pm.width() as u64, trash_full_now as u64]);
+                let iw = pm.width() as f32;
+                let ih = pm.height() as f32;
+                self.dock_gpu
+                    .push_crisp_pixmap(tkey, pm, trash_cx - iw * 0.5, center_y - ih * 0.5 - 1.0 * dpi, 1.0);
+            }
         } else {
             let pm = if trash_full_now { &self.trash_full_hi } else { &self.trash_empty_hi };
-            let tkey = draw::hash_key("trash_hi", &[pm.width() as u64, trash_full_now as u64]);
-            let sz = (icon_base * trash_scale).round();
-            self.dock_gpu.push_pixmap(
-                tkey,
-                pm,
-                trash_cx - sz * 0.5,
-                center_y - sz * 0.5 - trash_lift - 1.0 * dpi,
-                sz,
-                sz,
-                1.0,
-                0.0,
-            );
+            if let Some(pm) = pm.as_ref() {
+                let tkey = draw::hash_key("trash_hi", &[pm.width() as u64, trash_full_now as u64]);
+                let sz = (icon_base * trash_scale).round();
+                self.dock_gpu.push_pixmap(
+                    tkey,
+                    pm,
+                    trash_cx - sz * 0.5,
+                    center_y - sz * 0.5 - trash_lift - 1.0 * dpi,
+                    sz,
+                    sz,
+                    1.0,
+                    0.0,
+                );
+            }
         }
         if show_tip_ready && self.dock_hover_idx == Some(DOCK_IDX_TRASH) {
             tooltip = Some((
@@ -2650,23 +2656,23 @@ impl App {
             "bat_v3",
             &[bat_w as u64, bat_h as u64, (bat_pct / 5) as u64, self.sys_state.charging as u64, dark as u64],
         );
-        let bat_pm = self
-            .glyph_cache
-            .entry(bat_key)
-            .or_insert_with(|| draw::battery_icon(bat_w, bat_h, bat_pct, self.sys_state.charging, ink))
-            .clone();
-        self.tray_gpu
-            .push_crisp_pixmap(bat_key, &bat_pm, qx, q_cy - bat_h as f32 * 0.5, 1.0);
+        if !self.glyph_cache.contains_key(&bat_key) {
+            if let Some(pm) = draw::battery_icon(bat_w, bat_h, bat_pct, self.sys_state.charging, ink) {
+                self.glyph_cache.insert(bat_key, pm);
+            }
+        }
+        if let Some(bat_pm) = self.glyph_cache.get(&bat_key) {
+            self.tray_gpu
+                .push_crisp_pixmap(bat_key, bat_pm, qx, q_cy - bat_h as f32 * 0.5, 1.0);
+        }
 
         // 4. Clock & Date (strictly bottom-right)
         let r_clk = self.tray_zones[3].1;
         let right_edge = (pad + r_clk.x + r_clk.w - 4.0 * dpi).round();
         let time_px = (12.5 * dpi).round() as u32;
         let date_px = (11.5 * dpi).round() as u32;
-        let t_str = self.clock_time.clone();
-        let d_str = self.clock_date.clone();
-        let t_mask = self.text_cache.get_or_rasterize(&t_str, time_px, 600);
-        let d_mask = self.text_cache.get_or_rasterize(&d_str, date_px, 400);
+        let t_mask = self.text_cache.get_or_rasterize(&self.clock_time, time_px, 600);
+        let d_mask = self.text_cache.get_or_rasterize(&self.clock_date, date_px, 400);
         if let (Some(tm), Some(dm)) = (t_mask, d_mask) {
             let line_gap = (-1.0 * dpi).round();
             let total_h = tm.h as f32 + dm.h as f32 + line_gap;
@@ -2787,17 +2793,16 @@ impl App {
                         .push_rrect(pad + lx, pad + ly, cell, cell, 9.0 * dpi, hcol, 1.0, if dark { 0.28 } else { 0.18 });
                 }
                 let crisp_key = draw::hash_key("tray_1x", &[*key, target_px as u64]);
-                let crisp_pm = if pm.width() == target_px && pm.height() == target_px {
-                    pm.clone()
+                let crisp_pm: &Pixmap = if pm.width() == target_px && pm.height() == target_px {
+                    pm
                 } else {
                     self.glyph_cache
                         .entry(crisp_key)
                         .or_insert_with(|| draw::resize_lanczos3(pm, target_px, target_px).unwrap_or_else(|| pm.clone()))
-                        .clone()
                 };
                 self.overflow_gpu.push_crisp_pixmap(
                     crisp_key,
-                    &crisp_pm,
+                    crisp_pm,
                     pad + lx + (cell - ic_sz) * 0.5,
                     pad + ly + (cell - ic_sz) * 0.5,
                     1.0,
@@ -3050,11 +3055,11 @@ impl App {
                     "qfoot_bat_v3",
                     &[fbat_w as u64, fbat_h as u64, (fbat_pct / 5) as u64, self.sys_state.charging as u64, dark as u64],
                 );
-                let fbat_pm = self
-                    .glyph_cache
-                    .entry(fbat_key)
-                    .or_insert_with(|| draw::battery_icon(fbat_w, fbat_h, fbat_pct, self.sys_state.charging, ink))
-                    .clone();
+                if !self.glyph_cache.contains_key(&fbat_key) {
+                    if let Some(pm) = draw::battery_icon(fbat_w, fbat_h, fbat_pct, self.sys_state.charging, ink) {
+                        self.glyph_cache.insert(fbat_key, pm);
+                    }
+                }
                 let bat_label = match self.sys_state.battery_pct {
                     Some(p) if self.sys_state.charging => format!("{p}% · 正在充电"),
                     Some(p) => format!("{p}% · 电池供电"),
@@ -3062,13 +3067,15 @@ impl App {
                 };
                 if let Some(mask) = self.text_cache.get_or_rasterize(&bat_label, (11.5 * dpi).round() as u32, 500) {
                     let row_cy = pad + foot_y + 18.0 * dpi;
-                    self.quick_gpu.push_crisp_pixmap(
-                        fbat_key,
-                        &fbat_pm,
-                        pad + px,
-                        (row_cy - fbat_h as f32 * 0.5).round(),
-                        1.0,
-                    );
+                    if let Some(fbat_pm) = self.glyph_cache.get(&fbat_key) {
+                        self.quick_gpu.push_crisp_pixmap(
+                            fbat_key,
+                            fbat_pm,
+                            pad + px,
+                            (row_cy - fbat_h as f32 * 0.5).round(),
+                            1.0,
+                        );
+                    }
                     self.quick_gpu.push_text_ct(
                         &mask,
                         pad + px + fbat_w as f32 + (7.0 * dpi).round(),
@@ -3485,18 +3492,20 @@ impl App {
                                     let bw = (20.0 * dpi).round() as u32;
                                     let bh = (11.0 * dpi).round().max(12.0) as u32;
                                     let bkey = draw::hash_key("bt_bat_v3", &[bw as u64, bh as u64, bp as u64, dark as u64]);
-                                    let bpm = self
-                                        .glyph_cache
-                                        .entry(bkey)
-                                        .or_insert_with(|| draw::bt_battery_icon(bw, bh, bp, dark))
-                                        .clone();
-                                    self.quick_gpu.push_crisp_pixmap(
-                                        bkey,
-                                        &bpm,
-                                        sub_x,
-                                        (sub_cy - bh as f32 * 0.5).round(),
-                                        1.0,
-                                    );
+                                    if !self.glyph_cache.contains_key(&bkey) {
+                                        if let Some(pm) = draw::bt_battery_icon(bw, bh, bp, dark) {
+                                            self.glyph_cache.insert(bkey, pm);
+                                        }
+                                    }
+                                    if let Some(bpm) = self.glyph_cache.get(&bkey) {
+                                        self.quick_gpu.push_crisp_pixmap(
+                                            bkey,
+                                            bpm,
+                                            sub_x,
+                                            (sub_cy - bh as f32 * 0.5).round(),
+                                            1.0,
+                                        );
+                                    }
                                     sub_x += bw as f32 + (4.5 * dpi).round();
                                     let pct_lbl = format!("{bp}%");
                                     let pct_col = if bp <= 15 {

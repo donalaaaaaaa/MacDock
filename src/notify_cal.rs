@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{FreeLibrary, FILETIME, HANDLE, SYSTEMTIME};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -455,18 +455,19 @@ pub fn read_dnd() -> bool {
             return false;
         }
         let mut val = 1u32;
+        let mut reg_ty = REG_VALUE_TYPE(0);
         let mut size = std::mem::size_of::<u32>() as u32;
         let ok = RegQueryValueExW(
             hk,
             w!("NOC_GLOBAL_SETTING_TOASTS_ENABLED"),
             None,
-            None,
+            Some(&mut reg_ty),
             Some(&mut val as *mut u32 as *mut u8),
             Some(&mut size),
         )
         .is_ok();
         let _ = RegCloseKey(hk);
-        ok && val == 0
+        ok && reg_ty == REG_DWORD && size == std::mem::size_of::<u32>() as u32 && val == 0
     }
 }
 
