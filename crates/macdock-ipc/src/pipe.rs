@@ -18,7 +18,8 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
     TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -28,12 +29,13 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    GetNamedPipeServerProcessId, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent,
-    WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, ResetEvent, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetPropW};
 
@@ -109,6 +111,113 @@ impl IpcCommand {
     }
 }
 
+const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
+const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
+const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
+const SYSTEM_SID: &str = "S-1-5-18";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum IntegrityLevel {
+    Low,
+    Medium,
+    High,
+    System,
+}
+
+impl IntegrityLevel {
+    fn from_rid(rid: u32) -> Self {
+        if rid >= SECURITY_MANDATORY_SYSTEM_RID {
+            Self::System
+        } else if rid >= SECURITY_MANDATORY_HIGH_RID {
+            Self::High
+        } else if rid >= SECURITY_MANDATORY_MEDIUM_RID {
+            Self::Medium
+        } else {
+            Self::Low
+        }
+    }
+
+    fn min_rid(self) -> u32 {
+        match self {
+            Self::Low => SECURITY_MANDATORY_LOW_RID,
+            Self::Medium => SECURITY_MANDATORY_MEDIUM_RID,
+            Self::High => SECURITY_MANDATORY_HIGH_RID,
+            Self::System => SECURITY_MANDATORY_SYSTEM_RID,
+        }
+    }
+
+    fn sddl_label(self) -> &'static str {
+        match self {
+            Self::Low => "LW",
+            Self::Medium => "ME",
+            Self::High => "HI",
+            Self::System => "SI",
+        }
+    }
+}
+
+unsafe fn token_user_sid_string(token: HANDLE) -> Option<String> {
+    let mut needed = 0u32;
+    let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+    if needed == 0 {
+        return None;
+    }
+    let words = (needed as usize).div_ceil(size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    GetTokenInformation(
+        token,
+        TokenUser,
+        Some(buf.as_mut_ptr() as *mut c_void),
+        needed,
+        &mut needed,
+    )
+    .ok()?;
+    let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
+    let mut sid_pwstr = PWSTR::null();
+    if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr).is_err() || sid_pwstr.is_null() {
+        return None;
+    }
+    let sid_str = sid_pwstr.to_string().ok();
+    let _ = LocalFree(HLOCAL(sid_pwstr.0 as *mut c_void));
+    sid_str.filter(|s| !s.is_empty())
+}
+
+unsafe fn token_integrity_rid(token: HANDLE) -> Option<u32> {
+    let mut needed = 0u32;
+    let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+    if needed == 0 {
+        return None;
+    }
+    let words = (needed as usize).div_ceil(size_of::<usize>());
+    let mut buf = vec![0usize; words];
+    GetTokenInformation(
+        token,
+        TokenIntegrityLevel,
+        Some(buf.as_mut_ptr() as *mut c_void),
+        needed,
+        &mut needed,
+    )
+    .ok()?;
+    let tml = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+    if tml.Label.Sid.0.is_null() {
+        return None;
+    }
+    let count_ptr = GetSidSubAuthorityCount(tml.Label.Sid);
+    if count_ptr.is_null() {
+        return None;
+    }
+    let count = *count_ptr;
+    if count == 0 {
+        return None;
+    }
+    let rid_ptr = GetSidSubAuthority(tml.Label.Sid, (count - 1) as u32);
+    if rid_ptr.is_null() {
+        return None;
+    }
+    Some(*rid_ptr)
+}
+
 /// Query the current process token user SID string (e.g. `S-1-5-21-...`) via
 /// `GetTokenInformation(TokenUser)` + `ConvertSidToStringSidW`.
 /// Cached for the lifetime of the process since the process token user SID is immutable.
@@ -120,38 +229,30 @@ fn current_user_sid_string() -> Option<String> {
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
                 return None;
             }
-            let mut needed = 0u32;
-            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-            if needed == 0 {
-                let _ = CloseHandle(token);
-                return None;
-            }
-            let words = (needed as usize).div_ceil(size_of::<usize>());
-            let mut buf = vec![0usize; words];
-            let ok = GetTokenInformation(
-                token,
-                TokenUser,
-                Some(buf.as_mut_ptr() as *mut c_void),
-                needed,
-                &mut needed,
-            )
-            .is_ok();
+            let sid = token_user_sid_string(token);
             let _ = CloseHandle(token);
-            if !ok {
-                return None;
-            }
-            let token_user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut sid_pwstr = PWSTR::null();
-            if ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr).is_err()
-                || sid_pwstr.is_null()
-            {
-                return None;
-            }
-            let sid_str = sid_pwstr.to_string().ok();
-            let _ = LocalFree(HLOCAL(sid_pwstr.0 as *mut c_void));
-            sid_str.filter(|s| !s.is_empty())
+            sid
         })
         .clone()
+}
+
+fn current_process_integrity_rid() -> Option<u32> {
+    static CACHED_IL: OnceLock<Option<u32>> = OnceLock::new();
+    *CACHED_IL.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let rid = token_integrity_rid(token);
+        let _ = CloseHandle(token);
+        rid
+    })
+}
+
+fn current_process_integrity_level() -> IntegrityLevel {
+    current_process_integrity_rid()
+        .map(IntegrityLevel::from_rid)
+        .unwrap_or(IntegrityLevel::Medium)
 }
 
 /// Return the current process token user SID string (e.g. `S-1-5-21-...`), if available.
@@ -220,14 +321,99 @@ fn is_valid_sid_literal(sid: &str) -> bool {
 }
 
 /// Build a protected SDDL granting `GA` exclusively to SYSTEM (`SY`) and the current user SID
-/// (or Owner Rights `OW` if SID lookup failed), optionally paired with a Medium mandatory label
-/// (`S:(ML;;NW;;;ME)`) to block low-IL processes from writing to the pipe.
-fn build_pipe_sddl(user_sid: Option<&str>, include_mandatory_label: bool) -> String {
+/// (or Owner Rights `OW` if SID lookup failed), paired with a dynamic Mandatory Integrity Label
+/// (`S:(ML;;NW;;;{LW|ME|HI|SI})`) matching the server token's integrity level to prevent UIPI bypass.
+fn build_pipe_sddl(user_sid: Option<&str>, integrity: Option<IntegrityLevel>) -> String {
     let owner = user_sid.filter(|s| is_valid_sid_literal(s)).unwrap_or("OW");
-    if include_mandatory_label {
-        format!("D:P(A;;GA;;;SY)(A;;GA;;;{owner})S:(ML;;NW;;;ME)")
-    } else {
-        format!("D:P(A;;GA;;;SY)(A;;GA;;;{owner})")
+    match integrity {
+        Some(il) => format!("D:P(A;;GA;;;SY)(A;;GA;;;{owner})S:(ML;;NW;;;{})", il.sddl_label()),
+        None => format!("D:P(A;;GA;;;SY)(A;;GA;;;{owner})"),
+    }
+}
+
+/// Pure peer identity & UIPI predicate for verifying a connected pipe client against the server.
+fn is_trusted_peer_identity(
+    server_sid: Option<&str>,
+    server_il_rid: u32,
+    client_sid: Option<&str>,
+    client_il_rid: Option<u32>,
+) -> bool {
+    let Some(csid) = client_sid else {
+        return false;
+    };
+    let sid_ok = csid.eq_ignore_ascii_case(SYSTEM_SID)
+        || server_sid.is_some_and(|ssid| csid.eq_ignore_ascii_case(ssid));
+    if !sid_ok {
+        return false;
+    }
+    let Some(cil) = client_il_rid else {
+        return false;
+    };
+    cil >= server_il_rid
+}
+
+unsafe fn verify_connected_client(
+    pipe: HANDLE,
+    server_sid: Option<&str>,
+    server_il_rid: u32,
+) -> bool {
+    let mut client_pid = 0u32;
+    if GetNamedPipeClientProcessId(pipe, &mut client_pid).is_err() || client_pid == 0 {
+        return false;
+    }
+    match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, client_pid) {
+        Ok(hproc) => {
+            let mut token = HANDLE::default();
+            let allowed = if OpenProcessToken(hproc, TOKEN_QUERY, &mut token).is_ok() {
+                let csid = token_user_sid_string(token);
+                let cil = token_integrity_rid(token);
+                let _ = CloseHandle(token);
+                is_trusted_peer_identity(server_sid, server_il_rid, csid.as_deref(), cil)
+            } else {
+                false
+            };
+            let _ = CloseHandle(hproc);
+            allowed
+        }
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            // A lower-IL server cannot open a higher-IL client (e.g. elevated installer sending
+            // Shutdown to a Medium-IL companion) and a High-IL server cannot open SYSTEM/PPL;
+            // the kernel DACL + dynamic IL SACL already blocked unauthorized or lower-IL clients.
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+unsafe fn verify_pipe_server_identity(pipe: HANDLE, my_sid: Option<&str>) -> bool {
+    let mut server_pid = 0u32;
+    if GetNamedPipeServerProcessId(pipe, &mut server_pid).is_err() || server_pid == 0 {
+        return false;
+    }
+    match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid) {
+        Ok(hproc) => {
+            let mut token = HANDLE::default();
+            let allowed = if OpenProcessToken(hproc, TOKEN_QUERY, &mut token).is_ok() {
+                let ssid = token_user_sid_string(token);
+                let _ = CloseHandle(token);
+                match ssid.as_deref() {
+                    Some(s) => {
+                        s.eq_ignore_ascii_case(SYSTEM_SID)
+                            || my_sid.is_some_and(|ms| s.eq_ignore_ascii_case(ms))
+                    }
+                    None => false,
+                }
+            } else {
+                false
+            };
+            let _ = CloseHandle(hproc);
+            allowed
+        }
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            // Client cannot open a higher-IL / SYSTEM server process; legitimate elevated peer.
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -441,18 +627,25 @@ unsafe fn create_named_pipe_with_dacl(
     (INVALID_HANDLE_VALUE, GetLastError())
 }
 
-/// Create the exclusive pipe instance with owner-only DACL, retrying boundedly on transient
-/// `ERROR_ACCESS_DENIED` / `ERROR_PIPE_BUSY` (e.g. during UAC elevation handover).
+/// Create the exclusive pipe instance with owner-only DACL and dynamic IL SACL matching the
+/// server token's integrity level, retrying boundedly on transient `ERROR_ACCESS_DENIED` /
+/// `ERROR_PIPE_BUSY` (e.g. during UAC elevation handover).
 unsafe fn create_hardened_pipe_with_retry(
     wname: &[u16],
     stop_h: HANDLE,
     stop_bg: &AtomicBool,
 ) -> HANDLE {
     let sid = current_user_sid_string();
-    let sddl_with_ml = build_pipe_sddl(sid.as_deref(), true);
-    let sddl_dacl_only = build_pipe_sddl(sid.as_deref(), false);
+    let il = current_process_integrity_level();
+    let sddl_with_ml = build_pipe_sddl(sid.as_deref(), Some(il));
     let sd_with_ml = PipeSecurityDescriptor::from_sddl(&sddl_with_ml);
-    let sd_dacl_only = PipeSecurityDescriptor::from_sddl(&sddl_dacl_only);
+    // For High/System IL servers, never strip the mandatory label (fail closed against UIPI bypass).
+    let sd_dacl_only = if il <= IntegrityLevel::Medium {
+        let sddl_dacl_only = build_pipe_sddl(sid.as_deref(), None);
+        PipeSecurityDescriptor::from_sddl(&sddl_dacl_only)
+    } else {
+        None
+    };
 
     for attempt in 0..=PIPE_CREATE_MAX_RETRIES {
         if stop_bg.load(Ordering::Acquire) {
@@ -514,6 +707,16 @@ pub fn try_send(pipe_name: &str, cmd: &IpcCommand, timeout_ms: u32) -> io::Resul
                 }
             }
         };
+
+        // Verify peer server identity to prevent sending commands to a squatted pipe.
+        let my_sid = current_user_sid_string();
+        if !verify_pipe_server_identity(h, my_sid.as_deref()) {
+            let _ = CloseHandle(h);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named pipe server identity verification failed",
+            ));
+        }
 
         let mut offset = 0usize;
         let mut write_err = None;
@@ -619,6 +822,13 @@ impl PipeServer {
                 };
 
                 if connected && !stop_bg.load(Ordering::Acquire) {
+                    let server_sid = current_user_sid_string();
+                    let server_il_rid = current_process_integrity_rid()
+                        .unwrap_or_else(|| current_process_integrity_level().min_rid());
+                    if !verify_connected_client(h, server_sid.as_deref(), server_il_rid) {
+                        let _ = DisconnectNamedPipe(h);
+                        continue;
+                    }
                     let mut acc = ChunkedLineAccumulator::new(MAX_IPC_MESSAGE_BYTES);
                     let mut chunk = [0u8; READ_CHUNK_SIZE];
                     while !stop_bg.load(Ordering::Acquire) && !acc.is_at_limit() {
@@ -750,15 +960,30 @@ mod tests {
             );
         }
 
-        let sddl_ml = build_pipe_sddl(Some(sid), true);
+        let sddl_me = build_pipe_sddl(Some(sid), Some(IntegrityLevel::Medium));
         assert_eq!(
-            sddl_ml,
+            sddl_me,
             format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NW;;;ME)")
         );
-        let sddl_dacl = build_pipe_sddl(Some(sid), false);
+        let sddl_hi = build_pipe_sddl(Some(sid), Some(IntegrityLevel::High));
+        assert_eq!(
+            sddl_hi,
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NW;;;HI)")
+        );
+        let sddl_si = build_pipe_sddl(Some(sid), Some(IntegrityLevel::System));
+        assert_eq!(
+            sddl_si,
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NW;;;SI)")
+        );
+        let sddl_lw = build_pipe_sddl(Some(sid), Some(IntegrityLevel::Low));
+        assert_eq!(
+            sddl_lw,
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NW;;;LW)")
+        );
+        let sddl_dacl = build_pipe_sddl(Some(sid), None);
         assert_eq!(sddl_dacl, format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
         assert_eq!(
-            build_pipe_sddl(Some("not-a-sid"), false),
+            build_pipe_sddl(Some("not-a-sid"), None),
             "D:P(A;;GA;;;SY)(A;;GA;;;OW)"
         );
         // Reject malformed SIDs with extra 'S' or empty dash segments
@@ -768,12 +993,62 @@ mod tests {
                 "expected malformed SID {bad_sid:?} to be rejected"
             );
             assert_eq!(
-                build_pipe_sddl(Some(bad_sid), false),
+                build_pipe_sddl(Some(bad_sid), None),
                 "D:P(A;;GA;;;SY)(A;;GA;;;OW)"
             );
         }
         assert!(is_valid_sid_literal("S-1-5-18"));
         assert!(is_valid_sid_literal(sid));
+
+        // Verify IntegrityLevel RID mapping
+        assert_eq!(IntegrityLevel::from_rid(0x0000), IntegrityLevel::Low);
+        assert_eq!(IntegrityLevel::from_rid(0x1000), IntegrityLevel::Low);
+        assert_eq!(IntegrityLevel::from_rid(0x2000), IntegrityLevel::Medium);
+        assert_eq!(IntegrityLevel::from_rid(0x2100), IntegrityLevel::Medium);
+        assert_eq!(IntegrityLevel::from_rid(0x3000), IntegrityLevel::High);
+        assert_eq!(IntegrityLevel::from_rid(0x4000), IntegrityLevel::System);
+
+        // Verify peer client identity & UIPI enforcement
+        let other_sid = "S-1-5-21-3623811015-3361044348-30300820-1099";
+        assert!(is_trusted_peer_identity(
+            Some(sid),
+            SECURITY_MANDATORY_HIGH_RID,
+            Some(sid),
+            Some(SECURITY_MANDATORY_HIGH_RID),
+        ));
+        assert!(is_trusted_peer_identity(
+            Some(sid),
+            SECURITY_MANDATORY_HIGH_RID,
+            Some(SYSTEM_SID),
+            Some(SECURITY_MANDATORY_SYSTEM_RID),
+        ));
+        // Lower-IL client connecting to High-IL server MUST be rejected (UIPI)
+        assert!(!is_trusted_peer_identity(
+            Some(sid),
+            SECURITY_MANDATORY_HIGH_RID,
+            Some(sid),
+            Some(SECURITY_MANDATORY_MEDIUM_RID),
+        ));
+        // Different user SID MUST be rejected
+        assert!(!is_trusted_peer_identity(
+            Some(sid),
+            SECURITY_MANDATORY_MEDIUM_RID,
+            Some(other_sid),
+            Some(SECURITY_MANDATORY_HIGH_RID),
+        ));
+        // Missing client SID or IL MUST be rejected
+        assert!(!is_trusted_peer_identity(
+            Some(sid),
+            SECURITY_MANDATORY_MEDIUM_RID,
+            None,
+            Some(SECURITY_MANDATORY_MEDIUM_RID),
+        ));
+        assert!(!is_trusted_peer_identity(
+            Some(sid),
+            SECURITY_MANDATORY_MEDIUM_RID,
+            Some(sid),
+            None,
+        ));
     }
 
     #[test]

@@ -24,6 +24,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::restore::{
     has_reparse_point_in_chain, is_allowed_restore_target, read_reg_value,
+    sanitize_delegate_execute_value, sanitize_explorer_command_value,
     write_file_atomic_no_reparse, write_reg_value, FileLock, RegEntrySnapshot, RegRoot, RegValue,
     RegView, RestoreManifest,
 };
@@ -555,13 +556,15 @@ fn restore_association<R: RegBackend>(
     let saved_delegate = saved_delegate.filter(|value| {
         !stale_own_snapshot || !ExplorerL2Status::value_clears_delegate_execute(value)
     });
-    let cleanup = saved_command.is_none() && ExplorerL2Status::value_is_macexplorer(&command);
-    let target_command = match saved_command {
+    let sanitized_cmd = saved_command.map(sanitize_explorer_command_value);
+    let sanitized_del = saved_delegate.map(sanitize_delegate_execute_value);
+    let cleanup = sanitized_cmd.is_none() && ExplorerL2Status::value_is_macexplorer(&command);
+    let target_command = match sanitized_cmd.as_ref() {
         Some(value) => value,
         None if cleanup => &RegValue::Absent,
         None => &command,
     };
-    let target_delegate = match saved_delegate {
+    let target_delegate = match sanitized_del.as_ref() {
         Some(value) => value,
         None if cleanup && ExplorerL2Status::value_clears_delegate_execute(&delegate) => {
             &RegValue::Absent
