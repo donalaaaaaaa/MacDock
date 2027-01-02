@@ -408,9 +408,25 @@ impl GpuSampler {
         }
     }
 
+    /// Lock `memory_query`, recovering cleanly if a prior panic poisoned the mutex by
+    /// dropping any potentially inconsistent PDH query handle and clearing poison.
+    fn lock_memory_query(&self) -> std::sync::MutexGuard<'_, PdhMemoryState> {
+        match self.memory_query.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.query = None;
+                guard.backoff.record_success();
+                self.memory_query.clear_poison();
+                guard
+            }
+        }
+    }
+
     /// Release PDH query handles, cached WDDM metadata, and per-process GPU state while parked in standby.
     pub fn release_standby_resources(&mut self) {
-        if let Ok(mut state) = self.memory_query.lock() {
+        {
+            let mut state = self.lock_memory_query();
             state.query = None;
             state.backoff.record_success();
         }
@@ -426,7 +442,7 @@ impl GpuSampler {
         let luid = self.adapter_luid?;
         let now = Instant::now();
         // Reuse one query across ticks and keep the two reads in the same collection.
-        let mut state = self.memory_query.lock().ok()?;
+        let mut state = self.lock_memory_query();
         if state.query.is_none() {
             if !state.backoff.can_retry(now) {
                 return None;
@@ -885,5 +901,38 @@ mod tests {
         assert!(gs.prev_proc_running_100ns.is_empty());
         assert!(gs.last_proc_sample.is_none());
         assert_eq!(gs.consecutive_proc_failures, 0);
+    }
+
+    #[test]
+    fn gpu_sampler_recovers_cleanly_from_poisoned_pdh_mutex() {
+        let mut gs = GpuSampler {
+            adapter: None,
+            adapter_luid: None,
+            memory_query: Mutex::new(PdhMemoryState::default()),
+            d3dkmt_meta: None,
+            d3dkmt_backoff: D3dkmtRetryBackoff::default(),
+            prev_proc_running_100ns: HashMap::new(),
+            last_proc_sample: None,
+            consecutive_proc_failures: 0,
+        };
+        let now = Instant::now();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut guard = gs.memory_query.lock().unwrap();
+            guard.backoff.record_failure(now);
+            panic!("simulated PDH panic");
+        }));
+        assert!(gs.memory_query.is_poisoned());
+
+        // Recovery via lock_memory_query clears poison, drops stale handle, and resets backoff.
+        {
+            let recovered = gs.lock_memory_query();
+            assert!(recovered.query.is_none());
+            assert!(recovered.backoff.can_retry(now));
+        }
+        assert!(!gs.memory_query.is_poisoned());
+
+        // Subsequent standby release also works cleanly without panic.
+        gs.release_standby_resources();
+        assert!(!gs.memory_query.is_poisoned());
     }
 }

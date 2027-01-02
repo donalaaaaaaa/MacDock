@@ -42,9 +42,9 @@ use macdock_telemetry::startup::{
 use macdock_telemetry::HistoryRing;
 use tiny_skia::{IntSize, Pixmap};
 
-use windows::core::{w, Owned, PCWSTR};
+use windows::core::{w, Owned, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, STILL_ACTIVE, WPARAM,
+    ERROR_INVALID_PARAMETER, FILETIME, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, STILL_ACTIVE, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -81,6 +81,7 @@ const WM_IPC_THEME_SYNC: u32 = WM_APP + 2;
 const WM_BACKDROP_READY: u32 = WM_APP + 3;
 const WM_IPC_SHUTDOWN_IF_HIDDEN: u32 = WM_APP + 4;
 const WM_RAMMAP_DONE: u32 = WM_APP + 5;
+const WM_SERVICE_DONE: u32 = WM_APP + 6;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const DETAIL_META_TTL: Duration = Duration::from_secs(3);
 const MAX_DETAIL_META_ENTRIES: usize = 1024;
@@ -195,6 +196,92 @@ type CachedIcon = (u64, Arc<Pixmap>);
 type IconCache = HashMap<(String, u32), Option<CachedIcon>>;
 type PendingRamMapSlot = Arc<Mutex<Option<(u64, Result<RamMapReport, String>)>>>;
 
+struct ServiceActionOutcome {
+    service_name: String,
+    action_label: &'static str,
+    ok: bool,
+    refreshed_services: Option<Vec<ServiceEntry>>,
+}
+
+type PendingServiceSlot = Arc<Mutex<Option<(u64, ServiceActionOutcome)>>>;
+
+/// Determine whether a `CoInitializeEx` result incremented the thread's COM init count and
+/// therefore requires a matching `CoUninitialize()` call (`S_OK` or `S_FALSE` only; never
+/// `RPC_E_CHANGED_MODE` or other failure HRESULTs).
+fn com_init_requires_uninit(hr: HRESULT) -> bool {
+    hr == S_OK || hr == S_FALSE
+}
+
+/// RAII COM STA apartment guard that only calls `CoUninitialize()` when `CoInitializeEx`
+/// succeeded with `S_OK` or `S_FALSE`.
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_sta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self {
+            should_uninit: com_init_requires_uninit(hr),
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// RAII guard declared *after* `ComGuard` in `main()` to guarantee `APP` (holding D3D11 /
+/// DirectWrite / DXGI / Shell COM objects) is always dropped BEFORE `CoUninitialize()` runs
+/// on normal exit, early return, or panic unwind.
+struct AppSlotGuard;
+
+impl Drop for AppSlotGuard {
+    fn drop(&mut self) {
+        APP.with(|c| {
+            if let Ok(mut slot) = c.try_borrow_mut() {
+                *slot = None;
+            }
+        });
+    }
+}
+
+/// RAII guard that resets an in-flight `AtomicBool` to `false` on normal exit, early return,
+/// thread spawn failure, or panic unwind.
+struct ResetFlagGuard(Arc<AtomicBool>);
+
+impl Drop for ResetFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// RAII guard ensuring a short-lived worker handle is joined even on early `?` error returns.
+struct JoinOnDrop<T>(Option<std::thread::JoinHandle<T>>);
+
+impl<T> Drop for JoinOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Lock a `Mutex`, recovering cleanly if a prior worker panic poisoned it.
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            mutex.clear_poison();
+            poisoned.into_inner()
+        }
+    }
+}
+
 struct ContextMenuState {
     x: f32,
     y: f32,
@@ -255,6 +342,16 @@ fn filetime_ticks(time: FILETIME) -> u64 {
     ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64
 }
 
+/// Classify an `OpenProcess` failure `HRESULT` captured by `windows::core::Error` so
+/// intervening cleanup can never clobber `GetLastError()`.
+fn classify_pin_open_error(hr: HRESULT) -> ProcessPin {
+    if hr == ERROR_INVALID_PARAMETER.to_hresult() {
+        ProcessPin::Invalid
+    } else {
+        ProcessPin::UnpinnedAccessDenied
+    }
+}
+
 /// Pin a selected process using `PROCESS_QUERY_LIMITED_INFORMATION` only (avoiding `PROCESS_SYNCHRONIZE`,
 /// which fails on elevated targets) and verify against the exact snapshot creation time rather than a
 /// pre-sample wall-clock timestamp.
@@ -262,13 +359,7 @@ fn pin_process(pid: u32, expected_create_time: Option<u64>) -> ProcessPin {
     unsafe {
         let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             Ok(h) => Owned::new(h),
-            Err(_) => {
-                return if GetLastError() == ERROR_INVALID_PARAMETER {
-                    ProcessPin::Invalid
-                } else {
-                    ProcessPin::UnpinnedAccessDenied
-                };
-            }
+            Err(err) => return classify_pin_open_error(err.code()),
         };
         if let Some(expected) = expected_create_time {
             let mut created = FILETIME::default();
@@ -587,6 +678,9 @@ struct TaskMgrApp {
     rammap_gen: u64,
     rammap_in_flight: Arc<AtomicBool>,
     pending_rammap: PendingRamMapSlot,
+    service_gen: u64,
+    service_in_flight: Arc<AtomicBool>,
+    pending_service: PendingServiceSlot,
 
     text: DirectWriteCache,
     icon_cache: IconCache,
@@ -646,6 +740,12 @@ struct TaskMgrApp {
 impl Drop for TaskMgrApp {
     fn drop(&mut self) {
         self.ipc_alive.store(false, Ordering::SeqCst);
+        self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
+        self.rammap_gen = self.rammap_gen.wrapping_add(1);
+        self.service_gen = self.service_gen.wrapping_add(1);
+        *lock_unpoisoned(&self.pending_backdrop) = None;
+        *lock_unpoisoned(&self.pending_rammap) = None;
+        *lock_unpoisoned(&self.pending_service) = None;
     }
 }
 
@@ -920,6 +1020,10 @@ fn should_apply_rammap(standby: bool, current_gen: u64, ready_gen: u64) -> bool 
     !standby && ready_gen == current_gen
 }
 
+fn should_apply_service_action(standby: bool, current_gen: u64, ready_gen: u64) -> bool {
+    !standby && ready_gen == current_gen
+}
+
 fn format_service_or_startup_err(elevated: bool, action: &str, subject: &str) -> String {
     if elevated {
         format!("{action}{subject}失败（目标受系统保护、状态不兼容或已变更）")
@@ -1175,13 +1279,18 @@ impl TaskMgrApp {
         // Skip initial sampling when launching directly into `--standby` so zero CPU/IO is wasted.
         // Never call USER32 EnumWindows/GetWindowTextLengthW on a worker thread while the main thread
         // joins it (cross-thread WM_GETTEXTLENGTH would deadlock); visible_window_pids runs on the main thread.
-        let init_worker = (!start_in_standby).then(|| {
-            std::thread::spawn(|| {
-                let mut sampler = SystemSampler::new();
-                let (summary, processes) = sampler.sample();
-                let mem_lists = query_memory_lists();
-                (sampler, summary, processes, mem_lists)
-            })
+        let mut init_worker = JoinOnDrop(if start_in_standby {
+            None
+        } else {
+            std::thread::Builder::new()
+                .name("mactaskmgr-init".to_string())
+                .spawn(|| {
+                    let mut sampler = SystemSampler::new();
+                    let (summary, processes) = sampler.sample();
+                    let mem_lists = query_memory_lists();
+                    (sampler, summary, processes, mem_lists)
+                })
+                .ok()
         });
 
         let disp = Display::from_hwnd(hwnd);
@@ -1235,22 +1344,25 @@ impl TaskMgrApp {
             }))
         };
 
-        let (sampler, summary, processes, mem_lists, groups) =
-            if let Some(worker) = init_worker {
-                let (sampler, summary, processes, mem_lists) = worker.join().unwrap_or_else(|_| {
+        let (sampler, summary, processes, mem_lists, groups) = if start_in_standby {
+            let mut s = SystemSampler::new();
+            s.shrink_for_standby();
+            (s, SystemSummary::default(), Vec::new(), None, Vec::new())
+        } else {
+            let (sampler, summary, processes, mem_lists) = init_worker
+                .0
+                .take()
+                .and_then(|worker| worker.join().ok())
+                .unwrap_or_else(|| {
                     let mut s = SystemSampler::new();
                     let (sum, procs) = s.sample();
                     let ml = query_memory_lists();
                     (s, sum, procs, ml)
                 });
-                let vis_pids = visible_window_pids();
-                let groups = group_processes(&processes, &vis_pids);
-                (sampler, summary, processes, mem_lists, groups)
-            } else {
-                let mut s = SystemSampler::new();
-                s.shrink_for_standby();
-                (s, SystemSummary::default(), Vec::new(), None, Vec::new())
-            };
+            let vis_pids = visible_window_pids();
+            let groups = group_processes(&processes, &vis_pids);
+            (sampler, summary, processes, mem_lists, groups)
+        };
 
         let mut app = Self {
             hwnd,
@@ -1269,6 +1381,9 @@ impl TaskMgrApp {
             rammap_gen: 0,
             rammap_in_flight: Arc::new(AtomicBool::new(false)),
             pending_rammap: Arc::new(Mutex::new(None)),
+            service_gen: 0,
+            service_in_flight: Arc::new(AtomicBool::new(false)),
+            pending_service: Arc::new(Mutex::new(None)),
             text: DirectWriteCache::with_capacity(512),
             icon_cache: HashMap::with_capacity(if start_in_standby { 0 } else { 128 }),
             elevated: is_elevated(),
@@ -1363,30 +1478,30 @@ impl TaskMgrApp {
         let slot = self.pending_backdrop.clone();
         let alive = self.ipc_alive.clone();
         let raw_hwnd = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
-            let strip = wallpaper::capture_frosted_monitor(rect, blur_r, 0.68);
-            unsafe {
-                CoUninitialize();
-            }
-            if !alive.load(Ordering::SeqCst) {
-                return;
-            }
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some((req_gen, mon_id, strip));
-            }
-            if alive.load(Ordering::SeqCst) {
-                unsafe {
-                    let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_BACKDROP_READY, WPARAM(0), LPARAM(0));
+        let _ = std::thread::Builder::new()
+            .name("mactaskmgr-backdrop".to_string())
+            .spawn(move || {
+                if !alive.load(Ordering::SeqCst) {
+                    return;
                 }
-            }
-        });
+                let strip = {
+                    let _com = ComGuard::init_sta();
+                    wallpaper::capture_frosted_monitor(rect, blur_r, 0.68)
+                };
+                if !alive.load(Ordering::SeqCst) {
+                    return;
+                }
+                *lock_unpoisoned(&slot) = Some((req_gen, mon_id, strip));
+                if alive.load(Ordering::SeqCst) {
+                    unsafe {
+                        let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_BACKDROP_READY, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
     }
 
     fn apply_ready_backdrop(&mut self) -> bool {
-        let ready = self.pending_backdrop.lock().ok().and_then(|mut g| g.take());
+        let ready = lock_unpoisoned(&self.pending_backdrop).take();
         let Some((ready_gen, mon_id, strip)) = ready else { return false };
         if should_apply_backdrop(self.standby, self.backdrop_gen, self.backdrop_monitor, ready_gen, mon_id) {
             self.dark_mode = read_windows_dark_mode().unwrap_or_else(|| strip.is_dark());
@@ -1401,12 +1516,10 @@ impl TaskMgrApp {
         self.fast_first_tick_pending = false;
         self.backdrop_gen = self.backdrop_gen.wrapping_add(1);
         self.rammap_gen = self.rammap_gen.wrapping_add(1);
-        if let Ok(mut guard) = self.pending_backdrop.lock() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = self.pending_rammap.lock() {
-            *guard = None;
-        }
+        self.service_gen = self.service_gen.wrapping_add(1);
+        *lock_unpoisoned(&self.pending_backdrop) = None;
+        *lock_unpoisoned(&self.pending_rammap) = None;
+        *lock_unpoisoned(&self.pending_service) = None;
         if self.scrollbar_dragging {
             self.scrollbar_dragging = false;
             unsafe {
@@ -3699,13 +3812,6 @@ impl TaskMgrApp {
         }
         self.set_status(format!("正在后台执行{}…", action.display_name()), false);
 
-        struct ResetFlagGuard(Arc<AtomicBool>);
-        impl Drop for ResetFlagGuard {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-
         let elevated = self.elevated;
         let req_gen = self.rammap_gen;
         let procs = if elevated { self.processes.clone() } else { Vec::new() };
@@ -3728,9 +3834,7 @@ impl TaskMgrApp {
                 if !alive.load(Ordering::SeqCst) {
                     return;
                 }
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = Some((req_gen, result));
-                }
+                *lock_unpoisoned(&slot) = Some((req_gen, result));
                 if alive.load(Ordering::SeqCst) {
                     unsafe {
                         let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_RAMMAP_DONE, WPARAM(0), LPARAM(0));
@@ -3743,7 +3847,7 @@ impl TaskMgrApp {
     }
 
     fn apply_rammap_result(&mut self) -> bool {
-        let Some((ready_gen, result)) = self.pending_rammap.lock().ok().and_then(|mut g| g.take()) else {
+        let Some((ready_gen, result)) = lock_unpoisoned(&self.pending_rammap).take() else {
             return false;
         };
         if !should_apply_rammap(self.standby, self.rammap_gen, ready_gen) {
@@ -3756,6 +3860,87 @@ impl TaskMgrApp {
         }
         let (msg, is_err) = Self::format_rammap_outcome(&result);
         self.set_status(msg, is_err);
+        true
+    }
+
+    fn execute_service_action(&mut self, svc_name: String, start: bool) {
+        if self
+            .service_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.set_status("服务操作正在后台执行，请稍候…", false);
+            return;
+        }
+        let action_label = if start { "启动" } else { "停止" };
+        self.set_status(format!("正在后台{action_label}服务 {svc_name}…"), false);
+
+        let req_gen = self.service_gen;
+        // Construct RAII reset guard BEFORE spawning so `service_in_flight` never stays stuck
+        // on OS thread-creation failure or worker panic.
+        let reset_guard = ResetFlagGuard(self.service_in_flight.clone());
+        let slot = self.pending_service.clone();
+        let alive = self.ipc_alive.clone();
+        let raw_hwnd = self.hwnd.0 as isize;
+
+        let spawned = std::thread::Builder::new()
+            .name("mactaskmgr-service".to_string())
+            .spawn(move || {
+                let _reset_guard = reset_guard;
+                let ok = if start {
+                    start_service(&svc_name)
+                } else {
+                    stop_service(&svc_name)
+                };
+                if !alive.load(Ordering::SeqCst) {
+                    return;
+                }
+                let refreshed_services = ok.then(list_services);
+                if !alive.load(Ordering::SeqCst) {
+                    return;
+                }
+                *lock_unpoisoned(&slot) = Some((
+                    req_gen,
+                    ServiceActionOutcome {
+                        service_name: svc_name,
+                        action_label,
+                        ok,
+                        refreshed_services,
+                    },
+                ));
+                if alive.load(Ordering::SeqCst) {
+                    unsafe {
+                        let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_SERVICE_DONE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.set_status("无法启动后台服务控制线程，请重试", true);
+        }
+    }
+
+    fn apply_service_result(&mut self) -> bool {
+        let Some((ready_gen, outcome)) = lock_unpoisoned(&self.pending_service).take() else {
+            return false;
+        };
+        if !should_apply_service_action(self.standby, self.service_gen, ready_gen) {
+            return false;
+        }
+        if outcome.ok {
+            if let Some(svcs) = outcome.refreshed_services {
+                self.services = svcs;
+                self.rebuild_rows();
+            }
+            self.set_status(
+                format!("已请求{}服务 {}", outcome.action_label, outcome.service_name),
+                false,
+            );
+        } else {
+            self.set_status(
+                format_service_or_startup_err(self.elevated, outcome.action_label, "服务"),
+                true,
+            );
+        }
         true
     }
 
@@ -3989,18 +4174,7 @@ impl TaskMgrApp {
                     self.set_status(format!("{} 为系统关键核心服务，禁止停止", svc.name), true);
                     return;
                 }
-                let (action, ok) = if cmd == CtxCmd::StartService {
-                    ("启动", start_service(&svc.name))
-                } else {
-                    ("停止", stop_service(&svc.name))
-                };
-                if ok {
-                    self.services = list_services();
-                    self.rebuild_rows();
-                    self.set_status(format!("已请求{action}服务 {}", svc.name), false);
-                } else {
-                    self.set_status(format_service_or_startup_err(self.elevated, action, "服务"), true);
-                }
+                self.execute_service_action(svc.name.clone(), cmd == CtxCmd::StartService);
                 return;
             }
             _ => {}
@@ -4653,6 +4827,11 @@ unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                     app.render();
                 }
             }
+            WM_SERVICE_DONE => {
+                if app.apply_service_result() {
+                    app.render();
+                }
+            }
             WM_MOVE => {
                 app.sync_window_origin();
                 if !app.standby {
@@ -4884,12 +5063,18 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
 }
 
 fn run_smoke_test() -> i32 {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _com = ComGuard::init_sta();
     let res = (|| -> Result<(), String> {
         let hwnd = create_main_window(false).map_err(|e| format!("create_main_window: {e}"))?;
-        let mut app = TaskMgrApp::new(hwnd, true, false).map_err(|e| format!("TaskMgrApp::new: {e}"))?;
+        let mut app = match TaskMgrApp::new(hwnd, true, false) {
+            Ok(a) => a,
+            Err(e) => {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return Err(format!("TaskMgrApp::new: {e}"));
+            }
+        };
         std::thread::sleep(Duration::from_millis(80));
         app.sample_telemetry();
         app.startup_items = list_startup_items();
@@ -4913,9 +5098,6 @@ fn run_smoke_test() -> i32 {
         }
         Ok(())
     })();
-    unsafe {
-        CoUninitialize();
-    }
     match res {
         Ok(()) => 0,
         Err(e) => {
@@ -4961,16 +5143,16 @@ fn main() {
         return;
     }
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    // `_app_guard` is declared AFTER `_com` so LIFO drop order guarantees `APP` (holding D3D11 /
+    // DirectWrite / DXGI / Shell COM objects) is ALWAYS dropped BEFORE `CoUninitialize()` runs.
+    let _com = ComGuard::init_sta();
+    let _app_guard = AppSlotGuard;
 
     // Create window hidden first so DComp commits frame 1 before ShowWindow (zero invisible ghost window).
     let hwnd = match create_main_window(false) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("MacTaskMgr window error: {e}");
-            unsafe { CoUninitialize() };
             return;
         }
     };
@@ -4980,7 +5162,6 @@ fn main() {
             eprintln!("MacTaskMgr init error: {e}");
             unsafe {
                 let _ = DestroyWindow(hwnd);
-                CoUninitialize();
             }
             return;
         }
@@ -5009,13 +5190,6 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-    }
-
-    APP.with(|c| {
-        *c.borrow_mut() = None;
-    });
-    unsafe {
-        CoUninitialize();
     }
 }
 
@@ -5777,5 +5951,63 @@ mod tests {
         // Empty groups snapshot (e.g. transient query failure) does not wipe user state.
         prune_expanded_groups(&mut expanded, &[]);
         assert!(expanded.contains("chrome.exe"));
+    }
+
+    #[test]
+    fn com_init_uninit_gating_matches_win32_apartment_contract() {
+        use windows::Win32::Foundation::{E_OUTOFMEMORY, RPC_E_CHANGED_MODE};
+
+        assert!(com_init_requires_uninit(S_OK));
+        assert!(com_init_requires_uninit(S_FALSE));
+        assert!(!com_init_requires_uninit(RPC_E_CHANGED_MODE));
+        assert!(!com_init_requires_uninit(E_OUTOFMEMORY));
+        assert!(!com_init_requires_uninit(HRESULT(0x8000_4005_u32 as i32)));
+    }
+
+    #[test]
+    fn pin_open_error_classification_uses_captured_hresult() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+        assert!(matches!(
+            classify_pin_open_error(ERROR_INVALID_PARAMETER.to_hresult()),
+            ProcessPin::Invalid
+        ));
+        assert!(matches!(
+            classify_pin_open_error(ERROR_ACCESS_DENIED.to_hresult()),
+            ProcessPin::UnpinnedAccessDenied
+        ));
+    }
+
+    #[test]
+    fn service_action_generation_concurrency_and_poison_guards_behave_safely() {
+        // Generation & standby gate rejects stale/standby service results.
+        assert!(should_apply_service_action(false, 4, 4));
+        assert!(!should_apply_service_action(true, 4, 4));
+        assert!(!should_apply_service_action(false, 5, 4));
+
+        // ResetFlagGuard always clears in-flight flag on normal drop and panic unwind.
+        let in_flight = Arc::new(AtomicBool::new(true));
+        {
+            let _guard = ResetFlagGuard(in_flight.clone());
+            assert!(in_flight.load(Ordering::Acquire));
+        }
+        assert!(!in_flight.load(Ordering::Acquire));
+
+        in_flight.store(true, Ordering::Release);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ResetFlagGuard(in_flight.clone());
+            panic!("simulated worker failure");
+        }));
+        assert!(!in_flight.load(Ordering::Acquire));
+
+        // lock_unpoisoned recovers cleanly after a worker panic poisons a pending slot.
+        let slot: Mutex<Option<u64>> = Mutex::new(Some(42));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = slot.lock().unwrap();
+            panic!("poison slot");
+        }));
+        assert!(slot.is_poisoned());
+        assert_eq!(lock_unpoisoned(&slot).take(), Some(42));
+        assert!(!slot.is_poisoned());
     }
 }
