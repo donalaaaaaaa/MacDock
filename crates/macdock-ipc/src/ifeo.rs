@@ -23,9 +23,9 @@ use windows::Win32::UI::Shell::{
 };
 
 use crate::restore::{
-    format_reg_sz_escaped, has_reparse_point_in_chain, is_allowed_restore_target, read_reg_value,
-    write_file_atomic_no_reparse, write_reg_value, FileLock, RegEntrySnapshot, RegRoot, RegValue,
-    RegView, RestoreManifest,
+    encode_reg_utf16le_bom, format_reg_sz_escaped, has_reparse_point_in_chain,
+    is_allowed_restore_target, read_reg_value, write_file_atomic_no_reparse, write_reg_value,
+    FileLock, RegEntrySnapshot, RegRoot, RegValue, RegView, RestoreManifest,
 };
 
 pub(crate) const TASKMGR_IFEO_SUBKEY: &str =
@@ -395,10 +395,9 @@ fn sanitize_ifeo_previous_value_with_roots(
                 return RegValue::Absent;
             }
             let candidate = if raw.starts_with('"') || raw.ends_with('"') {
-                if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-                    &raw[1..raw.len() - 1]
-                } else {
-                    return RegValue::Absent;
+                match raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    Some(unquoted) => unquoted,
+                    None => return RegValue::Absent,
                 }
             } else {
                 raw.as_str()
@@ -652,9 +651,11 @@ pub fn generate_offline_recovery_reg() -> String {
     lines.join("\r\n")
 }
 
-/// Writes the offline IFEO recovery `.reg` script atomically to `path`, rejecting reparse points.
+/// Writes the offline IFEO recovery `.reg` script as UTF-16LE with BOM atomically to `path`,
+/// rejecting reparse points.
 pub fn write_offline_recovery_reg(path: &Path) -> std::io::Result<()> {
-    write_file_atomic_no_reparse(path, generate_offline_recovery_reg().as_bytes())
+    let encoded = encode_reg_utf16le_bom(&generate_offline_recovery_reg());
+    write_file_atomic_no_reparse(path, &encoded)
 }
 
 fn generate_offline_recovery_reg_from_manifest_with_roots(
@@ -709,6 +710,16 @@ pub fn generate_offline_recovery_reg_from_manifest(manifest: &RestoreManifest) -
     let allowed = default_allowed_program_roots();
     let denied = default_denied_user_roots();
     generate_offline_recovery_reg_from_manifest_with_roots(manifest, &allowed, &denied)
+}
+
+/// Writes the manifest-synchronized offline IFEO recovery `.reg` script as UTF-16LE with BOM
+/// atomically to `path`, rejecting reparse points.
+pub fn write_offline_recovery_reg_from_manifest(
+    path: &Path,
+    manifest: &RestoreManifest,
+) -> std::io::Result<()> {
+    let encoded = encode_reg_utf16le_bom(&generate_offline_recovery_reg_from_manifest(manifest));
+    write_file_atomic_no_reparse(path, &encoded)
 }
 
 #[cfg(test)]
@@ -1185,5 +1196,84 @@ mod tests {
                 "Program Files trust root must not point into user/temp directory: {norm}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_ifeo_previous_value_handles_unicode_quotes_without_slicing_panic() {
+        let allowed = vec![PathBuf::from(r"C:\Program Files")];
+        let denied = vec![PathBuf::from(r"C:\Users\张三\AppData\Local")];
+
+        // Valid quoted Chinese Program Files path accepted
+        let quoted_cn = RegValue::Sz(r#""C:\Program Files\系统工具\procexp.exe""#.into());
+        assert_eq!(
+            sanitize_ifeo_previous_value_with_roots(&quoted_cn, &allowed, &denied),
+            quoted_cn
+        );
+
+        // Single quote, half-quoted Unicode, and user-writable Chinese path rejected without panic
+        for bad in [
+            RegValue::Sz("\"".into()),
+            RegValue::Sz("\"中文".into()),
+            RegValue::Sz("中文\"".into()),
+            RegValue::Sz(r#""C:\Users\张三\AppData\Local\Programs\MacDock\shim.exe""#.into()),
+        ] {
+            assert_eq!(
+                sanitize_ifeo_previous_value_with_roots(&bad, &allowed, &denied),
+                RegValue::Absent,
+                "expected {bad:?} to sanitize to Absent"
+            );
+        }
+    }
+
+    #[test]
+    fn write_offline_recovery_reg_writes_utf16le_bom_and_preserves_chinese_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "macdock_ifeo_reg_utf16_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let reg_path = dir.join(OFFLINE_RECOVERY_REG_FILENAME);
+        write_offline_recovery_reg(&reg_path).expect("write offline IFEO .reg");
+        let raw = fs::read(&reg_path).expect("read IFEO .reg bytes");
+        assert!(raw.starts_with(&[0xFF, 0xFE]), "must start with UTF-16LE BOM");
+        assert_eq!(raw.len() % 2, 0);
+        let u16s: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let decoded = String::from_utf16(&u16s).expect("valid UTF-16LE");
+        assert_eq!(decoded, generate_offline_recovery_reg());
+
+        // Also verify manifest-synchronized export with Chinese Program Files path encodes cleanly
+        let allowed = vec![PathBuf::from(r"C:\Program Files")];
+        let denied = vec![PathBuf::from(r"C:\Users\张三\AppData\Local")];
+        let mut manifest = RestoreManifest::default();
+        manifest.record_once(RegEntrySnapshot {
+            tag: IFEO_MANIFEST_TAG.into(),
+            root: RegRoot::Hklm,
+            view: RegView::Native64,
+            subkey: TASKMGR_IFEO_SUBKEY.into(),
+            value_name: IFEO_DEBUGGER_VALUE.into(),
+            previous: RegValue::Sz(r#""C:\Program Files\系统工具\procexp.exe""#.into()),
+        });
+        let reg_text = generate_offline_recovery_reg_from_manifest_with_roots(
+            &manifest, &allowed, &denied,
+        );
+        let encoded = encode_reg_utf16le_bom(&reg_text);
+        assert!(encoded.starts_with(&[0xFF, 0xFE]));
+        let u16s2: Vec<u16> = encoded[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let decoded2 = String::from_utf16(&u16s2).expect("valid UTF-16LE");
+        assert!(decoded2.contains(r#""Debugger"="\"C:\\Program Files\\系统工具\\procexp.exe\"""#));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

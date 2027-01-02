@@ -141,18 +141,34 @@ fn installed_payload_binaries() -> [(&'static str, &'static [u8]); 4] {
     std::array::from_fn(|i| (names[i], PAYLOAD_BINARIES[i]))
 }
 
+fn verify_payload_binary(name: &str, data: &[u8], require_pe_header: bool) -> Result<(), String> {
+    if data.is_empty() {
+        return Err(format!("内置安装包载荷为空，安装已中止: {name}"));
+    }
+    if require_pe_header && !is_pe_image(data) {
+        return Err(format!(
+            "内置安装包载荷 PE 头校验失败（非有效 MZ/PE 可执行文件），安装已中止: {name}"
+        ));
+    }
+    Ok(())
+}
+
 fn estimated_install_size_kb(uninst_bytes: usize) -> u32 {
     let bins_bytes: usize = installed_payload_binaries()
         .iter()
         .map(|(_, data)| data.len())
         .sum();
+    let offline_reg_bytes = macdock_ipc::restore::encode_reg_utf16le_bom(
+        &macdock_ipc::ifeo::generate_offline_recovery_reg(),
+    )
+    .len();
     let extra_bytes = PAYLOAD_NILESOFT_SHELL.len()
         + PAYLOAD_NILESOFT_THEME.len()
         + PAYLOAD_NILESOFT_MODIFY.len()
         + PAYLOAD_NILESOFT_ARCHIVE.len()
         + PAYLOAD_GUIDE_MD.len()
         + RESTORE_CMD.len()
-        + macdock_ipc::ifeo::generate_offline_recovery_reg().len();
+        + offline_reg_bytes;
     bins_bytes
         .saturating_add(uninst_bytes)
         .saturating_add(extra_bytes)
@@ -194,16 +210,19 @@ fn normalize_win_path_for_check(raw: &str) -> Option<(char, Vec<String>)> {
     if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
         return None;
     }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() < 3
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || (bytes[2] != b'\\' && bytes[2] != b'/')
-    {
+    let mut chars = trimmed.chars();
+    let drive_ch = chars.next()?;
+    if !drive_ch.is_ascii_alphabetic() {
         return None;
     }
-    let drive = (bytes[0] as char).to_ascii_lowercase();
-    let rest = &trimmed[3..];
+    if chars.next() != Some(':') {
+        return None;
+    }
+    if !matches!(chars.next(), Some('\\' | '/')) {
+        return None;
+    }
+    let drive = drive_ch.to_ascii_lowercase();
+    let rest = chars.as_str();
     let mut segments = Vec::new();
     for seg in rest.split(['\\', '/']) {
         if seg.is_empty() {
@@ -1732,7 +1751,13 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
     ensure_not_reparse_point(&nilesoft_dir)?;
 
     let exe_dst = opts.dir.join("MacDock.exe");
-    let offline_reg = macdock_ipc::ifeo::generate_offline_recovery_reg();
+    let require_pe_payloads = cfg!(any(not(test), macdock_supplied_payloads));
+    for (filename, data) in installed_payload_binaries() {
+        verify_payload_binary(filename, data, require_pe_payloads)?;
+    }
+    let offline_reg = macdock_ipc::restore::encode_reg_utf16le_bom(
+        &macdock_ipc::ifeo::generate_offline_recovery_reg(),
+    );
     let uninst_dst = opts.dir.join("Uninstall.exe");
     let mut uninst_bytes = 0usize;
     let self_copy_bytes: Option<Vec<u8>> = if let Ok(cur_exe) = std::env::current_exe() {
@@ -1740,6 +1765,7 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
         if !same_file {
             let bytes = fs::read(&cur_exe)
                 .map_err(|e| format!("读取安装程序自身失败 {}: {e}", cur_exe.display()))?;
+            verify_payload_binary("Uninstall.exe", &bytes, cfg!(not(test)))?;
             uninst_bytes = bytes.len();
             Some(bytes)
         } else {
@@ -1765,7 +1791,7 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
         list.push((opts.dir.join("恢复原生任务栏.cmd"), RESTORE_CMD.as_bytes()));
         list.push((
             opts.dir.join(macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME),
-            offline_reg.as_bytes(),
+            offline_reg.as_slice(),
         ));
         if let Some(ref self_bytes) = self_copy_bytes {
             list.push((uninst_dst.clone(), self_bytes.as_slice()));
@@ -2785,8 +2811,130 @@ fn run_gui() -> (i32, Option<SelfDeletePlan>) {
     }
 }
 
-fn arg_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+/// Maximum allowed character length for `--dir` (leaving room under Windows MAX_PATH 260
+/// for installed filenames such as `macdock-ifeo-shim.exe` and `恢复原生任务管理器_IFEO.reg`).
+const MAX_CLI_DIR_CHARS: usize = 240;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliCommand {
+    Gui,
+    Install {
+        explicit_dir: Option<PathBuf>,
+        silent: bool,
+        no_reg: bool,
+        desktop_shortcut: bool,
+        startmenu_shortcuts: bool,
+        autostart: bool,
+        launch_after: bool,
+    },
+    Uninstall {
+        explicit_dir: Option<PathBuf>,
+        silent: bool,
+        no_reg: bool,
+    },
+}
+
+fn validate_cli_dir_arg(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--dir 参数值不能为空。".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("--dir 参数包含非法控制字符。".to_string());
+    }
+    if trimmed.chars().count() > MAX_CLI_DIR_CHARS {
+        return Err(format!(
+            "--dir 路径过长（超过 {MAX_CLI_DIR_CHARS} 个字符）。"
+        ));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
+    let tail = if args.len() > 1 { &args[1..] } else { &[] };
+    if tail.is_empty() {
+        return Ok(CliCommand::Gui);
+    }
+
+    let mut install = false;
+    let mut uninstall = false;
+    let mut silent = false;
+    let mut no_reg = false;
+    let mut no_desktop = false;
+    let mut no_startmenu = false;
+    let mut no_autostart = false;
+    let mut no_launch = false;
+    let mut explicit_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < tail.len() {
+        let arg = tail[i].as_str();
+        if let Some(dir_val) = arg.strip_prefix("--dir=") {
+            if explicit_dir.is_some() {
+                return Err("不能重复指定 --dir 参数。".to_string());
+            }
+            explicit_dir = Some(validate_cli_dir_arg(dir_val)?);
+            i += 1;
+            continue;
+        }
+        match arg {
+            "--install" => install = true,
+            "--uninstall" => uninstall = true,
+            "--silent" => silent = true,
+            "--no-reg" => no_reg = true,
+            "--no-desktop" => no_desktop = true,
+            "--no-startmenu" => no_startmenu = true,
+            "--no-autostart" => no_autostart = true,
+            "--no-launch" => no_launch = true,
+            "--dir" => {
+                if explicit_dir.is_some() {
+                    return Err("不能重复指定 --dir 参数。".to_string());
+                }
+                let Some(next) = tail.get(i + 1) else {
+                    return Err("--dir 缺少目标目录路径参数。".to_string());
+                };
+                if next.starts_with("--") {
+                    return Err(format!("--dir 缺少目标目录路径参数（紧随标志 {next}）。"));
+                }
+                explicit_dir = Some(validate_cli_dir_arg(next)?);
+                i += 1;
+            }
+            unknown => {
+                return Err(format!("无法识别的命令行参数：{unknown}"));
+            }
+        }
+        i += 1;
+    }
+
+    if install && uninstall {
+        return Err("不能同时指定 --install 和 --uninstall。".to_string());
+    }
+    if uninstall {
+        if no_desktop || no_startmenu || no_autostart || no_launch {
+            return Err(
+                "--uninstall 不支持 --no-desktop / --no-startmenu / --no-autostart / --no-launch 参数。"
+                    .to_string(),
+            );
+        }
+        return Ok(CliCommand::Uninstall {
+            explicit_dir,
+            silent,
+            no_reg,
+        });
+    }
+    if install {
+        return Ok(CliCommand::Install {
+            explicit_dir,
+            silent,
+            no_reg,
+            desktop_shortcut: !no_desktop,
+            startmenu_shortcuts: !no_startmenu,
+            autostart: !no_autostart,
+            launch_after: !no_launch,
+        });
+    }
+
+    Err("指定命令行选项时必须同时指定 --install 或 --uninstall。".to_string())
 }
 
 fn main() {
@@ -2794,74 +2942,97 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     let args: Vec<String> = std::env::args().collect();
-    let silent = args.iter().any(|a| a == "--silent");
-    let explicit_dir = arg_value(&args, "--dir").map(PathBuf::from);
-    let no_reg = args.iter().any(|a| a == "--no-reg");
+    let silent_hint = args.iter().skip(1).any(|a| a == "--silent");
 
-    let (code, pending_self_delete) = if args.iter().any(|a| a == "--uninstall") {
-        let proceed = if silent {
-            true
-        } else {
-            msg_box(
-                HWND::default(),
-                "确定要卸载 MacDock 并恢复 Windows 11 原生任务栏吗？",
-                "卸载 MacDock",
-                MB_YESNO | MB_ICONQUESTION,
-            ) == 6
-        };
-        if proceed {
-            match perform_uninstall(explicit_dir, !no_reg) {
-                Ok(plan) => {
+    let (code, pending_self_delete) = match parse_cli_args(&args) {
+        Err(err) => {
+            if !silent_hint {
+                msg_box(
+                    HWND::default(),
+                    &format!("命令行参数错误：\n{err}"),
+                    "参数错误",
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+            (2, None)
+        }
+        Ok(CliCommand::Gui) => run_gui(),
+        Ok(CliCommand::Uninstall {
+            explicit_dir,
+            silent,
+            no_reg,
+        }) => {
+            let proceed = if silent {
+                true
+            } else {
+                msg_box(
+                    HWND::default(),
+                    "确定要卸载 MacDock 并恢复 Windows 11 原生任务栏吗？",
+                    "卸载 MacDock",
+                    MB_YESNO | MB_ICONQUESTION,
+                ) == 6
+            };
+            if proceed {
+                match perform_uninstall(explicit_dir, !no_reg) {
+                    Ok(plan) => {
+                        if !silent {
+                            msg_box(
+                                HWND::default(),
+                                "MacDock 已成功卸载，Windows 11 原生任务栏已恢复。",
+                                "卸载完成",
+                                MB_OK | MB_ICONINFORMATION,
+                            );
+                        }
+                        (0, plan)
+                    }
+                    Err(e) => {
+                        if !silent {
+                            msg_box(HWND::default(), &format!("卸载失败：\n{e}"), "卸载错误", MB_OK | MB_ICONERROR);
+                        }
+                        (1, None)
+                    }
+                }
+            } else {
+                (0, None)
+            }
+        }
+        Ok(CliCommand::Install {
+            explicit_dir,
+            silent,
+            no_reg,
+            desktop_shortcut,
+            startmenu_shortcuts,
+            autostart,
+            launch_after,
+        }) => {
+            let opts = InstallOpts {
+                dir: explicit_dir.unwrap_or_else(default_install_dir),
+                desktop_shortcut,
+                startmenu_shortcuts,
+                autostart,
+                launch_after,
+                register_windows: !no_reg,
+            };
+            match perform_install(&opts) {
+                Ok(()) => {
                     if !silent {
                         msg_box(
                             HWND::default(),
-                            "MacDock 已成功卸载，Windows 11 原生任务栏已恢复。",
-                            "卸载完成",
+                            &format!("MacDock v{APP_VERSION} 已安装到：\n{}", opts.dir.display()),
+                            "安装完成",
                             MB_OK | MB_ICONINFORMATION,
                         );
                     }
-                    (0, plan)
+                    (0, None)
                 }
                 Err(e) => {
                     if !silent {
-                        msg_box(HWND::default(), &format!("卸载失败：\n{e}"), "卸载错误", MB_OK | MB_ICONERROR);
+                        msg_box(HWND::default(), &format!("安装失败：\n{e}"), "安装错误", MB_OK | MB_ICONERROR);
                     }
                     (1, None)
                 }
             }
-        } else {
-            (0, None)
         }
-    } else if args.iter().any(|a| a == "--install") {
-        let opts = InstallOpts {
-            dir: explicit_dir.unwrap_or_else(default_install_dir),
-            desktop_shortcut: !args.iter().any(|a| a == "--no-desktop"),
-            startmenu_shortcuts: !args.iter().any(|a| a == "--no-startmenu"),
-            autostart: !args.iter().any(|a| a == "--no-autostart"),
-            launch_after: !args.iter().any(|a| a == "--no-launch"),
-            register_windows: !no_reg,
-        };
-        match perform_install(&opts) {
-            Ok(()) => {
-                if !silent {
-                    msg_box(
-                        HWND::default(),
-                        &format!("MacDock v{APP_VERSION} 已安装到：\n{}", opts.dir.display()),
-                        "安装完成",
-                        MB_OK | MB_ICONINFORMATION,
-                    );
-                }
-                (0, None)
-            }
-            Err(e) => {
-                if !silent {
-                    msg_box(HWND::default(), &format!("安装失败：\n{e}"), "安装错误", MB_OK | MB_ICONERROR);
-                }
-                (1, None)
-            }
-        }
-    } else {
-        run_gui()
     };
 
     unsafe {
@@ -3229,7 +3400,10 @@ mod tests {
             + PAYLOAD_NILESOFT_ARCHIVE.len()
             + PAYLOAD_GUIDE_MD.len()
             + RESTORE_CMD.len()
-            + macdock_ipc::ifeo::generate_offline_recovery_reg().len();
+            + macdock_ipc::restore::encode_reg_utf16le_bom(
+                &macdock_ipc::ifeo::generate_offline_recovery_reg(),
+            )
+            .len();
 
         let base_kb = estimated_install_size_kb(0);
         assert_eq!(base_kb, (all_bins_bytes + extra_bytes).div_ceil(1024) as u32);
@@ -3527,5 +3701,147 @@ mod tests {
         assert_eq!(decode_reg_utf16_bytes(&[0x41]), None);
         assert_eq!(decode_reg_utf16_bytes(&[0x00, 0x00]), None);
         assert_eq!(decode_reg_utf16_bytes(&[0x20, 0x00, 0x00, 0x00]), None);
+    }
+
+    #[test]
+    fn normalize_win_path_handles_unicode_chinese_without_utf8_slice_panic() {
+        assert_eq!(
+            normalize_win_path_for_check(r"C:\Users\张三\AppData\Local\Programs\MacDock"),
+            Some((
+                'c',
+                vec![
+                    "users".to_string(),
+                    "张三".to_string(),
+                    "appdata".to_string(),
+                    "local".to_string(),
+                    "programs".to_string(),
+                    "macdock".to_string(),
+                ]
+            ))
+        );
+        // Leading multibyte UTF-8 characters must return None cleanly without panicking
+        assert_eq!(normalize_win_path_for_check("中文\\MacDock"), None);
+        assert_eq!(normalize_win_path_for_check("中:\\MacDock"), None);
+        assert_eq!(normalize_win_path_for_check("🎉"), None);
+    }
+
+    #[test]
+    fn parse_cli_args_handles_valid_and_rejects_malformed_invocations() {
+        let mk = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+
+        // GUI default when no flags provided
+        assert_eq!(parse_cli_args(&mk(&["MacDock-Setup.exe"])), Ok(CliCommand::Gui));
+
+        // Valid --install with --dir <path>
+        assert_eq!(
+            parse_cli_args(&mk(&[
+                "MacDock-Setup.exe",
+                "--install",
+                "--silent",
+                "--no-launch",
+                "--no-reg",
+                "--dir",
+                r"C:\Users\张三\AppData\Local\Programs\MacDock",
+            ])),
+            Ok(CliCommand::Install {
+                explicit_dir: Some(PathBuf::from(r"C:\Users\张三\AppData\Local\Programs\MacDock")),
+                silent: true,
+                no_reg: true,
+                desktop_shortcut: true,
+                startmenu_shortcuts: true,
+                autostart: true,
+                launch_after: false,
+            })
+        );
+
+        // Valid --install with --dir=<path>
+        assert_eq!(
+            parse_cli_args(&mk(&[
+                "MacDock-Setup.exe",
+                "--install",
+                r"--dir=D:\Apps\MacDock",
+            ])),
+            Ok(CliCommand::Install {
+                explicit_dir: Some(PathBuf::from(r"D:\Apps\MacDock")),
+                silent: false,
+                no_reg: false,
+                desktop_shortcut: true,
+                startmenu_shortcuts: true,
+                autostart: true,
+                launch_after: true,
+            })
+        );
+
+        // Valid --uninstall with --silent and --dir
+        assert_eq!(
+            parse_cli_args(&mk(&[
+                "Uninstall.exe",
+                "--uninstall",
+                "--silent",
+                "--dir",
+                r"C:\Program Files\MacDock",
+            ])),
+            Ok(CliCommand::Uninstall {
+                explicit_dir: Some(PathBuf::from(r"C:\Program Files\MacDock")),
+                silent: true,
+                no_reg: false,
+            })
+        );
+
+        // Malformed invocations must fail cleanly with Err(...)
+        let overlong_dir = format!(r"C:\{}", "a".repeat(MAX_CLI_DIR_CHARS + 10));
+        let malformed: Vec<Vec<String>> = vec![
+            // Missing value after --dir at end of argv
+            mk(&["setup.exe", "--install", "--silent", "--dir"]),
+            // Missing value after --dir followed by another flag
+            mk(&["setup.exe", "--install", "--dir", "--no-launch"]),
+            // Empty / whitespace --dir values
+            mk(&["setup.exe", "--install", "--dir", ""]),
+            mk(&["setup.exe", "--install", "--dir", "   "]),
+            mk(&["setup.exe", "--install", "--dir="]),
+            mk(&["setup.exe", "--install", "--dir=   "]),
+            // Overlong --dir path
+            vec!["setup.exe".into(), "--install".into(), "--dir".into(), overlong_dir],
+            // Duplicate --dir
+            mk(&["setup.exe", "--install", "--dir", r"C:\A", r"--dir=C:\B"]),
+            // Unknown flag / typo
+            mk(&["setup.exe", "--install", "--silnt"]),
+            mk(&["setup.exe", "--unistall", "--silent"]),
+            // Conflicting --install and --uninstall
+            mk(&["setup.exe", "--install", "--uninstall"]),
+            // Install-only flag passed to --uninstall
+            mk(&["setup.exe", "--uninstall", "--no-launch"]),
+            // Modifier without --install or --uninstall
+            mk(&["setup.exe", "--silent"]),
+            mk(&["setup.exe", "--dir", r"C:\Apps\MacDock"]),
+        ];
+        for bad in malformed {
+            assert!(
+                parse_cli_args(&bad).is_err(),
+                "expected parse_cli_args to reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_payload_binary_validates_pe_header_and_preserves_test_mode() {
+        // Empty payload always rejected
+        assert!(verify_payload_binary("MacDock.exe", &[], false).is_err());
+        assert!(verify_payload_binary("MacDock.exe", &[], true).is_err());
+
+        // Non-PE payload allowed only when require_pe_header = false (unit test fixture mode)
+        assert!(verify_payload_binary("MacDock.exe", &[b'D'; 1025], false).is_ok());
+        assert!(verify_payload_binary("MacDock.exe", &[b'D'; 1025], true).is_err());
+
+        // Truncated MZ header rejected
+        assert!(verify_payload_binary("MacDock.exe", b"MZ\x90\x00", true).is_err());
+
+        // Minimal valid MZ + PE\0\0 image accepted
+        let mut pe = vec![0u8; 128];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+        pe[64..68].copy_from_slice(b"PE\0\0");
+        assert!(verify_payload_binary("MacDock.exe", &pe, true).is_ok());
     }
 }

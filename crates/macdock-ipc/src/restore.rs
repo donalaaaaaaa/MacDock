@@ -68,6 +68,11 @@ pub struct RestoreManifest {
     pub(crate) entries: Vec<RegEntrySnapshot>,
 }
 
+/// Hard upper bound on `restore_manifest.json` size (256 KiB) to prevent OOM DoS during rollback.
+pub(crate) const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+/// Hard upper bound on parsed entries in `restore_manifest.json` to bound rollback CPU/memory.
+pub(crate) const MAX_MANIFEST_ENTRIES: usize = 256;
+
 pub(crate) fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -744,14 +749,27 @@ fn split_command_executable(raw: &str) -> Option<(&str, &str)> {
         }
         Some((exe, rest.trim()))
     } else {
-        match trimmed.find([' ', '\t']) {
-            Some(idx) => Some((&trimmed[..idx], trimmed[idx..].trim())),
+        match trimmed.split_once([' ', '\t']) {
+            Some((exe, rest)) => Some((exe, rest.trim())),
             None => Some((trimmed, "")),
         }
     }
 }
 
+/// Encodes a Windows Registry Editor Version 5.00 (`.reg`) text body as UTF-16LE with BOM
+/// (`0xFF, 0xFE`) so `regedit.exe` and `reg.exe import` preserve non-ASCII / Chinese usernames
+/// and paths losslessly without ANSI codepage garbling.
+pub fn encode_reg_utf16le_bom(content: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + content.len() * 2);
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in content.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
 /// Escapes a string value for a Windows Registry Editor Version 5.00 `.reg` `REG_SZ` entry.
+/// Escapes backslashes and double quotes and strips CR/LF/NUL to prevent `.reg` line injection.
 pub(crate) fn format_reg_sz_escaped(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -759,6 +777,7 @@ pub(crate) fn format_reg_sz_escaped(s: &str) -> String {
         match ch {
             '\\' => out.push_str(r"\\"),
             '"' => out.push_str(r#"\""#),
+            '\r' | '\n' | '\0' => {}
             _ => out.push(ch),
         }
     }
@@ -910,26 +929,7 @@ impl RestoreManifest {
         data_dir.join("restore_manifest.json")
     }
 
-    pub(crate) fn load(path: &Path) -> Self {
-        if has_reparse_point_in_chain(path) {
-            return Self::default();
-        }
-        let Ok(mut file) = OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(path)
-        else {
-            return Self::default();
-        };
-        if verify_handle_no_reparse_and_final_path(HANDLE(file.as_raw_handle() as _), path, false)
-            .is_err()
-        {
-            return Self::default();
-        }
-        let mut raw = String::new();
-        if file.read_to_string(&mut raw).is_err() {
-            return Self::default();
-        }
+    pub(crate) fn parse_json(raw: &str) -> Self {
         let raw = raw
             .trim_start_matches('\u{feff}')
             .trim_matches(|c: char| c == '\0' || c.is_whitespace());
@@ -938,7 +938,7 @@ impl RestoreManifest {
         };
         let mut entries = Vec::new();
         if let Some(arr) = val.get("entries").and_then(|v| v.as_array()) {
-            for item in arr {
+            for item in arr.iter().take(MAX_MANIFEST_ENTRIES) {
                 let Some(tag) = item.get("tag").and_then(|v| v.as_str()) else { continue };
                 let Some(root_s) = item.get("root").and_then(|v| v.as_str()) else { continue };
                 let Some(view_s) = item.get("view").and_then(|v| v.as_str()) else { continue };
@@ -984,6 +984,13 @@ impl RestoreManifest {
             }
         }
         Self { entries }
+    }
+
+    pub(crate) fn load(path: &Path) -> Self {
+        let Ok(raw) = read_file_no_reparse(path, MAX_MANIFEST_BYTES) else {
+            return Self::default();
+        };
+        Self::parse_json(&raw)
     }
 
     /// Persist atomically via unique `create_new` temp file + rename BEFORE mutating Windows registry.
@@ -1450,5 +1457,92 @@ mod tests {
         );
         assert_eq!(format_reg_sz_escaped(""), r#""""#);
         assert_eq!(format_reg_expand_sz_hex("A"), "hex(2):41,00,00,00");
+
+        // Chinese username path escaping & control-char stripping
+        let cn_path = r#""C:\Users\张三\AppData\Local\Programs\MacDock\MacExplorer.exe" "%1""#;
+        let escaped = format_reg_sz_escaped(cn_path);
+        assert_eq!(
+            escaped,
+            r#""\"C:\\Users\\张三\\AppData\\Local\\Programs\\MacDock\\MacExplorer.exe\" \"%1\"""#
+        );
+        assert_eq!(
+            format_reg_sz_escaped("line1\r\nline2\0"),
+            r#""line1line2""#
+        );
+
+        // UTF-16LE with BOM roundtrip for Chinese paths
+        let reg_body = format!(
+            "Windows Registry Editor Version 5.00\r\n\r\n@={escaped}\r\n"
+        );
+        let encoded = encode_reg_utf16le_bom(&reg_body);
+        assert!(encoded.starts_with(&[0xFF, 0xFE]));
+        let u16s: Vec<u16> = encoded[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        let decoded = String::from_utf16(&u16s).expect("valid UTF-16LE");
+        assert_eq!(decoded, reg_body);
+    }
+
+    #[test]
+    fn split_command_executable_handles_unicode_chinese_paths_without_slicing_panic() {
+        assert_eq!(
+            split_command_executable(r#"C:\Users\张三\Tools\工具.exe "%1""#),
+            Some((r"C:\Users\张三\Tools\工具.exe", r#""%1""#))
+        );
+        assert_eq!(
+            split_command_executable("C:\\Users\\张三\\FM.exe\t/open %1"),
+            Some((r"C:\Users\张三\FM.exe", "/open %1"))
+        );
+        assert_eq!(
+            split_command_executable(r#""C:\Users\张三\我的 工具\FM.exe" "%1""#),
+            Some((r"C:\Users\张三\我的 工具\FM.exe", r#""%1""#))
+        );
+        assert_eq!(
+            split_command_executable(r"C:\Users\张三\FM.exe"),
+            Some((r"C:\Users\张三\FM.exe", ""))
+        );
+    }
+
+    #[test]
+    fn manifest_load_enforces_size_and_entry_count_dos_caps() {
+        let dir = std::env::temp_dir().join(format!(
+            "macdock_restore_caps_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let manifest_path = RestoreManifest::manifest_path(&dir);
+
+        // 1. Oversized file (> MAX_MANIFEST_BYTES) is rejected safely as empty manifest
+        let giant = format!(
+            "{{\"version\":1,\"entries\":[{{\"tag\":\"x\",\"root\":\"HKCU\",\"view\":\"64\",\"subkey\":\"k\",\"value_name\":\"\",\"prev_type\":\"sz\",\"prev_val\":\"{}\"}}]}}",
+            "A".repeat(MAX_MANIFEST_BYTES + 1024)
+        );
+        assert!(giant.len() > MAX_MANIFEST_BYTES);
+        fs::write(&manifest_path, giant.as_bytes()).expect("write oversized manifest");
+        assert!(RestoreManifest::load(&manifest_path).entries.is_empty());
+
+        // 2. Entry count > MAX_MANIFEST_ENTRIES is capped at MAX_MANIFEST_ENTRIES
+        let many_entries: Vec<serde_json::Value> = (0..(MAX_MANIFEST_ENTRIES + 50))
+            .map(|i| {
+                serde_json::json!({
+                    "tag": "explorer_l2",
+                    "root": "HKCU",
+                    "view": "64",
+                    "subkey": format!(r"Software\Classes\Test{i}\shell\open\command"),
+                    "value_name": "",
+                    "prev_type": "absent",
+                    "prev_val": null
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({ "version": 1, "entries": many_entries });
+        let parsed = RestoreManifest::parse_json(&doc.to_string());
+        assert_eq!(parsed.entries.len(), MAX_MANIFEST_ENTRIES);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
