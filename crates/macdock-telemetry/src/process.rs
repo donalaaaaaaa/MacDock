@@ -113,15 +113,16 @@ fn decode_unicode_string_in_buf(buf: &[u8], us: UnicodeString) -> Option<String>
     let rel = str_start - buf_start;
     let rel_end = rel.checked_add(byte_len)?;
     let slice = buf.get(rel..rel_end)?;
-    let decoded: String = char::decode_utf16(
+    let mut decoded = String::with_capacity(byte_len / 2);
+    for r in char::decode_utf16(
         slice
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&c| u16::from_ne_bytes(c)),
-    )
-    .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-    .collect();
+    ) {
+        decoded.push(r.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
     Some(decoded)
 }
 
@@ -696,14 +697,20 @@ fn friendly_group_name(exe_name: &str) -> String {
         .strip_suffix(".exe")
         .or_else(|| exe_name.strip_suffix(".EXE"))
         .unwrap_or(exe_name);
-    match trimmed.to_ascii_lowercase().as_str() {
-        "explorer" => "Windows 资源管理器".to_string(),
-        "dwm" => "桌面窗口管理器 (dwm)".to_string(),
-        "svchost" => "服务主机 (svchost)".to_string(),
-        "msmpeng" => "Windows Defender".to_string(),
-        "searchhost" => "Windows 搜索".to_string(),
-        "taskmgr" => "原生任务管理器".to_string(),
-        _ => trimmed.to_string(),
+    if trimmed.eq_ignore_ascii_case("explorer") {
+        "Windows 资源管理器".to_string()
+    } else if trimmed.eq_ignore_ascii_case("dwm") {
+        "桌面窗口管理器 (dwm)".to_string()
+    } else if trimmed.eq_ignore_ascii_case("svchost") {
+        "服务主机 (svchost)".to_string()
+    } else if trimmed.eq_ignore_ascii_case("msmpeng") {
+        "Windows Defender".to_string()
+    } else if trimmed.eq_ignore_ascii_case("searchhost") {
+        "Windows 搜索".to_string()
+    } else if trimmed.eq_ignore_ascii_case("taskmgr") {
+        "原生任务管理器".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -711,12 +718,29 @@ fn friendly_group_name(exe_name: &str) -> String {
 pub fn group_processes(procs: &[ProcessEntry], visible_pids: &HashSet<u32>) -> Vec<ProcessGroup> {
     let mut map: HashMap<String, usize> = HashMap::with_capacity(procs.len() / 2 + 16);
     let mut groups: Vec<ProcessGroup> = Vec::with_capacity(procs.len() / 2 + 16);
+    let mut lower_buf = [0u8; 64];
 
     for (idx, p) in procs.iter().enumerate() {
-        let key = p.name.to_ascii_lowercase();
+        let bytes = p.name.as_bytes();
+        let owned_fallback;
+        let key_str: &str = if bytes.len() <= lower_buf.len() {
+            for (dst, &src) in lower_buf.iter_mut().zip(bytes.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if let Ok(s) = std::str::from_utf8(&lower_buf[..bytes.len()]) {
+                s
+            } else {
+                owned_fallback = p.name.to_ascii_lowercase();
+                &owned_fallback
+            }
+        } else {
+            owned_fallback = p.name.to_ascii_lowercase();
+            &owned_fallback
+        };
+
         let has_win = visible_pids.contains(&p.pid);
         let is_win_os = is_windows_system_process(&p.name, p.pid);
-        let cat = if has_win && !key.eq("explorer.exe") && !key.eq("applicationframehost.exe") {
+        let cat = if has_win && key_str != "explorer.exe" && key_str != "applicationframehost.exe" {
             ProcessCategory::App
         } else if is_win_os {
             ProcessCategory::Windows
@@ -725,7 +749,7 @@ pub fn group_processes(procs: &[ProcessEntry], visible_pids: &HashSet<u32>) -> V
         };
 
         let safe_cpu = if p.cpu_pct.is_finite() { p.cpu_pct.max(0.0) } else { 0.0 };
-        if let Some(&gi) = map.get(&key) {
+        if let Some(&gi) = map.get(key_str) {
             let g = &mut groups[gi];
             g.member_indices.push(idx);
             g.total_cpu_pct = (g.total_cpu_pct + safe_cpu).min(100.0);
@@ -740,6 +764,7 @@ pub fn group_processes(procs: &[ProcessEntry], visible_pids: &HashSet<u32>) -> V
             }
         } else {
             let gi = groups.len();
+            let key = key_str.to_owned();
             map.insert(key.clone(), gi);
             groups.push(ProcessGroup {
                 key,
@@ -960,5 +985,47 @@ mod tests {
         assert!(s.next_prev_scratch.is_empty());
         assert!(s.prev_sys.is_none());
         assert!(s.prev_at.is_none());
+    }
+
+    #[test]
+    fn group_processes_merges_case_insensitively_across_short_utf8_and_long_names() {
+        let long_name_upper = format!("{}.EXE", "VeryLongProcessName".repeat(5));
+        let long_name_lower = long_name_upper.to_ascii_lowercase();
+        let make_proc = |pid: u32, name: &str| ProcessEntry {
+            pid,
+            parent_pid: 1,
+            name: name.to_string(),
+            create_time: 100,
+            cpu_pct: 5.0,
+            working_set_bytes: 1024,
+            io_bytes_per_sec: 512,
+            threads: 2,
+            handles: 10,
+            session_id: 1,
+        };
+        let procs = vec![
+            make_proc(100, "SVCHOST.EXE"),
+            make_proc(101, "svchost.exe"),
+            make_proc(200, "微信App.exe"),
+            make_proc(201, "微信app.EXE"),
+            make_proc(300, &long_name_upper),
+            make_proc(301, &long_name_lower),
+        ];
+        let vis = HashSet::from([201]);
+        let groups = group_processes(&procs, &vis);
+        assert_eq!(groups.len(), 3);
+
+        let svchost = groups.iter().find(|g| g.key == "svchost.exe").unwrap();
+        assert_eq!(svchost.display_name, "服务主机 (svchost)");
+        assert_eq!(svchost.category, ProcessCategory::Windows);
+        assert_eq!(svchost.member_indices, vec![0, 1]);
+
+        let wechat = groups.iter().find(|g| g.key == "微信app.exe").unwrap();
+        assert_eq!(wechat.category, ProcessCategory::App);
+        assert_eq!(wechat.primary_pid, 201);
+        assert_eq!(wechat.member_indices, vec![2, 3]);
+
+        let long_grp = groups.iter().find(|g| g.key == long_name_lower).unwrap();
+        assert_eq!(long_grp.member_indices, vec![4, 5]);
     }
 }

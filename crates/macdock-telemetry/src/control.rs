@@ -6,7 +6,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
-use windows::core::{w, GUID, PCSTR, PCWSTR, PWSTR};
+use windows::core::{w, GUID, HRESULT, PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, FILETIME, HANDLE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
@@ -416,6 +416,27 @@ fn resolve_trusted_ifeo_shim_on_disk(raw_debugger: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Extract the Win32 error code from a `windows::core::HRESULT` (e.g. `0x8007_02E4` -> `740`)
+/// without relying on a subsequent `GetLastError()` call that cleanup APIs could clobber.
+pub(crate) fn win32_error_from_hresult(hr: HRESULT) -> u32 {
+    let raw = hr.0 as u32;
+    if (raw & 0xFFFF_0000) == 0x8007_0000 {
+        raw & 0x0000_FFFF
+    } else {
+        raw
+    }
+}
+
+/// Classify an `OpenProcess` failure `HRESULT` captured directly by `windows::core::Error`
+/// so intervening cleanup or RAII drops can never clobber `GetLastError()`.
+pub(crate) fn classify_open_process_error(hr: HRESULT) -> ActionResult {
+    if hr == ERROR_INVALID_PARAMETER.to_hresult() {
+        ActionResult::NotFound
+    } else {
+        ActionResult::AccessDenied
+    }
+}
+
 /// Spawns `%SystemRoot%\System32\taskmgr.exe` using Microsoft's documented IFEO anti-recursion
 /// sequence (`CREATE_SUSPENDED | DEBUG_ONLY_THIS_PROCESS` -> `DebugSetProcessKillOnExit(FALSE)` ->
 /// `DebugActiveProcessStop(pid)` -> `ResumeThread(hThread)`).
@@ -429,7 +450,7 @@ fn try_launch_stock_taskmgr_anti_recursion(exe_path: &Path) -> Result<(), u32> {
     let mut pi = PROCESS_INFORMATION::default();
 
     unsafe {
-        if CreateProcessW(
+        if let Err(err) = CreateProcessW(
             PCWSTR(wexe.as_ptr()),
             PWSTR(cmd_buf.as_mut_ptr()),
             None,
@@ -440,10 +461,8 @@ fn try_launch_stock_taskmgr_anti_recursion(exe_path: &Path) -> Result<(), u32> {
             PCWSTR::null(),
             &si,
             &mut pi,
-        )
-        .is_err()
-        {
-            return Err(GetLastError().0);
+        ) {
+            return Err(win32_error_from_hresult(err.code()));
         }
 
         // Best-effort: prevent OS from killing taskmgr.exe if this process exits before detach.
@@ -452,6 +471,8 @@ fn try_launch_stock_taskmgr_anti_recursion(exe_path: &Path) -> Result<(), u32> {
         let has_thread = !pi.hThread.is_invalid() && !pi.hThread.0.is_null();
         let has_process = !pi.hProcess.is_invalid() && !pi.hProcess.0.is_null();
         let resumed = detached && has_thread && ResumeThread(pi.hThread) != u32::MAX;
+        // Capture GetLastError() BEFORE TerminateProcess / CloseHandle can clobber it.
+        let fail_err = if !resumed { GetLastError().0 } else { 0 };
         if !resumed && has_process {
             let _ = TerminateProcess(pi.hProcess, 1);
         }
@@ -465,7 +486,7 @@ fn try_launch_stock_taskmgr_anti_recursion(exe_path: &Path) -> Result<(), u32> {
         if resumed {
             Ok(())
         } else {
-            Err(0)
+            Err(fail_err)
         }
     }
 }
@@ -605,13 +626,7 @@ unsafe fn open_process_verified(
     } else {
         access
     };
-    let h = OpenProcess(req_access, false, pid).map_err(|_| {
-        if GetLastError() == ERROR_INVALID_PARAMETER {
-            ActionResult::NotFound
-        } else {
-            ActionResult::AccessDenied
-        }
-    })?;
+    let h = OpenProcess(req_access, false, pid).map_err(|err| classify_open_process_error(err.code()))?;
     if expected_create_time.is_some() && !create_time_matches(handle_create_time(h), expected_create_time) {
         let _ = CloseHandle(h);
         return Err(ActionResult::NotFound);
@@ -1671,5 +1686,30 @@ mod tests {
             ),
             Some(PathBuf::from(r"C:\Program Files\MacDock中文\macdock-ifeo-shim.exe"))
         );
+    }
+
+    #[test]
+    fn error_classification_uses_captured_hresult_without_clobbering_last_error() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ELEVATION_REQUIRED, S_OK};
+
+        assert_eq!(
+            classify_open_process_error(ERROR_INVALID_PARAMETER.to_hresult()),
+            ActionResult::NotFound
+        );
+        assert_eq!(
+            classify_open_process_error(ERROR_ACCESS_DENIED.to_hresult()),
+            ActionResult::AccessDenied
+        );
+        assert_eq!(
+            win32_error_from_hresult(ERROR_ELEVATION_REQUIRED.to_hresult()),
+            ERROR_ELEVATION_REQUIRED.0
+        );
+        assert_eq!(
+            win32_error_from_hresult(ERROR_ACCESS_DENIED.to_hresult()),
+            ERROR_ACCESS_DENIED.0
+        );
+        assert_eq!(win32_error_from_hresult(S_OK), 0);
+        // Non-Win32 HRESULT preserves raw value without masking.
+        assert_eq!(win32_error_from_hresult(HRESULT(0x8000_4005_u32 as i32)), 0x8000_4005);
     }
 }
