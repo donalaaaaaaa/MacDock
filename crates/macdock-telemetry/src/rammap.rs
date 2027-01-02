@@ -11,7 +11,9 @@
 
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
-use std::path::PathBuf;
+use std::io::Read;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,6 +45,10 @@ const MEMORY_PURGE_LOW_PRIORITY_STANDBY_LIST: u32 = 5;
 
 const PAGE_SIZE_BYTES: u64 = 4096;
 const STATUS_PRIVILEGE_NOT_HELD: i32 = 0xC000_0061_u32 as i32;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const REPORT_FILE_PREFIX: &str = "mactaskmgr-rammap-";
+const REPORT_FILE_SUFFIX: &str = ".txt";
+const MAX_REPORT_READ_BYTES: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RamMapAction {
@@ -500,6 +506,108 @@ impl Drop for TempReportGuard {
     }
 }
 
+fn is_local_drive_abs_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn normalize_windows_path_lower(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        .unwrap_or(true)
+}
+
+/// Validate a `--rammap-report` path: must be a local drive-letter absolute path directly inside
+/// `allowed_temp_dir` with filename `mactaskmgr-rammap-*.txt`, rejecting UNC paths, traversal
+/// (`.` / `..`), quotes, `%`, and control characters.
+pub fn validate_oneshot_report_path(path: &Path, allowed_temp_dir: &Path) -> Option<PathBuf> {
+    let raw = path.to_str()?;
+    if raw.is_empty()
+        || raw.len() > 1024
+        || raw.chars().any(|c| c.is_control() || c == '"' || c == '%')
+        || raw.starts_with(r"\\")
+        || raw.starts_with("//")
+        || !is_local_drive_abs_path(raw)
+    {
+        return None;
+    }
+    if raw.split(['\\', '/']).any(|seg| seg == "." || seg == "..") {
+        return None;
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir | Component::CurDir) {
+            return None;
+        }
+    }
+    let file_name = path.file_name()?.to_str()?;
+    if !file_name.starts_with(REPORT_FILE_PREFIX)
+        || !file_name.ends_with(REPORT_FILE_SUFFIX)
+        || file_name.len() <= REPORT_FILE_PREFIX.len() + REPORT_FILE_SUFFIX.len()
+        || file_name.contains(['\\', '/', ':'])
+    {
+        return None;
+    }
+    let parent = path.parent()?;
+    let parent_norm = normalize_windows_path_lower(parent);
+    let temp_raw = allowed_temp_dir.to_str()?;
+    if !is_local_drive_abs_path(temp_raw) || temp_raw.starts_with(r"\\") || temp_raw.starts_with("//") {
+        return None;
+    }
+    let temp_norm = normalize_windows_path_lower(allowed_temp_dir);
+    if parent_norm != temp_norm {
+        let canon_parent = fs::canonicalize(parent).ok()?;
+        let canon_temp = fs::canonicalize(allowed_temp_dir).ok()?;
+        if normalize_windows_path_lower(&canon_parent) != normalize_windows_path_lower(&canon_temp) {
+            return None;
+        }
+    }
+    Some(path.to_path_buf())
+}
+
+/// Safely write a serialized `RamMapReport` from the elevated `--rammap-oneshot` child process,
+/// rejecting UNC paths, traversal, paths outside `%TEMP%`, and symlink/reparse points.
+pub fn write_oneshot_report_safe(path: &Path, rep: &RamMapReport) -> bool {
+    let temp_dir = std::env::temp_dir();
+    let Some(valid) = validate_oneshot_report_path(path, &temp_dir) else {
+        return false;
+    };
+    let Some(parent) = valid.parent() else {
+        return false;
+    };
+    if is_reparse_point(parent) {
+        return false;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&valid) {
+        if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    } else {
+        // Parent process pre-creates the temp file with `create_new(true)`.
+        return false;
+    }
+    fs::write(&valid, rep.encode_kv()).is_ok()
+}
+
+fn read_oneshot_report_bounded(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return None;
+    }
+    let file = OpenOptions::new().read(true).open(path).ok()?;
+    let mut raw = String::new();
+    file.take(MAX_REPORT_READ_BYTES).read_to_string(&mut raw).ok()?;
+    Some(raw)
+}
+
 fn create_oneshot_report_file() -> Option<TempReportGuard> {
     static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
     let pid = std::process::id();
@@ -508,11 +616,15 @@ fn create_oneshot_report_file() -> Option<TempReportGuard> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let dir = std::env::temp_dir();
+    if is_reparse_point(&dir) {
+        return None;
+    }
     for _ in 0..8 {
         let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!("mactaskmgr-rammap-{pid}-{nanos}-{seq}.txt"));
-        if OpenOptions::new().write(true).create_new(true).open(&path).is_ok() {
-            return Some(TempReportGuard(path));
+        let path = dir.join(format!("{REPORT_FILE_PREFIX}{pid}-{nanos}-{seq}{REPORT_FILE_SUFFIX}"));
+        let valid = validate_oneshot_report_path(&path, &dir)?;
+        if OpenOptions::new().write(true).create_new(true).open(&valid).is_ok() {
+            return Some(TempReportGuard(valid));
         }
     }
     None
@@ -604,7 +716,7 @@ pub fn run_rammap_elevated_oneshot(action: RamMapAction) -> Result<RamMapReport,
 
     let parsed_report = report_guard
         .as_ref()
-        .and_then(|g| fs::read_to_string(&g.0).ok())
+        .and_then(|g| read_oneshot_report_bounded(&g.0))
         .and_then(|raw| RamMapReport::decode_kv(&raw, action));
     let avail_after = read_avail_phys();
     finalize_oneshot_result(
@@ -738,5 +850,52 @@ mod tests {
             needs_elevation: false,
         };
         assert_eq!(ok.outcome(), RamMapOutcome::Success);
+    }
+
+    #[test]
+    fn oneshot_report_path_validator_rejects_unc_traversal_and_outside_temp() {
+        let temp = Path::new(r"C:\Users\Test\AppData\Local\Temp");
+        let good = Path::new(r"C:\Users\Test\AppData\Local\Temp\mactaskmgr-rammap-1234-999-1.txt");
+        assert_eq!(validate_oneshot_report_path(good, temp), Some(good.to_path_buf()));
+
+        let rejected = [
+            "",
+            r"\\attacker\share\mactaskmgr-rammap-1-1-1.txt",
+            "//attacker/share/mactaskmgr-rammap-1-1-1.txt",
+            r"\\?\UNC\attacker\share\mactaskmgr-rammap-1-1-1.txt",
+            r"C:\Users\Test\AppData\Local\Temp\..\mactaskmgr-rammap-1-1-1.txt",
+            r"C:\Users\Test\AppData\Local\Temp\.\mactaskmgr-rammap-1-1-1.txt",
+            r"C:\Windows\System32\mactaskmgr-rammap-1-1-1.txt",
+            r"C:\Users\Test\AppData\Local\Temp\other-file.txt",
+            r"C:\Users\Test\AppData\Local\Temp\mactaskmgr-rammap-.txt",
+            r"C:\Users\Test\AppData\Local\Temp\mactaskmgr-rammap-1.exe",
+            r"C:\Users\Test\AppData\Local\Temp\sub\mactaskmgr-rammap-1.txt",
+            "mactaskmgr-rammap-1-1-1.txt",
+            "C:\\Users\\Test\\AppData\\Local\\Temp\\mactaskmgr-rammap-1\0.txt",
+            r#"C:\Users\Test\AppData\Local\Temp\mactaskmgr-rammap-1".txt"#,
+            r"C:\Users\Test\AppData\Local\Temp\%TEMP%\mactaskmgr-rammap-1.txt",
+        ];
+        for cand in rejected {
+            assert_eq!(
+                validate_oneshot_report_path(Path::new(cand), temp),
+                None,
+                "expected report path to be rejected: {cand}"
+            );
+        }
+    }
+
+    #[test]
+    fn temp_report_guard_cleans_up_file_on_unwind() {
+        let Some(guard) = create_oneshot_report_file() else {
+            return;
+        };
+        let path = guard.0.clone();
+        assert!(path.exists());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = guard;
+            panic!("simulated panic during elevated handoff");
+        }));
+        assert!(res.is_err());
+        assert!(!path.exists(), "TempReportGuard must remove temp report file on panic unwind");
     }
 }

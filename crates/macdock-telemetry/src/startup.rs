@@ -3,12 +3,15 @@
 use std::collections::HashMap;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegEnumValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, REG_BINARY, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
     REG_VALUE_TYPE,
 };
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartupScope {
@@ -29,8 +32,17 @@ const APPROVED_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Expl
 
 /// Safe upper bounds for dynamic registry value enumeration buffers.
 const MAX_REG_NAME_CHARS: usize = 16_384;
+/// Documented Windows registry value name maximum length (16,383 UTF-16 code units excluding NUL).
+const MAX_REG_VALUE_NAME_UTF16: usize = 16_383;
 const MAX_REG_DATA_BYTES: usize = 64 * 1024;
 const MAX_REG_VALUES: u32 = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupToggleError {
+    InvalidName,
+    ElevationRequired,
+    RegistryFailed(u32),
+}
 
 /// RAII guard guaranteeing `RegCloseKey` is called on every exit/error/unwind path.
 struct RegKeyGuard(HKEY);
@@ -64,6 +76,48 @@ pub(crate) fn decode_reg_utf16_sz(bytes: &[u8]) -> String {
 /// odd (e.g. `0x03`) = disabled.
 pub(crate) fn is_startup_approved_enabled(data: &[u8]) -> Option<bool> {
     data.first().map(|&b| (b & 1) == 0)
+}
+
+/// Encode a Windows 10/11 12-byte `StartupApproved\Run` binary value:
+/// - Enabled: `[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]`
+/// - Disabled: `[0x03, 0, 0, 0]` followed by 8-byte little-endian `FILETIME` timestamp.
+pub fn encode_startup_approved_blob(enable: bool, disabled_filetime_100ns: u64) -> [u8; 12] {
+    let mut blob = [0u8; 12];
+    if enable {
+        blob[0] = 0x02;
+    } else {
+        blob[0] = 0x03;
+        blob[4..12].copy_from_slice(&disabled_filetime_100ns.to_le_bytes());
+    }
+    blob
+}
+
+/// Decode a Windows 10/11 12-byte `StartupApproved\Run` binary value into `(enabled, filetime_100ns)`.
+/// Returns `None` if the slice is shorter than 12 bytes.
+pub fn decode_startup_approved_blob(data: &[u8]) -> Option<(bool, u64)> {
+    if data.len() < 12 {
+        return None;
+    }
+    let enabled = (data[0] & 1) == 0;
+    let ft_bytes: [u8; 8] = data[4..12].try_into().ok()?;
+    Some((enabled, u64::from_le_bytes(ft_bytes)))
+}
+
+/// Validate a Windows registry value name for `StartupApproved\Run`:
+/// non-empty, not whitespace-only, no control characters (including NUL), and <= 16,383 UTF-16 code units.
+pub fn is_valid_startup_value_name(name: &str) -> bool {
+    if name.is_empty() || name.trim().is_empty() {
+        return false;
+    }
+    if name.encode_utf16().count() > MAX_REG_VALUE_NAME_UTF16 {
+        return false;
+    }
+    !name.chars().any(char::is_control)
+}
+
+fn current_system_filetime_100ns() -> u64 {
+    let ft: FILETIME = unsafe { GetSystemTimeAsFileTime() };
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
 enum RegEnumStep {
@@ -161,7 +215,11 @@ fn read_approved_map(root: HKEY) -> HashMap<String, bool> {
                     idx += 1;
                     consecutive_skips = 0;
                     if typ == REG_BINARY {
-                        if let Some(enabled) = is_startup_approved_enabled(&data_buf[..data_len]) {
+                        let slice = &data_buf[..data_len];
+                        if let Some(enabled) = decode_startup_approved_blob(slice)
+                            .map(|(en, _)| en)
+                            .or_else(|| is_startup_approved_enabled(slice))
+                        {
                             let name = String::from_utf16_lossy(&name_buf[..name_len]).to_ascii_lowercase();
                             map.insert(name, enabled);
                         }
@@ -223,24 +281,21 @@ pub fn list_startup_items() -> Vec<StartupItem> {
     items
 }
 
-/// Toggle enabled/disabled status via Windows native `StartupApproved\Run` binary value (non-destructive).
-pub fn set_startup_enabled(item: &StartupItem, enable: bool) -> bool {
-    if item.name.is_empty() || item.name.contains('\0') {
-        return false;
+/// Toggle enabled/disabled status via Windows native `StartupApproved\Run` 12-byte binary value
+/// (non-destructive), returning a structured error when HKLM modification requires elevation.
+pub fn set_startup_enabled_detailed(item: &StartupItem, enable: bool) -> Result<(), StartupToggleError> {
+    if !is_valid_startup_value_name(&item.name) {
+        return Err(StartupToggleError::InvalidName);
     }
     let root = match item.scope {
         StartupScope::CurrentUser => HKEY_CURRENT_USER,
         StartupScope::LocalMachine => HKEY_LOCAL_MACHINE,
     };
     let wname: Vec<u16> = item.name.encode_utf16().chain(Some(0)).collect();
-    let payload: [u8; 12] = if enable {
-        [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    } else {
-        [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    };
+    let payload = encode_startup_approved_blob(enable, if enable { 0 } else { current_system_filetime_100ns() });
     unsafe {
         let mut hk_raw = HKEY::default();
-        if RegCreateKeyExW(
+        let create_err = RegCreateKeyExW(
             root,
             APPROVED_KEY,
             0,
@@ -250,14 +305,30 @@ pub fn set_startup_enabled(item: &StartupItem, enable: bool) -> bool {
             None,
             &mut hk_raw,
             None,
-        )
-        .is_err()
-        {
-            return false;
+        );
+        if create_err != ERROR_SUCCESS {
+            return Err(if create_err == ERROR_ACCESS_DENIED {
+                StartupToggleError::ElevationRequired
+            } else {
+                StartupToggleError::RegistryFailed(create_err.0)
+            });
         }
         let hk = RegKeyGuard(hk_raw);
-        RegSetValueExW(hk.0, PCWSTR(wname.as_ptr()), 0, REG_BINARY, Some(&payload)).is_ok()
+        let set_err = RegSetValueExW(hk.0, PCWSTR(wname.as_ptr()), 0, REG_BINARY, Some(&payload));
+        if set_err != ERROR_SUCCESS {
+            return Err(if set_err == ERROR_ACCESS_DENIED {
+                StartupToggleError::ElevationRequired
+            } else {
+                StartupToggleError::RegistryFailed(set_err.0)
+            });
+        }
+        Ok(())
     }
+}
+
+/// Toggle enabled/disabled status via Windows native `StartupApproved\Run` binary value (non-destructive).
+pub fn set_startup_enabled(item: &StartupItem, enable: bool) -> bool {
+    set_startup_enabled_detailed(item, enable).is_ok()
 }
 
 #[cfg(test)]
@@ -296,5 +367,45 @@ mod tests {
         assert_eq!(is_startup_approved_enabled(&[]), None);
         assert_eq!(is_startup_approved_enabled(&[2, 0, 0, 0]), Some(true));
         assert_eq!(is_startup_approved_enabled(&[3, 0, 0, 0]), Some(false));
+    }
+
+    #[test]
+    fn startup_approved_12_byte_blob_encodes_and_decodes_cleanly() {
+        let enabled_blob = encode_startup_approved_blob(true, 0x01DB_1234_5678_9ABC);
+        assert_eq!(enabled_blob, [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(decode_startup_approved_blob(&enabled_blob), Some((true, 0)));
+        assert_eq!(is_startup_approved_enabled(&enabled_blob), Some(true));
+
+        let ts: u64 = 0x01DB_9A8B_7C6D_5E4F;
+        let disabled_blob = encode_startup_approved_blob(false, ts);
+        assert_eq!(&disabled_blob[0..4], &[0x03, 0, 0, 0]);
+        assert_eq!(&disabled_blob[4..12], &ts.to_le_bytes());
+        assert_eq!(decode_startup_approved_blob(&disabled_blob), Some((false, ts)));
+        assert_eq!(is_startup_approved_enabled(&disabled_blob), Some(false));
+
+        // Short buffers fail full 12-byte decode cleanly.
+        assert_eq!(decode_startup_approved_blob(&[]), None);
+        assert_eq!(decode_startup_approved_blob(&[0x02; 11]), None);
+    }
+
+    #[test]
+    fn startup_value_name_validation_rejects_invalid_and_oversized_names() {
+        assert!(is_valid_startup_value_name("MacDock"));
+        assert!(is_valid_startup_value_name("Microsoft Edge AutoLaunch"));
+        assert!(is_valid_startup_value_name(&"a".repeat(MAX_REG_VALUE_NAME_UTF16)));
+
+        assert!(!is_valid_startup_value_name(""));
+        assert!(!is_valid_startup_value_name("   "));
+        assert!(!is_valid_startup_value_name("App\0Hidden"));
+        assert!(!is_valid_startup_value_name("App\r\nBad"));
+        assert!(!is_valid_startup_value_name(&"a".repeat(MAX_REG_VALUE_NAME_UTF16 + 1)));
+
+        let bad_item = StartupItem {
+            name: "x".repeat(MAX_REG_VALUE_NAME_UTF16 + 1),
+            command: "app.exe".to_string(),
+            scope: StartupScope::LocalMachine,
+            enabled: true,
+        };
+        assert_eq!(set_startup_enabled_detailed(&bad_item, false), Err(StartupToggleError::InvalidName));
     }
 }
