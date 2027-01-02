@@ -35,10 +35,6 @@ impl HistoryRing {
         &self.buf
     }
 
-    pub fn latest(&self) -> f32 {
-        self.buf.last().copied().unwrap_or(0.0)
-    }
-
     pub fn max_val(&self, floor: f32) -> f32 {
         self.buf.iter().copied().fold(floor, f32::max)
     }
