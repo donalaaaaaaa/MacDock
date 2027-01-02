@@ -145,8 +145,10 @@ pub(crate) fn read_reg_value(root: RegRoot, view: RegView, subkey: &str, value_n
             }
             REG_SZ | REG_EXPAND_SZ => {
                 let u16s: Vec<u16> = actual
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u16::from_le_bytes(c))
                     .collect();
                 let n = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
                 let s = String::from_utf16_lossy(&u16s[..n]);
@@ -264,7 +266,9 @@ pub(crate) fn has_reparse_point_in_chain(path: &Path) -> bool {
 
 /// Deterministic FNV-1a 64-bit hash used to map a normalized file path to a Win32 Named Mutex name.
 fn fnv1a_path_hash(path: &Path) -> u64 {
-    let norm = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    let raw = path.to_string_lossy();
+    let norm = normalize_final_path_str(&raw)
+        .unwrap_or_else(|| raw.replace('/', "\\").to_ascii_lowercase());
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in norm.bytes() {
         hash ^= b as u64;
@@ -497,6 +501,32 @@ fn is_process_elevated() -> bool {
         let _ = CloseHandle(token);
         ok && elevation.TokenIsElevated != 0
     }
+}
+
+/// Read a UTF-8 state file up to `max_bytes` while rejecting NTFS reparse points / TOCTOU
+/// junction swaps via `FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW`.
+pub(crate) fn read_file_no_reparse(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    if has_reparse_point_in_chain(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to read symlink/reparse point file or directory",
+        ));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    verify_handle_no_reparse_and_final_path(HANDLE(file.as_raw_handle() as _), path, false)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "state file exceeds maximum allowed size",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// Write `bytes` atomically to `path` using a unique `create_new` temp file in the same directory,

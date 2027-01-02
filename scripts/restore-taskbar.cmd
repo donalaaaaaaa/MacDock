@@ -1,6 +1,11 @@
 @echo off
 setlocal
 chcp 65001 >nul
+if not exist "%~dp0MacDock.exe" (
+    echo 未找到 MacDock.exe（%~dp0MacDock.exe），无法执行自动恢复。
+    timeout /t 5 >nul
+    exit /b 1
+)
 start "" /wait "%~dp0MacDock.exe" --restore
 set "restoreCode=%errorlevel%"
 if not "%restoreCode%"=="0" (

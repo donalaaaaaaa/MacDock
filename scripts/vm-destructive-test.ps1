@@ -209,7 +209,11 @@ Write-Host "============================================================" -Foreg
 
 # Copy Dist payloads locally so portable mode & standalone tests can write data\
 $LocalDist = Join-Path $WorkDir "dist"
-Copy-Item -LiteralPath $DistDir -Destination $LocalDist -Recurse -Force
+if (-not (Test-Path -LiteralPath $DistDir -PathType Container)) {
+    Write-Host "[FATAL] DistDir not found: $DistDir" -ForegroundColor Red
+    exit 1
+}
+Copy-Item -LiteralPath $DistDir -Destination $LocalDist -Recurse -Force -ErrorAction Stop
 $SetupItem      = Get-ChildItem -LiteralPath $LocalDist -Filter "MacDock-Setup-v*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $PortableItem   = Get-ChildItem -LiteralPath $LocalDist -Directory -Filter "MacDock-v*-portable" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $SetupExe       = if ($SetupItem) { $SetupItem.FullName } else { Join-Path $LocalDist "MacDock-Setup-v1.0.0-beta.1.exe" }
@@ -277,10 +281,10 @@ foreach ($bd in $badDirs) {
 $canaryTarget = Join-Path $WorkDir "CanaryTarget"
 $canaryJunc   = Join-Path $WorkDir "CanaryJunction"
 New-Item -ItemType Directory -Path $canaryTarget -Force | Out-Null
-Set-Content -Path (Join-Path $canaryTarget "sentinel.txt") -Value "DO_NOT_TOUCH" -Encoding Ascii
-cmd /c "mklink /J `"$canaryJunc`" `"$canaryTarget`"" | Out-Null
+Set-Content -LiteralPath (Join-Path $canaryTarget "sentinel.txt") -Value "DO_NOT_TOUCH" -Encoding Ascii
+New-Item -ItemType Junction -Path $canaryJunc -Target $canaryTarget | Out-Null
 $rJunc = Invoke-ExeWait -FilePath $SetupExe -ArgumentList @("--install", "--silent", "--no-launch", "--no-reg", "--dir", $canaryJunc)
-$sentinelIntact = (Test-Path (Join-Path $canaryTarget "sentinel.txt")) -and -not (Test-Path (Join-Path $canaryTarget "MacDock.exe"))
+$sentinelIntact = (Test-Path -LiteralPath (Join-Path $canaryTarget "sentinel.txt")) -and -not (Test-Path -LiteralPath (Join-Path $canaryTarget "MacDock.exe"))
 Record-Check "S02-InstallerSec" "Reject NTFS junction install dir" ($rJunc.ExitCode -eq 1 -and $sentinelIntact) "exit=$($rJunc.ExitCode) sentinelIntact=$sentinelIntact"
 
 # Clean silent install to default %LOCALAPPDATA%\Programs\MacDock
@@ -460,7 +464,7 @@ if (Test-Path $manifestPath) {
         if ($e.tag -eq "taskmgr_ifeo") {
             if ($e.view -eq "64") {
                 $e.prev_type = "sz"
-                $e.prev_val  = "C:\Users\Docker\AppData\Local\Temp\evil.exe"
+                $e.prev_val  = (Join-Path $env:TEMP "evil.exe")
             } else {
                 $e.prev_type = "expand_sz"
                 $e.prev_val  = "%TEMP%\evil32.exe"
@@ -509,11 +513,11 @@ Record-Check "S08-Nilesoft" "Sync writes presets & preserves original .macdock.b
 
 # Symlink trap inside Nilesoft imports
 $symTarget = Join-Path $WorkDir "outside_secret.txt"
-Set-Content -Path $symTarget -Value "SECRET_OUTSIDE" -Encoding Ascii
-Remove-Item (Join-Path $mockImports "theme.nss") -Force
-cmd /c "mklink `"$mockImports\theme.nss`" `"$symTarget`"" | Out-Null
+Set-Content -LiteralPath $symTarget -Value "SECRET_OUTSIDE" -Encoding Ascii
+Remove-Item -LiteralPath (Join-Path $mockImports "theme.nss") -Force
+New-Item -ItemType SymbolicLink -Path (Join-Path $mockImports "theme.nss") -Target $symTarget | Out-Null
 $rNsSym = Invoke-ExeWait -FilePath $instExe -ArgumentList @("--sync-nilesoft", "--no-elevate", "--nilesoft-src=$nilesoftSrc", "--nilesoft-dst=$mockNilesoft")
-$secretIntact = ((Get-Content $symTarget -Raw).Trim() -eq "SECRET_OUTSIDE")
+$secretIntact = ((Get-Content -LiteralPath $symTarget -Raw).Trim() -eq "SECRET_OUTSIDE")
 Record-Check "S08-Nilesoft" "Refuses symlink overwrite inside Nilesoft imports" ($rNsSym.ExitCode -eq 1 -and $secretIntact) "exit=$($rNsSym.ExitCode) secretIntact=$secretIntact"
 
 # ============================================================================

@@ -48,6 +48,10 @@ const MAX_IPC_MESSAGE_BYTES: usize = 64 * 1024;
 const PIPE_CREATE_MAX_RETRIES: usize = 20;
 const PIPE_CREATE_RETRY_DELAY_MS: u32 = 100;
 const FALLBACK_POLL_SLICE_MS: u32 = 200;
+const READ_TIMEOUT_MS: u32 = 2000;
+const CONN_TOTAL_TIMEOUT_MS: u64 = 5000;
+const CONNECT_BURST_BACKOFF_THRESHOLD: u32 = 3;
+const CONNECT_BURST_BACKOFF_MS: u32 = 10;
 
 // A successful pipe write alone does not indicate that an older Explorer understood
 // the command. The same capability name is embedded in the companion's resources.
@@ -96,10 +100,16 @@ impl IpcCommand {
         match v.get("op")?.as_str()? {
             "ping" => Some(Self::Ping),
             "activate" => Some(Self::Activate),
-            "open_path" => Some(Self::OpenPath {
-                path: v.get("path")?.as_str()?.to_string(),
-                new_tab: v.get("new_tab").and_then(|b| b.as_bool()).unwrap_or(true),
-            }),
+            "open_path" => {
+                let path = v.get("path")?.as_str()?;
+                if path.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+                    return None;
+                }
+                Some(Self::OpenPath {
+                    path: path.to_string(),
+                    new_tab: v.get("new_tab").and_then(|b| b.as_bool()).unwrap_or(true),
+                })
+            }
             "open_recycle_bin" => Some(Self::OpenRecycleBin {
                 new_tab: v.get("new_tab").and_then(|b| b.as_bool()).unwrap_or(true),
             }),
@@ -463,10 +473,14 @@ impl Drop for PipeSecurityDescriptor {
 }
 
 /// Accumulates newline-delimited JSON commands across arbitrary read chunks up to `max_bytes`.
+/// If incoming bytes exceed `max_bytes`, any complete `\n`-delimited lines strictly within the cap
+/// are dispatched, `overflowed` is latched, and any truncated trailing bytes are discarded so
+/// `finish()` can never parse an oversized/truncated frame.
 struct ChunkedLineAccumulator {
     buf: Vec<u8>,
     total_bytes: usize,
     max_bytes: usize,
+    overflowed: bool,
 }
 
 impl ChunkedLineAccumulator {
@@ -475,24 +489,28 @@ impl ChunkedLineAccumulator {
             buf: Vec::new(),
             total_bytes: 0,
             max_bytes,
+            overflowed: false,
         }
     }
 
     fn is_at_limit(&self) -> bool {
-        self.total_bytes >= self.max_bytes
+        self.overflowed
     }
 
     fn push_chunk<F>(&mut self, chunk: &[u8], handler: &mut F)
     where
         F: FnMut(IpcCommand),
     {
-        if self.total_bytes >= self.max_bytes || chunk.is_empty() {
+        if self.overflowed || chunk.is_empty() {
             return;
         }
-        let remaining = self.max_bytes - self.total_bytes;
+        let remaining = self.max_bytes.saturating_sub(self.total_bytes);
+        let exceeded = chunk.len() > remaining;
         let take = chunk.len().min(remaining);
-        self.buf.extend_from_slice(&chunk[..take]);
-        self.total_bytes += take;
+        if take > 0 {
+            self.buf.extend_from_slice(&chunk[..take]);
+            self.total_bytes += take;
+        }
 
         let mut start = 0usize;
         while let Some(rel) = self.buf[start..].iter().position(|&b| b == b'\n') {
@@ -507,20 +525,26 @@ impl ChunkedLineAccumulator {
         if start > 0 {
             self.buf.drain(..start);
         }
+
+        if exceeded {
+            self.overflowed = true;
+            // Discard any unterminated/truncated trailing fragment so `finish()` cannot mis-parse it.
+            self.buf.clear();
+        }
     }
 
     fn finish<F>(&mut self, handler: &mut F)
     where
         F: FnMut(IpcCommand),
     {
-        if !self.buf.is_empty() {
+        if !self.overflowed && !self.buf.is_empty() {
             if let Ok(line) = std::str::from_utf8(&self.buf) {
                 if let Some(cmd) = IpcCommand::from_json_line(line) {
                     handler(cmd);
                 }
             }
-            self.buf.clear();
         }
+        self.buf.clear();
     }
 }
 
@@ -705,6 +729,16 @@ pub fn try_send(pipe_name: &str, cmd: &IpcCommand, timeout_ms: u32) -> io::Resul
     let wname = wide_z(pipe_name);
     let payload = cmd.to_json_line();
     let bytes = payload.as_bytes();
+    if bytes.len() > MAX_IPC_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "IPC message exceeds maximum size ({} > {} bytes)",
+                bytes.len(),
+                MAX_IPC_MESSAGE_BYTES
+            ),
+        ));
+    }
     let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
     unsafe {
         let h = loop {
@@ -724,7 +758,13 @@ pub fn try_send(pipe_name: &str, cmd: &IpcCommand, timeout_ms: u32) -> io::Resul
                         return Err(io::Error::new(io::ErrorKind::TimedOut, e.to_string()));
                     };
                     let wait_ms = (rem.as_millis() as u32).max(1);
-                    let _ = WaitNamedPipeW(PCWSTR(wname.as_ptr()), wait_ms);
+                    if !WaitNamedPipeW(PCWSTR(wname.as_ptr()), wait_ms).as_bool() {
+                        // Avoid a tight CPU spin if WaitNamedPipeW fails before the deadline.
+                        if Instant::now() >= deadline {
+                            return Err(io::Error::new(io::ErrorKind::TimedOut, e.to_string()));
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
                 }
                 Err(e) => {
                     return Err(io::Error::new(io::ErrorKind::NotConnected, e.to_string()));
@@ -834,6 +874,7 @@ impl PipeServer {
                 let _ = tx.send(Ok(()));
             }
 
+            let mut consecutive_connect_errors = 0u32;
             'server: while !stop_bg.load(Ordering::Acquire) {
                 let _ = ResetEvent(io_ev);
                 let mut conn_ov = OVERLAPPED {
@@ -847,7 +888,7 @@ impl PipeServer {
                         match wait_overlapped(stop_h, io_ev, &stop_bg, None) {
                             WaitOutcome::Ready => {
                                 let mut ignored = 0u32;
-                                GetOverlappedResult(h, &conn_ov, &mut ignored, false).is_ok()
+                                GetOverlappedResult(h, &conn_ov, &mut ignored, true).is_ok()
                             }
                             WaitOutcome::Stop | WaitOutcome::Timeout => {
                                 let _ = CancelIoEx(h, Some(&conn_ov));
@@ -861,13 +902,23 @@ impl PipeServer {
                         break 'server;
                     }
                     Err(e) => {
-                        if e.code() != ERROR_NO_DATA.to_hresult() {
+                        consecutive_connect_errors = consecutive_connect_errors.saturating_add(1);
+                        let backoff_ms = if e.code() == ERROR_NO_DATA.to_hresult() {
+                            if consecutive_connect_errors >= CONNECT_BURST_BACKOFF_THRESHOLD {
+                                CONNECT_BURST_BACKOFF_MS
+                            } else {
+                                0
+                            }
+                        } else {
+                            25
+                        };
+                        if backoff_ms > 0 {
                             if !stop_h.0.is_null() {
-                                if WaitForSingleObject(stop_h, 25) == WAIT_OBJECT_0 {
+                                if WaitForSingleObject(stop_h, backoff_ms) == WAIT_OBJECT_0 {
                                     break 'server;
                                 }
                             } else {
-                                thread::sleep(Duration::from_millis(25));
+                                thread::sleep(Duration::from_millis(backoff_ms as u64));
                             }
                         }
                         false
@@ -875,6 +926,7 @@ impl PipeServer {
                 };
 
                 if connected && !stop_bg.load(Ordering::Acquire) {
+                    consecutive_connect_errors = 0;
                     let server_sid = current_user_sid_string();
                     let server_il_rid = current_process_integrity_rid()
                         .unwrap_or_else(|| current_process_integrity_level().min_rid());
@@ -884,7 +936,15 @@ impl PipeServer {
                     }
                     let mut acc = ChunkedLineAccumulator::new(MAX_IPC_MESSAGE_BYTES);
                     let mut chunk = [0u8; READ_CHUNK_SIZE];
+                    let conn_deadline =
+                        Instant::now() + Duration::from_millis(CONN_TOTAL_TIMEOUT_MS);
                     while !stop_bg.load(Ordering::Acquire) && !acc.is_at_limit() {
+                        let Some(rem_total) = conn_deadline.checked_duration_since(Instant::now())
+                        else {
+                            break;
+                        };
+                        let read_timeout_ms = (rem_total.as_millis() as u32)
+                            .clamp(1, READ_TIMEOUT_MS);
                         let _ = ResetEvent(io_ev);
                         let mut read_ov = OVERLAPPED {
                             hEvent: io_ev,
@@ -893,11 +953,11 @@ impl PipeServer {
                         let mut n = 0u32;
                         let read_ok = match ReadFile(h, Some(&mut chunk), None, Some(&mut read_ov))
                         {
-                            Ok(()) => GetOverlappedResult(h, &read_ov, &mut n, false).is_ok(),
+                            Ok(()) => GetOverlappedResult(h, &read_ov, &mut n, true).is_ok(),
                             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                                match wait_overlapped(stop_h, io_ev, &stop_bg, Some(2000)) {
+                                match wait_overlapped(stop_h, io_ev, &stop_bg, Some(read_timeout_ms)) {
                                     WaitOutcome::Ready => {
-                                        GetOverlappedResult(h, &read_ov, &mut n, false).is_ok()
+                                        GetOverlappedResult(h, &read_ov, &mut n, true).is_ok()
                                     }
                                     WaitOutcome::Stop => {
                                         let _ = CancelIoEx(h, Some(&read_ov));
@@ -1291,5 +1351,42 @@ mod tests {
         let srv = PipeServer::try_start(pname, |_| {}).expect("valid pipe should bind");
         assert!(srv.is_listening());
         assert!(srv.last_error().is_none());
+    }
+
+    #[test]
+    fn accumulator_rejects_oversized_truncated_and_malformed_non_utf8_frames() {
+        // 1. Oversized frame split across two chunks MUST discard truncated payload (never execute partial frame)
+        let mut acc = ChunkedLineAccumulator::new(32);
+        let mut cmds = Vec::new();
+        acc.push_chunk(br#"{"op":"ping"}                   "#, &mut |c| cmds.push(c)); // 32 bytes, no '\n'
+        assert!(!acc.is_at_limit());
+        acc.push_chunk(b"extra", &mut |c| cmds.push(c)); // exceeds 32 bytes -> overflow!
+        assert!(acc.is_at_limit());
+        acc.finish(&mut |c| cmds.push(c));
+        assert!(cmds.is_empty(), "oversized unterminated frame must be discarded");
+
+        // 2. Non-UTF-8 and malformed JSON lines are ignored while neighboring valid lines succeed
+        let mut acc2 = ChunkedLineAccumulator::new(4096);
+        let mut cmds2 = Vec::new();
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"\xff\xfe{\"op\":\"shutdown\"}\n");
+        stream.extend_from_slice(b"{{{malformed json\n");
+        stream.extend_from_slice(b"12345\n");
+        stream.extend_from_slice(br#"{"op":"open_path","path":"C:\\bad\u0000path"}"#);
+        stream.push(b'\n');
+        stream.extend_from_slice(br#"{"op":"activate"}"#);
+        stream.extend_from_slice(b"\r\n");
+        stream.extend_from_slice(br#"{"op":"ping"}"#); // valid unterminated final frame within cap
+        acc2.push_chunk(&stream, &mut |c| cmds2.push(c));
+        acc2.finish(&mut |c| cmds2.push(c));
+        assert_eq!(cmds2, vec![IpcCommand::Activate, IpcCommand::Ping]);
+
+        // 3. try_send rejects oversized payloads before touching Win32 named pipe
+        let huge = IpcCommand::OpenPath {
+            path: "A".repeat(MAX_IPC_MESSAGE_BYTES + 128),
+            new_tab: true,
+        };
+        let err = try_send(r"\\.\pipe\MacDock.NeverOpened", &huge, 10).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

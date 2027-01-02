@@ -45,11 +45,12 @@ menu(where=has_7z type='file|dir' mode='multiple' title='7-Zip' image=z7fm sep='
 		cmd=z7g
 		args='x -o"' + extract_dir + '" -- "' + safe_path + '"')
 	item(type='file' mode='single'
+		where=!str.starts(safe_path, '-')
 		find='.zip|.7z|.rar|.tar|.gz|.tgz|.bz2|.xz|.iso|.cab|.wim|.zst|.jar|.apk|.lzma|.001'
 		title='用 7-Zip 打开压缩包'
 		image=z7fm
 		cmd=z7fm
-		args='-- "' + safe_path + '"')
+		args='"' + safe_path + '"')
 	item(type='file' mode='single'
 		find='.zip|.7z|.rar|.tar|.gz|.tgz|.bz2|.xz|.iso|.cab|.wim|.zst|.jar|.apk|.lzma|.001'
 		title='测试压缩包'
