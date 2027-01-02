@@ -429,7 +429,7 @@ fn resolve_pidl_to_target(pidl_bytes: &[u8]) -> Option<String> {
     let mut aligned = Vec::<u16>::with_capacity(pidl_bytes.len().div_ceil(2) + 2);
     let mut padded = pidl_bytes.to_vec();
     padded.extend_from_slice(&[0u8, 0u8, 0u8, 0u8]);
-    for chunk in padded.chunks_exact(2) {
+    for chunk in padded.as_chunks::<2>().0 {
         aligned.push(u16::from_le_bytes([chunk[0], chunk[1]]));
     }
     unsafe {
@@ -950,10 +950,8 @@ pub fn focus_or_toggle_minimize(h: HWND) {
             let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
             return;
         }
-        if IsIconic(h).as_bool() {
-            if !ShowWindowAsync(h, SW_RESTORE).as_bool() {
-                let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
-            }
+        if IsIconic(h).as_bool() && !ShowWindowAsync(h, SW_RESTORE).as_bool() {
+            let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
         }
         focus_window_reliable(h);
     }
@@ -1309,9 +1307,9 @@ fn hicon_direct_32bpp_pixmap(h: HICON) -> Option<Pixmap> {
                             DIB_RGB_COLORS,
                         );
                         let _ = DeleteDC(dc);
-                        if lines > 0 && raw.chunks_exact(4).any(|p| p[3] != 0) {
+                        if lines > 0 && raw.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
                             // Convert straight BGRA to premultiplied BGRA cleanly
-                            for p in raw.chunks_exact_mut(4) {
+                            for p in raw.as_chunks_mut::<4>().0 {
                                 let a = p[3] as u32;
                                 p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
                                 p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
@@ -1462,7 +1460,7 @@ unsafe fn hbitmap_pixels(hbm: HBITMAP) -> Option<Pixmap> {
         let sy = if bm.bmHeight > 0 { h_usize - 1 - y } else { y };
         std::ptr::copy_nonoverlapping(src.add(sy * stride), v.as_mut_ptr().add(y * row_bytes), row_bytes);
     }
-    for p in v.chunks_exact_mut(4) {
+    for p in v.as_chunks_mut::<4>().0 {
         let a = p[3];
         p[0] = p[0].min(a);
         p[1] = p[1].min(a);

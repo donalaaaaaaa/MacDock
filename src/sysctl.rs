@@ -730,8 +730,7 @@ fn read_bluetooth_battery_maps() -> (HashMap<GUID, u8>, HashMap<String, u8>) {
         unsafe {
             let mut len = 0u32;
             if CM_Get_Device_ID_List_SizeW(&mut len, enumerator, CM_GETIDLIST_FILTER_ENUMERATOR) != CR_SUCCESS
-                || len < 2
-                || len > MAX_CM_ID_LIST_CHARS
+                || !(2..=MAX_CM_ID_LIST_CHARS).contains(&len)
             {
                 continue;
             }
@@ -1158,9 +1157,9 @@ static POWRPROF_FNS: LazyLock<(Option<GetOverlayFn>, Option<SetOverlayFn>)> = La
     let Ok(lib) = LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else {
         return (None, None);
     };
-    let get_fn = GetProcAddress(lib, PCSTR(b"PowerGetEffectiveOverlayScheme\0".as_ptr()))
+    let get_fn = GetProcAddress(lib, PCSTR(c"PowerGetEffectiveOverlayScheme".as_ptr().cast()))
         .map(|fp| std::mem::transmute::<_, GetOverlayFn>(fp));
-    let set_fn = GetProcAddress(lib, PCSTR(b"PowerSetActiveOverlayScheme\0".as_ptr()))
+    let set_fn = GetProcAddress(lib, PCSTR(c"PowerSetActiveOverlayScheme".as_ptr().cast()))
         .map(|fp| std::mem::transmute::<_, SetOverlayFn>(fp));
     if get_fn.is_none() && set_fn.is_none() {
         let _ = FreeLibrary(lib);

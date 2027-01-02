@@ -63,11 +63,11 @@ fn is_device_lost_err(err: &windows::core::Error) -> bool {
 fn resolve_tdr_target_size(current: (u32, u32), desired: Option<(u32, u32)>) -> (u32, u32) {
     if let Some((w, h)) = desired {
         if w > 0 && h > 0 {
-            return (w, h);
+            return (w.min(MAX_TEX_DIM), h.min(MAX_TEX_DIM));
         }
     }
     if current.0 > 0 && current.1 > 0 {
-        current
+        (current.0.min(MAX_TEX_DIM), current.1.min(MAX_TEX_DIM))
     } else {
         (0, 0)
     }
@@ -712,8 +712,8 @@ impl GlassSurface {
 
     /// Resize an attached interactive window's swapchain cleanly without moving its HWND.
     pub fn resize(&mut self, w: u32, h: u32) -> windows::core::Result<()> {
-        let w = w.max(1);
-        let h = h.max(1);
+        let w = w.clamp(1, MAX_TEX_DIM);
+        let h = h.clamp(1, MAX_TEX_DIM);
         self.ensure_swapchain(w, h)
     }
 
@@ -789,6 +789,8 @@ impl GlassSurface {
     }
 
     fn ensure_swapchain_inner(&mut self, w: u32, h: u32) -> windows::core::Result<()> {
+        let w = w.clamp(1, MAX_TEX_DIM);
+        let h = h.clamp(1, MAX_TEX_DIM);
         if self.vis_hwnd.0.is_null() {
             if self.owns_hwnd {
                 self.vis_hwnd = create_visual_window()?;
@@ -909,8 +911,8 @@ impl GlassSurface {
     }
 
     pub fn place(&mut self, x: i32, y: i32, w: u32, h: u32, show: bool) -> windows::core::Result<()> {
-        let w = w.max(1);
-        let h = h.max(1);
+        let w = w.clamp(1, MAX_TEX_DIM);
+        let h = h.clamp(1, MAX_TEX_DIM);
         self.win_origin = (x, y);
         if !show && self.ephemeral {
             self.hide();
@@ -1101,6 +1103,7 @@ impl GlassSurface {
         self.pop_scissor();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn push_rrect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: [f32; 4], border_w: f32, border_a: f32) {
         self.push_quad(x, y, w, h, color, [w, h, r, border_w], [0.0, border_a, 0.0, 0.0], None, false);
     }
@@ -1110,6 +1113,7 @@ impl GlassSurface {
     }
 
     /// Smooth app icon texture (single-mip linear for pre-sized icons <= 128px to prevent box-mipmap softness).
+    #[allow(clippy::too_many_arguments)]
     pub fn push_pixmap(&mut self, key: u64, pm: &Pixmap, x: f32, y: f32, w: f32, h: f32, alpha: f32, dim: f32) {
         let use_mips = pm.width() > 128 || pm.height() > 128;
         self.ensure_raw_texture(key, pm.width(), pm.height(), pm.data(), use_mips);
@@ -1231,6 +1235,7 @@ impl GlassSurface {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_quad(
         &mut self,
         x: f32,
@@ -1578,6 +1583,9 @@ mod tests {
         assert_eq!(validate_bgra_upload(16, 16, 16 * 16 * 4 - 1), None);
         assert_eq!(validate_bgra_upload(MAX_TEX_DIM + 1, 1, usize::MAX), None);
         assert_eq!(validate_bgra_upload(16, 16, 16 * 16 * 4), Some(64));
+        assert_eq!(resolve_tdr_target_size((0, 0), Some((MAX_TEX_DIM + 100, 1))), (MAX_TEX_DIM, 1));
+        assert_eq!(resolve_tdr_target_size((MAX_TEX_DIM + 50, 200), None), (MAX_TEX_DIM, 200));
+        assert_eq!(resolve_tdr_target_size((0, 0), Some((0, 0))), (0, 0));
     }
 
     #[test]

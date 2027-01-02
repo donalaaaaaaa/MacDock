@@ -222,22 +222,86 @@ impl Drop for SqliteStmtGuard {
     }
 }
 
+const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+const SQLITE_OPEN_URI: c_int = 0x0000_0040;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const MAX_TOAST_XML_BYTES: usize = 64 * 1024;
+const MAX_TEXT_TAG_SCANS: usize = 128;
+const MAX_XML_ENTITY_BYTES: usize = 12;
+
+fn is_symlink_or_reparse(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build a properly percent-encoded SQLite `file:///` read-only URI for a Windows path.
+/// Encodes `%`, `?`, `#` so profile paths containing special characters never truncate the URI.
+fn sqlite_ro_uri(path: &str, immutable: bool) -> String {
+    let mut uri = String::with_capacity(path.len() + 32);
+    uri.push_str("file:///");
+    for ch in path.chars() {
+        match ch {
+            '\\' => uri.push('/'),
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3F"),
+            '#' => uri.push_str("%23"),
+            _ => uri.push(ch),
+        }
+    }
+    if immutable {
+        uri.push_str("?mode=ro&immutable=1");
+    } else {
+        uri.push_str("?mode=ro");
+    }
+    uri
+}
+
+fn open_wpndb_readonly(api: &'static SqliteApi, db_path: &str) -> Option<SqliteDbGuard> {
+    // 1. Read-only URI mode (can read live WAL notifications without ever writing).
+    // 2. Fallback to immutable=1 URI if WpnUserService locks -shm/-wal or denies shared-memory mapping.
+    // 3. Final fallback to plain SQLITE_OPEN_READONLY if the system winsqlite3 build lacks URI support.
+    let attempts = [
+        (sqlite_ro_uri(db_path, false), SQLITE_OPEN_READONLY | SQLITE_OPEN_URI),
+        (sqlite_ro_uri(db_path, true), SQLITE_OPEN_READONLY | SQLITE_OPEN_URI),
+        (db_path.to_string(), SQLITE_OPEN_READONLY),
+    ];
+    for (target, flags) in attempts {
+        let Ok(cpath) = CString::new(target) else { continue };
+        let mut raw_db = std::ptr::null_mut();
+        let rc = unsafe { (api.open)(cpath.as_ptr(), &mut raw_db, flags, std::ptr::null()) };
+        let guard = SqliteDbGuard { api, db: raw_db };
+        if rc == 0 && !guard.db.is_null() {
+            return Some(guard);
+        }
+        // `guard` drops here and calls sqlite3_close_v2 even if sqlite3_open_v2 allocated a handle on error.
+    }
+    None
+}
+
 pub fn load_notifications() -> Vec<NoticeItem> {
     let mut out = Vec::new();
     let Ok(local) = std::env::var("LOCALAPPDATA") else { return out };
     let db_path = format!(r"{local}\Microsoft\Windows\Notifications\wpndatabase.db");
-    if !std::path::Path::new(&db_path).exists() {
+    let path_ref = std::path::Path::new(&db_path);
+    if !path_ref.exists() || is_symlink_or_reparse(path_ref) {
         return out;
     }
     let Some(api) = SqliteApi::get() else { return out };
-    let Ok(cpath) = CString::new(db_path) else { return out };
-
-    let mut raw_db = std::ptr::null_mut();
-    let rc = unsafe { (api.open)(cpath.as_ptr(), &mut raw_db, 1 /* SQLITE_OPEN_READONLY */, std::ptr::null()) };
-    let db_guard = SqliteDbGuard { api, db: raw_db };
-    if rc != 0 || db_guard.db.is_null() {
+    let Some(db_guard) = open_wpndb_readonly(api, &db_path) else {
         return out;
-    }
+    };
     unsafe { (api.busy)(db_guard.db, 180) };
 
     let Ok(sql) = CString::new(
@@ -249,11 +313,10 @@ pub fn load_notifications() -> Vec<NoticeItem> {
     };
 
     let mut raw_stmt = std::ptr::null_mut();
-    if unsafe { (api.prepare)(db_guard.db, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) } == 0
-        && !raw_stmt.is_null()
-    {
-        // Declared after db_guard so Drop finalizes stmt BEFORE closing db even on panic.
-        let stmt_guard = SqliteStmtGuard { api, stmt: raw_stmt };
+    let prep_rc = unsafe { (api.prepare)(db_guard.db, sql.as_ptr(), -1, &mut raw_stmt, std::ptr::null_mut()) };
+    // Declared after db_guard so Drop always finalizes stmt BEFORE closing db even on error/panic.
+    let stmt_guard = SqliteStmtGuard { api, stmt: raw_stmt };
+    if prep_rc == 0 && !stmt_guard.stmt.is_null() {
         let mut name_cache: HashMap<String, String> = HashMap::new();
         while unsafe { (api.step)(stmt_guard.stmt) } == 100 {
             let id = u32::try_from(unsafe { (api.col_i64)(stmt_guard.stmt, 0) }.max(0)).unwrap_or(0);
@@ -324,13 +387,20 @@ fn resolve_app_label(aumid: &str) -> String {
         .to_string()
 }
 
+fn is_safe_xml_char(ch: char) -> bool {
+    let u = ch as u32;
+    u >= 0x20 || matches!(ch, '\t' | '\n' | '\r')
+}
+
 fn decode_xml_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(MAX_TOAST_XML_BYTES));
     let mut rest = input;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
+        // Bound `;` search to MAX_XML_ENTITY_BYTES to prevent O(N^2) DoS on `&`-flooded payloads.
+        // Searching raw bytes for ASCII `;` always yields a valid UTF-8 char boundary.
+        if let Some(semi) = after.as_bytes().iter().take(MAX_XML_ENTITY_BYTES).position(|&b| b == b';') {
             let ent = &after[..semi];
             let decoded_char = match ent {
                 "lt" => Some('<'),
@@ -339,9 +409,16 @@ fn decode_xml_entities(input: &str) -> String {
                 "apos" => Some('\''),
                 "amp" => Some('&'),
                 _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                    u32::from_str_radix(&ent[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .filter(|&c| is_safe_xml_char(c))
                 }
-                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ if ent.starts_with('#') => ent[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .filter(|&c| is_safe_xml_char(c)),
                 _ => None,
             };
             if let Some(ch) = decoded_char {
@@ -385,10 +462,26 @@ fn find_tag_close(s: &str) -> Option<(usize, bool)> {
     None
 }
 
+fn cap_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn parse_toast_text_nodes(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut rest = xml;
+    let mut rest = cap_utf8_prefix(xml, MAX_TOAST_XML_BYTES);
+    let mut scans = 0usize;
     while let Some((_, part)) = rest.split_once("<text") {
+        scans += 1;
+        if scans > MAX_TEXT_TAG_SCANS {
+            break;
+        }
         rest = part;
         if !part.starts_with([' ', '>', '/', '\t', '\n', '\r']) {
             continue;
@@ -407,7 +500,7 @@ fn parse_toast_text_nodes(xml: &str) -> Vec<String> {
         rest = tail;
         let trimmed = content.trim();
         let decoded = if let Some(cdata) = trimmed.strip_prefix("<![CDATA[").and_then(|s| s.strip_suffix("]]>")) {
-            cdata.to_string()
+            cdata.chars().filter(|&c| is_safe_xml_char(c)).collect()
         } else {
             decode_xml_entities(trimmed)
         };
@@ -678,9 +771,10 @@ fn weekday_mon0(y: i32, m: u32, d: u32) -> u32 {
 }
 
 pub fn build_month_grid(view_y: i32, view_m: u32, today_y: i32, today_m: u32, today_d: u32) -> [CalCell; 42] {
+    let view_m = view_m.clamp(1, 12);
     let first_col = weekday_mon0(view_y, view_m, 1);
     let cur_days = days_in_month(view_y, view_m);
-    let (prev_y, prev_m) = if view_m == 1 { (view_y - 1, 12) } else { (view_y, view_m - 1) };
+    let (prev_y, prev_m) = if view_m == 1 { (view_y.saturating_sub(1), 12) } else { (view_y, view_m - 1) };
     let prev_days = days_in_month(prev_y, prev_m);
 
     let mut cells = [CalCell { day: 1, in_month: false, is_today: false }; 42];
@@ -776,6 +870,9 @@ fn lunar_year_days(idx: usize) -> i64 {
 
 /// Convert a Gregorian date (1900-01-31 .. 2100-12-31) into Chinese lunar label, e.g. `"冬月廿三"`.
 pub fn lunar_label(year: i32, month: u32, day: u32) -> String {
+    if !(1900..=2101).contains(&year) || !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+        return String::new();
+    }
     let base = days_from_civil(1900, 1, 31);
     let mut offset = days_from_civil(year, month, day) - base;
     if offset < 0 {
@@ -886,5 +983,69 @@ mod tests {
         assert_eq!(t.minutes, 5);
         t.adjust_minutes(i32::MAX);
         assert_eq!(t.minutes, 120);
+    }
+
+    #[test]
+    fn sqlite_ro_uri_encodes_special_path_chars_and_modes() {
+        let p = r"C:\Users\A#B%20?C\AppData\Local\Microsoft\Windows\Notifications\wpndatabase.db";
+        assert_eq!(
+            sqlite_ro_uri(p, false),
+            "file:///C:/Users/A%23B%2520%3FC/AppData/Local/Microsoft/Windows/Notifications/wpndatabase.db?mode=ro"
+        );
+        assert_eq!(
+            sqlite_ro_uri(p, true),
+            "file:///C:/Users/A%23B%2520%3FC/AppData/Local/Microsoft/Windows/Notifications/wpndatabase.db?mode=ro&immutable=1"
+        );
+    }
+
+    #[test]
+    fn toast_xml_parser_handles_huge_adversarial_and_utf8_edge_cases() {
+        // Adversarial `&`-flood without `;` must stay linear and not panic or hang
+        let amp_flood = format!("<text>{}</text>", "&".repeat(8192));
+        let lines = parse_toast_text_nodes(&amp_flood);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].len(), 180);
+
+        // NUL and C0 control character numeric entities are rejected (left literal, never injected as NUL)
+        let ctrl = "<text>A&#0;B&#x07;C&#10;D</text>";
+        let lines = parse_toast_text_nodes(ctrl);
+        assert_eq!(lines, vec!["A&#0;B&#x07;C D"]);
+
+        // Multi-byte UTF-8 boundary right at MAX_TOAST_XML_BYTES never panics
+        let mut huge = String::from("<text>");
+        while huge.len() < MAX_TOAST_XML_BYTES + 32 {
+            huge.push('中');
+        }
+        huge.push_str("</text>");
+        assert!(parse_toast_text_nodes(&huge).is_empty()); // truncated before closing </text>, no panic
+
+        // Excessive self-closing <text /> tags are bounded by MAX_TEXT_TAG_SCANS
+        let many_empty = format!("{}<text>AfterCap</text>", "<text/>".repeat(MAX_TEXT_TAG_SCANS + 10));
+        assert!(parse_toast_text_nodes(&many_empty).is_empty());
+    }
+
+    #[test]
+    fn lunar_calendar_bounds_and_invalid_dates_are_handled_safely() {
+        // Lower bound: 1900-01-30 is before table base; 1900-01-31 is Lunar 1900-01-01
+        assert_eq!(lunar_label(1900, 1, 30), "");
+        assert_eq!(lunar_label(1900, 1, 31), "正月初一");
+        assert_eq!(lunar_label(1899, 12, 31), "");
+
+        // Upper bound: 2100-12-31 is valid; 2101-02-01 is beyond lunar year 2100
+        assert!(!lunar_label(2100, 12, 31).is_empty());
+        assert_eq!(lunar_label(2101, 2, 1), "");
+        assert_eq!(lunar_label(2200, 1, 1), "");
+
+        // Invalid calendar dates return empty instead of bogus lunar strings
+        assert_eq!(lunar_label(2026, 0, 1), "");
+        assert_eq!(lunar_label(2026, 13, 1), "");
+        assert_eq!(lunar_label(2026, 2, 29), ""); // 2026 is not a leap year
+        assert_eq!(lunar_label(2024, 2, 29), "正月二十"); // 2024 is a leap year
+        assert_eq!(lunar_label(2026, 4, 31), "");
+        assert_eq!(lunar_label(2026, 1, 0), "");
+
+        // build_month_grid clamps invalid month without underflow panic
+        let grid = build_month_grid(2026, 0, 2026, 1, 1);
+        assert_eq!(grid.len(), 42);
     }
 }

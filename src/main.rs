@@ -2367,7 +2367,7 @@ impl App {
                         1.0,
                     );
                 }
-            } else if let Some(ref pm) = item.icon_hi.as_ref().or(item.icon_crisp.as_ref()) {
+            } else if let Some(pm) = item.icon_hi.as_ref().or(item.icon_crisp.as_ref()) {
                 let sz = (icon_base * scale).round();
                 self.dock_gpu.push_pixmap(
                     item.icon_hi_hash,
@@ -2498,7 +2498,7 @@ impl App {
                 let gcol = [0.22, 0.74, 0.97, 0.28];
                 self.dock_gpu
                     .push_glow(dcx - 24.0 * dpi, center_y - 20.0 * dpi, 48.0 * dpi, 44.0 * dpi, gcol);
-                if let Some(ref pm) = item.icon_hi.as_ref().or(item.icon_crisp.as_ref()) {
+                if let Some(pm) = item.icon_hi.as_ref().or(item.icon_crisp.as_ref()) {
                     self.dock_gpu.push_pixmap(
                         item.icon_hi_hash,
                         pm,
@@ -2674,7 +2674,7 @@ impl App {
         let t_mask = self.text_cache.get_or_rasterize(&self.clock_time, time_px, 600);
         let d_mask = self.text_cache.get_or_rasterize(&self.clock_date, date_px, 400);
         if let (Some(tm), Some(dm)) = (t_mask, d_mask) {
-            let line_gap = (-1.0 * dpi).round();
+            let line_gap = (-dpi).round();
             let total_h = tm.h as f32 + dm.h as f32 + line_gap;
             let top_y = (pad + r_clk.y + (r_clk.h - total_h) * 0.5).round();
             self.tray_gpu.push_text_ct(&tm, right_edge - tm.w as f32, top_y, ink, 1.0);
@@ -3492,9 +3492,9 @@ impl App {
                                     let bw = (20.0 * dpi).round() as u32;
                                     let bh = (11.0 * dpi).round().max(12.0) as u32;
                                     let bkey = draw::hash_key("bt_bat_v3", &[bw as u64, bh as u64, bp as u64, dark as u64]);
-                                    if !self.glyph_cache.contains_key(&bkey) {
+                                    if let std::collections::hash_map::Entry::Vacant(e) = self.glyph_cache.entry(bkey) {
                                         if let Some(pm) = draw::bt_battery_icon(bw, bh, bp, dark) {
-                                            self.glyph_cache.insert(bkey, pm);
+                                            e.insert(pm);
                                         }
                                     }
                                     if let Some(bpm) = self.glyph_cache.get(&bkey) {
@@ -4967,14 +4967,13 @@ impl App {
         if added.is_empty() {
             return;
         }
-        let mut insert_at = if has_pt {
+        let insert_at = if has_pt {
             self.dock_app_insert_index(pt.x as f32).min(self.cfg.pinned.len())
         } else {
             self.cfg.pinned.len()
         };
-        for target in added {
-            self.cfg.pinned.insert(insert_at, target);
-            insert_at += 1;
+        for (offset, target) in added.into_iter().enumerate() {
+            self.cfg.pinned.insert(insert_at + offset, target);
         }
         self.cfg.save();
         self.refresh_dock_items();
@@ -5740,8 +5739,8 @@ impl App {
         let mut hov: Option<u16> = None;
         match self.quick_page {
             QuickPage::Main => {
-                for i in 0..2 {
-                    if self.quick_split_rects[i].contains(x, y) {
+                for (i, r) in self.quick_split_rects.iter().enumerate() {
+                    if r.contains(x, y) {
                         hov = Some(20 + i as u16);
                         break;
                     }
@@ -5803,7 +5802,6 @@ impl App {
                     if self.quick_vol_rect.contains(cx, cy) || self.quick_mute_rect.contains(cx, cy) {
                         let next = (self.sys_state.volume + step as f32 * 0.05).clamp(0.0, 1.0);
                         self.commit_volume(next);
-                        return;
                     }
                 }
             }
@@ -6197,6 +6195,7 @@ fn slider_frac_from_x(x: f32, r: RectF, dpi: f32) -> f32 {
 }
 
 /// Tactile Windows 11 Fluent slider with high-contrast 3-layer thumb visible on both light & dark glass.
+#[allow(clippy::too_many_arguments)]
 fn draw_glass_slider(
     gpu: &mut gpu::GlassSurface,
     x: f32,
@@ -6606,11 +6605,16 @@ fn dispatch_app_event(app: &mut App, role: usize, msg: u32, wp: WPARAM, lp: LPAR
             app.tray_gpu.clear_texture_cache();
             app.relayout(true);
             if !app.fullscreen_hidden {
+                taskbar::unreserve_bottom();
                 let _ = taskbar::reserve_bottom(app.ctrl_hwnd, app.display.rect, app.geom.reserve_px, CB_APPBAR);
+                taskbar::clamp_overhanging_maximized_windows(app.display.rect, app.own_pid);
             }
             app.render_dirty(true);
         }
         (ROLE_CTRL, WM_POWERBROADCAST | WM_SETTINGCHANGE) => {
+            if msg == WM_POWERBROADCAST {
+                hotkeys::refresh_hook();
+            }
             app.sys_force_poll = true;
             app.last_wallpaper_poll = past_instant_safe(Instant::now(), Duration::from_secs(10), app.started_at);
         }
@@ -7533,16 +7537,16 @@ mod tests {
     #[test]
     fn multi_window_cycle_advances_round_robin() {
         let wins = vec![
-            WindowEntry { hwnd: HWND(1 as *mut _), title: "W1".into(), active: false },
+            WindowEntry { hwnd: HWND(std::ptr::dangling_mut()), title: "W1".into(), active: false },
             WindowEntry { hwnd: HWND(2 as *mut _), title: "W2".into(), active: true },
             WindowEntry { hwnd: HWND(3 as *mut _), title: "W3".into(), active: false },
         ];
         assert_eq!(pick_cycle_window(&wins), Some(HWND(3 as *mut _)));
         let inactive = vec![
-            WindowEntry { hwnd: HWND(1 as *mut _), title: "W1".into(), active: false },
+            WindowEntry { hwnd: HWND(std::ptr::dangling_mut()), title: "W1".into(), active: false },
             WindowEntry { hwnd: HWND(2 as *mut _), title: "W2".into(), active: false },
         ];
-        assert_eq!(pick_cycle_window(&inactive), Some(HWND(1 as *mut _)));
+        assert_eq!(pick_cycle_window(&inactive), Some(HWND(std::ptr::dangling_mut())));
     }
 
     #[test]

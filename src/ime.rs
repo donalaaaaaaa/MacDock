@@ -3,8 +3,8 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::Ime::{ImmGetDefaultIMEWnd, IME_CMODE_NATIVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyboardLayout, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
-    VK_SPACE,
+    GetKeyboardLayout, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN, VK_RWIN, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindow, SendMessageTimeoutW, GUITHREADINFO,
@@ -34,7 +34,7 @@ impl ImeState {
 }
 
 fn is_cjk_lang(lang_id: u16) -> bool {
-    matches!(lang_id, 0x0804 | 0x0404 | 0x0C04 | 0x1004 | 0x0411 | 0x0412)
+    matches!(lang_id, 0x0804 | 0x0404 | 0x0C04 | 0x1004 | 0x1404 | 0x0411 | 0x0412)
 }
 
 /// Pure IME Chinese/English decision logic.
@@ -118,7 +118,11 @@ pub fn read_state(own_pid: u32, fallback_hwnd: isize, prev: Option<ImeState>) ->
             let hkl = GetKeyboardLayout(0);
             let lang_id = (hkl.0 as usize & 0xFFFF) as u16;
             return ImeState {
-                is_chinese: false,
+                is_chinese: if is_cjk_lang(lang_id) {
+                    prev_same_lang(lang_id).unwrap_or(false)
+                } else {
+                    false
+                },
                 lang_id,
                 target_hwnd: 0,
             };
@@ -241,6 +245,17 @@ pub fn toggle(current: ImeState) -> bool {
     }
 }
 
+/// Determine which trailing KEYUP events from a 4-event `[mod_down, key_down, key_up, mod_up]`
+/// chord still need to be emitted if `SendInput` partially succeeded (`sent` in `1..=3`).
+fn chord_recovery_slice(sent: u32) -> std::ops::Range<usize> {
+    match sent {
+        1 => 3..4, // mod_down sent -> emit mod_up
+        2 => 2..4, // mod_down + key_down sent -> emit key_up + mod_up
+        3 => 3..4, // mod_down + key_down + key_up sent -> emit mod_up
+        _ => 4..4, // 0 (nothing sent) or >=4 (all sent)
+    }
+}
+
 fn send_chord(mod_vk: VIRTUAL_KEY, key_vk: VIRTUAL_KEY) -> bool {
     let inputs = [
         kbd_input(mod_vk, false),
@@ -248,16 +263,27 @@ fn send_chord(mod_vk: VIRTUAL_KEY, key_vk: VIRTUAL_KEY) -> bool {
         kbd_input(key_vk, true),
         kbd_input(mod_vk, true),
     ];
-    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    let recovery = chord_recovery_slice(sent);
+    if !recovery.is_empty() {
+        unsafe {
+            let _ = SendInput(&inputs[recovery], std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+    sent == inputs.len() as u32
 }
 
 fn kbd_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+    let mut flags = if key_up { KEYEVENTF_KEYUP } else { Default::default() };
+    if vk == VK_LWIN || vk == VK_RWIN {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                dwFlags: if key_up { KEYEVENTF_KEYUP } else { Default::default() },
+                dwFlags: flags,
                 ..Default::default()
             },
         },
@@ -282,5 +308,25 @@ mod tests {
         assert!(resolve_ime_chinese(true, 1, true, IME_CMODE_NATIVE.0, Some(false)));
         assert!(!resolve_ime_chinese(true, 0, true, IME_CMODE_NATIVE.0, Some(true)));
         assert!(!resolve_ime_chinese(true, 1, true, 0, Some(true)));
+    }
+
+    #[test]
+    fn send_chord_recovery_releases_partial_modifiers_and_sets_extended_flag() {
+        assert!(chord_recovery_slice(0).is_empty());
+        assert_eq!(chord_recovery_slice(1), 3..4);
+        assert_eq!(chord_recovery_slice(2), 2..4);
+        assert_eq!(chord_recovery_slice(3), 3..4);
+        assert!(chord_recovery_slice(4).is_empty());
+
+        let win_down = kbd_input(VK_LWIN, false);
+        let win_up = kbd_input(VK_LWIN, true);
+        let space_up = kbd_input(VK_SPACE, true);
+        unsafe {
+            assert_eq!(win_down.Anonymous.ki.dwFlags, KEYEVENTF_EXTENDEDKEY);
+            assert_eq!(win_up.Anonymous.ki.dwFlags, KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY);
+            assert_eq!(space_up.Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        }
+        assert!(is_cjk_lang(0x1404));
+        assert!(!is_cjk_lang(0x0409));
     }
 }

@@ -83,12 +83,7 @@ fn validate_notify_payload(b: &[u8]) -> bool {
         return false;
     }
     match msg {
-        0 | 1 => {
-            if (flags & 0x08) != 0 && b.len() < NOTIFY_STATE_MIN_BYTES {
-                return false;
-            }
-            true
-        }
+        0 | 1 => !((flags & 0x08) != 0 && b.len() < NOTIFY_STATE_MIN_BYTES),
         4 => b.len() >= NOTIFY_VERSION_MIN_BYTES,
         _ => true,
     }
@@ -360,7 +355,9 @@ fn wstr(b: &[u8], off: usize, chars: usize) -> String {
     let end = off.saturating_add(chars.saturating_mul(2)).min(b.len());
     let start = off.min(end);
     let v: Vec<u16> = b[start..end]
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .take_while(|&c| c != 0)
         .collect();
