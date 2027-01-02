@@ -36,6 +36,9 @@ const WAIT_TIMEOUT: u32 = 0x0000_0102;
 const CRASH_FALLBACK_WINDOW_MS: u32 = 300;
 const ERROR_ELEVATION_REQUIRED: u32 = 740;
 const SW_SHOWNORMAL: i32 = 1;
+const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+const EMPTY_W: [u16; 1] = [0];
+const FALLBACK_SYSTEM32_ASCII: &[u8] = b"C:\\Windows\\System32";
 
 const BYPASS_STOCK_FLAG: &[u8] = b"--bypass-stock";
 const RUNAS_VERB_W: [u16; 6] = [
@@ -142,6 +145,8 @@ extern "system" {
     fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
     fn GetLastError() -> u32;
+    fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+    fn SetDllDirectoryW(lp_path_name: *const u16) -> i32;
     #[cfg(all(not(test), not(debug_assertions)))]
     fn ExitProcess(u_exit_code: u32) -> !;
 }
@@ -162,6 +167,21 @@ extern "system" {
         lp_directory: *const u16,
         n_show_cmd: i32,
     ) -> isize;
+}
+
+/// Restricts process-wide DLL loading to `%SystemRoot%\System32` and removes CWD from the
+/// search path before any Shell/elevation API (`ShellExecuteW`) is invoked.
+fn harden_dll_search_order() {
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = SetDllDirectoryW(EMPTY_W.as_ptr());
+    }
+}
+
+/// Returns `true` iff `ShellExecuteW` returned an `HINSTANCE` value `> 32` (success).
+#[inline]
+fn shell_execute_succeeded(res: isize) -> bool {
+    res > 32
 }
 
 /// Pure bypass predicate: bypass directly to stock `taskmgr.exe` whenever Shift is held
@@ -486,17 +506,35 @@ fn resolve_self_exe(buf: &mut [u16; PATH_CAP]) -> Option<&[u16]> {
     buf.get(..len)
 }
 
+/// Formats `sys_dir` (or falls back to `C:\Windows\System32` if empty/invalid) as a NUL-terminated
+/// UTF-16 path in `out`, returning the slice without the trailing NUL.
+fn build_system_dir_path<'a>(sys_dir: &[u16], out: &'a mut [u16]) -> Option<&'a [u16]> {
+    if !sys_dir.is_empty() && !contains_u16(sys_dir, 0) {
+        if let Some(pos) = push_u16s(out, 0, sys_dir) {
+            *out.get_mut(pos)? = 0;
+            return out.get(..pos);
+        }
+    }
+    let pos = push_ascii(out, 0, FALLBACK_SYSTEM32_ASCII)?;
+    *out.get_mut(pos)? = 0;
+    out.get(..pos)
+}
+
+fn resolve_system_dir(buf: &mut [u16; PATH_CAP]) -> Option<&[u16]> {
+    let mut raw = [0u16; PATH_CAP];
+    let len = unsafe { GetSystemDirectoryW(raw.as_mut_ptr(), (raw.len() - 1) as u32) } as usize;
+    let slice = if len > 0 && len < raw.len() - 1 {
+        raw.get(..len).unwrap_or(&[])
+    } else {
+        &[]
+    };
+    build_system_dir_path(slice, buf)
+}
+
 fn resolve_stock_taskmgr(buf: &mut [u16; PATH_CAP]) -> Option<&[u16]> {
     let mut sys_dir = [0u16; PATH_CAP];
-    let len = unsafe { GetSystemDirectoryW(sys_dir.as_mut_ptr(), (sys_dir.len() - 1) as u32) } as usize;
-    if len > 0 && len < sys_dir.len() - 1 {
-        build_stock_taskmgr_path(sys_dir.get(..len)?, buf)
-    } else {
-        let fallback = b"C:\\Windows\\System32\\taskmgr.exe";
-        let pos = push_ascii(buf, 0, fallback)?;
-        *buf.get_mut(pos)? = 0;
-        buf.get(..pos)
-    }
+    let dir = resolve_system_dir(&mut sys_dir)?;
+    build_stock_taskmgr_path(dir, buf)
 }
 
 /// Attempts to launch sibling `MacTaskMgr.exe`.
@@ -533,6 +571,13 @@ fn try_launch_mactaskmgr(extra_args: &[u16]) -> bool {
         return false;
     }
 
+    let mut sys_dir_buf = [0u16; PATH_CAP];
+    let work_dir_ptr = if resolve_system_dir(&mut sys_dir_buf).is_some() {
+        sys_dir_buf.as_ptr()
+    } else {
+        null()
+    };
+
     let si = StartupInfoW::new();
     let mut pi = ProcessInformation::zeroed();
     let ok = unsafe {
@@ -544,7 +589,7 @@ fn try_launch_mactaskmgr(extra_args: &[u16]) -> bool {
             0,
             0,
             null(),
-            null(),
+            work_dir_ptr,
             &si,
             &mut pi,
         )
@@ -636,17 +681,23 @@ fn relaunch_self_elevated_for_stock_bypass(extra_args: &[u16]) -> bool {
     {
         return false;
     }
+    let mut sys_dir_buf = [0u16; PATH_CAP];
+    let work_dir_ptr = if resolve_system_dir(&mut sys_dir_buf).is_some() {
+        sys_dir_buf.as_ptr()
+    } else {
+        null()
+    };
     let res = unsafe {
         ShellExecuteW(
             null_mut(),
             RUNAS_VERB_W.as_ptr(),
             self_buf.as_ptr(),
             params_buf.as_ptr(),
-            null(),
+            work_dir_ptr,
             SW_SHOWNORMAL,
         )
     };
-    res > 32
+    shell_execute_succeeded(res)
 }
 
 /// Spawns stock `%SystemRoot%\System32\taskmgr.exe` without triggering IFEO recursion:
@@ -673,6 +724,13 @@ fn launch_stock_taskmgr_bypass(extra_args: &[u16], allow_elevation_fallback: boo
         return false;
     }
 
+    let mut sys_dir_buf = [0u16; PATH_CAP];
+    let work_dir_ptr = if resolve_system_dir(&mut sys_dir_buf).is_some() {
+        sys_dir_buf.as_ptr()
+    } else {
+        null()
+    };
+
     let si = StartupInfoW::new();
     let mut pi = ProcessInformation::zeroed();
     let ok = unsafe {
@@ -684,7 +742,7 @@ fn launch_stock_taskmgr_bypass(extra_args: &[u16], allow_elevation_fallback: boo
             0,
             anti_recursion_creation_flags(),
             null(),
-            null(),
+            work_dir_ptr,
             &si,
             &mut pi,
         )
@@ -783,6 +841,8 @@ fn run_smoke_test() -> u32 {
 }
 
 fn shim_main() -> u32 {
+    harden_dll_search_order();
+
     let raw_cmd = unsafe { wide_ptr_as_slice(GetCommandLineW(), CMD_CAP - 1) };
     let (_, after_argv0) = split_first_token(raw_cmd);
 
@@ -1152,5 +1212,45 @@ mod tests {
         let s = build_stock_taskmgr_path(&to_u16(r"C:\Windows\System32\"), &mut stock_out).unwrap();
         assert_eq!(from_u16(s), r"C:\Windows\System32\taskmgr.exe");
         assert!(build_stock_taskmgr_path(&to_u16(r"C:\Windows\System32"), &mut tiny).is_none());
+    }
+
+    #[test]
+    fn dll_hardening_constants_and_shell_execute_status_check() {
+        assert_eq!(LOAD_LIBRARY_SEARCH_SYSTEM32, 0x0000_0800);
+        assert_eq!(EMPTY_W, [0u16]);
+
+        assert!(!shell_execute_succeeded(isize::MIN));
+        assert!(!shell_execute_succeeded(-1));
+        assert!(!shell_execute_succeeded(0));
+        assert!(!shell_execute_succeeded(2));
+        assert!(!shell_execute_succeeded(5));
+        assert!(!shell_execute_succeeded(31));
+        assert!(!shell_execute_succeeded(32));
+        assert!(shell_execute_succeeded(33));
+        assert!(shell_execute_succeeded(isize::MAX));
+    }
+
+    #[test]
+    fn system_dir_working_directory_uses_valid_sysdir_and_falls_back_safely() {
+        let mut out = [0u16; PATH_CAP];
+        let custom = to_u16(r"D:\WinOS\System32");
+        let built = build_system_dir_path(&custom, &mut out).expect("custom sysdir");
+        assert_eq!(from_u16(built), r"D:\WinOS\System32");
+        assert_eq!(out[built.len()], 0);
+
+        // Empty or NUL-tainted input falls back cleanly to C:\Windows\System32
+        let mut fb = [0u16; PATH_CAP];
+        let fb_empty = build_system_dir_path(&[], &mut fb).expect("fallback empty");
+        assert_eq!(from_u16(fb_empty), r"C:\Windows\System32");
+        assert_eq!(fb[fb_empty.len()], 0);
+
+        let mut tainted = to_u16(r"C:\Windows\System32");
+        tainted[3] = 0;
+        let fb_nul = build_system_dir_path(&tainted, &mut fb).expect("fallback nul");
+        assert_eq!(from_u16(fb_nul), r"C:\Windows\System32");
+
+        // Tiny buffer fails safely without panic
+        let mut tiny = [0u16; 4];
+        assert!(build_system_dir_path(&[], &mut tiny).is_none());
     }
 }

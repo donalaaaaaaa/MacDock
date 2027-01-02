@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_ABANDONED, WAIT_OBJECT_0,
+    WAIT_ABANDONED, WAIT_EVENT, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -269,10 +269,23 @@ pub(crate) fn has_reparse_point_in_chain(path: &Path) -> bool {
     false
 }
 
+/// Bounded wait timeout (ms) when acquiring an inter-process `FileLock` Win32 Named Mutex.
+const FILE_LOCK_WAIT_TIMEOUT_MS: u32 = 5_000;
+
+/// Returns `true` iff `WaitForSingleObject` granted ownership of the mutex (either normally via
+/// `WAIT_OBJECT_0` or by recovering a crashed owner's abandoned mutex via `WAIT_ABANDONED`).
+#[inline]
+fn mutex_wait_acquired(wait: WAIT_EVENT) -> bool {
+    wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED
+}
+
 /// Deterministic FNV-1a 64-bit hash used to map a normalized file path to a Win32 Named Mutex name.
+/// Normalizes `.`, `..`, and 8.3 short path segments via `expand_expected_long_path` so two
+/// processes referencing the same file via short vs. long paths always contend on the same mutex.
 fn fnv1a_path_hash(path: &Path) -> u64 {
     let raw = path.to_string_lossy();
-    let norm = normalize_final_path_str(&raw)
+    let norm = expand_expected_long_path(path)
+        .or_else(|| normalize_final_path_str(&raw))
         .unwrap_or_else(|| raw.replace('/', "\\").to_ascii_lowercase());
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in norm.bytes() {
@@ -300,14 +313,14 @@ impl FileLock {
                     acquired: false,
                 };
             };
-            if handle.0.is_null() {
+            if handle.0.is_null() || handle == INVALID_HANDLE_VALUE {
                 return Self {
                     handle: HANDLE::default(),
                     acquired: false,
                 };
             }
-            let wait = WaitForSingleObject(handle, 5_000);
-            let acquired = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+            let wait = WaitForSingleObject(handle, FILE_LOCK_WAIT_TIMEOUT_MS);
+            let acquired = mutex_wait_acquired(wait);
             Self { handle, acquired }
         }
     }
@@ -316,7 +329,7 @@ impl FileLock {
 impl Drop for FileLock {
     fn drop(&mut self) {
         unsafe {
-            if !self.handle.0.is_null() {
+            if !self.handle.0.is_null() && self.handle != INVALID_HANDLE_VALUE {
                 if self.acquired {
                     let _ = ReleaseMutex(self.handle);
                 }
@@ -1544,5 +1557,24 @@ mod tests {
         assert_eq!(parsed.entries.len(), MAX_MANIFEST_ENTRIES);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_lock_wait_predicate_handles_acquired_abandoned_timeout_and_failed() {
+        use windows::Win32::Foundation::{WAIT_FAILED, WAIT_TIMEOUT};
+
+        assert!(mutex_wait_acquired(WAIT_OBJECT_0));
+        assert!(mutex_wait_acquired(WAIT_ABANDONED));
+        assert!(!mutex_wait_acquired(WAIT_TIMEOUT));
+        assert!(!mutex_wait_acquired(WAIT_FAILED));
+    }
+
+    #[test]
+    fn fnv1a_path_hash_is_case_and_separator_invariant() {
+        let a = Path::new(r"C:\ProgramData\MacDock\restore_manifest.json");
+        let b = Path::new("c:/programdata/macdock/RESTORE_MANIFEST.JSON");
+        let c = Path::new(r"C:\ProgramData\MacDock\boot_guard.json");
+        assert_eq!(fnv1a_path_hash(a), fnv1a_path_hash(b));
+        assert_ne!(fnv1a_path_hash(a), fnv1a_path_hash(c));
     }
 }
