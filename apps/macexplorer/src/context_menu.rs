@@ -304,31 +304,76 @@ pub fn compute_layout(
     dpi: f32,
     items: &[CtxMenuItem],
 ) -> ContextMenuLayout {
+    let win_w = if win_w.is_finite() { win_w.max(0.0) } else { 0.0 };
+    let win_h = if win_h.is_finite() { win_h.max(0.0) } else { 0.0 };
+    let dpi = if dpi.is_finite() && dpi > 0.0 { dpi } else { 1.0 };
+    let anchor_x = if anchor_x.is_finite() { anchor_x } else { 0.0 };
+    let anchor_y = if anchor_y.is_finite() { anchor_y } else { 0.0 };
+
+    if items.is_empty() || win_w <= 0.0 || win_h <= 0.0 {
+        return ContextMenuLayout {
+            scale: dpi.max(0.5),
+            menu_rect: MenuRect {
+                x: anchor_x.clamp(0.0, win_w).round(),
+                y: anchor_y.clamp(0.0, win_h).round(),
+                w: 0.0,
+                h: 0.0,
+            },
+            separators: Vec::new(),
+            item_rects: Vec::new(),
+        };
+    }
+
     // The window's minimum tracking size is in physical pixels. Fit the entire menu,
     // including separators, and use the same scale for drawing and hit testing.
     let sep_count = items.iter().filter(|i| i.separator_before).count();
     let height_dip = 2.0 * (8.0 + 6.0) + 30.0 * items.len() as f32 + 9.0 * sep_count as f32;
     let scale = dpi.max(0.5).min(win_w / 240.0).min(win_h / height_dip).max(0.5);
-    let pad_x = (6.0 * scale).round();
-    let pad_y = (6.0 * scale).round();
-    let sep_h = (9.0 * scale).round();
-    let margin = (8.0 * scale).round();
-    let rows_space = win_h - 2.0 * (margin + pad_y) - sep_count as f32 * sep_h;
-    let row_h = (30.0 * scale).round().min((rows_space / items.len().max(1) as f32).floor()).max(1.0);
-    let menu_w = (224.0 * scale).round().min((win_w - margin * 2.0).max(1.0));
-    let menu_h = pad_y * 2.0 + items.len() as f32 * row_h + sep_count as f32 * sep_h;
+    let base_margin = (8.0 * scale).round();
+    let margin_x = if win_w >= base_margin * 2.0 + 1.0 { base_margin } else { 0.0 };
+    let margin_y = if win_h >= base_margin * 2.0 + 1.0 { base_margin } else { 0.0 };
 
-    let max_x = (win_w - menu_w - margin).max(margin);
-    let max_y = (win_h - menu_h - margin).max(margin);
-    let mx = anchor_x.clamp(margin, max_x).round();
-    let my = anchor_y.clamp(margin, max_y).round();
+    let avail_w = (win_w - margin_x * 2.0).max(0.0);
+    let avail_h = (win_h - margin_y * 2.0).max(0.0);
+    let menu_w = (224.0 * scale).round().min(avail_w).max(0.0);
 
+    let pad_x = (6.0 * scale).round().min(((menu_w - 1.0) * 0.5).floor().max(0.0));
+    let pad_y = (6.0 * scale).round().min(((avail_h - items.len() as f32) * 0.5).floor().max(0.0));
+    let sep_h = if sep_count > 0 {
+        let max_sep = ((avail_h - pad_y * 2.0 - items.len() as f32).max(0.0) / sep_count as f32).floor();
+        (9.0 * scale).round().min(max_sep).max(0.0)
+    } else {
+        0.0
+    };
+    let rows_space = (avail_h - 2.0 * pad_y - sep_count as f32 * sep_h).max(0.0);
+    let raw_row_h = rows_space / items.len() as f32;
+    let row_h = if raw_row_h >= 1.0 {
+        (30.0 * scale).round().min(raw_row_h.floor()).max(1.0)
+    } else {
+        raw_row_h.max(0.0)
+    };
+    let menu_h = (pad_y * 2.0 + items.len() as f32 * row_h + sep_count as f32 * sep_h).min(avail_h);
+
+    let max_x = (win_w - menu_w - margin_x).max(margin_x);
+    let max_y = (win_h - menu_h - margin_y).max(margin_y);
+    let mx = anchor_x
+        .clamp(margin_x, max_x)
+        .round()
+        .clamp(0.0, (win_w - menu_w).max(0.0));
+    let my = anchor_y
+        .clamp(margin_y, max_y)
+        .round()
+        .clamp(0.0, (win_h - menu_h).max(0.0));
+
+    let item_w = (menu_w - pad_x * 2.0).max(0.0);
     let mut separators = Vec::with_capacity(sep_count);
     let mut item_rects = Vec::with_capacity(items.len());
     let mut cy = my + pad_y;
     for (idx, item) in items.iter().enumerate() {
         if item.separator_before {
-            separators.push(cy + (sep_h * 0.5).round());
+            if sep_h > 0.0 {
+                separators.push(cy + (sep_h * 0.5).round());
+            }
             cy += sep_h;
         }
         item_rects.push((
@@ -336,7 +381,7 @@ pub fn compute_layout(
             MenuRect {
                 x: mx + pad_x,
                 y: cy,
-                w: (menu_w - pad_x * 2.0).max(1.0),
+                w: item_w,
                 h: row_h,
             },
         ));
@@ -578,5 +623,65 @@ mod tests {
         let bg_items = build_explorer_menu_items(None, false, false, false);
         assert!(!bg_items.iter().any(|i| i.cmd == CtxCmd::ExtractZip));
         assert!(!bg_items.iter().any(|i| i.cmd == CtxCmd::CompressToZip));
+    }
+
+    #[test]
+    fn menu_layout_handles_negative_multimonitor_tiny_windows_hidpi_empty_and_disabled() {
+        let items = build_explorer_menu_items(Some(true), true, true, true);
+
+        // Negative multi-monitor coordinates clamp cleanly inside viewport
+        let neg = compute_layout(-1920.0, -1080.0, 1280.0, 720.0, 1.5, &items);
+        assert!(neg.menu_rect.x >= 0.0 && neg.menu_rect.y >= 0.0);
+        assert!(neg.menu_rect.x + neg.menu_rect.w <= 1280.0 + 0.5);
+        assert!(neg.menu_rect.y + neg.menu_rect.h <= 720.0 + 0.5);
+
+        // Extreme HiDPI (2.5 / 3.0) on both large and small viewports fits all items
+        for (w, h, dpi) in [(2560.0, 1440.0, 2.5), (2560.0, 1440.0, 3.0), (480.0, 320.0, 2.5), (360.0, 240.0, 3.0)] {
+            let layout = compute_layout(w * 0.9, h * 0.9, w, h, dpi, &items);
+            let m = layout.menu_rect;
+            assert!(m.x >= 0.0 && m.y >= 0.0, "negative origin for {w}x{h}@{dpi}");
+            assert!(m.x + m.w <= w + 0.5, "width overflow for {w}x{h}@{dpi}: {m:?}");
+            assert!(m.y + m.h <= h + 0.5, "height overflow for {w}x{h}@{dpi}: {m:?}");
+            let &(idx, last) = layout.item_rects.last().unwrap();
+            assert!(last.y + last.h <= h + 0.5);
+            assert_eq!(
+                layout.hit_test(&items, last.x + last.w * 0.5, last.y + last.h * 0.5),
+                Some((idx, items[idx].cmd))
+            );
+        }
+
+        // Tiny / narrow windows (w < menu_w or h < menu_h, including degenerate 0x0) never panic or overflow
+        for (w, h) in [(120.0, 80.0), (40.0, 20.0), (8.0, 5.0), (0.0, 0.0)] {
+            let layout = compute_layout(50.0, 50.0, w, h, 2.5, &items);
+            let m = layout.menu_rect;
+            assert!(m.x >= 0.0 && m.y >= 0.0);
+            assert!(m.x + m.w <= w + 0.5, "tiny width overflow for {w}x{h}: {m:?}");
+            assert!(m.y + m.h <= h + 0.5, "tiny height overflow for {w}x{h}: {m:?}");
+        }
+
+        // Empty item list produces zero-area layout and never hits
+        let empty_layout = compute_layout(100.0, 100.0, 800.0, 600.0, 1.0, &[]);
+        assert_eq!(empty_layout.menu_rect.w, 0.0);
+        assert_eq!(empty_layout.menu_rect.h, 0.0);
+        assert!(empty_layout.item_rects.is_empty());
+        assert!(!empty_layout.contains(100.0, 100.0));
+        assert_eq!(empty_layout.hit_test(&[], 100.0, 100.0), None);
+
+        // All-disabled item list never returns a hit
+        let mut disabled = build_recycle_bin_menu_items(false, false);
+        for item in &mut disabled {
+            item.enabled = false;
+        }
+        let dis_layout = compute_layout(100.0, 100.0, 800.0, 600.0, 1.0, &disabled);
+        for &(_, r) in &dis_layout.item_rects {
+            assert_eq!(
+                dis_layout.hit_test(&disabled, r.x + r.w * 0.5, r.y + r.h * 0.5),
+                None
+            );
+        }
+
+        // NaN / infinite inputs never panic
+        let nan_layout = compute_layout(f32::NAN, f32::NEG_INFINITY, f32::NAN, 600.0, f32::NAN, &items);
+        assert!(nan_layout.menu_rect.x.is_finite() && nan_layout.menu_rect.y.is_finite());
     }
 }

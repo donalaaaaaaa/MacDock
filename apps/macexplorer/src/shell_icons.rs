@@ -9,19 +9,27 @@ use crate::fs_engine::DriveKind;
 
 /// Maximum number of cached shell icons (strictly bounded LRU).
 pub const MAX_SHELL_ICONS: usize = 256;
+/// Maximum total decoded bytes cached for shell icons per LRU (16 MiB).
+pub const MAX_ICON_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Keep decoded BGRA pixels within 18 MiB even on a large, low-DPI desktop.
 const DEFAULT_THUMBNAILS: usize = 128;
 const THUMB_PIXEL_BUDGET: usize = 18 * 1024 * 1024 / 4;
+/// Maximum total decoded BGRA bytes retained in the thumbnail cache (18 MiB).
+pub const MAX_THUMB_CACHE_BYTES: usize = THUMB_PIXEL_BUDGET * 4;
 const MIN_THUMB_DIM: usize = 32;
 const MAX_THUMBNAILS: usize = THUMB_PIXEL_BUDGET / (MIN_THUMB_DIM * MIN_THUMB_DIM);
 /// Maximum icon bitmap dimension accepted from Win32 GDI (prevents OOM/overflow on malformed icons).
 pub const MAX_ICON_DIM: u32 = 1024;
 /// Maximum decoded thumbnail dimension in pixels (`<= 96x96` premultiplied BGRA).
 pub const MAX_THUMB_DIM: u32 = 96;
+/// Maximum decoded byte size for a single thumbnail (`96 * 96 * 4` bytes).
+pub const MAX_THUMB_DECODED_BYTES: usize = (MAX_THUMB_DIM as usize) * (MAX_THUMB_DIM as usize) * 4;
 /// Maximum source image file size decoded for thumbnails (20 MB).
 pub const MAX_THUMB_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// Maximum source image dimension accepted before scaling (prevents decompression bombs).
 pub const MAX_THUMB_SRC_DIM: u32 = 32_768;
+/// Maximum source image total pixels accepted before scaling (64 MP; prevents `32768x32768` decompression bombs).
+pub const MAX_THUMB_SRC_PIXELS: u64 = 64_000_000;
 
 fn grid_cache_limits(visible_items: usize) -> (usize, u32) {
     let slots = visible_items.clamp(DEFAULT_THUMBNAILS, MAX_THUMBNAILS);
@@ -39,8 +47,20 @@ pub fn is_supported_thumbnail_ext(path: &Path) -> bool {
 }
 
 /// Compute aspect-ratio-preserving thumbnail target dimensions bounded by `max_dim` (never upscaling).
+/// Rejects zero dimensions, dimensions exceeding `MAX_THUMB_SRC_DIM`, total pixel counts exceeding
+/// `MAX_THUMB_SRC_PIXELS` (decompression bombs), and `max_dim > MAX_THUMB_DIM`.
 pub fn compute_thumbnail_fit(src_w: u32, src_h: u32, max_dim: u32) -> Option<(u32, u32)> {
-    if src_w == 0 || src_h == 0 || max_dim == 0 || src_w > MAX_THUMB_SRC_DIM || src_h > MAX_THUMB_SRC_DIM {
+    if src_w == 0
+        || src_h == 0
+        || max_dim == 0
+        || max_dim > MAX_THUMB_DIM
+        || src_w > MAX_THUMB_SRC_DIM
+        || src_h > MAX_THUMB_SRC_DIM
+    {
+        return None;
+    }
+    let src_pixels = (src_w as u64).checked_mul(src_h as u64)?;
+    if src_pixels > MAX_THUMB_SRC_PIXELS {
         return None;
     }
     if src_w <= max_dim && src_h <= max_dim {
@@ -50,6 +70,27 @@ pub fn compute_thumbnail_fit(src_w: u32, src_h: u32, max_dim: u32) -> Option<(u3
     let dst_w = ((src_w as f64 * scale).round() as u32).clamp(1, max_dim);
     let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_dim);
     Some((dst_w, dst_h))
+}
+
+/// Validate decoded thumbnail output dimensions and compute `(stride, byte_len)` before allocation.
+pub fn checked_thumbnail_buffer_len(dst_w: u32, dst_h: u32) -> Option<(u32, usize)> {
+    if dst_w == 0 || dst_h == 0 || dst_w > MAX_THUMB_DIM || dst_h > MAX_THUMB_DIM {
+        return None;
+    }
+    let stride = dst_w.checked_mul(4)?;
+    let byte_len = (stride as usize).checked_mul(dst_h as usize)?;
+    if byte_len == 0 || byte_len > MAX_THUMB_DECODED_BYTES {
+        return None;
+    }
+    Some((stride, byte_len))
+}
+
+#[cfg(target_os = "windows")]
+fn try_alloc_zeroed(byte_len: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(byte_len).ok()?;
+    buf.resize(byte_len, 0);
+    Some(buf)
 }
 
 /// Validate Win32 icon bitmap dimensions and optional row stride, returning `(width, height, bgra_byte_len)`.
@@ -135,20 +176,28 @@ pub fn can_extract_direct_icon(path: &Path) -> bool {
     true
 }
 
-/// Bounded LRU map with deterministic recency eviction (`len() <= capacity`).
+/// Bounded LRU map with deterministic recency eviction (`len() <= capacity` and optional `total_bytes <= max_bytes`).
 pub struct BoundedLruCache<K, V> {
     capacity: usize,
+    max_bytes: usize,
+    total_bytes: usize,
     tick: u64,
     frame_start: u64,
     frame_slots: usize,
-    map: HashMap<K, (u64, V)>,
+    map: HashMap<K, (u64, usize, V)>,
 }
 
 impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
     pub fn new(capacity: usize) -> Self {
+        Self::with_byte_budget(capacity, usize::MAX)
+    }
+
+    pub fn with_byte_budget(capacity: usize, max_bytes: usize) -> Self {
         let cap = capacity.max(1);
         Self {
             capacity: cap,
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
             tick: 0,
             frame_start: 0,
             frame_slots: cap,
@@ -161,10 +210,14 @@ impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
     fn begin_frame(&mut self, capacity: usize) {
         self.capacity = capacity.max(1);
         if self.map.len() > self.capacity {
-            let mut ages: Vec<_> = self.map.values().map(|(tick, _)| *tick).collect();
+            let mut ages: Vec<_> = self.map.values().map(|(tick, _, _)| *tick).collect();
             let discard = ages.len() - self.capacity;
             let cutoff = *ages.select_nth_unstable(discard).1;
-            self.map.retain(|_, (tick, _)| *tick >= cutoff);
+            self.map.retain(|_, (tick, _, _)| *tick >= cutoff);
+            self.total_bytes = self
+                .map
+                .values()
+                .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
         }
         self.frame_start = self.tick;
         self.frame_slots = self.capacity;
@@ -185,10 +238,15 @@ impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
         self.capacity
     }
 
+    #[cfg(test)]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
     pub fn get(&mut self, key: &K) -> Option<&V> {
         self.tick = self.tick.wrapping_add(1);
         let now = self.tick;
-        if let Some((last_used, val)) = self.map.get_mut(key) {
+        if let Some((last_used, _, val)) = self.map.get_mut(key) {
             if *last_used <= self.frame_start {
                 self.frame_slots = self.frame_slots.saturating_sub(1);
             }
@@ -199,33 +257,69 @@ impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
         }
     }
 
+    #[cfg(test)]
     pub fn insert(&mut self, key: K, value: V) {
+        self.insert_sized(key, value, 0);
+    }
+
+    pub fn insert_sized(&mut self, key: K, value: V, entry_bytes: usize) {
         self.tick = self.tick.wrapping_add(1);
         let now = self.tick;
         if let Some(entry) = self.map.get_mut(&key) {
             if entry.0 <= self.frame_start {
                 self.frame_slots = self.frame_slots.saturating_sub(1);
             }
-            *entry = (now, value);
+            self.total_bytes = self.total_bytes.saturating_sub(entry.1);
+            *entry = (now, entry_bytes, value);
+            self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+            self.evict_over_budget(Some(&key));
             return;
         }
-        if self.map.len() >= self.capacity {
-            if let Some(evict_key) = self
-                .map
-                .iter()
-                .min_by_key(|(_, (used, _))| *used)
-                .map(|(k, _)| k.clone())
-            {
-                self.map.remove(&evict_key);
+        while !self.map.is_empty()
+            && (self.map.len() >= self.capacity
+                || (self.max_bytes < usize::MAX
+                    && self.total_bytes.saturating_add(entry_bytes) > self.max_bytes))
+        {
+            if !self.evict_oldest(None) {
+                break;
             }
         }
-        self.map.insert(key, (now, value));
+        self.map.insert(key, (now, entry_bytes, value));
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.frame_slots = self.frame_slots.saturating_sub(1);
+    }
+
+    fn evict_over_budget(&mut self, keep_key: Option<&K>) {
+        if self.max_bytes == usize::MAX {
+            return;
+        }
+        while self.total_bytes > self.max_bytes && self.map.len() > 1 {
+            if !self.evict_oldest(keep_key) {
+                break;
+            }
+        }
+    }
+
+    fn evict_oldest(&mut self, keep_key: Option<&K>) -> bool {
+        let evict_key = self
+            .map
+            .iter()
+            .filter(|(k, _)| keep_key.is_none_or(|keep| *k != keep))
+            .min_by_key(|(_, (used, _, _))| *used)
+            .map(|(k, _)| k.clone());
+        if let Some(k) = evict_key {
+            if let Some((_, b, _)) = self.map.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(b);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn clear_and_shrink(&mut self) {
         self.map.clear();
         self.map.shrink_to_fit();
+        self.total_bytes = 0;
         self.frame_start = self.tick;
         self.frame_slots = self.capacity;
     }
@@ -399,7 +493,7 @@ mod win_extract {
             }
             let _dc_guard = ScreenDcGuard(hdc);
 
-            let mut bgra = vec![0u8; byte_len];
+            let mut bgra = try_alloc_zeroed(byte_len)?;
             let mut color_bi = make_topdown_bgra_bmi(w, h);
             let lines = GetDIBits(
                 hdc,
@@ -433,19 +527,22 @@ mod win_extract {
                     )
                     .is_some();
                 if mask_ok {
-                    let mut m_buf = vec![0u8; byte_len];
-                    // Always construct a fresh BITMAPINFO header; never reuse `color_bi` mutated by GetDIBits.
-                    let mut mask_bi = make_topdown_bgra_bmi(w, h);
-                    let m_lines = GetDIBits(
-                        hdc,
-                        ii.hbmMask,
-                        0,
-                        h,
-                        Some(m_buf.as_mut_ptr().cast()),
-                        &mut mask_bi,
-                        DIB_RGB_COLORS,
-                    );
-                    if m_lines as u32 == h { Some(m_buf) } else { None }
+                    if let Some(mut m_buf) = try_alloc_zeroed(byte_len) {
+                        // Always construct a fresh BITMAPINFO header; never reuse `color_bi` mutated by GetDIBits.
+                        let mut mask_bi = make_topdown_bgra_bmi(w, h);
+                        let m_lines = GetDIBits(
+                            hdc,
+                            ii.hbmMask,
+                            0,
+                            h,
+                            Some(m_buf.as_mut_ptr().cast()),
+                            &mut mask_bi,
+                            DIB_RGB_COLORS,
+                        );
+                        if m_lines as u32 == h { Some(m_buf) } else { None }
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -476,6 +573,9 @@ mod win_extract {
                 flags,
             );
             if rc == 0 || shfi.hIcon.0.is_null() {
+                if !shfi.hIcon.0.is_null() {
+                    let _ = DestroyIcon(shfi.hIcon);
+                }
                 return None;
             }
             hicon_to_pixmap(shfi.hIcon)
@@ -545,9 +645,8 @@ mod win_extract {
                 )
                 .ok()?;
 
-            let stride = dst_w.checked_mul(4)?;
-            let byte_len = (stride as usize).checked_mul(dst_h as usize)?;
-            let mut bgra = vec![0u8; byte_len];
+            let (stride, byte_len) = checked_thumbnail_buffer_len(dst_w, dst_h)?;
+            let mut bgra = try_alloc_zeroed(byte_len)?;
             converter.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
 
             let sz = IntSize::from_wh(dst_w, dst_h)?;
@@ -568,9 +667,9 @@ mod win_extract {
     impl ShellIconCache {
         pub fn new() -> Self {
             Self {
-                lru: BoundedLruCache::new(MAX_SHELL_ICONS),
-                lru_large: BoundedLruCache::new(MAX_SHELL_ICONS),
-                thumb_lru: BoundedLruCache::new(DEFAULT_THUMBNAILS),
+                lru: BoundedLruCache::with_byte_budget(MAX_SHELL_ICONS, MAX_ICON_CACHE_BYTES),
+                lru_large: BoundedLruCache::with_byte_budget(MAX_SHELL_ICONS, MAX_ICON_CACHE_BYTES),
+                thumb_lru: BoundedLruCache::with_byte_budget(DEFAULT_THUMBNAILS, MAX_THUMB_CACHE_BYTES),
                 thumb_dim: MAX_THUMB_DIM,
                 wic_factory: None,
                 wic_init_attempted: false,
@@ -585,7 +684,7 @@ mod win_extract {
         pub fn begin_grid(&mut self, visible_items: usize) {
             let (slots, dim) = grid_cache_limits(visible_items);
             if dim != self.thumb_dim {
-                self.thumb_lru.map.clear();
+                self.thumb_lru.clear_and_shrink();
                 self.thumb_dim = dim;
             }
             self.thumb_lru.begin_frame(slots);
@@ -698,7 +797,8 @@ mod win_extract {
                     let hkey = hash_key("me_thm", &[thumb_key_hash(&key), w as u64, h as u64]);
                     (hkey, Arc::new(pm))
                 });
-            self.thumb_lru.insert(key, decoded.clone());
+            let entry_bytes = decoded.as_ref().map_or(0, |(_, pm)| pm.data().len());
+            self.thumb_lru.insert_sized(key, decoded.clone(), entry_bytes);
             (decoded, false)
         }
 
@@ -758,10 +858,11 @@ mod win_extract {
                 let hkey = hash_key(tag, &[key_hash(&key), w as u64, h as u64]);
                 (hkey, Arc::new(pm))
             });
+            let entry_bytes = extracted.as_ref().map_or(0, |(_, pm)| pm.data().len());
             if large {
-                self.lru_large.insert(key, extracted.clone());
+                self.lru_large.insert_sized(key, extracted.clone(), entry_bytes);
             } else {
-                self.lru.insert(key, extracted.clone());
+                self.lru.insert_sized(key, extracted.clone(), entry_bytes);
             }
             extracted
         }
@@ -788,7 +889,8 @@ mod win_extract {
                     let hkey = hash_key("me_ico_drv", &[key_hash(&key), w as u64, h as u64]);
                     (hkey, Arc::new(pm))
                 });
-            self.lru.insert(key, extracted.clone());
+            let entry_bytes = extracted.as_ref().map_or(0, |(_, pm)| pm.data().len());
+            self.lru.insert_sized(key, extracted.clone(), entry_bytes);
             extracted
         }
 
@@ -1051,5 +1153,54 @@ mod tests {
         assert!(can_extract_direct_icon(&safe_path));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_decompression_bombs_and_oversized_buffers_are_rejected() {
+        // Huge square images within MAX_THUMB_SRC_DIM but exceeding MAX_THUMB_SRC_PIXELS (64 MP)
+        assert_eq!(compute_thumbnail_fit(32_768, 32_768, 96), None);
+        assert_eq!(compute_thumbnail_fit(16_384, 16_384, 96), None);
+        assert_eq!(compute_thumbnail_fit(10_000, 10_000, 96), None);
+        // Overflowing u32*u32 dimensions
+        assert_eq!(compute_thumbnail_fit(u32::MAX, 2, 96), None);
+        // Target max_dim exceeding MAX_THUMB_DIM is rejected
+        assert_eq!(compute_thumbnail_fit(512, 512, MAX_THUMB_DIM + 1), None);
+        // Realistic 8K photo (7680x4320 = 33.1 MP <= 64 MP) is still accepted
+        assert_eq!(compute_thumbnail_fit(7680, 4320, 96), Some((96, 54)));
+
+        // Output buffer validation
+        assert_eq!(checked_thumbnail_buffer_len(96, 96), Some((384, MAX_THUMB_DECODED_BYTES)));
+        assert_eq!(checked_thumbnail_buffer_len(0, 96), None);
+        assert_eq!(checked_thumbnail_buffer_len(96, 0), None);
+        assert_eq!(checked_thumbnail_buffer_len(MAX_THUMB_DIM + 1, 96), None);
+        assert_eq!(checked_thumbnail_buffer_len(96, MAX_THUMB_DIM + 1), None);
+    }
+
+    #[test]
+    fn bounded_lru_byte_budget_caps_memory_across_10000_images() {
+        let thumb_bytes = MAX_THUMB_DECODED_BYTES; // 36,864 bytes (96x96 BGRA)
+        let mut cache: BoundedLruCache<u32, usize> =
+            BoundedLruCache::with_byte_budget(MAX_THUMBNAILS, MAX_THUMB_CACHE_BYTES);
+
+        for i in 0..10_000u32 {
+            cache.insert_sized(i, i as usize, thumb_bytes);
+            assert!(cache.len() <= MAX_THUMBNAILS);
+            assert!(
+                cache.total_bytes() <= MAX_THUMB_CACHE_BYTES,
+                "cache exceeded byte cap at item {i}: {} > {}",
+                cache.total_bytes(),
+                MAX_THUMB_CACHE_BYTES
+            );
+        }
+
+        // Oldest entries must have been evicted while newest entries survive
+        assert!(!cache.contains_key(&0));
+        assert!(cache.contains_key(&9_999));
+        assert!(cache.total_bytes() <= MAX_THUMB_CACHE_BYTES);
+
+        // Clearing releases tracked bytes back to zero
+        cache.clear_and_shrink();
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
     }
 }
