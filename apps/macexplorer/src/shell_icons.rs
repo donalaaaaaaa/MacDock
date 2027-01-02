@@ -230,6 +230,11 @@ impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
         self.frame_slots = self.capacity;
     }
 
+    pub fn reset_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity.max(1);
+        self.clear_and_shrink();
+    }
+
     #[cfg(test)]
     pub fn contains_key(&self, key: &K) -> bool {
         self.map.contains_key(key)
@@ -585,10 +590,23 @@ mod win_extract {
         pub fn clear_for_standby(&mut self) {
             self.lru.clear_and_shrink();
             self.lru_large.clear_and_shrink();
-            self.thumb_lru.clear_and_shrink();
+            self.thumb_lru.reset_capacity(DEFAULT_THUMBNAILS);
             self.thumb_dim = MAX_THUMB_DIM;
             self.wic_factory = None;
             self.wic_init_attempted = false;
+        }
+
+        #[cfg(test)]
+        pub fn standby_stats(&self) -> (usize, usize, usize, usize, u32, bool, bool) {
+            (
+                self.lru.len(),
+                self.lru_large.len(),
+                self.thumb_lru.len(),
+                self.thumb_lru.capacity(),
+                self.thumb_dim,
+                self.wic_factory.is_some(),
+                self.wic_init_attempted,
+            )
         }
 
         fn ensure_wic_factory(&mut self) -> Option<&IWICImagingFactory> {
@@ -677,10 +695,6 @@ mod win_extract {
                 });
             self.thumb_lru.insert(key, decoded.clone());
             (decoded, false)
-        }
-
-        pub fn get_for_entry(&mut self, is_dir: bool, path: &Path) -> Option<(u64, Arc<Pixmap>)> {
-            self.get_for_entry_with_size(is_dir, path, false)
         }
 
         fn get_for_entry_with_size(
@@ -774,7 +788,7 @@ mod win_extract {
         }
 
         pub fn get_for_folder(&mut self) -> Option<(u64, Arc<Pixmap>)> {
-            self.get_for_entry(true, Path::new("folder"))
+            self.get_for_entry_with_size(true, Path::new("folder"), false)
         }
     }
 }
@@ -943,6 +957,44 @@ mod tests {
         assert_eq!(cache.frame_slots, 4);
         cache.insert(ShellIconKey::Drive(DriveKind::Fixed), 3);
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn standby_cache_eviction_resets_inflated_grid_capacity_and_restores_cleanly_on_wake() {
+        let mut icons = ShellIconCache::new();
+        // Inflate grid thumbnail cache capacity as if viewing a large 600-item folder
+        icons.begin_frame();
+        icons.begin_grid(600);
+        let (_, _, _, cap_before, dim_before, _, _) = icons.standby_stats();
+        assert!(cap_before >= 600);
+        assert!(dim_before < MAX_THUMB_DIM);
+
+        let path = std::env::temp_dir().join("macexplorer-standby-test").join("missing.png");
+        let mut budget = 4;
+        for i in 0..4u64 {
+            let _ = icons.get_thumbnail_budgeted(&path, i, 1024, &mut budget);
+        }
+        assert_eq!(icons.standby_stats().2, 4);
+
+        // Entering standby must evict all cached entries, reset thumb_dim and capacity, and drop WIC state
+        icons.clear_for_standby();
+        let (lru_len, large_len, thumb_len, thumb_cap, thumb_dim, has_wic, wic_tried) = icons.standby_stats();
+        assert_eq!(lru_len, 0);
+        assert_eq!(large_len, 0);
+        assert_eq!(thumb_len, 0);
+        assert_eq!(thumb_cap, DEFAULT_THUMBNAILS);
+        assert_eq!(thumb_dim, MAX_THUMB_DIM);
+        assert!(!has_wic);
+        assert!(!wic_tried);
+
+        // Waking up and populating again works cleanly with full frame budget
+        icons.begin_frame();
+        icons.begin_grid(32);
+        assert_eq!(icons.standby_stats().3, DEFAULT_THUMBNAILS);
+        let mut wake_budget = 2;
+        let _ = icons.get_thumbnail_budgeted(&path, 1, 1024, &mut wake_budget);
+        assert_eq!(wake_budget, 1);
+        assert_eq!(icons.standby_stats().2, 1);
     }
 
     #[test]

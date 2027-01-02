@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{E_UNEXPECTED, FILETIME, HWND, SYSTEMTIME};
 use windows::Win32::Storage::FileSystem::{
-    FileTimeToLocalFileTime, FindClose, FindFirstFileExW, FindNextFileW, FindExInfoBasic, FindExSearchNameMatch,
+    FileTimeToLocalFileTime, FindFirstFileExW, FindNextFileW, FindExInfoBasic, FindExSearchNameMatch,
     GetDriveTypeW, GetFileAttributesW, GetLogicalDrives, MoveFileExW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES, MOVEFILE_COPY_ALLOWED,
     MOVEFILE_WRITE_THROUGH, WIN32_FIND_DATAW,
@@ -26,7 +26,10 @@ use windows::Win32::UI::Shell::{
     SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHQUERYRBINFO,
 };
 
-use crate::fs_engine::{cmp_ascii_ci, is_reserved_windows_device_name, is_unc_or_device_path, safe_remove_path, wide_z};
+use crate::fs_engine::{
+    cmp_ascii_ci, is_reserved_windows_device_name, is_unc_or_device_path, safe_remove_path, wide_z,
+    win32_long_path_wide_z, FindHandleGuard,
+};
 
 /// Maximum accepted `$I` metadata file size (64 KiB) to guard against crafted/corrupt files.
 pub const MAX_RECYCLE_I_BYTES: usize = 64 * 1024;
@@ -143,7 +146,7 @@ pub fn parse_recycle_i_bytes(bytes: &[u8]) -> Option<ParsedRecycleMeta> {
                 return None;
             }
             let path_bytes = &bytes[28..path_end];
-            let mut out = Vec::with_capacity(path_char_len);
+            let mut out = Vec::with_capacity(path_char_len.min((MAX_RECYCLE_I_BYTES - 28) / 2));
             for chunk in path_bytes.chunks_exact(2) {
                 let u = u16::from_le_bytes([chunk[0], chunk[1]]);
                 if u == 0 {
@@ -161,7 +164,7 @@ pub fn parse_recycle_i_bytes(bytes: &[u8]) -> Option<ParsedRecycleMeta> {
     }
     let raw_path = String::from_utf16_lossy(&units);
     let trimmed = raw_path.trim_end_matches('\0');
-    if trimmed.is_empty() {
+    if trimmed.trim().is_empty() {
         return None;
     }
 
@@ -208,7 +211,7 @@ pub fn enumerate_recycle_bin() -> Result<Vec<RecycleEntry>, String> {
     for root in fixed_drive_roots() {
         let bin_dir = PathBuf::from(&root).join("$Recycle.Bin").join(&sid);
         let pattern = format!("{}\\$I*", bin_dir.to_string_lossy());
-        let wpat = wide_z(&pattern);
+        let wpat = win32_long_path_wide_z(&pattern);
 
         let mut data = WIN32_FIND_DATAW::default();
         let Ok(handle) = (unsafe {
@@ -223,6 +226,7 @@ pub fn enumerate_recycle_bin() -> Result<Vec<RecycleEntry>, String> {
         }) else {
             continue;
         };
+        let _find_guard = FindHandleGuard(handle);
 
         loop {
             let name_len = data
@@ -248,7 +252,7 @@ pub fn enumerate_recycle_bin() -> Result<Vec<RecycleEntry>, String> {
                             if i_file_size > 0 && i_file_size <= MAX_RECYCLE_I_BYTES as u64 {
                                 if let Ok(bytes) = fs::read(&i_path) {
                                     if let Some(meta) = parse_recycle_i_bytes(&bytes) {
-                                        let wr = wide_z(&r_path.to_string_lossy());
+                                        let wr = win32_long_path_wide_z(&r_path.to_string_lossy());
                                         let r_attrs = unsafe { GetFileAttributesW(PCWSTR(wr.as_ptr())) };
                                         let is_dir = if r_attrs != INVALID_FILE_ATTRIBUTES {
                                             (r_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0
@@ -297,10 +301,6 @@ pub fn enumerate_recycle_bin() -> Result<Vec<RecycleEntry>, String> {
             if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
                 break;
             }
-        }
-
-        unsafe {
-            let _ = FindClose(handle);
         }
     }
 
@@ -392,6 +392,14 @@ fn validate_restore_target(path: &Path) -> Result<(), String> {
     for comp in path.components() {
         if let Component::Normal(seg) = comp {
             let s = seg.to_string_lossy();
+            if s.ends_with('.') || s.ends_with(' ') {
+                return Err("已阻止包含非法结尾字符的还原路径".to_string());
+            }
+            if s.chars()
+                .any(|c| matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            {
+                return Err("已阻止包含非法文件名或 ADS 字符的还原路径".to_string());
+            }
             let stem = s.split('.').next().unwrap_or(&s).trim_end();
             if is_reserved_windows_device_name(stem) {
                 return Err("已阻止还原到 Windows 保留设备名路径".to_string());
@@ -461,8 +469,8 @@ pub fn restore_entry(entry: &RecycleEntry) -> Result<PathBuf, String> {
     }
 
     let dest = resolve_non_colliding_path(&entry.original_path, entry.is_dir);
-    let wsrc = wide_z(&entry.r_path.to_string_lossy());
-    let wdst = wide_z(&dest.to_string_lossy());
+    let wsrc = win32_long_path_wide_z(&entry.r_path.to_string_lossy());
+    let wdst = win32_long_path_wide_z(&dest.to_string_lossy());
 
     // A competing restore may have claimed the name. Never retry with a replacing rename.
     unsafe {
@@ -806,11 +814,83 @@ mod tests {
             r"C:\Users\NUL\file.txt",
             r"C:\Users\Demo\COM1",
             r"C:\",
+            r"C:\Users\Demo\file.txt:evil.exe",
+            r"C:\Users\Demo\bad<name>.txt",
+            r"C:\Users\Demo\trailingdot.",
+            r"C:\Users\Demo\trailingspace ",
         ] {
             assert!(
                 validate_restore_target(Path::new(bad)).is_err(),
                 "expected restore target rejection for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_recycle_i_handles_overflow_truncation_unpaired_surrogates_and_long_paths() {
+        // v2 with u32::MAX path_char_len (must not overflow or panic)
+        let mut max_len = vec![0u8; 32];
+        max_len[0..8].copy_from_slice(&2u64.to_le_bytes());
+        max_len[8..16].copy_from_slice(&0i64.to_le_bytes());
+        max_len[16..24].copy_from_slice(&0u64.to_le_bytes());
+        max_len[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(parse_recycle_i_bytes(&max_len), None);
+
+        // v2 with path_char_len == 0
+        let mut zero_len = vec![0u8; 28];
+        zero_len[0..8].copy_from_slice(&2u64.to_le_bytes());
+        assert_eq!(parse_recycle_i_bytes(&zero_len), None);
+
+        // v2 truncated header (< 28 bytes)
+        let mut short_v2 = vec![0u8; 27];
+        short_v2[0..8].copy_from_slice(&2u64.to_le_bytes());
+        assert_eq!(parse_recycle_i_bytes(&short_v2), None);
+
+        // i64::MIN negative size
+        let min_size = make_v2_i_bytes(i64::MIN, 0, r"C:\a.txt", 1);
+        assert_eq!(parse_recycle_i_bytes(&min_size), None);
+
+        // Whitespace-only path must be rejected
+        let ws = make_v2_i_bytes(10, 0, "   \t  ", 1);
+        assert_eq!(parse_recycle_i_bytes(&ws), None);
+
+        // Embedded NUL truncates path cleanly without reading trailing garbage
+        let mut emb_nul = Vec::new();
+        emb_nul.extend_from_slice(&2u64.to_le_bytes());
+        emb_nul.extend_from_slice(&42i64.to_le_bytes());
+        emb_nul.extend_from_slice(&0u64.to_le_bytes());
+        let units: Vec<u16> = "C:\\ok.txt\0\\evil".encode_utf16().collect();
+        emb_nul.extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for u in units {
+            emb_nul.extend_from_slice(&u.to_le_bytes());
+        }
+        let parsed_emb = parse_recycle_i_bytes(&emb_nul).expect("embedded NUL stops cleanly");
+        assert_eq!(parsed_emb.original_path, PathBuf::from(r"C:\ok.txt"));
+
+        // Unpaired UTF-16 surrogate does not panic (lossy replacement)
+        let mut surr = Vec::new();
+        surr.extend_from_slice(&2u64.to_le_bytes());
+        surr.extend_from_slice(&12i64.to_le_bytes());
+        surr.extend_from_slice(&0u64.to_le_bytes());
+        let surr_units: [u16; 6] = [b'C' as u16, b':' as u16, b'\\' as u16, 0xD800, b'a' as u16, 0];
+        surr.extend_from_slice(&(surr_units.len() as u32).to_le_bytes());
+        for u in surr_units {
+            surr.extend_from_slice(&u.to_le_bytes());
+        }
+        let parsed_surr = parse_recycle_i_bytes(&surr).expect("unpaired surrogate decodes lossily");
+        assert!(parsed_surr.original_path.to_string_lossy().contains('\u{FFFD}'));
+
+        // Long (>300 chars) non-ASCII v2 path parses intact
+        let long_seg = "中文目录_".repeat(40);
+        let long_path = format!(r"C:\Users\Demo\{long_seg}\文件_😀.txt");
+        assert!(long_path.encode_utf16().count() > 300);
+        let long_v2 = make_v2_i_bytes(999, 0, &long_path, 1);
+        let parsed_long = parse_recycle_i_bytes(&long_v2).expect("long non-ASCII v2 path parses");
+        assert_eq!(parsed_long.original_path, PathBuf::from(&long_path));
+
+        // Extreme FILETIME values never overflow
+        let _ = filetime_to_unix_secs(0);
+        let _ = filetime_to_unix_secs(1);
+        let _ = filetime_to_unix_secs(u64::MAX);
     }
 }

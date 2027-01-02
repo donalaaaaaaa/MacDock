@@ -229,6 +229,42 @@ pub(crate) fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// Convert a local drive-letter path string into a NUL-terminated UTF-16 buffer, automatically
+/// adding the Win32 `\\?\` extended-length prefix when the path approaches `MAX_PATH` (>= 240 UTF-16
+/// code units) so `FindFirstFileExW`, `GetFileAttributesW`, `DeleteFileW`, `RemoveDirectoryW`, and
+/// `MoveFileExW` work reliably on deep/long paths. Callers MUST still run `is_unc_or_device_path`
+/// on the original user-facing path BEFORE calling this helper.
+pub(crate) fn win32_long_path_wide_z(raw: &str) -> Vec<u16> {
+    let utf16_len = raw.encode_utf16().count();
+    let bytes = raw.as_bytes();
+    let is_local_drive_path = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if utf16_len >= 240 && is_local_drive_path && !raw.starts_with(r"\\?\") {
+        let mut normalized = String::with_capacity(raw.len() + 4);
+        normalized.push_str(r"\\?\");
+        for ch in raw.chars() {
+            normalized.push(if ch == '/' { '\\' } else { ch });
+        }
+        return wide_z(&normalized);
+    }
+    wide_z(raw)
+}
+
+/// RAII guard for Win32 `FindFirstFileExW` search handles so `FindClose` is never leaked on early return or panic.
+pub(crate) struct FindHandleGuard(pub(crate) HANDLE);
+
+impl Drop for FindHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            unsafe {
+                let _ = FindClose(self.0);
+            }
+        }
+    }
+}
+
 fn wide_zz_paths(paths: &[PathBuf]) -> Vec<u16> {
     let mut out = Vec::new();
     for p in paths {
@@ -776,7 +812,7 @@ pub fn enumerate_dir(dir: &Path) -> Result<Vec<FsEntry>, String> {
         pattern.push('\\');
     }
     pattern.push('*');
-    let wpat = wide_z(&pattern);
+    let wpat = win32_long_path_wide_z(&pattern);
 
     let mut data = WIN32_FIND_DATAW::default();
     let handle = unsafe {
@@ -790,6 +826,7 @@ pub fn enumerate_dir(dir: &Path) -> Result<Vec<FsEntry>, String> {
         )
     }
     .map_err(|e| format!("无法读取目录: {e}"))?;
+    let _find_guard = FindHandleGuard(handle);
 
     let mut entries = Vec::with_capacity(64);
     loop {
@@ -834,9 +871,6 @@ pub fn enumerate_dir(dir: &Path) -> Result<Vec<FsEntry>, String> {
         if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
             break;
         }
-    }
-    unsafe {
-        let _ = FindClose(handle);
     }
     Ok(entries)
 }
@@ -1783,7 +1817,7 @@ pub fn classify_safe_remove_attrs(attrs: u32) -> SafeRemoveAction {
 /// Checks `FILE_ATTRIBUTE_REPARSE_POINT` BEFORE recursing into any directory so symlinks and
 /// junctions are unlinked directly via `RemoveDirectoryW` / `DeleteFileW` without ever touching their target.
 pub(crate) fn safe_remove_path(path: &Path) -> Result<(), String> {
-    let wpath = wide_z(&path.to_string_lossy());
+    let wpath = win32_long_path_wide_z(&path.to_string_lossy());
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wpath.as_ptr())) };
     if attrs == INVALID_FILE_ATTRIBUTES {
         let err = std::io::Error::last_os_error();
@@ -1810,7 +1844,7 @@ pub(crate) fn safe_remove_path(path: &Path) -> Result<(), String> {
                 pat.push('\\');
             }
             pat.push('*');
-            let wpat = wide_z(&pat);
+            let wpat = win32_long_path_wide_z(&pat);
             let mut data = WIN32_FIND_DATAW::default();
             if let Ok(handle) = unsafe {
                 FindFirstFileExW(
@@ -1822,6 +1856,7 @@ pub(crate) fn safe_remove_path(path: &Path) -> Result<(), String> {
                     FIND_FIRST_EX_LARGE_FETCH,
                 )
             } {
+                let _find_guard = FindHandleGuard(handle);
                 let mut child_err: Option<String> = None;
                 loop {
                     let nlen = data
@@ -1839,9 +1874,6 @@ pub(crate) fn safe_remove_path(path: &Path) -> Result<(), String> {
                     if unsafe { FindNextFileW(handle, &mut data) }.is_err() {
                         break;
                     }
-                }
-                unsafe {
-                    let _ = FindClose(handle);
                 }
                 if let Some(e) = child_err {
                     return Err(e);
@@ -3361,5 +3393,24 @@ mod tests {
         link_info[4..8].copy_from_slice(&28u32.to_le_bytes());
         link_info[8..12].copy_from_slice(&0x02u32.to_le_bytes());
         assert!(lnk_bytes_reference_remote_path(&make_lnk(0x02, &link_info)));
+    }
+
+    #[test]
+    fn win32_long_path_wide_z_prefixes_only_long_local_drive_paths() {
+        let short = r"C:\Users\Demo\file.txt";
+        assert_eq!(win32_long_path_wide_z(short), wide_z(short));
+
+        let long_local = format!(r"C:\Users\Demo\{}/中文.txt", "nested_folder_".repeat(20));
+        let encoded = win32_long_path_wide_z(&long_local);
+        let decoded = String::from_utf16_lossy(&encoded[..encoded.len() - 1]);
+        assert!(decoded.starts_with(r"\\?\C:\Users\Demo\"));
+        assert!(!decoded.contains('/'));
+        assert!(decoded.ends_with(r"\中文.txt"));
+
+        // Relative or already-prefixed paths are not double-prefixed
+        let rel = "sub\\".repeat(80);
+        assert_eq!(win32_long_path_wide_z(&rel), wide_z(&rel));
+        let already = format!(r"\\?\{}", long_local.replace('/', "\\"));
+        assert_eq!(win32_long_path_wide_z(&already), wide_z(&already));
     }
 }
