@@ -43,7 +43,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
+    REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForMultipleObjects, CREATE_NO_WINDOW,
@@ -1250,33 +1251,57 @@ fn default_install_dir() -> PathBuf {
         .join(APP_NAME)
 }
 
+const MAX_REG_SZ_BYTES: u32 = 64 * 1024;
+
+#[inline]
+#[allow(clippy::manual_dangling_ptr)]
+const fn make_int_resource(id: u16) -> PCWSTR {
+    // Win32 MAKEINTRESOURCEW(id): integer resource identifier encoded in low 16 bits (NOT a memory pointer).
+    PCWSTR(id as usize as *const u16)
+}
+
+fn decode_reg_utf16_bytes(raw: &[u8]) -> Option<String> {
+    let u16s: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let n = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+    let s = String::from_utf16_lossy(&u16s[..n]).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
 fn read_reg_sz(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
     unsafe {
         let mut hkey = HKEY::default();
         RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).ok().ok()?;
+        let mut typ = REG_VALUE_TYPE(0);
         let mut len = 0u32;
-        let res = RegQueryValueExW(hkey, value_name, None, None, None, Some(&mut len));
-        if res.is_err() || len < 2 {
+        let res = RegQueryValueExW(hkey, value_name, None, Some(&mut typ), None, Some(&mut len));
+        if res.is_err()
+            || !(2..=MAX_REG_SZ_BYTES).contains(&len)
+            || (typ != REG_SZ && typ != REG_EXPAND_SZ)
+        {
             let _ = RegCloseKey(hkey);
             return None;
         }
-        let mut buf = vec![0u16; (len as usize + 1) / 2];
+        let mut buf = vec![0u8; len as usize];
         let ok = RegQueryValueExW(
             hkey,
             value_name,
             None,
-            None,
-            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut typ),
+            Some(buf.as_mut_ptr()),
             Some(&mut len),
         )
         .is_ok();
         let _ = RegCloseKey(hkey);
-        if !ok {
+        if !ok || (typ != REG_SZ && typ != REG_EXPAND_SZ) {
             return None;
         }
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let s = String::from_utf16_lossy(&buf[..n]).trim().to_string();
-        (!s.is_empty()).then_some(s)
+        let actual_len = (len as usize).min(buf.len());
+        decode_reg_utf16_bytes(&buf[..actual_len])
     }
 }
 
@@ -1322,9 +1347,13 @@ fn read_existing_install_dir() -> Option<PathBuf> {
 fn stop_running_apps() {
     // 1. Send IPC Shutdown to companion Named Pipes first so standby/hidden MacExplorer & MacTaskMgr
     //    processes exit cleanly even if their window is hidden or not yet created.
+    let mut notified_pipes = Vec::new();
     for app_id in ["MacExplorer", "MacTaskMgr"] {
         let pipe = macdock_ipc::pipe::pipe_path(app_id);
-        let _ = macdock_ipc::pipe::try_send(&pipe, &macdock_ipc::pipe::IpcCommand::Shutdown, 200);
+        if macdock_ipc::pipe::try_send(&pipe, &macdock_ipc::pipe::IpcCommand::Shutdown, 200).is_ok()
+        {
+            notified_pipes.push(pipe);
+        }
     }
 
     // 2. Discover all suite windows, open their process handles (SYNCHRONIZE), and post WM_CLOSE.
@@ -1377,6 +1406,22 @@ fn stop_running_apps() {
             std::thread::sleep(Duration::from_millis(120));
         }
     }
+
+    // 4. Wait for any warm-standby companion whose pipe accepted Shutdown (and may not have had a
+    //    discoverable top-level HWND) to close its pipe and release its executable image mapping.
+    if !notified_pipes.is_empty() {
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        while Instant::now() < deadline {
+            notified_pipes.retain(|pipe| {
+                macdock_ipc::pipe::try_send(pipe, &macdock_ipc::pipe::IpcCommand::Ping, 50).is_ok()
+            });
+            if notified_pipes.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn create_shortcut(
@@ -1416,6 +1461,7 @@ fn create_shortcut(
     Ok(())
 }
 
+#[cfg(test)]
 fn write_file_retry(path: &Path, data: &[u8]) -> Result<(), String> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1500,6 +1546,169 @@ fn write_file_retry(path: &Path, data: &[u8]) -> Result<(), String> {
     ))
 }
 
+struct StagedInstallFile {
+    target: PathBuf,
+    tmp: PathBuf,
+    backup: Option<PathBuf>,
+    committed: bool,
+}
+
+fn rename_with_retry(from: &Path, to: &Path, attempts: usize) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..attempts.max(1) {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < attempts {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+fn rollback_staged_install(staged: &mut [StagedInstallFile]) {
+    for item in staged.iter_mut().rev() {
+        if item.committed {
+            if let Some(ref bak) = item.backup {
+                // Move the newly committed file out of the way (or remove it), then restore backup.
+                let _ = fs::remove_file(&item.target);
+                let _ = rename_with_retry(bak, &item.target, 4);
+            } else {
+                let _ = fs::remove_file(&item.target);
+            }
+            item.committed = false;
+        } else if let Some(ref bak) = item.backup {
+            if !item.target.exists() {
+                let _ = rename_with_retry(bak, &item.target, 4);
+            }
+        }
+        let _ = fs::remove_file(&item.tmp);
+    }
+}
+
+/// Two-phase transactional file installer:
+/// 1. Stage EVERY payload into a unique `.tmp` file on the destination volume (with reparse-point
+///    checks, final-path verification, and `sync_all`). If disk space runs out or any write fails,
+///    zero live files are touched and all `.tmp` files are removed.
+/// 2. Commit all staged files into place, backing up existing files as `<name>.old.<pid>.<seq>`.
+///    If any swap fails mid-commit, roll back all already-committed files to their original state.
+/// 3. Delete backups after all commits succeed (or schedule allowlisted Program Files `.old.*`
+///    backups for deletion on reboot if a locked binary cannot be unlinked immediately).
+fn commit_install_files_with<FS, FC>(
+    files: &[(&Path, &[u8])],
+    mut stage_fn: FS,
+    mut commit_fn: FC,
+) -> Result<(), String>
+where
+    FS: FnMut(&Path, &Path, &[u8]) -> Result<(), String>,
+    FC: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    static TX_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let mut staged: Vec<StagedInstallFile> = Vec::with_capacity(files.len());
+
+    // Phase 1: Stage all payloads to unique `.tmp` files before mutating any live target.
+    for &(target, data) in files {
+        let parent = target
+            .parent()
+            .ok_or_else(|| format!("无效的目标文件路径: {}", target.display()))?;
+        let base_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("payload");
+        let seq = TX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{base_name}.{pid}.{seq}.tmp"));
+
+        if let Err(e) = stage_fn(target, &tmp, data) {
+            let _ = fs::remove_file(&tmp);
+            rollback_staged_install(&mut staged);
+            return Err(e);
+        }
+        staged.push(StagedInstallFile {
+            target: target.to_path_buf(),
+            tmp,
+            backup: None,
+            committed: false,
+        });
+    }
+
+    // Phase 2: Commit staged files into place with backup + full rollback on any failure.
+    for i in 0..staged.len() {
+        if let Err(e) = ensure_not_reparse_point(&staged[i].target) {
+            rollback_staged_install(&mut staged);
+            return Err(e);
+        }
+        if staged[i].target.exists() {
+            let parent = staged[i]
+                .target
+                .parent()
+                .ok_or_else(|| format!("无效的目标文件路径: {}", staged[i].target.display()))?;
+            let base_name = staged[i]
+                .target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("payload");
+            let seq = TX_SEQ.fetch_add(1, Ordering::Relaxed);
+            let bak = parent.join(format!("{base_name}.old.{pid}.{seq}"));
+            if let Err(e) = ensure_not_reparse_point(&bak) {
+                rollback_staged_install(&mut staged);
+                return Err(e);
+            }
+            if let Err(e) = rename_with_retry(&staged[i].target, &bak, 8) {
+                rollback_staged_install(&mut staged);
+                return Err(format!("备份旧文件失败 {}: {e}", staged[i].target.display()));
+            }
+            staged[i].backup = Some(bak);
+        }
+        if let Err(e) = commit_fn(&staged[i].tmp, &staged[i].target) {
+            rollback_staged_install(&mut staged);
+            return Err(format!("替换文件失败 {}: {e}", staged[i].target.display()));
+        }
+        staged[i].committed = true;
+    }
+
+    // Phase 3: Remove backups now that every file has been committed cleanly.
+    for item in &staged {
+        if let Some(ref bak) = item.backup {
+            if fs::remove_file(bak).is_err() {
+                schedule_delete_on_reboot(bak);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stage_install_file_secure(target: &Path, tmp: &Path, data: &[u8]) -> Result<(), String> {
+    ensure_not_reparse_point(target)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("无效的目标文件路径: {}", target.display()))?;
+    ensure_path_chain_no_reparse(parent)?;
+    let _pinned_parent = pin_dir_no_reparse(parent)?;
+    ensure_not_reparse_point(tmp)?;
+
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(tmp)
+        .map_err(|e| format!("写入临时文件失败 {}: {e}", tmp.display()))?;
+    verify_handle_no_reparse_and_final_path(HANDLE(f.as_raw_handle() as _), tmp, false)?;
+    f.write_all(data)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("写入临时文件失败 {}: {e}", tmp.display()))?;
+    Ok(())
+}
+
+fn commit_install_files(files: &[(&Path, &[u8])]) -> Result<(), String> {
+    commit_install_files_with(files, stage_install_file_secure, |from, to| {
+        rename_with_retry(from, to, 8)
+    })
+}
+
 #[derive(Clone)]
 struct InstallOpts {
     dir: PathBuf,
@@ -1523,34 +1732,52 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
     ensure_not_reparse_point(&nilesoft_dir)?;
 
     let exe_dst = opts.dir.join("MacDock.exe");
-    for (filename, data) in installed_payload_binaries() {
-        write_file_retry(&opts.dir.join(filename), data)?;
-    }
-    write_file_retry(&nilesoft_dir.join("shell.nss"), PAYLOAD_NILESOFT_SHELL)?;
-    write_file_retry(&nilesoft_dir.join("theme.nss"), PAYLOAD_NILESOFT_THEME)?;
-    write_file_retry(&nilesoft_dir.join("modify.nss"), PAYLOAD_NILESOFT_MODIFY)?;
-    write_file_retry(&nilesoft_dir.join("archive.nss"), PAYLOAD_NILESOFT_ARCHIVE)?;
-    write_file_retry(&opts.dir.join("使用说明.md"), PAYLOAD_GUIDE_MD.as_bytes())?;
-    write_file_retry(&opts.dir.join("恢复原生任务栏.cmd"), RESTORE_CMD.as_bytes())?;
-    write_file_retry(
-        &opts.dir.join(macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME),
-        macdock_ipc::ifeo::generate_offline_recovery_reg().as_bytes(),
-    )?;
-
-    // Copy self as Uninstall.exe inside the install directory
+    let offline_reg = macdock_ipc::ifeo::generate_offline_recovery_reg();
     let uninst_dst = opts.dir.join("Uninstall.exe");
     let mut uninst_bytes = 0usize;
-    if let Ok(cur_exe) = std::env::current_exe() {
+    let self_copy_bytes: Option<Vec<u8>> = if let Ok(cur_exe) = std::env::current_exe() {
         let same_file = fs::canonicalize(&cur_exe).ok() == fs::canonicalize(&uninst_dst).ok();
         if !same_file {
-            let self_bytes = fs::read(&cur_exe)
+            let bytes = fs::read(&cur_exe)
                 .map_err(|e| format!("读取安装程序自身失败 {}: {e}", cur_exe.display()))?;
-            write_file_retry(&uninst_dst, &self_bytes)?;
-            uninst_bytes = self_bytes.len();
-        } else if let Ok(meta) = fs::metadata(&uninst_dst) {
-            uninst_bytes = meta.len() as usize;
+            uninst_bytes = bytes.len();
+            Some(bytes)
+        } else {
+            if let Ok(meta) = fs::metadata(&uninst_dst) {
+                uninst_bytes = meta.len() as usize;
+            }
+            None
         }
-    }
+    } else {
+        None
+    };
+
+    let payload_paths: Vec<(PathBuf, &[u8])> = {
+        let mut list: Vec<(PathBuf, &[u8])> = installed_payload_binaries()
+            .into_iter()
+            .map(|(filename, data)| (opts.dir.join(filename), data))
+            .collect();
+        list.push((nilesoft_dir.join("shell.nss"), PAYLOAD_NILESOFT_SHELL));
+        list.push((nilesoft_dir.join("theme.nss"), PAYLOAD_NILESOFT_THEME));
+        list.push((nilesoft_dir.join("modify.nss"), PAYLOAD_NILESOFT_MODIFY));
+        list.push((nilesoft_dir.join("archive.nss"), PAYLOAD_NILESOFT_ARCHIVE));
+        list.push((opts.dir.join("使用说明.md"), PAYLOAD_GUIDE_MD.as_bytes()));
+        list.push((opts.dir.join("恢复原生任务栏.cmd"), RESTORE_CMD.as_bytes()));
+        list.push((
+            opts.dir.join(macdock_ipc::ifeo::OFFLINE_RECOVERY_REG_FILENAME),
+            offline_reg.as_bytes(),
+        ));
+        if let Some(ref self_bytes) = self_copy_bytes {
+            list.push((uninst_dst.clone(), self_bytes.as_slice()));
+        }
+        list
+    };
+    let file_refs: Vec<(&Path, &[u8])> = payload_paths
+        .iter()
+        .map(|(p, b)| (p.as_path(), *b))
+        .collect();
+    commit_install_files(&file_refs)?;
+
     if uninst_bytes == 0 {
         uninst_bytes = fs::metadata(&uninst_dst)
             .map(|m| m.len() as usize)
@@ -2237,7 +2464,7 @@ fn run_gui() -> (i32, Option<SelfDeletePlan>) {
         let cls = w!("MacDockSetupWindow");
         let hicon_sm = LoadImageW(
             hinst,
-            PCWSTR(1usize as *const u16),
+            make_int_resource(1),
             IMAGE_ICON,
             32,
             32,
@@ -2309,7 +2536,7 @@ fn run_gui() -> (i32, Option<SelfDeletePlan>) {
         let ic_sz = s_px(48, dpi);
         let icon_big = LoadImageW(
             hinst,
-            PCWSTR(1usize as *const u16),
+            make_int_resource(1),
             IMAGE_ICON,
             ic_sz,
             ic_sz,
@@ -3197,5 +3424,108 @@ mod tests {
         assert!(cmd.contains("if not exist \"C:\\Program Files (x86)\\MacDock\\Uninstall.exe\""));
         assert!(cmd.contains("exit /B 0"));
         assert!(!cmd.contains("rmdir /S"));
+    }
+
+    #[test]
+    fn transactional_install_rolls_back_on_staging_or_mid_commit_failure() {
+        let dir = std::env::temp_dir().join(format!("macdock_tx_rollback_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let f1 = dir.join("MacDock.exe");
+        let f2 = dir.join("MacTaskMgr.exe");
+        let f3 = dir.join("MacExplorer.exe");
+        fs::write(&f1, b"v1-dock").unwrap();
+        fs::write(&f2, b"v1-taskmgr").unwrap();
+
+        // 1. Staging failure (e.g. disk full on 3rd file): zero live files touched, zero .tmp left
+        let files: [(&Path, &[u8]); 3] = [
+            (&f1, b"v2-dock"),
+            (&f2, b"v2-taskmgr"),
+            (&f3, b"v2-explorer"),
+        ];
+        let err = commit_install_files_with(
+            &files,
+            |target, tmp, data| {
+                if target == f3 {
+                    return Err("simulated disk full".to_string());
+                }
+                fs::write(tmp, data).map_err(|e| e.to_string())
+            },
+            |from, to| fs::rename(from, to),
+        )
+        .unwrap_err();
+        assert!(err.contains("disk full"));
+        assert_eq!(fs::read(&f1).unwrap(), b"v1-dock");
+        assert_eq!(fs::read(&f2).unwrap(), b"v1-taskmgr");
+        assert!(!f3.exists());
+        let leftover: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftover.len(), 2);
+
+        // 2. Mid-commit failure on 3rd file: f1 & f2 restored to exact v1 bytes, f3 absent, no .tmp/.old left
+        let err2 = commit_install_files_with(
+            &files,
+            |_target, tmp, data| fs::write(tmp, data).map_err(|e| e.to_string()),
+            |from, to| {
+                if to == f3 {
+                    return Err(std::io::Error::new(ErrorKind::PermissionDenied, "simulated lock"));
+                }
+                fs::rename(from, to)
+            },
+        )
+        .unwrap_err();
+        assert!(err2.contains("simulated lock"));
+        assert_eq!(fs::read(&f1).unwrap(), b"v1-dock");
+        assert_eq!(fs::read(&f2).unwrap(), b"v1-taskmgr");
+        assert!(!f3.exists());
+        let leftover2: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftover2.len(), 2);
+
+        // 3. Clean upgrade-in-place commit succeeds and leaves zero .tmp/.old artifacts
+        commit_install_files_with(
+            &files,
+            |_target, tmp, data| fs::write(tmp, data).map_err(|e| e.to_string()),
+            |from, to| fs::rename(from, to),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&f1).unwrap(), b"v2-dock");
+        assert_eq!(fs::read(&f2).unwrap(), b"v2-taskmgr");
+        assert_eq!(fs::read(&f3).unwrap(), b"v2-explorer");
+        let leftover3: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftover3.len(), 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_reg_utf16_bytes_handles_nul_termination_odd_length_and_empty() {
+        // Normal NUL-terminated UTF-16LE string
+        let mut valid = Vec::new();
+        for u in "C:\\Apps\\MacDock".encode_utf16().chain(std::iter::once(0u16)) {
+            valid.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_reg_utf16_bytes(&valid), Some(r"C:\Apps\MacDock".to_string()));
+
+        // Odd trailing byte (corrupt registry length) does not panic or inject garbage
+        let mut odd = valid.clone();
+        odd.push(0xFF);
+        assert_eq!(decode_reg_utf16_bytes(&odd), Some(r"C:\Apps\MacDock".to_string()));
+
+        // Empty / whitespace-only / single byte -> None
+        assert_eq!(decode_reg_utf16_bytes(&[0x41]), None);
+        assert_eq!(decode_reg_utf16_bytes(&[0x00, 0x00]), None);
+        assert_eq!(decode_reg_utf16_bytes(&[0x20, 0x00, 0x00, 0x00]), None);
     }
 }

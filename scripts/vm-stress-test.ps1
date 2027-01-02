@@ -91,24 +91,24 @@ function Add-Sample([string]$Phase, [string]$Label, [string]$App, $M) {
 Write-Host "=== Preparing Clean Install for Stress Suite ==="
 Stop-SuiteProcesses
 $LocalSetup = Join-Path $env:TEMP "MacDock-Setup-Stress.exe"
-$SetupSrc = Get-ChildItem -LiteralPath $DistDir -Filter "MacDock-Setup-v*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$SetupSrc = Get-ChildItem -LiteralPath $DistDir -Filter "MacDock-Setup-v*.exe" -ErrorAction Stop | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 $SetupSrcPath = if ($SetupSrc) { $SetupSrc.FullName } else { Join-Path $DistDir "MacDock-Setup-v1.0.0-beta.1.exe" }
-Copy-Item -LiteralPath $SetupSrcPath -Destination $LocalSetup -Force
+Copy-Item -LiteralPath $SetupSrcPath -Destination $LocalSetup -Force -ErrorAction Stop
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\MacDock"
 $instExe = Join-Path $InstallDir "MacDock.exe"
 $instExp = Join-Path $InstallDir "MacExplorer.exe"
 $instTm  = Join-Path $InstallDir "MacTaskMgr.exe"
 $instUni = Join-Path $InstallDir "Uninstall.exe"
 
-Start-Process -FilePath $LocalSetup -ArgumentList @("--install", "--silent", "--no-launch") -Wait
-if (-not (Test-Path $instExe)) {
-    Write-Host "[FATAL] Install failed before stress test!" -ForegroundColor Red
+$instProc = Start-Process -FilePath $LocalSetup -ArgumentList @("--install", "--silent", "--no-launch") -Wait -PassThru
+if ($instProc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $instExe)) {
+    Write-Host "[FATAL] Install failed before stress test! (exit=$($instProc.ExitCode))" -ForegroundColor Red
     exit 1
 }
 
 # Clear boot_guard.json so clean stress starts are never affected
 $appData = Join-Path $env:APPDATA "WinBarA"
-if (Test-Path (Join-Path $appData "boot_guard.json")) { Remove-Item (Join-Path $appData "boot_guard.json") -Force }
+if (Test-Path -LiteralPath (Join-Path $appData "boot_guard.json")) { Remove-Item -LiteralPath (Join-Path $appData "boot_guard.json") -Force }
 
 # ============================================================================
 # PHASE 1: MacDock 72-Window Churn & GDI/USER/Handle/Memory Leak Soak
@@ -167,7 +167,7 @@ $StressRoot = "C:\MacDockStressData"
 $TenKDir    = Join-Path $StressRoot "TenKDir"
 $ImgDir     = Join-Path $StressRoot "Images200"
 $RecDir     = Join-Path $StressRoot "ToRecycle"
-if (Test-Path $StressRoot) { Remove-Item -LiteralPath $StressRoot -Recurse -Force -ErrorAction SilentlyContinue }
+if (Test-Path -LiteralPath $StressRoot) { Remove-Item -LiteralPath $StressRoot -Recurse -Force -ErrorAction SilentlyContinue }
 New-Item -ItemType Directory -Path $TenKDir, $ImgDir, $RecDir -Force | Out-Null
 
 $genSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -319,12 +319,12 @@ Add-Check "P4-Combo" "All 3 apps survive 30s concurrent window/process/IPC storm
 
 # Cleanup & restore pristine VM state
 Stop-SuiteProcesses
-Start-Process -FilePath $instUni -ArgumentList @("--uninstall", "--silent") -Wait
+$uniProc = Start-Process -FilePath $instUni -ArgumentList @("--uninstall", "--silent") -Wait -PassThru
 Start-Sleep -Seconds 4
 Remove-Item -LiteralPath $StressRoot -Recurse -Force -ErrorAction SilentlyContinue
 Clear-RecycleBin -Force -ErrorAction SilentlyContinue
 $tbFinal = [Win32StressProbe]::IsWindowVisible([Win32StressProbe]::FindWindow("Shell_TrayWnd", $null))
-Add-Check "P4-Cleanup" "Post-stress silent uninstall restores native taskbar cleanly" ($tbFinal -eq $true) "taskbarVisible=$tbFinal"
+Add-Check "P4-Cleanup" "Post-stress silent uninstall restores native taskbar cleanly" ($uniProc.ExitCode -eq 0 -and $tbFinal -eq $true) "exit=$($uniProc.ExitCode) taskbarVisible=$tbFinal"
 
 # ============================================================================
 # Write Stress & Leak Report (UTF-8 without BOM)
@@ -358,6 +358,9 @@ foreach ($s in $Samples) {
     [void]$sb.AppendLine("| $($s.Phase) | $($s.Label) | $($s.App) | $($s.Alive) | $($s.WsMB) | $($s.PrivMB) | $($s.Handles) | $($s.Gdi) | $($s.User) | $($s.CpuSec) | $($s.Threads) |")
 }
 
+if (-not (Test-Path -LiteralPath $ReportDir)) {
+    New-Item -ItemType Directory -Path $ReportDir -Force | Out-Null
+}
 $outPath = Join-Path $ReportDir "stress-test-report.md"
 [System.IO.File]::WriteAllText($outPath, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "`nDONE: $PassN / $($Checks.Count) PASSED, $FailN FAILED (${DurS}s) -> $outPath"
