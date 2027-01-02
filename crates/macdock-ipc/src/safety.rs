@@ -118,14 +118,14 @@ impl BootGuard {
         parse_timestamps_json(&raw)
     }
 
-    fn save_timestamps(&self, stamps: &[u64]) {
+    fn save_timestamps(&self, stamps: &[u64]) -> std::io::Result<()> {
         let body = serde_json::json!({
             "version": 1,
             "unclean_starts": stamps,
         });
-        if let Ok(text) = serde_json::to_string_pretty(&body) {
-            let _ = crate::restore::write_file_atomic_no_reparse(&self.path, text.as_bytes());
-        }
+        let text = serde_json::to_string_pretty(&body)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        crate::restore::write_file_atomic_no_reparse(&self.path, text.as_bytes())
     }
 
     /// Record a startup attempt. Returns `CrashLoopRollback` if `>= max_failures` unclean startups
@@ -134,26 +134,47 @@ impl BootGuard {
         self.record_startup_at(Self::now_secs())
     }
 
+    /// Like [`BootGuard::record_startup_at`], but propagates atomic persistence errors to the caller.
+    pub fn try_record_startup_at(&mut self, now_secs: u64) -> std::io::Result<BootDecision> {
+        let _lock = crate::restore::FileLock::acquire(&self.path);
+        let existing = self.load_timestamps();
+        let (next_stamps, decision) =
+            update_unclean_timestamps(existing, now_secs, self.window_secs, self.max_failures);
+        self.save_timestamps(&next_stamps)?;
+        if matches!(decision, BootDecision::CrashLoopRollback { .. }) {
+            self.marked_healthy = true;
+        }
+        Ok(decision)
+    }
+
     pub fn record_startup_at(&mut self, now_secs: u64) -> BootDecision {
         let _lock = crate::restore::FileLock::acquire(&self.path);
         let existing = self.load_timestamps();
         let (next_stamps, decision) =
             update_unclean_timestamps(existing, now_secs, self.window_secs, self.max_failures);
-        self.save_timestamps(&next_stamps);
-        if matches!(decision, BootDecision::CrashLoopRollback { .. }) {
+        let saved = self.save_timestamps(&next_stamps).is_ok();
+        if saved && matches!(decision, BootDecision::CrashLoopRollback { .. }) {
             self.marked_healthy = true;
         }
         decision
     }
 
+    /// Clears the unclean-startup counter on disk and propagates any atomic-write I/O error.
+    /// Does NOT latch `marked_healthy` on failure so a subsequent call (e.g. at clean shutdown)
+    /// can retry cleanly.
+    pub fn try_mark_healthy(&mut self) -> std::io::Result<()> {
+        if !self.marked_healthy {
+            let _lock = crate::restore::FileLock::acquire(&self.path);
+            self.save_timestamps(&[])?;
+            self.marked_healthy = true;
+        }
+        Ok(())
+    }
+
     /// Call once the app has run stably for several seconds (or right before clean shutdown)
     /// to clear the unclean-startup counter.
     pub fn mark_healthy(&mut self) {
-        if !self.marked_healthy {
-            let _lock = crate::restore::FileLock::acquire(&self.path);
-            self.marked_healthy = true;
-            self.save_timestamps(&[]);
-        }
+        let _ = self.try_mark_healthy();
     }
 }
 
@@ -269,5 +290,26 @@ mod tests {
         assert_eq!(rollbacks, 1, "exactly one of 3 concurrent unclean starts must trigger rollback");
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn boot_guard_try_methods_propagate_errors_and_do_not_latch_marked_healthy_on_failure() {
+        // Pointing boot_guard.json at a directory causes atomic rename to fail cleanly.
+        let dir = std::env::temp_dir().join(format!(
+            "macdock_boot_guard_err_dir_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut g = BootGuard::with_limits(dir.clone(), 60, 3);
+        assert!(g.try_record_startup_at(1000).is_err());
+        assert!(g.try_mark_healthy().is_err());
+        assert!(
+            !g.marked_healthy,
+            "failed mark_healthy must not latch marked_healthy=true"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, Interface, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, COLORREF, HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
-    RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
+    RECT, S_FALSE, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetStockObject, InvalidateRect,
@@ -40,7 +40,9 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
     COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
@@ -375,6 +377,40 @@ fn has_cmd_metacharacters(s: &str) -> bool {
     })
 }
 
+/// Hardens process-wide DLL search order against Downloads-folder DLL sideloading /
+/// Administrator LPE before any Shell, Common Controls, or COM delay-loaded DLL is resolved.
+fn harden_dll_search_order() {
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = SetDllDirectoryW(w!(""));
+    }
+}
+
+/// Returns `true` iff a Win32 `ShellExecuteW` `HINSTANCE` return value indicates success (`> 32`).
+#[inline]
+fn shell_execute_succeeded(res: isize) -> bool {
+    res > 32
+}
+
+/// Chooses a safe working directory for child processes (preferring `System32`, falling back to
+/// `%TEMP%`) so elevated installer/uninstaller subprocesses never inherit an untrusted CWD such
+/// as `C:\Users\<user>\Downloads`.
+fn select_safe_working_dir(system_dir: Option<&Path>, temp_dir: &Path) -> PathBuf {
+    if let Some(sys) = system_dir {
+        let raw = sys.to_string_lossy();
+        if !raw.trim().is_empty() && normalize_win_path_for_check(&raw).is_some() {
+            return sys.to_path_buf();
+        }
+    }
+    temp_dir.to_path_buf()
+}
+
+fn safe_system_working_dir() -> PathBuf {
+    let sys_dir = known_folder(&FOLDERID_System);
+    let temp_dir = std::env::temp_dir();
+    select_safe_working_dir(sys_dir.as_deref(), &temp_dir)
+}
+
 fn system_cmd_exe() -> PathBuf {
     known_folder(&FOLDERID_System)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"))
@@ -390,18 +426,20 @@ struct SelfDeletePlan {
 impl SelfDeletePlan {
     /// Spawns a detached, bounded-retry `cmd.exe` self-delete helper right before process exit.
     ///
-    /// Moving our working directory to `%TEMP%` first ensures this process does not hold an open
-    /// directory handle on `install_dir` that would prevent `rmdir` from removing the empty folder.
+    /// Moving our working directory to `System32` (falling back to `%TEMP%`) first ensures this
+    /// process does not hold an open directory handle on `install_dir` that would prevent `rmdir`
+    /// from removing the empty folder, and avoids inheriting an untrusted CWD like `Downloads\`.
     fn execute(self) {
         if ensure_path_chain_no_reparse(&self.install_dir).is_err()
             || ensure_not_reparse_point(&self.uninst).is_err()
         {
             return;
         }
-        let _ = std::env::set_current_dir(std::env::temp_dir());
+        let work_dir = safe_system_working_dir();
+        let _ = std::env::set_current_dir(&work_dir);
         if let Ok(raw) = build_self_delete_cmd_arg(&self.uninst, &self.install_dir) {
             let _ = Command::new(system_cmd_exe())
-                .current_dir(std::env::temp_dir())
+                .current_dir(&work_dir)
                 .raw_arg(raw)
                 .creation_flags(CREATE_NO_WINDOW.0)
                 .spawn();
@@ -1988,7 +2026,7 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
             let op = to_wide("open");
             let file = to_wide(&exe_dst.to_string_lossy());
             let dir = to_wide(&opts.dir.to_string_lossy());
-            let _ = ShellExecuteW(
+            let res = ShellExecuteW(
                 HWND::default(),
                 PCWSTR(op.as_ptr()),
                 PCWSTR(file.as_ptr()),
@@ -1996,6 +2034,12 @@ fn perform_install(opts: &InstallOpts) -> Result<(), String> {
                 PCWSTR(dir.as_ptr()),
                 SW_SHOW,
             );
+            if !shell_execute_succeeded(res.0 as isize) {
+                return Err(format!(
+                    "安装已完成，但启动 MacDock 失败 (ShellExecuteW 返回码: {})",
+                    res.0 as isize
+                ));
+            }
         }
     }
 
@@ -2024,6 +2068,7 @@ fn perform_uninstall(
     {
         Some(exe) => Some(
             Command::new(exe)
+                .current_dir(safe_system_working_dir())
                 .arg("--restore")
                 .creation_flags(CREATE_NO_WINDOW.0)
                 .status(),
@@ -2993,6 +3038,9 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
 }
 
 fn main() {
+    // SECURITY (P0): Restrict DLL search order to System32 BEFORE any Shell, Common Controls,
+    // or COM initialization to prevent Administrator LPE from Downloads-folder DLL sideloading.
+    harden_dll_search_order();
     let (code, pending_self_delete) = {
         let _com = ComGuard::init_sta();
         let args: Vec<String> = std::env::args().collect();
@@ -3901,6 +3949,7 @@ mod tests {
     fn com_guard_uninitializes_only_on_s_ok_or_s_false_and_after_com_objects_drop() {
         use std::cell::RefCell;
         use std::rc::Rc;
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 
         assert!(com_init_should_uninitialize(S_OK));
         assert!(com_init_should_uninitialize(S_FALSE));
@@ -3964,6 +4013,38 @@ mod tests {
         assert_eq!(
             *drop_log.borrow(),
             vec!["IPersistFile", "IShellLinkW", "CoUninitialize"]
+        );
+    }
+
+    #[test]
+    fn shell_execute_succeeded_requires_greater_than_32() {
+        assert!(!shell_execute_succeeded(isize::MIN));
+        assert!(!shell_execute_succeeded(-1));
+        assert!(!shell_execute_succeeded(0));
+        assert!(!shell_execute_succeeded(2)); // ERROR_FILE_NOT_FOUND
+        assert!(!shell_execute_succeeded(5)); // SE_ERR_ACCESSDENIED
+        assert!(!shell_execute_succeeded(31)); // SE_ERR_NOASSOC
+        assert!(!shell_execute_succeeded(32)); // SE_ERR_DLLNOTFOUND (boundary)
+        assert!(shell_execute_succeeded(33));
+        assert!(shell_execute_succeeded(isize::MAX));
+    }
+
+    #[test]
+    fn select_safe_working_dir_prefers_system32_and_falls_back_to_temp() {
+        let sys = PathBuf::from(r"C:\Windows\System32");
+        let tmp = PathBuf::from(r"C:\Users\Alice\AppData\Local\Temp");
+
+        assert_eq!(select_safe_working_dir(Some(&sys), &tmp), sys);
+        assert_eq!(select_safe_working_dir(None, &tmp), tmp);
+        assert_eq!(select_safe_working_dir(Some(Path::new("")), &tmp), tmp);
+        assert_eq!(select_safe_working_dir(Some(Path::new("   ")), &tmp), tmp);
+        assert_eq!(
+            select_safe_working_dir(Some(Path::new(r"relative\dir")), &tmp),
+            tmp
+        );
+        assert_eq!(
+            select_safe_working_dir(Some(Path::new(r"\\attacker\share")), &tmp),
+            tmp
         );
     }
 }

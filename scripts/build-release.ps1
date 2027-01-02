@@ -76,8 +76,8 @@ try {
 
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "restore-taskbar.cmd") -Destination (Join-Path $ZipStageDir "恢复原生任务栏.cmd") -Force
         $IfeoRegOut = Join-Path $ZipStageDir "恢复原生任务管理器_IFEO.reg"
-        $regProc = Start-Process -FilePath (Join-Path $ZipStageDir "MacDock.exe") -ArgumentList @("--generate-ifeo-recovery", "`"$IfeoRegOut`"") -WindowStyle Hidden -Wait -PassThru
-        if ($regProc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $IfeoRegOut)) { throw "Failed to generate offline IFEO recovery .reg" }
+        $regProc = Start-Process -FilePath (Join-Path $ZipStageDir "MacDock.exe") -WorkingDirectory $ZipStageDir -ArgumentList @("--generate-ifeo-recovery", "`"$IfeoRegOut`"") -WindowStyle Hidden -Wait -PassThru
+        if ($null -eq $regProc -or $regProc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $IfeoRegOut)) { throw "Failed to generate offline IFEO recovery .reg" }
 
         Compress-Archive -LiteralPath $ZipStageDir -DestinationPath $PortableZip -CompressionLevel Optimal -Force
 
@@ -111,17 +111,17 @@ try {
             $SmokeDir = $SmokeStage.Path
             Copy-Item -LiteralPath (Join-Path $PortableDir "MacDock.exe") -Destination $SmokeDir -Force
             Copy-Item -LiteralPath (Join-Path $PortableDir "portable.flag") -Destination $SmokeDir -Force
-            $smokeProc = Start-Process -FilePath (Join-Path $SmokeDir "MacDock.exe") -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
-            if ($smokeProc.ExitCode -ne 0) { throw "MacDock portable smoke-test failed (exit=$($smokeProc.ExitCode))" }
+            $smokeProc = Start-Process -FilePath (Join-Path $SmokeDir "MacDock.exe") -WorkingDirectory $SmokeDir -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
+            if ($null -eq $smokeProc -or $smokeProc.ExitCode -ne 0) { throw "MacDock portable smoke-test failed (exit=$($smokeProc.ExitCode))" }
             if (-not (Test-Path -LiteralPath (Join-Path $SmokeDir "data\config.json"))) {
                 throw "Portable mode did not write config.json under local data\ directory"
             }
-            $shimProc = Start-Process -FilePath (Join-Path $PortableDir "macdock-ifeo-shim.exe") -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
-            if ($shimProc.ExitCode -ne 0) { throw "macdock-ifeo-shim smoke-test failed (exit=$($shimProc.ExitCode))" }
-            $tmProc = Start-Process -FilePath (Join-Path $PortableDir "MacTaskMgr.exe") -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
-            if ($tmProc.ExitCode -ne 0) { throw "MacTaskMgr smoke-test failed (exit=$($tmProc.ExitCode))" }
-            $exProc = Start-Process -FilePath (Join-Path $PortableDir "MacExplorer.exe") -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
-            if ($exProc.ExitCode -ne 0) { throw "MacExplorer smoke-test failed (exit=$($exProc.ExitCode))" }
+            $shimProc = Start-Process -FilePath (Join-Path $PortableDir "macdock-ifeo-shim.exe") -WorkingDirectory $PortableDir -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
+            if ($null -eq $shimProc -or $shimProc.ExitCode -ne 0) { throw "macdock-ifeo-shim smoke-test failed (exit=$($shimProc.ExitCode))" }
+            $tmProc = Start-Process -FilePath (Join-Path $PortableDir "MacTaskMgr.exe") -WorkingDirectory $PortableDir -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
+            if ($null -eq $tmProc -or $tmProc.ExitCode -ne 0) { throw "MacTaskMgr smoke-test failed (exit=$($tmProc.ExitCode))" }
+            $exProc = Start-Process -FilePath (Join-Path $PortableDir "MacExplorer.exe") -WorkingDirectory $PortableDir -ArgumentList "--smoke-test" -WindowStyle Hidden -Wait -PassThru
+            if ($null -eq $exProc -or $exProc.ExitCode -ne 0) { throw "MacExplorer smoke-test failed (exit=$($exProc.ExitCode))" }
             Write-Host "      All 4 binaries (MacDock/MacTaskMgr/MacExplorer/IFEO shim) smoke tests & data\config.json verified OK." -ForegroundColor DarkGreen
         } finally {
             Remove-MacDockStage -Stage $SmokeStage
