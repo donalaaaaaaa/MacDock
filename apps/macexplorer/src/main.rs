@@ -73,6 +73,8 @@ const WM_IPC_CMD: u32 = WM_APP + 1;
 const WM_FS_CHANGED: u32 = WM_APP + 2;
 const WM_ICON_HYDRATE: u32 = WM_APP + 3;
 const WM_BACKDROP_READY: u32 = WM_APP + 4;
+const WM_TAB_RELOAD_DONE: u32 = WM_APP + 5;
+const WM_ARCHIVE_DONE: u32 = WM_APP + 6;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_CONFIRM_RESET: usize = 1;
 const DANGER_CONFIRM_WINDOW: Duration = Duration::from_secs(3);
@@ -294,7 +296,118 @@ enum HitId {
     CtxAction(CtxCmd),
 }
 
+struct TabReloadPayload {
+    entries: Vec<FsEntry>,
+    recycle_entries: Vec<RecycleEntry>,
+    recycle_summary: (u64, u64),
+    archive_bytes: u64,
+    load_error: Option<String>,
+    drives: Option<Vec<DriveInfo>>,
+}
+
+struct TabReloadResult {
+    tab_id: u64,
+    gen: u64,
+    location: Location,
+    payload: TabReloadPayload,
+}
+
+enum ArchiveOpKind {
+    ExtractZip {
+        origin_tab_id: u64,
+        origin_loc: Location,
+        navigate_into: bool,
+    },
+    CompressToZip {
+        origin_tab_id: u64,
+        dest_dir: PathBuf,
+    },
+}
+
+struct ArchiveOpResult {
+    gen: u64,
+    kind: ArchiveOpKind,
+    result: Result<PathBuf, String>,
+}
+
+fn load_location_payload(loc: &Location, refresh_drives: bool) -> TabReloadPayload {
+    let drives = refresh_drives.then(enumerate_drives);
+    let mut entries = Vec::new();
+    let mut recycle_entries = Vec::new();
+    let mut recycle_summary = (0, 0);
+    let mut load_error = None;
+
+    match loc {
+        Location::ThisPc => {}
+        Location::RecycleBin => {
+            recycle_summary = query_recycle_bin_summary();
+            match enumerate_recycle_bin() {
+                Ok(list) => {
+                    entries = list
+                        .iter()
+                        .map(|re| {
+                            let ext_upper = if re.is_dir {
+                                String::new()
+                            } else {
+                                Path::new(&re.original_name)
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .map(|s| s.to_ascii_uppercase())
+                                    .unwrap_or_default()
+                            };
+                            let (icon_glyph, icon_accent, _) = classify_file(re.is_dir, &ext_upper);
+                            FsEntry {
+                                name: re.original_name.clone(),
+                                path: re.r_path.clone(),
+                                is_dir: re.is_dir,
+                                is_hidden: false,
+                                size: re.size,
+                                modified_filetime: re.deleted_filetime,
+                                modified_str: re.deleted_str.clone(),
+                                type_label: re.original_dir.clone(),
+                                icon_glyph,
+                                icon_accent,
+                            }
+                        })
+                        .collect();
+                    recycle_entries = list;
+                }
+                Err(e) => {
+                    load_error = Some(e);
+                }
+            }
+        }
+        Location::Dir(dir) => match enumerate_dir(dir) {
+            Ok(list) => entries = list,
+            Err(e) => load_error = Some(e),
+        },
+        Location::ZipArchive(zip) => match enumerate_zip_entries(zip) {
+            Ok(list) => entries = list,
+            Err(e) => load_error = Some(e),
+        },
+    }
+
+    let archive_bytes = if matches!(loc, Location::RecycleBin | Location::ZipArchive(_)) {
+        entries.iter().fold(0u64, |total, entry| total.saturating_add(entry.size))
+    } else {
+        0
+    };
+
+    TabReloadPayload {
+        entries,
+        recycle_entries,
+        recycle_summary,
+        archive_bytes,
+        load_error,
+        drives,
+    }
+}
+
 struct ExplorerTab {
+    id: u64,
+    reload_gen: Arc<AtomicU64>,
+    loading: bool,
+    pending_select_name: Option<String>,
     location: Location,
     history: Vec<Location>,
     history_idx: usize,
@@ -315,9 +428,13 @@ struct ExplorerTab {
 }
 
 impl ExplorerTab {
-    fn new(loc: Location, show_hidden: bool) -> Self {
+    fn new_unloaded(id: u64, loc: Location) -> Self {
         let is_recycle = matches!(loc, Location::RecycleBin);
-        let mut tab = Self {
+        Self {
+            id,
+            reload_gen: Arc::new(AtomicU64::new(0)),
+            loading: false,
+            pending_select_name: None,
             location: loc.clone(),
             history: vec![loc],
             history_idx: 0,
@@ -335,9 +452,17 @@ impl ExplorerTab {
             anchor_row: None,
             cursor_row: None,
             load_error: None,
-        };
-        tab.reload(show_hidden);
+        }
+    }
+
+    fn new_sync(id: u64, loc: Location, show_hidden: bool) -> Self {
+        let mut tab = Self::new_unloaded(id, loc);
+        tab.reload_sync(show_hidden);
         tab
+    }
+
+    fn invalidate_reload(&mut self) -> u64 {
+        self.reload_gen.fetch_add(1, AtomicOrdering::AcqRel) + 1
     }
 
     fn selection_key_for(&self, entry: &FsEntry) -> String {
@@ -389,84 +514,23 @@ impl ExplorerTab {
         })
     }
 
-    fn reload(&mut self, show_hidden: bool) {
-        self.load_error = None;
-        match &self.location {
-            Location::ThisPc => {
-                self.entries.clear();
-                self.recycle_entries.clear();
-                self.recycle_summary = (0, 0);
-                self.filtered.clear();
-            }
-            Location::RecycleBin => {
-                self.recycle_summary = query_recycle_bin_summary();
-                match enumerate_recycle_bin() {
-                    Ok(list) => {
-                        self.entries = list
-                            .iter()
-                            .map(|re| {
-                                let ext_upper = if re.is_dir {
-                                    String::new()
-                                } else {
-                                    Path::new(&re.original_name)
-                                        .extension()
-                                        .and_then(|s| s.to_str())
-                                        .map(|s| s.to_ascii_uppercase())
-                                        .unwrap_or_default()
-                                };
-                                let (icon_glyph, icon_accent, _) = classify_file(re.is_dir, &ext_upper);
-                                FsEntry {
-                                    name: re.original_name.clone(),
-                                    path: re.r_path.clone(),
-                                    is_dir: re.is_dir,
-                                    is_hidden: false,
-                                    size: re.size,
-                                    modified_filetime: re.deleted_filetime,
-                                    modified_str: re.deleted_str.clone(),
-                                    type_label: re.original_dir.clone(),
-                                    icon_glyph,
-                                    icon_accent,
-                                }
-                            })
-                            .collect();
-                        self.recycle_entries = list;
-                    }
-                    Err(e) => {
-                        self.entries.clear();
-                        self.recycle_entries.clear();
-                        self.load_error = Some(e);
-                    }
-                }
-            }
-            Location::Dir(dir) => {
-                self.recycle_entries.clear();
-                self.recycle_summary = (0, 0);
-                match enumerate_dir(dir) {
-                    Ok(list) => self.entries = list,
-                    Err(e) => {
-                        self.entries.clear();
-                        self.load_error = Some(e);
-                    }
-                }
-            }
-            Location::ZipArchive(zip) => {
-                self.recycle_entries.clear();
-                self.recycle_summary = (0, 0);
-                match enumerate_zip_entries(zip) {
-                    Ok(list) => self.entries = list,
-                    Err(e) => {
-                        self.entries.clear();
-                        self.load_error = Some(e);
-                    }
-                }
-            }
+    fn apply_payload(&mut self, payload: TabReloadPayload, show_hidden: bool) {
+        self.loading = false;
+        self.entries = payload.entries;
+        self.recycle_entries = payload.recycle_entries;
+        self.recycle_summary = payload.recycle_summary;
+        self.archive_bytes = payload.archive_bytes;
+        self.load_error = payload.load_error;
+        if let Some(name) = self.pending_select_name.take() {
+            self.selection_mut().clear();
+            self.selection_mut().insert(name);
         }
-        self.archive_bytes = if matches!(self.location, Location::RecycleBin | Location::ZipArchive(_)) {
-            self.entries.iter().fold(0u64, |total, entry| total.saturating_add(entry.size))
-        } else {
-            0
-        };
         self.rebuild_filter(show_hidden);
+    }
+
+    fn reload_sync(&mut self, show_hidden: bool) {
+        let payload = load_location_payload(&self.location, false);
+        self.apply_payload(payload, show_hidden);
     }
 
     fn rebuild_filter(&mut self, show_hidden: bool) {
@@ -497,7 +561,7 @@ impl ExplorerTab {
         }
     }
 
-    fn navigate(&mut self, loc: Location, show_hidden: bool, push_history: bool) {
+    fn prepare_navigate(&mut self, loc: Location, push_history: bool) {
         let was_recycle = matches!(self.location, Location::RecycleBin);
         let next_recycle = matches!(loc, Location::RecycleBin);
         if push_history && self.location != loc {
@@ -515,10 +579,11 @@ impl ExplorerTab {
         }
         self.search.clear();
         self.scroll_y = 0.0;
+        self.pending_select_name = None;
         self.selection_mut().clear();
         self.anchor_row = None;
         self.cursor_row = None;
-        self.reload(show_hidden);
+        self.load_error = None;
     }
 
     fn can_back(&self) -> bool {
@@ -529,22 +594,22 @@ impl ExplorerTab {
         self.history_idx + 1 < self.history.len()
     }
 
-    fn go_back(&mut self, show_hidden: bool) -> bool {
+    fn prepare_go_back(&mut self) -> bool {
         if self.can_back() {
             self.history_idx -= 1;
             let target = self.history[self.history_idx].clone();
-            self.navigate(target, show_hidden, false);
+            self.prepare_navigate(target, false);
             true
         } else {
             false
         }
     }
 
-    fn go_forward(&mut self, show_hidden: bool) -> bool {
+    fn prepare_go_forward(&mut self) -> bool {
         if self.can_forward() {
             self.history_idx += 1;
             let target = self.history[self.history_idx].clone();
-            self.navigate(target, show_hidden, false);
+            self.prepare_navigate(target, false);
             true
         } else {
             false
@@ -667,14 +732,28 @@ struct ExplorerApp {
     window_alive: Arc<AtomicBool>,
     backdrop_gen: Arc<AtomicU64>,
     pending_backdrop: PendingBackdrop,
+    next_tab_id: u64,
+    pending_reloads: Arc<Mutex<VecDeque<TabReloadResult>>>,
+    archive_gen: Arc<AtomicU64>,
+    pending_archive_ops: Arc<Mutex<VecDeque<ArchiveOpResult>>>,
 }
 
 impl Drop for ExplorerApp {
     fn drop(&mut self) {
         self.window_alive.store(false, AtomicOrdering::Release);
         self.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel);
+        self.archive_gen.fetch_add(1, AtomicOrdering::AcqRel);
+        for tab in &mut self.tabs {
+            tab.invalidate_reload();
+        }
         if let Ok(mut g) = self.pending_backdrop.lock() {
             *g = None;
+        }
+        if let Ok(mut q) = self.pending_reloads.lock() {
+            q.clear();
+        }
+        if let Ok(mut q) = self.pending_archive_ops.lock() {
+            q.clear();
         }
     }
 }
@@ -740,6 +819,23 @@ fn should_accept_backdrop(
         && (ready_dpi - current_dpi).abs() < 0.01
 }
 
+/// Gate background directory/archive/recycle-bin reload results by standby state, generation token,
+/// and target location so stale worker completions never overwrite a newer navigation or tab state.
+fn should_accept_tab_reload(
+    standby: bool,
+    ready_gen: u64,
+    current_gen: u64,
+    ready_loc: &Location,
+    current_loc: &Location,
+) -> bool {
+    !standby && ready_gen == current_gen && ready_loc == current_loc
+}
+
+/// Gate background ZIP extract/compress completions by standby state and generation token.
+fn should_accept_archive_op(standby: bool, ready_gen: u64, current_gen: u64) -> bool {
+    !standby && ready_gen == current_gen
+}
+
 fn is_valid_drop_dir_paths(
     target_dir: &Path,
     current_dir: Option<&Path>,
@@ -776,7 +872,7 @@ impl ExplorerApp {
             let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             let places = quick_places();
             let drives = enumerate_drives();
-            let first_tab = ExplorerTab::new(initial_loc, false);
+            let first_tab = ExplorerTab::new_sync(1, initial_loc, false);
             if com_ok {
                 unsafe {
                     CoUninitialize();
@@ -825,7 +921,7 @@ impl ExplorerApp {
             (
                 quick_places(),
                 enumerate_drives(),
-                ExplorerTab::new(Location::ThisPc, false),
+                ExplorerTab::new_sync(1, Location::ThisPc, false),
             )
         });
 
@@ -879,6 +975,10 @@ impl ExplorerApp {
             window_alive,
             backdrop_gen,
             pending_backdrop: Arc::new(Mutex::new(None)),
+            next_tab_id: 2,
+            pending_reloads: Arc::new(Mutex::new(VecDeque::new())),
+            archive_gen: Arc::new(AtomicU64::new(0)),
+            pending_archive_ops: Arc::new(Mutex::new(VecDeque::new())),
         };
         if !start_standby {
             app.ensure_backdrop(true);
@@ -1058,19 +1158,223 @@ impl ExplorerApp {
         self.sync_watcher();
     }
 
+    fn alloc_tab_id(&mut self) -> u64 {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.wrapping_add(1).max(1);
+        id
+    }
+
+    /// Start loading `self.tabs[tab_idx]` off the UI thread with generation-ID cancellation.
+    /// In `smoke_only` mode (no Win32 message loop), executes synchronously.
+    fn start_tab_reload(&mut self, tab_idx: usize, clear_existing: bool, refresh_drives: bool) {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else { return };
+        let my_gen = tab.invalidate_reload();
+        let loc = tab.location.clone();
+        let tab_id = tab.id;
+
+        if clear_existing {
+            tab.entries.clear();
+            tab.recycle_entries.clear();
+            tab.recycle_summary = (0, 0);
+            tab.filtered.clear();
+            tab.archive_bytes = 0;
+            tab.load_error = None;
+        }
+
+        if self.smoke_only || (matches!(loc, Location::ThisPc) && !refresh_drives) {
+            let payload = load_location_payload(&loc, refresh_drives);
+            if let Some(drives) = payload.drives.as_ref() {
+                self.drives = drives.clone();
+            }
+            let show_hidden = self.show_hidden;
+            if let Some(tab) = self.tabs.get_mut(tab_idx) {
+                tab.apply_payload(payload, show_hidden);
+            }
+            return;
+        }
+
+        if clear_existing {
+            tab.loading = true;
+        }
+        let gen_arc = tab.reload_gen.clone();
+        let alive = self.window_alive.clone();
+        let queue = self.pending_reloads.clone();
+        let raw_hwnd = self.hwnd.0 as isize;
+
+        let _ = std::thread::Builder::new()
+            .name("macexplorer-reload".into())
+            .spawn(move || {
+                if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
+                    return;
+                }
+                let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+                let payload = load_location_payload(&loc, refresh_drives);
+                if com_ok {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+                if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
+                    return;
+                }
+                if let Ok(mut q) = queue.lock() {
+                    if gen_arc.load(AtomicOrdering::Acquire) == my_gen {
+                        q.push_back(TabReloadResult {
+                            tab_id,
+                            gen: my_gen,
+                            location: loc,
+                            payload,
+                        });
+                    }
+                }
+                if gen_arc.load(AtomicOrdering::Acquire) == my_gen && alive.load(AtomicOrdering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_TAB_RELOAD_DONE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
+    }
+
+    fn apply_ready_reloads(&mut self) -> bool {
+        let ready: Vec<TabReloadResult> = self
+            .pending_reloads
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        if ready.is_empty() {
+            return false;
+        }
+        let mut applied_active = false;
+        let show_hidden = self.show_hidden;
+        for item in ready {
+            let Some(tab_idx) = self.tabs.iter().position(|t| t.id == item.tab_id) else {
+                continue;
+            };
+            let current_gen = self.tabs[tab_idx].reload_gen.load(AtomicOrdering::Acquire);
+            if !should_accept_tab_reload(
+                self.standby,
+                item.gen,
+                current_gen,
+                &item.location,
+                &self.tabs[tab_idx].location,
+            ) {
+                continue;
+            }
+            let mut payload = item.payload;
+            if let Some(drives) = payload.drives.take() {
+                self.drives = drives;
+            }
+            self.tabs[tab_idx].apply_payload(payload, show_hidden);
+            if tab_idx == self.active_tab {
+                applied_active = true;
+            }
+        }
+        applied_active
+    }
+
+    fn apply_ready_archive_ops(&mut self) -> bool {
+        let ready: Vec<ArchiveOpResult> = self
+            .pending_archive_ops
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        if ready.is_empty() {
+            return false;
+        }
+        let current_gen = self.archive_gen.load(AtomicOrdering::Acquire);
+        let mut changed = false;
+        for item in ready {
+            if !should_accept_archive_op(self.standby, item.gen, current_gen) {
+                continue;
+            }
+            changed = true;
+            match (item.kind, item.result) {
+                (
+                    ArchiveOpKind::ExtractZip {
+                        origin_tab_id,
+                        origin_loc,
+                        navigate_into,
+                    },
+                    Ok(dest_dir),
+                ) => {
+                    let folder_name = dest_dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("解压文件")
+                        .to_string();
+                    let still_on_origin = self.tab().id == origin_tab_id && self.tab().location == origin_loc;
+                    if navigate_into && still_on_origin {
+                        self.navigate_current(Location::Dir(dest_dir));
+                        self.set_status(format!("已解压并打开「{folder_name}」"));
+                    } else {
+                        if let Some(parent) = dest_dir.parent() {
+                            if matches!(&self.tab().location, Location::Dir(cur) if cur == parent) {
+                                self.tab_mut().pending_select_name = Some(folder_name.clone());
+                                self.refresh_current_on_fs_change();
+                            }
+                        }
+                        self.set_status(format!("已解压至「{folder_name}」"));
+                    }
+                }
+                (
+                    ArchiveOpKind::CompressToZip {
+                        origin_tab_id,
+                        dest_dir,
+                    },
+                    Ok(archive_path),
+                ) => {
+                    let archive_name = archive_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("归档.zip")
+                        .to_string();
+                    if self.tab().id == origin_tab_id
+                        && matches!(&self.tab().location, Location::Dir(cur) if cur == &dest_dir)
+                    {
+                        self.tab_mut().pending_select_name = Some(archive_name.clone());
+                        self.refresh_current_on_fs_change();
+                    }
+                    self.set_status(format!("已创建压缩包「{archive_name}」"));
+                }
+                (_, Err(e)) => {
+                    self.set_status(e);
+                }
+            }
+        }
+        changed
+    }
+
     fn open_new_tab(&mut self, loc: Location) {
-        self.tabs.push(ExplorerTab::new(loc, self.show_hidden));
+        let id = self.alloc_tab_id();
+        let refresh_drives = matches!(loc, Location::ThisPc);
+        self.tabs.push(ExplorerTab::new_unloaded(id, loc));
         self.active_tab = self.tabs.len() - 1;
+        self.start_tab_reload(self.active_tab, true, refresh_drives);
         self.location_changed();
     }
 
     fn enter_standby(&mut self) {
         self.standby = true;
         self.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel);
+        self.archive_gen.fetch_add(1, AtomicOrdering::AcqRel);
+        for tab in &mut self.tabs {
+            tab.invalidate_reload();
+        }
         if let Ok(mut g) = self.pending_backdrop.lock() {
             *g = None;
         }
+        if let Ok(mut q) = self.pending_reloads.lock() {
+            q.clear();
+            q.shrink_to_fit();
+        }
+        if let Ok(mut q) = self.pending_archive_ops.lock() {
+            q.clear();
+            q.shrink_to_fit();
+        }
         self.cancel_mouse_capture(true);
+        self.drag_state = None;
+        self.drag_drop_target = None;
+        self.dragging_scrollbar = None;
         self.hover_hit = None;
         self.hover_row = None;
         self.tracking_mouse = false;
@@ -1081,13 +1385,24 @@ impl ExplorerApp {
         self.disarm_confirm();
         self.watcher = None;
         self.viewport.set_scroll(0.0);
-        self.tabs = vec![ExplorerTab::new(Location::ThisPc, self.show_hidden)];
+        self.drives.clear();
+        self.drives.shrink_to_fit();
+        self.hit_spots.clear();
+        self.hit_spots.shrink_to_fit();
+        self.current_crumbs.clear();
+        self.current_crumbs.shrink_to_fit();
+        let placeholder_id = self.alloc_tab_id();
+        self.tabs = vec![ExplorerTab::new_unloaded(placeholder_id, Location::ThisPc)];
+        self.tabs.shrink_to_fit();
         self.active_tab = 0;
         self.backdrop = None;
         self.backdrop_mon = 0;
+        self.backdrop_dpi = 0.0;
         self.shell_icons.clear_for_standby();
         self.text.trim_to(0);
         self.surface.clear_texture_cache();
+        // Shrink DXGI swapchain backbuffers to 1x1 while hidden to minimize standby VRAM.
+        let _ = self.surface.resize(1, 1);
         // Defer ShowWindow(SW_HIDE) until after APP.borrow_mut() is released.
         self.pending_visibility = Some(PendingVisibility::Hide);
         macdock_glass::gpu::trim_gpu();
@@ -1111,16 +1426,17 @@ impl ExplorerApp {
         if unsafe { GetClientRect(self.hwnd, &mut rc) }.is_ok() {
             let w = (rc.right - rc.left).max(1) as u32;
             let h = (rc.bottom - rc.top).max(1) as u32;
-            if w != self.width || h != self.height {
-                self.width = w;
-                self.height = h;
-                let _ = self.surface.resize(w, h);
-            }
+            self.width = w;
+            self.height = h;
+        }
+        if self.surface.size() != (self.width, self.height) {
+            let _ = self.surface.resize(self.width.max(1), self.height.max(1));
         }
 
-        self.drives = enumerate_drives();
-        self.tabs = vec![ExplorerTab::new(loc, self.show_hidden)];
+        let tab_id = self.alloc_tab_id();
+        self.tabs = vec![ExplorerTab::new_unloaded(tab_id, loc)];
         self.active_tab = 0;
+        self.start_tab_reload(0, true, true);
         self.location_changed();
         self.ensure_backdrop(true);
     }
@@ -1137,7 +1453,8 @@ impl ExplorerApp {
             return;
         }
         if idx < self.tabs.len() {
-            self.tabs.remove(idx);
+            let mut removed = self.tabs.remove(idx);
+            removed.invalidate_reload();
             if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
             } else if idx < self.active_tab {
@@ -1148,31 +1465,46 @@ impl ExplorerApp {
     }
 
     fn navigate_current(&mut self, loc: Location) {
-        let show_hidden = self.show_hidden;
-        if matches!(loc, Location::ThisPc) {
-            self.drives = enumerate_drives();
-        }
-        self.tab_mut().navigate(loc, show_hidden, true);
+        let refresh_drives = matches!(loc, Location::ThisPc);
+        self.tab_mut().prepare_navigate(loc, true);
+        self.start_tab_reload(self.active_tab, true, refresh_drives);
         self.location_changed();
+    }
+
+    fn go_back_current(&mut self) -> bool {
+        if self.tab_mut().prepare_go_back() {
+            let refresh_drives = matches!(self.tab().location, Location::ThisPc);
+            self.start_tab_reload(self.active_tab, true, refresh_drives);
+            self.location_changed();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn go_forward_current(&mut self) -> bool {
+        if self.tab_mut().prepare_go_forward() {
+            let refresh_drives = matches!(self.tab().location, Location::ThisPc);
+            self.start_tab_reload(self.active_tab, true, refresh_drives);
+            self.location_changed();
+            true
+        } else {
+            false
+        }
     }
 
     fn refresh_current(&mut self) {
         self.cancel_drag();
-        let show_hidden = self.show_hidden;
-        self.drives = enumerate_drives();
-        self.tab_mut().reload(show_hidden);
         self.disarm_confirm();
+        self.start_tab_reload(self.active_tab, false, true);
         self.sync_watcher();
     }
 
     fn refresh_current_on_fs_change(&mut self) {
         self.cancel_drag();
         self.disarm_confirm();
-        let show_hidden = self.show_hidden;
-        if matches!(self.tab().location, Location::ThisPc) {
-            self.drives = enumerate_drives();
-        }
-        self.tab_mut().reload(show_hidden);
+        let refresh_drives = matches!(self.tab().location, Location::ThisPc);
+        self.start_tab_reload(self.active_tab, false, refresh_drives);
     }
 
     fn apply_search(&mut self) {
@@ -2896,7 +3228,9 @@ impl ExplorerApp {
 
         let total_rows = self.tab().filtered.len();
         if total_rows == 0 {
-            let empty_txt = if self.tab().search.is_empty() {
+            let empty_txt = if self.tab().loading {
+                "正在加载..."
+            } else if self.tab().search.is_empty() {
                 if in_recycle {
                     "回收站为空"
                 } else {
@@ -3221,7 +3555,9 @@ impl ExplorerApp {
         self.grid_metrics = metrics;
 
         if total_items == 0 {
-            let empty_txt = if self.tab().search.is_empty() {
+            let empty_txt = if self.tab().loading {
+                "正在加载..."
+            } else if self.tab().search.is_empty() {
                 if in_recycle {
                     "回收站为空"
                 } else {
@@ -3518,11 +3854,10 @@ impl ExplorerApp {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_string();
-                self.refresh_current();
-                self.tab_mut().selection_mut().clear();
                 if !new_name.is_empty() {
-                    self.tab_mut().selection_mut().insert(new_name.clone());
+                    self.tab_mut().pending_select_name = Some(new_name.clone());
                 }
+                self.refresh_current();
                 self.set_status(format!("已重命名为 {new_name}"));
             }
             Err(e) => self.set_status(e),
@@ -3540,9 +3875,8 @@ impl ExplorerApp {
                     .and_then(|s| s.to_str())
                     .unwrap_or("新建文件夹")
                     .to_string();
+                self.tab_mut().pending_select_name = Some(name.clone());
                 self.refresh_current();
-                self.tab_mut().selection_mut().clear();
-                self.tab_mut().selection_mut().insert(name.clone());
                 self.focus = InputFocus::Rename {
                     old_path: created,
                     buf: name,
@@ -3811,25 +4145,46 @@ impl ExplorerApp {
             self.set_status("请先选中单个 .zip 压缩包");
             return;
         };
-        match extract_zip_to_folder(&zip_path) {
-            Ok(dest_dir) => {
-                let folder_name = dest_dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("解压文件")
-                    .to_string();
-                if navigate_into {
-                    self.navigate_current(Location::Dir(dest_dir));
-                    self.set_status(format!("已解压并打开「{folder_name}」"));
-                } else {
-                    self.refresh_current_on_fs_change();
-                    self.tab_mut().selection_mut().clear();
-                    self.tab_mut().selection_mut().insert(folder_name.clone());
-                    self.set_status(format!("已解压至「{folder_name}」"));
+        let zip_name = zip_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("压缩包")
+            .to_string();
+        let my_gen = self.archive_gen.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+        let origin_tab_id = self.tab().id;
+        let origin_loc = self.tab().location.clone();
+        self.set_status(format!("正在解压「{zip_name}」..."));
+
+        let gen_arc = self.archive_gen.clone();
+        let alive = self.window_alive.clone();
+        let queue = self.pending_archive_ops.clone();
+        let raw_hwnd = self.hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("macexplorer-zip-extract".into())
+            .spawn(move || {
+                let result = extract_zip_to_folder(&zip_path);
+                if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
+                    return;
                 }
-            }
-            Err(e) => self.set_status(e),
-        }
+                if let Ok(mut q) = queue.lock() {
+                    if gen_arc.load(AtomicOrdering::Acquire) == my_gen {
+                        q.push_back(ArchiveOpResult {
+                            gen: my_gen,
+                            kind: ArchiveOpKind::ExtractZip {
+                                origin_tab_id,
+                                origin_loc,
+                                navigate_into,
+                            },
+                            result,
+                        });
+                    }
+                }
+                if gen_arc.load(AtomicOrdering::Acquire) == my_gen && alive.load(AtomicOrdering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_ARCHIVE_DONE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
     }
 
     fn action_compress_to_zip(&mut self) {
@@ -3846,20 +4201,39 @@ impl ExplorerApp {
             self.set_status("请先选中要压缩的文件或文件夹");
             return;
         }
-        match compress_paths_to_zip(&paths, &dest_dir) {
-            Ok(archive_path) => {
-                let archive_name = archive_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("归档.zip")
-                    .to_string();
-                self.refresh_current_on_fs_change();
-                self.tab_mut().selection_mut().clear();
-                self.tab_mut().selection_mut().insert(archive_name.clone());
-                self.set_status(format!("已创建压缩包「{archive_name}」"));
-            }
-            Err(e) => self.set_status(e),
-        }
+        let my_gen = self.archive_gen.fetch_add(1, AtomicOrdering::AcqRel) + 1;
+        let origin_tab_id = self.tab().id;
+        self.set_status(format!("正在压缩 {} 项为 ZIP...", paths.len()));
+
+        let gen_arc = self.archive_gen.clone();
+        let alive = self.window_alive.clone();
+        let queue = self.pending_archive_ops.clone();
+        let raw_hwnd = self.hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("macexplorer-zip-compress".into())
+            .spawn(move || {
+                let result = compress_paths_to_zip(&paths, &dest_dir);
+                if gen_arc.load(AtomicOrdering::Acquire) != my_gen || !alive.load(AtomicOrdering::Acquire) {
+                    return;
+                }
+                if let Ok(mut q) = queue.lock() {
+                    if gen_arc.load(AtomicOrdering::Acquire) == my_gen {
+                        q.push_back(ArchiveOpResult {
+                            gen: my_gen,
+                            kind: ArchiveOpKind::CompressToZip {
+                                origin_tab_id,
+                                dest_dir,
+                            },
+                            result,
+                        });
+                    }
+                }
+                if gen_arc.load(AtomicOrdering::Acquire) == my_gen && alive.load(AtomicOrdering::Acquire) {
+                    unsafe {
+                        let _ = PostMessageW(HWND(raw_hwnd as *mut _), WM_ARCHIVE_DONE, WPARAM(0), LPARAM(0));
+                    }
+                }
+            });
     }
 
     fn on_drop_files(&mut self, hdrop: HDROP) {
@@ -4143,16 +4517,10 @@ impl ExplorerApp {
                     }
                 }
                 HitId::NavBack => {
-                    let sh = self.show_hidden;
-                    if self.tab_mut().go_back(sh) {
-                        self.location_changed();
-                    }
+                    self.go_back_current();
                 }
                 HitId::NavForward => {
-                    let sh = self.show_hidden;
-                    if self.tab_mut().go_forward(sh) {
-                        self.location_changed();
-                    }
+                    self.go_forward_current();
                 }
                 HitId::NavUp => {
                     if let Some(parent) = self.tab().location.parent() {
@@ -4663,17 +5031,13 @@ impl ExplorerApp {
 
         if alt {
             if vk == VK_LEFT.0 {
-                let sh = self.show_hidden;
-                if self.tab_mut().go_back(sh) {
-                    self.location_changed();
+                if self.go_back_current() {
                     self.render();
                 }
                 return true;
             }
             if vk == VK_RIGHT.0 {
-                let sh = self.show_hidden;
-                if self.tab_mut().go_forward(sh) {
-                    self.location_changed();
+                if self.go_forward_current() {
                     self.render();
                 }
                 return true;
@@ -5045,16 +5409,27 @@ fn run_deferred_shell_op(hwnd: HWND, op: PendingShellOp) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wndproc_inner(hwnd, msg, wp, lp)
+    }))
+    .unwrap_or(LRESULT(0))
+}
+
+unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_CLOSE {
         let _ = DestroyWindow(hwnd);
         return LRESULT(0);
     }
     if msg == WM_DESTROY {
         APP.with(|cell| {
-            if let Ok(guard) = cell.try_borrow() {
-                if let Some(app) = guard.as_ref() {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(app) = guard.as_mut() {
                     app.window_alive.store(false, AtomicOrdering::Release);
                     app.backdrop_gen.fetch_add(1, AtomicOrdering::AcqRel);
+                    app.archive_gen.fetch_add(1, AtomicOrdering::AcqRel);
+                    for tab in &mut app.tabs {
+                        tab.invalidate_reload();
+                    }
                 }
             }
         });
@@ -5245,6 +5620,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_BACKDROP_READY => {
                 app.apply_ready_backdrop();
                 if !app.standby {
+                    app.render();
+                }
+            }
+            WM_TAB_RELOAD_DONE => {
+                if app.apply_ready_reloads() && !app.standby {
+                    app.render();
+                }
+            }
+            WM_ARCHIVE_DONE => {
+                if app.apply_ready_archive_ops() && !app.standby {
                     app.render();
                 }
             }
@@ -5547,7 +5932,7 @@ mod tests {
 
     #[test]
     fn selection_deferral_and_status_follow_the_current_view() {
-        let mut tab = ExplorerTab::new(Location::ThisPc, false);
+        let mut tab = ExplorerTab::new_unloaded(1, Location::ThisPc);
         tab.location = Location::Dir(PathBuf::from(r"C:\sample"));
         for name in ["one.txt", "two.txt"] {
             tab.entries.push(FsEntry {
@@ -5706,6 +6091,69 @@ mod tests {
         // Reject monitor or DPI mismatch
         assert!(!should_accept_backdrop(false, 2, 2, 101, 100, 1.5, 1.5));
         assert!(!should_accept_backdrop(false, 2, 2, 100, 100, 1.25, 1.5));
+    }
+
+    #[test]
+    fn generation_token_gates_reject_stale_reload_and_archive_results() {
+        let dir_a = Location::Dir(PathBuf::from(r"C:\Alpha"));
+        let dir_b = Location::Dir(PathBuf::from(r"C:\Beta"));
+
+        // Matching generation, location, and active state is accepted
+        assert!(should_accept_tab_reload(false, 3, 3, &dir_a, &dir_a));
+        // Standby rejects even matching generation & location
+        assert!(!should_accept_tab_reload(true, 3, 3, &dir_a, &dir_a));
+        // Stale generation (after navigation/refresh/standby bump) is rejected
+        assert!(!should_accept_tab_reload(false, 2, 3, &dir_a, &dir_a));
+        // Location mismatch is rejected
+        assert!(!should_accept_tab_reload(false, 3, 3, &dir_a, &dir_b));
+
+        // Archive completion gate
+        assert!(should_accept_archive_op(false, 5, 5));
+        assert!(!should_accept_archive_op(true, 5, 5));
+        assert!(!should_accept_archive_op(false, 4, 5));
+
+        // Tab invalidation bumps reload_gen monotonically and applies pending_select_name on fresh payload
+        let mut tab = ExplorerTab::new_unloaded(7, dir_a.clone());
+        let g1 = tab.invalidate_reload();
+        let g2 = tab.invalidate_reload();
+        assert_eq!(g1, 1);
+        assert_eq!(g2, 2);
+        assert!(!should_accept_tab_reload(
+            false,
+            g1,
+            tab.reload_gen.load(AtomicOrdering::Acquire),
+            &dir_a,
+            &tab.location
+        ));
+
+        tab.loading = true;
+        tab.pending_select_name = Some("archive.zip".to_string());
+        tab.apply_payload(
+            TabReloadPayload {
+                entries: vec![FsEntry {
+                    name: "archive.zip".into(),
+                    path: PathBuf::from(r"C:\Alpha\archive.zip"),
+                    is_dir: false,
+                    is_hidden: false,
+                    size: 1024,
+                    modified_filetime: 0,
+                    modified_str: String::new(),
+                    type_label: "ZIP 压缩包".into(),
+                    icon_glyph: "",
+                    icon_accent: [0; 3],
+                }],
+                recycle_entries: Vec::new(),
+                recycle_summary: (0, 0),
+                archive_bytes: 0,
+                load_error: None,
+                drives: None,
+            },
+            false,
+        );
+        assert!(!tab.loading);
+        assert!(tab.pending_select_name.is_none());
+        assert_eq!(tab.filtered.len(), 1);
+        assert!(tab.selected_names.contains("archive.zip"));
     }
 
     #[test]
