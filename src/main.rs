@@ -24,7 +24,6 @@ use windows::core::w;
 use windows::Devices::Radios::RadioKind;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
@@ -635,6 +634,44 @@ struct App {
 
 static TASKBAR_CREATED_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+// Lock-free in-flight guards to prevent rapid-click thread storms and out-of-order toggle races.
+static TRASH_EMPTY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static WIFI_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static BT_SCAN_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static WIFI_TOGGLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static BT_TOGGLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static WIFI_CONNECT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct InFlightGuard(&'static AtomicBool);
+
+impl InFlightGuard {
+    fn try_acquire(flag: &'static AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_empty_recycle_bin() {
+    let Some(guard) = InFlightGuard::try_acquire(&TRASH_EMPTY_IN_FLIGHT) else {
+        return;
+    };
+    // Run Windows' native confirmation dialog off the UI thread so Dock stays responsive.
+    let _ = std::thread::Builder::new()
+        .name("winbar-trash-empty".into())
+        .spawn(move || {
+            let _guard = guard;
+            let _com = sysctl::ComGuard::init_sta();
+            let _ = shell::empty_recycle_bin_with_confirm(HWND::default());
+        });
+}
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -5078,10 +5115,7 @@ impl App {
                 }
                 CMD_TRASH_OPEN => launch_macexplorer_recycle_bin(),
                 CMD_TRASH_EMPTY => {
-                    // Run Windows' native confirmation dialog off the UI thread so Dock stays responsive.
-                    std::thread::spawn(|| {
-                        let _ = shell::empty_recycle_bin_with_confirm(HWND::default());
-                    });
+                    spawn_empty_recycle_bin();
                     self.last_trash_poll = past_instant_safe(Instant::now(), Duration::from_secs(2), self.started_at);
                 }
                 CMD_TRASH_NATIVE => shell::open_native_recycle_bin(),
@@ -5516,10 +5550,7 @@ impl App {
                 CMD_SETTINGS => shell::launch("ms-settings:"),
                 CMD_TRASH_OPEN => launch_macexplorer_recycle_bin(),
                 CMD_TRASH_EMPTY => {
-                    // Run Windows' native confirmation dialog off the UI thread so Dock stays responsive.
-                    std::thread::spawn(|| {
-                        let _ = shell::empty_recycle_bin_with_confirm(HWND::default());
-                    });
+                    spawn_empty_recycle_bin();
                     self.last_trash_poll = past_instant_safe(Instant::now(), Duration::from_secs(2), self.started_at);
                 }
                 CMD_TRASH_NATIVE => shell::open_native_recycle_bin(),
@@ -5630,68 +5661,89 @@ impl App {
     }
 
     fn spawn_quick_wifi_scan(&mut self, trigger_scan: bool) {
+        let Some(guard) = InFlightGuard::try_acquire(&WIFI_SCAN_IN_FLIGHT) else {
+            return;
+        };
         self.last_wifi_scan_at = Some(Instant::now());
         if let Ok(mut g) = self.quick_wifi_slot.lock() {
             g.0 = true;
         }
         let slot = self.quick_wifi_slot.clone();
         let notify = self.ctrl_hwnd.0 as isize;
-        std::thread::spawn(move || {
-            if !trigger_scan {
-                let nets = sysctl::scan_wifi_networks(false);
+        if std::thread::Builder::new()
+            .name("winbar-wifi-scan".into())
+            .spawn(move || {
+                let _guard = guard;
+                if !trigger_scan {
+                    let nets = sysctl::scan_wifi_networks(false);
+                    if let Ok(mut g) = slot.lock() {
+                        g.0 = false;
+                        g.1 = nets;
+                    }
+                    unsafe {
+                        let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                    }
+                    return;
+                }
+                // Progressive event-driven scan: instant cache (<10ms) -> live updates -> fast completion
+                let slot_cb = slot.clone();
+                let final_nets = sysctl::scan_wifi_networks_progressive(2200, move |nets| {
+                    if let Ok(mut g) = slot_cb.lock() {
+                        g.1 = nets;
+                    }
+                    unsafe {
+                        let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                    }
+                });
                 if let Ok(mut g) = slot.lock() {
                     g.0 = false;
-                    g.1 = nets;
+                    if !final_nets.is_empty() {
+                        g.1 = final_nets;
+                    }
                 }
                 unsafe {
                     let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
                 }
-                return;
-            }
-            // Progressive event-driven scan: instant cache (<10ms) -> live updates -> fast completion
-            let slot_cb = slot.clone();
-            let final_nets = sysctl::scan_wifi_networks_progressive(2200, move |nets| {
-                if let Ok(mut g) = slot_cb.lock() {
-                    g.1 = nets;
-                }
-                unsafe {
-                    let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
-                }
-            });
-            if let Ok(mut g) = slot.lock() {
+            })
+            .is_err()
+        {
+            if let Ok(mut g) = self.quick_wifi_slot.lock() {
                 g.0 = false;
-                if !final_nets.is_empty() {
-                    g.1 = final_nets;
-                }
             }
-            unsafe {
-                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
-            }
-        });
+        }
     }
 
     fn spawn_quick_bt_scan(&mut self) {
+        let Some(guard) = InFlightGuard::try_acquire(&BT_SCAN_IN_FLIGHT) else {
+            return;
+        };
         self.last_bt_scan_at = Some(Instant::now());
         if let Ok(mut g) = self.quick_bt_slot.lock() {
             g.0 = true;
         }
         let slot = self.quick_bt_slot.clone();
         let notify = self.ctrl_hwnd.0 as isize;
-        std::thread::spawn(move || {
-            let com = unsafe { CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok() };
-            let devs = sysctl::list_bluetooth_devices();
-            if com {
-                sysctl::clear_audio_cache();
-                unsafe { CoUninitialize() };
-            }
-            if let Ok(mut g) = slot.lock() {
+        if std::thread::Builder::new()
+            .name("winbar-bt-scan".into())
+            .spawn(move || {
+                let _guard = guard;
+                let _com = sysctl::ComGuard::init_mta();
+                let devs = sysctl::list_bluetooth_devices();
+                drop(_com);
+                if let Ok(mut g) = slot.lock() {
+                    g.0 = false;
+                    g.1 = devs;
+                }
+                unsafe {
+                    let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                }
+            })
+            .is_err()
+        {
+            if let Ok(mut g) = self.quick_bt_slot.lock() {
                 g.0 = false;
-                g.1 = devs;
             }
-            unsafe {
-                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
-            }
-        });
+        }
     }
 
     fn open_quick_subpage(&mut self, page: QuickPage) {
@@ -5921,60 +5973,81 @@ impl App {
                 },
                 3 => {
                     if self.quick_page == QuickPage::Wifi {
-                        let next = !self.sys_state.wifi_on;
-                        self.sys_state.wifi_on = next;
-                        if let Ok(mut g) = self.sys_slot.lock() {
-                            g.wifi_on = next;
-                        }
-                        let slot = self.sys_slot.clone();
-                        let wslot = self.quick_wifi_slot.clone();
-                        let notify = self.ctrl_hwnd.0 as isize;
-                        std::thread::spawn(move || {
-                            sysctl::set_radio_on(RadioKind::WiFi, next);
-                            std::thread::sleep(Duration::from_millis(450));
-                            sysctl::spawn_full_refresh(slot);
-                            if next {
-                                let nets = sysctl::scan_wifi_networks_wait(1800);
-                                if let Ok(mut g) = wslot.lock() {
-                                    g.0 = false;
-                                    g.1 = nets;
+                        if let Some(guard) = InFlightGuard::try_acquire(&WIFI_TOGGLE_IN_FLIGHT) {
+                            let prev = self.sys_state.wifi_on;
+                            let next = !prev;
+                            self.sys_state.wifi_on = next;
+                            if let Ok(mut g) = self.sys_slot.lock() {
+                                g.wifi_on = next;
+                            }
+                            let slot = self.sys_slot.clone();
+                            let wslot = self.quick_wifi_slot.clone();
+                            let notify = self.ctrl_hwnd.0 as isize;
+                            if std::thread::Builder::new()
+                                .name("winbar-wifi-toggle".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    sysctl::set_radio_on(RadioKind::WiFi, next);
+                                    std::thread::sleep(Duration::from_millis(450));
+                                    sysctl::spawn_full_refresh(slot);
+                                    if next {
+                                        let nets = sysctl::scan_wifi_networks_wait(1800);
+                                        if let Ok(mut g) = wslot.lock() {
+                                            g.0 = false;
+                                            g.1 = nets;
+                                        }
+                                    }
+                                    unsafe {
+                                        let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                                    }
+                                })
+                                .is_err()
+                            {
+                                self.sys_state.wifi_on = prev;
+                                if let Ok(mut g) = self.sys_slot.lock() {
+                                    g.wifi_on = prev;
                                 }
                             }
-                            unsafe {
-                                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
-                            }
-                        });
+                        }
                     } else if self.sys_state.bt_available {
-                        let next = !self.sys_state.bt_on;
-                        self.sys_state.bt_on = next;
-                        if let Ok(mut g) = self.sys_slot.lock() {
-                            g.bt_on = next;
+                        if let Some(guard) = InFlightGuard::try_acquire(&BT_TOGGLE_IN_FLIGHT) {
+                            let prev = self.sys_state.bt_on;
+                            let next = !prev;
+                            self.sys_state.bt_on = next;
+                            if let Ok(mut g) = self.sys_slot.lock() {
+                                g.bt_on = next;
+                            }
+                            let slot = self.sys_slot.clone();
+                            let bslot = self.quick_bt_slot.clone();
+                            let notify = self.ctrl_hwnd.0 as isize;
+                            if std::thread::Builder::new()
+                                .name("winbar-bt-toggle".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    sysctl::set_radio_on(RadioKind::Bluetooth, next);
+                                    std::thread::sleep(Duration::from_millis(450));
+                                    sysctl::spawn_full_refresh(slot);
+                                    if next {
+                                        let _com = sysctl::ComGuard::init_mta();
+                                        let devs = sysctl::list_bluetooth_devices();
+                                        drop(_com);
+                                        if let Ok(mut g) = bslot.lock() {
+                                            g.0 = false;
+                                            g.1 = devs;
+                                        }
+                                    }
+                                    unsafe {
+                                        let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
+                                    }
+                                })
+                                .is_err()
+                            {
+                                self.sys_state.bt_on = prev;
+                                if let Ok(mut g) = self.sys_slot.lock() {
+                                    g.bt_on = prev;
+                                }
+                            }
                         }
-                        let slot = self.sys_slot.clone();
-                        let bslot = self.quick_bt_slot.clone();
-                        let notify = self.ctrl_hwnd.0 as isize;
-                        std::thread::spawn(move || {
-                            sysctl::set_radio_on(RadioKind::Bluetooth, next);
-                            std::thread::sleep(Duration::from_millis(450));
-                            sysctl::spawn_full_refresh(slot);
-                            if next {
-                                let com = unsafe {
-                                    CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).is_ok()
-                                };
-                                let devs = sysctl::list_bluetooth_devices();
-                                if com {
-                                    sysctl::clear_audio_cache();
-                                    unsafe { CoUninitialize() };
-                                }
-                                if let Ok(mut g) = bslot.lock() {
-                                    g.0 = false;
-                                    g.1 = devs;
-                                }
-                            }
-                            unsafe {
-                                let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
-                            }
-                        });
                     }
                     self.tray_dirty = true;
                     self.fly_dirty = true;
@@ -5995,46 +6068,66 @@ impl App {
                         let net_opt = self.quick_wifi_slot.lock().ok().and_then(|g| g.1.get(idx).cloned());
                         if let Some(net) = net_opt {
                             if net.connected {
-                                self.quick_status_msg = Some((format!("正在断开 {}...", net.ssid), Instant::now()));
-                                let slot = self.sys_slot.clone();
-                                let wslot = self.quick_wifi_slot.clone();
-                                let notify = self.ctrl_hwnd.0 as isize;
-                                std::thread::spawn(move || {
-                                    let _ = sysctl::disconnect_wifi();
-                                    std::thread::sleep(Duration::from_millis(500));
-                                    sysctl::spawn_full_refresh(slot);
-                                    let nets = sysctl::scan_wifi_networks(false);
-                                    if let Ok(mut g) = wslot.lock() {
-                                        g.0 = false;
-                                        g.1 = nets;
-                                    }
-                                    unsafe {
-                                        let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
-                                    }
-                                });
+                                if let Some(guard) = InFlightGuard::try_acquire(&WIFI_CONNECT_IN_FLIGHT) {
+                                    self.quick_status_msg = Some((format!("正在断开 {}...", net.ssid), Instant::now()));
+                                    let slot = self.sys_slot.clone();
+                                    let wslot = self.quick_wifi_slot.clone();
+                                    let notify = self.ctrl_hwnd.0 as isize;
+                                    let _ = std::thread::Builder::new()
+                                        .name("winbar-wifi-disconnect".into())
+                                        .spawn(move || {
+                                            let _guard = guard;
+                                            let _ = sysctl::disconnect_wifi();
+                                            std::thread::sleep(Duration::from_millis(500));
+                                            sysctl::spawn_full_refresh(slot);
+                                            let nets = sysctl::scan_wifi_networks(false);
+                                            if let Ok(mut g) = wslot.lock() {
+                                                g.0 = false;
+                                                g.1 = nets;
+                                            }
+                                            unsafe {
+                                                let _ = PostMessageW(
+                                                    HWND(notify as *mut _),
+                                                    WM_QUICK_DATA,
+                                                    WPARAM(0),
+                                                    LPARAM(0),
+                                                );
+                                            }
+                                        });
+                                }
                             } else if net.has_profile {
-                                let prof = if net.profile_name.is_empty() {
-                                    net.ssid.clone()
-                                } else {
-                                    net.profile_name.clone()
-                                };
-                                self.quick_status_msg = Some((format!("正在连接 {}...", net.ssid), Instant::now()));
-                                let slot = self.sys_slot.clone();
-                                let wslot = self.quick_wifi_slot.clone();
-                                let notify = self.ctrl_hwnd.0 as isize;
-                                std::thread::spawn(move || {
-                                    let _ = sysctl::connect_wifi_profile(&prof);
-                                    std::thread::sleep(Duration::from_millis(1200));
-                                    sysctl::spawn_full_refresh(slot);
-                                    let nets = sysctl::scan_wifi_networks(false);
-                                    if let Ok(mut g) = wslot.lock() {
-                                        g.0 = false;
-                                        g.1 = nets;
-                                    }
-                                    unsafe {
-                                        let _ = PostMessageW(HWND(notify as *mut _), WM_QUICK_DATA, WPARAM(0), LPARAM(0));
-                                    }
-                                });
+                                if let Some(guard) = InFlightGuard::try_acquire(&WIFI_CONNECT_IN_FLIGHT) {
+                                    let prof = if net.profile_name.is_empty() {
+                                        net.ssid.clone()
+                                    } else {
+                                        net.profile_name.clone()
+                                    };
+                                    self.quick_status_msg = Some((format!("正在连接 {}...", net.ssid), Instant::now()));
+                                    let slot = self.sys_slot.clone();
+                                    let wslot = self.quick_wifi_slot.clone();
+                                    let notify = self.ctrl_hwnd.0 as isize;
+                                    let _ = std::thread::Builder::new()
+                                        .name("winbar-wifi-connect".into())
+                                        .spawn(move || {
+                                            let _guard = guard;
+                                            let _ = sysctl::connect_wifi_profile(&prof);
+                                            std::thread::sleep(Duration::from_millis(1200));
+                                            sysctl::spawn_full_refresh(slot);
+                                            let nets = sysctl::scan_wifi_networks(false);
+                                            if let Ok(mut g) = wslot.lock() {
+                                                g.0 = false;
+                                                g.1 = nets;
+                                            }
+                                            unsafe {
+                                                let _ = PostMessageW(
+                                                    HWND(notify as *mut _),
+                                                    WM_QUICK_DATA,
+                                                    WPARAM(0),
+                                                    LPARAM(0),
+                                                );
+                                            }
+                                        });
+                                }
                             } else {
                                 self.close_flyout();
                                 shell::launch("ms-settings:network-wifi");
@@ -6080,29 +6173,55 @@ impl App {
             if r.contains(x, y) {
                 match i {
                     0 => {
-                        let next = !self.sys_state.wifi_on;
-                        self.sys_state.wifi_on = next;
-                        if let Ok(mut g) = self.sys_slot.lock() {
-                            g.wifi_on = next;
+                        if let Some(guard) = InFlightGuard::try_acquire(&WIFI_TOGGLE_IN_FLIGHT) {
+                            let prev = self.sys_state.wifi_on;
+                            let next = !prev;
+                            self.sys_state.wifi_on = next;
+                            if let Ok(mut g) = self.sys_slot.lock() {
+                                g.wifi_on = next;
+                            }
+                            let slot = self.sys_slot.clone();
+                            if std::thread::Builder::new()
+                                .name("winbar-wifi-toggle".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    sysctl::set_radio_on(RadioKind::WiFi, next);
+                                    sysctl::spawn_full_refresh(slot);
+                                })
+                                .is_err()
+                            {
+                                self.sys_state.wifi_on = prev;
+                                if let Ok(mut g) = self.sys_slot.lock() {
+                                    g.wifi_on = prev;
+                                }
+                            }
                         }
-                        let slot = self.sys_slot.clone();
-                        std::thread::spawn(move || {
-                            sysctl::set_radio_on(RadioKind::WiFi, next);
-                            sysctl::spawn_full_refresh(slot);
-                        });
                     }
                     1 => {
                         if self.sys_state.bt_available {
-                            let next = !self.sys_state.bt_on;
-                            self.sys_state.bt_on = next;
-                            if let Ok(mut g) = self.sys_slot.lock() {
-                                g.bt_on = next;
+                            if let Some(guard) = InFlightGuard::try_acquire(&BT_TOGGLE_IN_FLIGHT) {
+                                let prev = self.sys_state.bt_on;
+                                let next = !prev;
+                                self.sys_state.bt_on = next;
+                                if let Ok(mut g) = self.sys_slot.lock() {
+                                    g.bt_on = next;
+                                }
+                                let slot = self.sys_slot.clone();
+                                if std::thread::Builder::new()
+                                    .name("winbar-bt-toggle".into())
+                                    .spawn(move || {
+                                        let _guard = guard;
+                                        sysctl::set_radio_on(RadioKind::Bluetooth, next);
+                                        sysctl::spawn_full_refresh(slot);
+                                    })
+                                    .is_err()
+                                {
+                                    self.sys_state.bt_on = prev;
+                                    if let Ok(mut g) = self.sys_slot.lock() {
+                                        g.bt_on = prev;
+                                    }
+                                }
                             }
-                            let slot = self.sys_slot.clone();
-                            std::thread::spawn(move || {
-                                sysctl::set_radio_on(RadioKind::Bluetooth, next);
-                                sysctl::spawn_full_refresh(slot);
-                            });
                         }
                     }
                     2 => {
@@ -6837,9 +6956,7 @@ unsafe extern "system" fn hit_wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 fn run_smoke_test() -> i32 {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _com = sysctl::ComGuard::init_sta();
     let result = (|| -> Result<(), String> {
         let mut app = App::new(true).map_err(|e| format!("App::new failed: {e}"))?;
         let mon = app.display.rect;
@@ -6906,10 +7023,10 @@ fn run_smoke_test() -> i32 {
         );
         Ok(())
     })();
-    sysctl::clear_audio_cache();
-    unsafe {
-        CoUninitialize();
-    }
+    // All App COM resources (GlassSurface, SharedBackdrop, DirectWriteCache) were dropped at the
+    // end of the closure above; release the shared D3D11/DComp core before ComGuard calls CoUninitialize().
+    gpu::release_shared_gpu();
+    drop(_com);
     match result {
         Ok(()) => 0,
         Err(e) => {
@@ -7305,17 +7422,14 @@ fn main() {
         prev_hook(info);
     }));
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    let _com = sysctl::ComGuard::init_sta();
 
     let mut app = match App::new(false) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("WinBarA init error: {e}");
             taskbar::restore(false);
-            sysctl::clear_audio_cache();
-            unsafe { CoUninitialize() };
+            gpu::release_shared_gpu();
             return;
         }
     };
@@ -7336,20 +7450,45 @@ fn main() {
         }
     }
 
+    // Drop App (and all GlassSurface / SharedBackdrop / DirectWriteCache COM interfaces)
+    // and the shared D3D11/DComp device BEFORE `_com` calls `clear_audio_cache()` + `CoUninitialize()`.
     APP.with(|slot| {
         if let Some(mut a) = slot.borrow_mut().take() {
             a.shutdown();
         }
     });
-    sysctl::clear_audio_cache();
-    unsafe {
-        CoUninitialize();
-    }
+    gpu::release_shared_gpu();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_flight_guard_throttles_rapid_clicks_and_releases_on_drop() {
+        static FLAG_A: AtomicBool = AtomicBool::new(false);
+        static FLAG_B: AtomicBool = AtomicBool::new(false);
+
+        let g1 = InFlightGuard::try_acquire(&FLAG_A).expect("first click must acquire guard");
+        assert!(
+            InFlightGuard::try_acquire(&FLAG_A).is_none(),
+            "rapid overlapping click on same flag must be throttled"
+        );
+        // Independent operation flag must not be blocked.
+        let gb = InFlightGuard::try_acquire(&FLAG_B).expect("independent flag must acquire");
+        drop(gb);
+        assert!(InFlightGuard::try_acquire(&FLAG_B).is_some());
+
+        // Simulating a failed thread spawn that drops the closure owning the guard releases the flag.
+        let release_on_closure_drop = move || {
+            let _owned = g1;
+        };
+        drop(release_on_closure_drop);
+        assert!(
+            InFlightGuard::try_acquire(&FLAG_A).is_some(),
+            "dropping guard must release flag for subsequent clicks"
+        );
+    }
 
     #[test]
     fn session_query_and_cancel_keep_the_controller_running() {

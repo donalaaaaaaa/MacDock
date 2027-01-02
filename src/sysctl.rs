@@ -29,8 +29,8 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_ALL, CLSCTX_INPROC_SERVER,
-    COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT,
+    COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::LibraryLoader::{
@@ -160,6 +160,48 @@ pub fn invalidate_audio_cache() {
             cache.endpoint = None;
         }
     });
+}
+
+/// Returns `true` iff `CoInitializeEx` incremented the thread's COM apartment refcount
+/// (`S_OK` or `S_FALSE`) and therefore MUST be paired with a matching `CoUninitialize()`.
+/// Returns `false` for `RPC_E_CHANGED_MODE` and all other failure `HRESULT`s.
+#[inline]
+pub(crate) fn com_hr_needs_uninit(hr: windows::core::HRESULT) -> bool {
+    hr.is_ok()
+}
+
+/// RAII guard for Win32 COM apartment initialization.
+/// Calls `clear_audio_cache()` and `CoUninitialize()` on `Drop` ONLY when `CoInitializeEx`
+/// succeeded (`S_OK` or `S_FALSE`), preventing COM apartment refcount corruption on
+/// `RPC_E_CHANGED_MODE` and ensuring thread-local Core Audio COM interfaces drop before teardown.
+pub(crate) struct ComGuard {
+    needs_uninit: bool,
+}
+
+impl ComGuard {
+    pub(crate) fn init(coinit: COINIT) -> Self {
+        let hr = unsafe { CoInitializeEx(None, coinit) };
+        Self {
+            needs_uninit: com_hr_needs_uninit(hr),
+        }
+    }
+
+    pub(crate) fn init_sta() -> Self {
+        Self::init(COINIT_APARTMENTTHREADED)
+    }
+
+    pub(crate) fn init_mta() -> Self {
+        Self::init(COINIT_MULTITHREADED)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.needs_uninit {
+            clear_audio_cache();
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 /// Drop all thread-local Core Audio COM interfaces BEFORE `CoUninitialize()` runs so
@@ -1084,13 +1126,8 @@ fn set_brightness(pct: u8) -> bool {
     if set_brightness_ioctl(pct) {
         return true;
     }
-    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-    let ok = connect_wmi().is_some_and(|svc| set_brightness_wmi_on_svc(&svc, pct));
-    if com {
-        clear_audio_cache();
-        unsafe { CoUninitialize() };
-    }
-    ok
+    let _com = ComGuard::init_mta();
+    connect_wmi().is_some_and(|svc| set_brightness_wmi_on_svc(&svc, pct))
 }
 
 struct BrightnessQueue {
@@ -1104,33 +1141,35 @@ static BRIGHTNESS_WORKER: LazyLock<Arc<BrightnessQueue>> = LazyLock::new(|| {
         pair: (Mutex::new(None), Condvar::new()),
     });
     let worker_q = q.clone();
-    std::thread::spawn(move || {
-        let _com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-        let mut cached_svc: Option<IWbemServices> = None;
-        loop {
-            let pct = {
-                let (lock, cvar) = &worker_q.pair;
-                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if let Some(pct) = g.take() {
-                        break pct;
+    let _ = std::thread::Builder::new()
+        .name("winbar-brightness".into())
+        .spawn(move || {
+            let _com = ComGuard::init_mta();
+            let mut cached_svc: Option<IWbemServices> = None;
+            loop {
+                let pct = {
+                    let (lock, cvar) = &worker_q.pair;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(pct) = g.take() {
+                            break pct;
+                        }
+                        g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
                     }
-                    g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
-                }
-            };
-            if !set_brightness_ioctl(pct) {
-                let ok = cached_svc
-                    .as_ref()
-                    .is_some_and(|svc| set_brightness_wmi_on_svc(svc, pct));
-                if !ok {
-                    cached_svc = connect_wmi();
-                    if let Some(ref svc) = cached_svc {
-                        let _ = set_brightness_wmi_on_svc(svc, pct);
+                };
+                if !set_brightness_ioctl(pct) {
+                    let ok = cached_svc
+                        .as_ref()
+                        .is_some_and(|svc| set_brightness_wmi_on_svc(svc, pct));
+                    if !ok {
+                        cached_svc = connect_wmi();
+                        if let Some(ref svc) = cached_svc {
+                            let _ = set_brightness_wmi_on_svc(svc, pct);
+                        }
                     }
                 }
             }
-        }
-    });
+        });
     q
 });
 
@@ -1284,43 +1323,54 @@ pub fn spawn_full_refresh(slot: Arc<Mutex<SysState>>) {
         return;
     };
     let start_b_gen = BRIGHTNESS_GEN.load(Ordering::Acquire);
-    std::thread::spawn(move || {
-        let _guard = guard;
-        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
-        let (volume, muted) = read_volume();
-        let (battery_pct, charging) = read_battery();
-        let (wifi_connected, wifi_name) = read_wifi_connection();
-        let wifi_on = read_radio_on(RadioKind::WiFi).unwrap_or(wifi_connected);
-        let bt_opt = read_radio_on(RadioKind::Bluetooth);
-        let brightness = read_brightness();
-        let power_saver = read_power_saver();
-        let dark_mode = read_dark_mode();
-        if let Ok(mut s) = slot.lock() {
-            s.volume = volume;
-            s.muted = muted;
-            s.battery_pct = battery_pct;
-            s.charging = charging;
-            s.wifi_connected = wifi_connected;
-            s.wifi_on = wifi_on;
-            s.wifi_name = wifi_name;
-            s.bt_available = bt_opt.is_some();
-            s.bt_on = bt_opt.unwrap_or(false);
-            if BRIGHTNESS_GEN.load(Ordering::Acquire) == start_b_gen && brightness.is_some() {
-                s.brightness = brightness;
+    let _ = std::thread::Builder::new()
+        .name("winbar-sys-refresh".into())
+        .spawn(move || {
+            let _guard = guard;
+            let _com = ComGuard::init_mta();
+            let (volume, muted) = read_volume();
+            let (battery_pct, charging) = read_battery();
+            let (wifi_connected, wifi_name) = read_wifi_connection();
+            let wifi_on = read_radio_on(RadioKind::WiFi).unwrap_or(wifi_connected);
+            let bt_opt = read_radio_on(RadioKind::Bluetooth);
+            let brightness = read_brightness();
+            let power_saver = read_power_saver();
+            let dark_mode = read_dark_mode();
+            if let Ok(mut s) = slot.lock() {
+                s.volume = volume;
+                s.muted = muted;
+                s.battery_pct = battery_pct;
+                s.charging = charging;
+                s.wifi_connected = wifi_connected;
+                s.wifi_on = wifi_on;
+                s.wifi_name = wifi_name;
+                s.bt_available = bt_opt.is_some();
+                s.bt_on = bt_opt.unwrap_or(false);
+                if BRIGHTNESS_GEN.load(Ordering::Acquire) == start_b_gen && brightness.is_some() {
+                    s.brightness = brightness;
+                }
+                s.power_saver = power_saver;
+                s.dark_mode = dark_mode;
             }
-            s.power_saver = power_saver;
-            s.dark_mode = dark_mode;
-        }
-        if com {
-            clear_audio_cache();
-            unsafe { CoUninitialize() };
-        }
-    });
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn com_hr_needs_uninit_matches_win32_com_contract() {
+        use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+        assert!(com_hr_needs_uninit(S_OK), "S_OK must pair with CoUninitialize");
+        assert!(com_hr_needs_uninit(S_FALSE), "S_FALSE increments COM refcount and must pair with CoUninitialize");
+        assert!(
+            !com_hr_needs_uninit(RPC_E_CHANGED_MODE),
+            "RPC_E_CHANGED_MODE did not increment COM refcount and must NOT call CoUninitialize"
+        );
+        assert!(!com_hr_needs_uninit(E_OUTOFMEMORY));
+        assert!(!com_hr_needs_uninit(E_FAIL));
+    }
 
     #[test]
     fn full_refresh_guard_coalesces_overlapping_workers() {
@@ -1387,7 +1437,7 @@ mod tests {
     #[test]
     #[ignore = "touches live monitor brightness (+1% then restores)"]
     fn live_hardware_brightness_wifi_bt_roundtrip() {
-        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        let _com = ComGuard::init_mta();
         let orig = read_brightness().expect("read_brightness returned None");
         let probe = if orig >= 95 { orig - 1 } else { orig + 1 };
         let ok1 = set_brightness(probe);
@@ -1403,10 +1453,6 @@ mod tests {
         let wifi_wait = scan_wifi_networks_wait(2500);
         let wait_ms = t1.elapsed().as_millis();
         let bt = list_bluetooth_devices();
-        if com {
-            clear_audio_cache();
-            unsafe { CoUninitialize() };
-        }
         println!("orig={orig} probe={probe} ok1={ok1} after={after:?} ok2={ok2} restored={restored:?}");
         println!("wifi_fast ({fast_ms}ms, {} nets)={wifi_fast:?}", wifi_fast.len());
         println!("wifi_wait ({wait_ms}ms, {} nets)={wifi_wait:?}", wifi_wait.len());
