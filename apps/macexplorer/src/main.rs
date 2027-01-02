@@ -52,7 +52,9 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -1295,12 +1297,14 @@ fn clear_thread_local_app() {
     drop(app);
 }
 
-/// RAII guard that guarantees thread-local `APP` is cleared and dropped before `ComGuard` drops.
+/// RAII guard that guarantees thread-local `APP` is cleared and the shared D3D11/DXGI/DirectComposition
+/// core is released strictly before `ComGuard` calls `CoUninitialize()`.
 struct AppTlsCleanupGuard;
 
 impl Drop for AppTlsCleanupGuard {
     fn drop(&mut self) {
         clear_thread_local_app();
+        macdock_glass::gpu::release_shared_gpu();
     }
 }
 
@@ -4787,7 +4791,9 @@ impl ExplorerApp {
 
     fn action_terminal(&mut self) {
         match &self.tab().location {
-            Location::Dir(d) => open_terminal_here(d),
+            Location::Dir(d) => {
+                let _ = open_terminal_here(d);
+            }
             Location::ZipArchive(p) => {
                 if let Some(parent) = p.parent() {
                     open_terminal_here(parent);
@@ -5152,7 +5158,9 @@ impl ExplorerApp {
             CtxCmd::RestoreAll => self.action_recycle_restore_all(),
             CtxCmd::PermanentDelete => self.action_recycle_permanent_delete(),
             CtxCmd::EmptyRecycleBin => self.action_recycle_empty(),
-            CtxCmd::NativeRecycleBin => open_recycle_bin(),
+            CtxCmd::NativeRecycleBin => {
+                let _ = open_recycle_bin();
+            }
         }
         self.render();
     }
@@ -5319,7 +5327,9 @@ impl ExplorerApp {
                 HitId::ActRestoreAll => self.action_recycle_restore_all(),
                 HitId::ActPermanentDelete => self.action_recycle_permanent_delete(),
                 HitId::ActEmptyRecycleBin => self.action_recycle_empty(),
-                HitId::ActNativeRecycleBin => open_recycle_bin(),
+                HitId::ActNativeRecycleBin => {
+                    let _ = open_recycle_bin();
+                }
                 HitId::SidebarPlace(i) | HitId::QuickCard(i) => {
                     if let Some(p) = self.places.get(i).cloned() {
                         match p.target {
@@ -6558,7 +6568,10 @@ fn create_main_window(visible: bool) -> windows::core::Result<HWND> {
 }
 
 fn run_smoke_test() -> i32 {
+    // Declare _com BEFORE _app_cleanup so reverse drop order guarantees ExplorerApp
+    // and SHARED_GPU D3D11/DXGI/DirectComposition COM interfaces release before CoUninitialize().
     let _com = ComGuard::init_sta();
+    let _app_cleanup = AppTlsCleanupGuard;
     struct HwndGuard(HWND);
     impl Drop for HwndGuard {
         fn drop(&mut self) {
@@ -6651,7 +6664,19 @@ fn sanitize_cli_path_arg(raw: &str) -> String {
     s.to_string()
 }
 
+/// Restrict process-wide DLL search order to `%SystemRoot%\System32` and remove CWD from the
+/// legacy `LoadLibrary` search path. `MacExplorer.exe` is a standalone pure-Rust binary with
+/// zero sibling DLLs, so this prevents DLL sideloading from CWD or browsed directories when
+/// Shell/COM/WIC/D3D11 delay-load system DLLs.
+fn harden_dll_search_path() {
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let _ = SetDllDirectoryW(w!(""));
+    }
+}
+
 fn main() {
+    harden_dll_search_path();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--smoke-test") {
         std::process::exit(run_smoke_test());

@@ -14,7 +14,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -1537,27 +1537,57 @@ impl Drop for DirWatcher {
 // Real Windows File & Shell Operations
 // =============================================================================
 
+/// Maximum bytes captured from `tar.exe` stderr (remaining pipe output is drained without allocating).
+const MAX_TAR_STDERR_BYTES: usize = 16 * 1024;
+
+/// Win32 `ShellExecuteW` returns an `HINSTANCE` value strictly greater than `32` on success.
+fn shell_execute_succeeded(code: isize) -> bool {
+    code > 32
+}
+
+/// Pinned system working directory (`%SystemRoot%\System32`) used when invoking system binaries
+/// (`explorer.exe`, `wt.exe`, `tar.exe`) or shell properties so untrusted CWD/reparse dirs are never inherited.
+fn safe_system_working_dir() -> PathBuf {
+    PathBuf::from(system_root_path("System32"))
+}
+
+/// Returns `true` when `trimmed` starts with a local Windows drive prefix (`C:`, `C:\`, or `C:/`).
+fn is_local_drive_rooted(trimmed: &str) -> bool {
+    let b = trimmed.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+}
+
+/// Validates that `path` is non-empty, not a UNC/device path, and free of control characters.
+fn is_safe_local_shell_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let trimmed = s.trim();
+    !trimmed.is_empty() && !is_unc_or_device_str(trimmed) && !has_control_chars(path)
+}
+
 pub(crate) fn open_with_shell(path: &Path) -> bool {
-    if is_unc_or_device_path(path) {
+    if !is_safe_local_shell_path(path) {
         return false;
     }
     let verb = wide_z("open");
     let target = wide_z(&path.to_string_lossy());
-    let dir = path
+    let work_dir = path
         .parent()
-        .filter(|p| !is_unc_or_device_path(p))
+        .filter(|p| is_safe_local_shell_path(p) && !is_reparse_point(p) && p.is_dir())
         .map(|p| wide_z(&p.to_string_lossy()))
-        .unwrap_or_else(|| vec![0]);
+        .unwrap_or_else(|| wide_z(&safe_system_working_dir().to_string_lossy()));
     unsafe {
         let h = ShellExecuteW(
             HWND::default(),
             PCWSTR(verb.as_ptr()),
             PCWSTR(target.as_ptr()),
             PCWSTR::null(),
-            PCWSTR(dir.as_ptr()),
+            PCWSTR(work_dir.as_ptr()),
             SW_SHOWNORMAL,
         );
-        h.0 as isize > 32
+        shell_execute_succeeded(h.0 as isize)
     }
 }
 
@@ -1596,12 +1626,20 @@ fn resolve_windows_terminal_exe() -> Option<PathBuf> {
 }
 
 /// Format a local path argument for `explorer.exe` without letting drive roots (`C:\`) escape
-/// the closing quote (`"C:\"` -> broken in Win32 command-line parsing).
+/// the closing quote (`"C:\"` -> broken in Win32 command-line parsing), while rejecting UNC/device
+/// paths, control characters, embedded quotes, and switch-injection prefixes (`/`, `-`).
 fn format_explorer_path_arg(path: &Path) -> String {
+    if !is_safe_local_shell_path(path) {
+        return String::new();
+    }
     let norm = normalize_dir_path(path);
     let s = norm.to_string_lossy();
     let trimmed = s.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || !is_local_drive_rooted(trimmed)
+        || trimmed.contains('"')
+        || trimmed.chars().any(|c| c.is_control())
+    {
         return String::new();
     }
     if trimmed.len() == 3
@@ -1614,67 +1652,105 @@ fn format_explorer_path_arg(path: &Path) -> String {
     format!("\"{}\"", trimmed.trim_end_matches(['\\', '/']))
 }
 
-pub(crate) fn open_recycle_bin() {
+/// Format `-d <dir>` arguments for Windows Terminal (`wt.exe`) while pinning `lpDirectory` to System32.
+/// Returns `None` if `dir` is not a clean local drive path or contains characters (`"`, `;`, control
+/// chars) that could break quoting or trigger `wt.exe` semicolon subcommand injection (caller falls back to `cmd.exe`).
+fn format_wt_dir_args(dir: &Path) -> Option<String> {
+    if !is_safe_local_shell_path(dir) {
+        return None;
+    }
+    let norm = normalize_dir_path(dir);
+    let s = norm.to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || !is_local_drive_rooted(trimmed)
+        || trimmed.contains('"')
+        || trimmed.contains(';')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    if trimmed.len() == 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed.as_bytes()[2] == b'\\'
+    {
+        return Some(format!("-d {trimmed}"));
+    }
+    Some(format!("-d \"{}\"", trimmed.trim_end_matches(['\\', '/'])))
+}
+
+pub(crate) fn open_recycle_bin() -> bool {
     let verb = wide_z("open");
     let exe = wide_z(&system_root_path("explorer.exe"));
     let args = wide_z("shell:RecycleBinFolder");
+    let work_dir = wide_z(&safe_system_working_dir().to_string_lossy());
     unsafe {
-        let _ = ShellExecuteW(
+        let h = ShellExecuteW(
             HWND::default(),
             PCWSTR(verb.as_ptr()),
             PCWSTR(exe.as_ptr()),
             PCWSTR(args.as_ptr()),
-            PCWSTR::null(),
+            PCWSTR(work_dir.as_ptr()),
             SW_SHOWNORMAL,
         );
+        shell_execute_succeeded(h.0 as isize)
     }
 }
 
-pub(crate) fn open_terminal_here(dir: &Path) {
-    // Reject UNC/device paths and never pass bare `"wt.exe"` to ShellExecuteW with an untrusted
-    // browsed directory as `lpDirectory` (prevents planted `wt.exe` hijacking).
-    if is_unc_or_device_path(dir) || !dir.is_dir() {
-        return;
+pub(crate) fn open_terminal_here(dir: &Path) -> bool {
+    // Reject UNC/device paths, control chars, reparse points, and non-directories; never pass
+    // bare `"wt.exe"` or an untrusted/reparse working directory to ShellExecuteW.
+    if !is_safe_local_shell_path(dir) || is_reparse_point(dir) || !dir.is_dir() {
+        return false;
     }
     let verb = wide_z("open");
-    let wdir = wide_z(&dir.to_string_lossy());
-    let ok = if let Some(wt_path) = resolve_windows_terminal_exe() {
+    let ok = if let (Some(wt_path), Some(wt_args_str)) =
+        (resolve_windows_terminal_exe(), format_wt_dir_args(dir))
+    {
         let wt = wide_z(&wt_path.to_string_lossy());
-        let wt_args = wide_z("-d .");
+        let wt_args = wide_z(&wt_args_str);
+        let sys_dir = wide_z(&safe_system_working_dir().to_string_lossy());
         unsafe {
-            ShellExecuteW(
+            let h = ShellExecuteW(
                 HWND::default(),
                 PCWSTR(verb.as_ptr()),
                 PCWSTR(wt.as_ptr()),
                 PCWSTR(wt_args.as_ptr()),
-                PCWSTR(wdir.as_ptr()),
+                PCWSTR(sys_dir.as_ptr()),
                 SW_SHOWNORMAL,
-            )
-            .0 as isize
-                > 32
+            );
+            shell_execute_succeeded(h.0 as isize)
         }
     } else {
         false
     };
-    if !ok {
-        let cmd = wide_z(&system_root_path(r"System32\cmd.exe"));
-        unsafe {
-            let _ = ShellExecuteW(
-                HWND::default(),
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(cmd.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR(wdir.as_ptr()),
-                SW_SHOWNORMAL,
-            );
-        }
+    if ok {
+        return true;
+    }
+    // Fallback to absolute System32\cmd.exe with NULL parameters (zero cmd metacharacter parsing)
+    // and the validated non-UNC, non-reparse local directory as lpDirectory.
+    let cmd = wide_z(&system_root_path(r"System32\cmd.exe"));
+    let wdir = wide_z(&normalize_dir_path(dir).to_string_lossy());
+    unsafe {
+        let h = ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(cmd.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR(wdir.as_ptr()),
+            SW_SHOWNORMAL,
+        );
+        shell_execute_succeeded(h.0 as isize)
     }
 }
 
 /// Reveal a specific item in native Windows Explorer (`SHOpenFolderAndSelectItems`) or open a folder.
-pub(crate) fn open_in_native_explorer(target: Option<&Path>, fallback_dir: Option<&Path>) {
-    if target.is_some_and(is_unc_or_device_path) || fallback_dir.is_some_and(is_unc_or_device_path) {
-        return;
+pub(crate) fn open_in_native_explorer(target: Option<&Path>, fallback_dir: Option<&Path>) -> bool {
+    if target.is_some_and(|p| !is_safe_local_shell_path(p))
+        || fallback_dir.is_some_and(|p| !is_safe_local_shell_path(p))
+    {
+        return false;
     }
     if let Some(item) = target {
         let wpath = wide_z(&item.to_string_lossy());
@@ -1684,20 +1760,28 @@ pub(crate) fn open_in_native_explorer(target: Option<&Path>, fallback_dir: Optio
                 let ok = SHOpenFolderAndSelectItems(pidl, None, 0).is_ok();
                 ILFree(Some(pidl));
                 if ok {
-                    return;
+                    return true;
                 }
             }
         }
     }
+    let requested = fallback_dir.or(target);
+    let arg_str = match requested {
+        Some(p) => {
+            let formatted = format_explorer_path_arg(p);
+            if formatted.is_empty() {
+                return false;
+            }
+            formatted
+        }
+        None => String::new(),
+    };
     let verb = wide_z("open");
     let exe = wide_z(&system_root_path("explorer.exe"));
-    let arg_str = fallback_dir
-        .or(target)
-        .map(format_explorer_path_arg)
-        .unwrap_or_default();
     let wargs = wide_z(&arg_str);
+    let work_dir = wide_z(&safe_system_working_dir().to_string_lossy());
     unsafe {
-        let _ = ShellExecuteW(
+        let h = ShellExecuteW(
             HWND::default(),
             PCWSTR(verb.as_ptr()),
             PCWSTR(exe.as_ptr()),
@@ -1706,25 +1790,28 @@ pub(crate) fn open_in_native_explorer(target: Option<&Path>, fallback_dir: Optio
             } else {
                 PCWSTR(wargs.as_ptr())
             },
-            PCWSTR::null(),
+            PCWSTR(work_dir.as_ptr()),
             SW_SHOWNORMAL,
         );
+        shell_execute_succeeded(h.0 as isize)
     }
 }
 
 /// Open the native Windows Properties sheet for a file or folder.
 pub(crate) fn show_properties(hwnd: HWND, path: &Path) -> bool {
-    if is_unc_or_device_path(path) {
+    if !is_safe_local_shell_path(path) {
         return false;
     }
     let verb = wide_z("properties");
     let target = wide_z(&path.to_string_lossy());
+    let work_dir = wide_z(&safe_system_working_dir().to_string_lossy());
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_INVOKEIDLIST,
         hwnd,
         lpVerb: PCWSTR(verb.as_ptr()),
         lpFile: PCWSTR(target.as_ptr()),
+        lpDirectory: PCWSTR(work_dir.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
@@ -2067,10 +2154,69 @@ fn reject_reparse_points_in_tree(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Capture at most `max_bytes` from `reader` while draining any remaining bytes into a fixed stack
+/// scratch buffer so child processes never deadlock on a full OS pipe and never OOM the parent.
+fn read_bounded_output<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(captured.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    captured.extend_from_slice(&buf[..take]);
+                    if n > take {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    (captured, truncated)
+}
+
+/// Format bounded stderr output into a trimmed user-facing diagnostic string.
+fn format_bounded_stderr(bytes: &[u8], truncated: bool) -> String {
+    let trimmed = String::from_utf8_lossy(bytes).trim().to_string();
+    if truncated {
+        if trimmed.is_empty() {
+            "(输出已截断)".to_string()
+        } else {
+            format!("{trimmed}… (输出已截断)")
+        }
+    } else {
+        trimmed
+    }
+}
+
+/// Run `%SystemRoot%\System32\tar.exe` with `CREATE_NO_WINDOW`, pinned System32 working directory,
+/// null stdin/stdout, and bounded stderr capture (prevents OOM if `tar.exe` emits millions of lines).
+fn run_tar_bounded(cmd: &mut Command) -> Result<(ExitStatus, String), std::io::Error> {
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .current_dir(safe_system_working_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let (stderr_bytes, truncated) = match child.stderr.take() {
+        Some(stderr) => read_bounded_output(stderr, MAX_TAR_STDERR_BYTES),
+        None => (Vec::new(), false),
+    };
+    let status = child.wait()?;
+    Ok((status, format_bounded_stderr(&stderr_bytes, truncated)))
+}
+
 /// Extract a local `.zip` archive into a non-colliding sibling folder using Windows' built-in
 /// `%SystemRoot%\System32\tar.exe` after strict pre-scan against polyglots, Zip-Slip, symlinks, and zip bombs.
 pub(crate) fn extract_zip_to_folder(zip_path: &Path) -> Result<PathBuf, String> {
-    if is_unc_or_device_path(zip_path) || has_control_chars(zip_path) {
+    if !is_safe_local_shell_path(zip_path) {
         return Err("已阻止解压远程 UNC、设备或非法路径".to_string());
     }
     if !is_zip_path(zip_path) {
@@ -2086,7 +2232,7 @@ pub(crate) fn extract_zip_to_folder(zip_path: &Path) -> Result<PathBuf, String> 
     let parent = zip_path
         .parent()
         .ok_or_else(|| "无法定位压缩包所在目录".to_string())?;
-    if is_unc_or_device_path(parent) || is_reparse_point(parent) || !parent.is_dir() {
+    if !is_safe_local_shell_path(parent) || is_reparse_point(parent) || !parent.is_dir() {
         return Err("压缩包所在目录无效或为受限路径".to_string());
     }
 
@@ -2102,24 +2248,21 @@ pub(crate) fn extract_zip_to_folder(zip_path: &Path) -> Result<PathBuf, String> 
     let temp_dir = create_extract_temp_dir(&dest_dir)?;
 
     let tar_exe = system_root_path(r"System32\tar.exe");
-    let output = Command::new(&tar_exe)
-        .creation_flags(CREATE_NO_WINDOW)
-        .arg("-xf")
+    let mut cmd = Command::new(&tar_exe);
+    cmd.arg("-xf")
         .arg(zip_path)
         .arg("-C")
-        .arg(&temp_dir)
-        .output();
+        .arg(&temp_dir);
 
-    let result = match output {
-        Ok(out) if out.status.success() => {
+    let result = match run_tar_bounded(&mut cmd) {
+        Ok((status, _)) if status.success() => {
             // MoveFileW also refuses a destination created while tar was running.
             unsafe { MoveFileW(&HSTRING::from(temp_dir.as_path()), &HSTRING::from(dest_dir.as_path())) }
                 .map_err(|e| format!("解压目录重命名失败: {e}"))
         }
-        Ok(out) => {
-            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Ok((status, err_txt)) => {
             if err_txt.is_empty() {
-                Err(format!("解压失败（退出码 {:?}）", out.status.code()))
+                Err(format!("解压失败（退出码 {:?}）", status.code()))
             } else {
                 Err(format!("解压失败: {err_txt}"))
             }
@@ -2189,8 +2332,7 @@ pub(crate) fn compress_paths_to_zip(paths: &[PathBuf], dest_dir: &Path) -> Resul
     let stage_zip = temp_dir.join("archive.zip");
     let tar_exe = system_root_path(r"System32\tar.exe");
     let mut cmd = Command::new(&tar_exe);
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .arg("-a")
+    cmd.arg("-a")
         .arg("-cf")
         .arg(&stage_zip)
         .arg("-C")
@@ -2200,16 +2342,15 @@ pub(crate) fn compress_paths_to_zip(paths: &[PathBuf], dest_dir: &Path) -> Resul
         cmd.arg(format_tar_member_arg(name));
     }
 
-    let res = match cmd.output() {
-        Ok(out) if out.status.success() => {
+    let res = match run_tar_bounded(&mut cmd) {
+        Ok((status, _)) if status.success() => {
             // MoveFileW atomically moves the staged archive and refuses to overwrite a competing target.
             unsafe { MoveFileW(&HSTRING::from(stage_zip.as_path()), &HSTRING::from(out_zip.as_path())) }
                 .map_err(|e| format!("压缩包写入目标失败: {e}"))
         }
-        Ok(out) => {
-            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Ok((status, err_txt)) => {
             if err_txt.is_empty() {
-                Err(format!("压缩失败（退出码 {:?}）", out.status.code()))
+                Err(format!("压缩失败（退出码 {:?}）", status.code()))
             } else {
                 Err(format!("压缩失败: {err_txt}"))
             }
@@ -3747,5 +3888,117 @@ mod tests {
             classify_overlapped_watch_result(&fatal_err),
             OverlappedWatchOutcome::Stop
         );
+    }
+
+    #[test]
+    fn shell_execute_return_code_requires_strictly_greater_than_32() {
+        assert!(!shell_execute_succeeded(-1));
+        assert!(!shell_execute_succeeded(0));
+        assert!(!shell_execute_succeeded(2)); // ERROR_FILE_NOT_FOUND
+        assert!(!shell_execute_succeeded(5)); // SE_ERR_ACCESSDENIED
+        assert!(!shell_execute_succeeded(31)); // SE_ERR_NOASSOC
+        assert!(!shell_execute_succeeded(32)); // boundary: <= 32 is failure
+        assert!(shell_execute_succeeded(33)); // boundary: > 32 is success
+        assert!(shell_execute_succeeded(42));
+    }
+
+    #[test]
+    fn shell_path_and_argument_validation_blocks_injection_controls_and_unc() {
+        // Safe local working dir is rooted in System32 and never UNC/device
+        let sys_dir = safe_system_working_dir();
+        assert!(is_safe_local_shell_path(&sys_dir));
+        assert!(sys_dir.to_string_lossy().ends_with("System32"));
+
+        // Windows Terminal (-d) argument formatting
+        assert_eq!(format_wt_dir_args(Path::new(r"C:\")).as_deref(), Some(r"-d C:\"));
+        assert_eq!(format_wt_dir_args(Path::new("D:")).as_deref(), Some(r"-d D:\"));
+        assert_eq!(
+            format_wt_dir_args(Path::new(r"C:\Users\Alice\My Project\")).as_deref(),
+            Some(r#"-d "C:\Users\Alice\My Project""#)
+        );
+        // Reject semicolon command chaining, embedded quotes, control chars, UNC, device, and relative paths
+        for bad in [
+            r"C:\Users\Alice\a;calc.exe",
+            r#"C:\Users\Alice\bad"quote"#,
+            "C:\\Users\\Alice\\line\nbreak",
+            "C:\\Users\\Alice\\nul\0byte",
+            r"\\attacker\share\dir",
+            r"\\?\C:\Users\Alice",
+            r"\\.\PhysicalDrive0",
+            "relative\\dir",
+            "",
+        ] {
+            assert_eq!(
+                format_wt_dir_args(Path::new(bad)),
+                None,
+                "wt args should reject {bad:?}"
+            );
+        }
+
+        // Native Explorer argument formatting blocks switch injection, quotes, controls, and UNC
+        for bad in [
+            r"/select,C:\Windows\System32\calc.exe",
+            r"/root,C:\Temp",
+            r"-e",
+            r#"C:\Temp\bad"quote"#,
+            "C:\\Temp\\bad\r\nline",
+            r"\\evil\share",
+            r"\\.\CON",
+            "relative\\path",
+            "",
+        ] {
+            assert_eq!(
+                format_explorer_path_arg(Path::new(bad)),
+                "",
+                "explorer arg should reject {bad:?}"
+            );
+        }
+
+        // Entry-point guards fail fast without invoking ShellExecuteW/ExW on invalid inputs
+        assert!(!open_with_shell(Path::new("")));
+        assert!(!open_with_shell(Path::new("C:\\Temp\\bad\nfile.txt")));
+        assert!(!open_with_shell(Path::new(r"\\attacker\share\payload.exe")));
+        assert!(!open_terminal_here(Path::new("C:\\Temp\\bad\rdir")));
+        assert!(!open_terminal_here(Path::new(r"\\attacker\share")));
+        assert!(!open_in_native_explorer(Some(Path::new("C:\\Temp\\bad\0x")), None));
+        assert!(!open_in_native_explorer(None, Some(Path::new("/select,calc.exe"))));
+        assert!(!show_properties(HWND::default(), Path::new("")));
+        assert!(!show_properties(HWND::default(), Path::new("C:\\Temp\\bad\nx")));
+    }
+
+    #[test]
+    fn bounded_output_reader_caps_memory_drains_stream_and_marks_truncation() {
+        use std::io::Cursor;
+
+        // Under limit: full content, not truncated
+        let (bytes, trunc) = read_bounded_output(Cursor::new(b"tar: short error\n"), 64);
+        assert_eq!(bytes, b"tar: short error\n");
+        assert!(!trunc);
+        assert_eq!(format_bounded_stderr(&bytes, trunc), "tar: short error");
+
+        // Exact limit: full content, not truncated
+        let exact = vec![b'x'; 32];
+        let (bytes, trunc) = read_bounded_output(Cursor::new(&exact), 32);
+        assert_eq!(bytes.len(), 32);
+        assert!(!trunc);
+
+        // Over limit (large multi-chunk stream): capped strictly at max_bytes, fully drained, truncated=true
+        let huge = vec![b'A'; 100_000];
+        let mut cursor = Cursor::new(&huge);
+        let (bytes, trunc) = read_bounded_output(&mut cursor, 128);
+        assert_eq!(bytes.len(), 128);
+        assert!(trunc);
+        assert_eq!(cursor.position() as usize, huge.len(), "entire stream must be drained");
+        let formatted = format_bounded_stderr(&bytes, trunc);
+        assert!(formatted.contains("输出已截断"));
+
+        // Zero-byte cap still drains and reports truncation only if non-empty
+        let (bytes_empty, trunc_empty) = read_bounded_output(Cursor::new(b""), 0);
+        assert!(bytes_empty.is_empty());
+        assert!(!trunc_empty);
+        let (bytes_zero, trunc_zero) = read_bounded_output(Cursor::new(b"noise"), 0);
+        assert!(bytes_zero.is_empty());
+        assert!(trunc_zero);
+        assert_eq!(format_bounded_stderr(&bytes_zero, trunc_zero), "(输出已截断)");
     }
 }
