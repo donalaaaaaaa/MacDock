@@ -8,7 +8,7 @@ use tiny_skia::{
 };
 
 fn rgba_to_bgra(pm: &mut Pixmap) {
-    for p in pm.data_mut().chunks_exact_mut(4) {
+    for p in pm.data_mut().as_chunks_mut::<4>().0 {
         p.swap(0, 2);
     }
 }
@@ -146,6 +146,7 @@ fn fill_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: Co
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stroke_rrect(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, color: Color) {
     let r = r.min(w * 0.5).min(h * 0.5);
     let mut pb = PathBuilder::new();
@@ -401,8 +402,7 @@ pub fn trash_icon(px: u32, full: bool) -> Option<Pixmap> {
         pb.line_to(f * 0.52, f * 0.32);
         pb.close();
         if let Some(path) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.anti_alias = true;
+            let mut paint = Paint { anti_alias: true, ..Paint::default() };
             paint.set_color(Color::from_rgba8(226, 234, 244, 242));
             pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
         }
@@ -415,8 +415,7 @@ pub fn trash_icon(px: u32, full: bool) -> Option<Pixmap> {
         pb2.line_to(f * 0.75, f * 0.29);
         pb2.close();
         if let Some(path) = pb2.finish() {
-            let mut paint = Paint::default();
-            paint.anti_alias = true;
+            let mut paint = Paint { anti_alias: true, ..Paint::default() };
             paint.set_color(Color::from_rgba8(248, 251, 255, 250));
             pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
         }
@@ -426,8 +425,7 @@ pub fn trash_icon(px: u32, full: bool) -> Option<Pixmap> {
         pb3.move_to(f * 0.50, f * 0.16);
         pb3.line_to(f * 0.65, f * 0.21);
         if let Some(path) = pb3.finish() {
-            let mut paint = Paint::default();
-            paint.anti_alias = true;
+            let mut paint = Paint { anti_alias: true, ..Paint::default() };
             paint.set_color(Color::from_rgba8(148, 163, 184, 130));
             let stroke = Stroke {
                 width: (f * 0.028).max(1.0),
@@ -448,8 +446,7 @@ pub fn trash_icon(px: u32, full: bool) -> Option<Pixmap> {
     body.quad_to(f * 0.27, f * 0.88, f * 0.26, f * 0.80);
     body.close();
     if let Some(path) = body.finish() {
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
+        let mut paint = Paint { anti_alias: true, ..Paint::default() };
         if let Some(grad) = LinearGradient::new(
             Point::from_xy(f * 0.20, f * 0.27),
             Point::from_xy(f * 0.80, f * 0.88),
@@ -468,8 +465,7 @@ pub fn trash_icon(px: u32, full: bool) -> Option<Pixmap> {
         pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
 
         // Crisp outer rim stroke
-        let mut rim_paint = Paint::default();
-        rim_paint.anti_alias = true;
+        let mut rim_paint = Paint { anti_alias: true, ..Paint::default() };
         rim_paint.set_color(Color::from_rgba8(255, 255, 255, 175));
         let stroke = Stroke {
             width: (f * 0.032).max(1.0),
@@ -500,8 +496,7 @@ pub fn trash_icon(px: u32, full: bool) -> Option<Pixmap> {
         rp.move_to(f * tx, f * 0.38);
         rp.line_to(f * bx, f * 0.77);
         if let Some(path) = rp.finish() {
-            let mut paint = Paint::default();
-            paint.anti_alias = true;
+            let mut paint = Paint { anti_alias: true, ..Paint::default() };
             paint.set_color(Color::from_rgba8(78, 92, 114, if full { 145 } else { 170 }));
             let stroke = Stroke {
                 width: rib_w,
@@ -517,8 +512,7 @@ pub fn trash_icon(px: u32, full: bool) -> Option<Pixmap> {
     hi.move_to(f * 0.24, f * 0.33);
     hi.line_to(f * 0.29, f * 0.78);
     if let Some(path) = hi.finish() {
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
+        let mut paint = Paint { anti_alias: true, ..Paint::default() };
         paint.set_color(Color::from_rgba8(255, 255, 255, 155));
         let stroke = Stroke {
             width: (f * 0.036).max(1.0),
@@ -552,8 +546,7 @@ pub fn trash_icon(px: u32, full: bool) -> Option<Pixmap> {
         handle.move_to(f * 0.38, f * 0.22);
         handle.quad_to(f * 0.50, f * 0.10, f * 0.62, f * 0.22);
         if let Some(path) = handle.finish() {
-            let mut paint = Paint::default();
-            paint.anti_alias = true;
+            let mut paint = Paint { anti_alias: true, ..Paint::default() };
             paint.set_color(Color::from_rgba8(232, 238, 248, 226));
             let stroke = Stroke {
                 width: (f * 0.052).max(1.4),
@@ -587,8 +580,8 @@ mod tests {
     fn trash_icons_render_distinct_empty_and_full_pixels() {
         let empty = trash_icon(36, false).expect("empty trash icon");
         let full = trash_icon(36, true).expect("full trash icon");
-        let empty_opaque = empty.data().chunks_exact(4).filter(|px| px[3] > 180).count();
-        let full_opaque = full.data().chunks_exact(4).filter(|px| px[3] > 180).count();
+        let empty_opaque = empty.data().as_chunks::<4>().0.iter().filter(|px| px[3] > 180).count();
+        let full_opaque = full.data().as_chunks::<4>().0.iter().filter(|px| px[3] > 180).count();
         assert!(empty_opaque > 200, "expected crisp empty trash icon, got {empty_opaque}");
         assert!(full_opaque > 200, "expected crisp full trash icon, got {full_opaque}");
         assert_ne!(empty.data(), full.data(), "empty and full trash icons must differ visually");
@@ -603,7 +596,7 @@ mod tests {
         let bt_ok = bt_battery_icon(30, 17, 75, false).expect("bt battery light");
         let bt_dark = bt_battery_icon(30, 17, 25, true).expect("bt battery dark");
         for pm in [&b_chg, &b_low, &bt_ok, &bt_dark] {
-            let opaque = pm.data().chunks_exact(4).filter(|px| px[3] > 180).count();
+            let opaque = pm.data().as_chunks::<4>().0.iter().filter(|px| px[3] > 180).count();
             assert!(opaque > 40, "expected crisp visible battery icon pixels, got {opaque}");
         }
 
@@ -664,7 +657,7 @@ mod tests {
                 blit_bgra(&mut sheet, s, x, 180, 3);
             }
             let mut ppm = format!("P6\n{cw} {ch}\n255\n").into_bytes();
-            for px in sheet.data().chunks_exact(4) {
+            for px in sheet.data().as_chunks::<4>().0 {
                 ppm.extend_from_slice(&px[..3]);
             }
             let _ = std::fs::write(out_path, ppm);
@@ -680,6 +673,10 @@ mod tests {
         assert!(resize_lanczos3(&pm, 16, MAX_RESIZE_DIM + 1).is_none());
         let ok = resize_lanczos3(&pm, 32, 32).expect("valid resize");
         assert_eq!((ok.width(), ok.height()), (32, 32));
+        let one = resize_lanczos3(&pm, 1, 1).expect("16x16 -> 1x1");
+        assert_eq!((one.width(), one.height()), (1, 1));
+        let up = resize_lanczos3(&one, 8, 8).expect("1x1 -> 8x8");
+        assert_eq!((up.width(), up.height()), (8, 8));
     }
 
     #[test]

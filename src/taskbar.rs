@@ -21,9 +21,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetWindowPos, ShowWindow, ShowWindowAsync,
-    GWL_EXSTYLE, GWL_STYLE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_THICKFRAME,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetWindowPos, ShowWindow,
+    ShowWindowAsync, GWL_EXSTYLE, GWL_STYLE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, WS_CAPTION, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MAXIMIZE, WS_THICKFRAME,
 };
 
 const ABS_AUTOHIDE: isize = 1;
@@ -35,6 +35,9 @@ static HIDDEN: AtomicBool = AtomicBool::new(false);
 static HAS_ORIGINAL: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_STATE: AtomicIsize = AtomicIsize::new(0);
 static APPBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+static APPBAR_LOCK: Mutex<()> = Mutex::new(());
+
+const MAX_TASKBAR_ENUM_STEPS: usize = 64;
 
 thread_local! {
     static WATCH: Cell<(isize, u32)> = const { Cell::new((0, 0)) };
@@ -108,16 +111,20 @@ pub fn explorer_taskbar() -> Option<(HWND, u32)> {
     let (_, shell_pid) = shell_identity()?;
     unsafe {
         let mut h = HWND::default();
-        loop {
+        for _ in 0..MAX_TASKBAR_ENUM_STEPS {
             h = FindWindowExW(HWND::default(), h, w!("Shell_TrayWnd"), None).ok()?;
             if h.0.is_null() {
                 return None;
+            }
+            if !IsWindow(h).as_bool() {
+                continue;
             }
             let mut pid = 0u32;
             if GetWindowThreadProcessId(h, Some(&mut pid)) != 0 && pid == shell_pid {
                 return Some((h, shell_pid));
             }
         }
+        None
     }
 }
 
@@ -127,13 +134,18 @@ fn all_bars() -> Vec<HWND> {
     };
     let mut bars = vec![main];
     let mut h = HWND::default();
-    while let Ok(next) = unsafe { FindWindowExW(HWND::default(), h, w!("Shell_SecondaryTrayWnd"), None) } {
-        if next.0.is_null() {
+    for _ in 0..MAX_TASKBAR_ENUM_STEPS {
+        let Ok(next) = (unsafe { FindWindowExW(HWND::default(), h, w!("Shell_SecondaryTrayWnd"), None) }) else {
+            break;
+        };
+        if next.0.is_null() || bars.contains(&next) {
             break;
         }
-        let mut pid = 0u32;
-        if unsafe { GetWindowThreadProcessId(next, Some(&mut pid)) } != 0 && pid == shell_pid {
-            bars.push(next);
+        if unsafe { IsWindow(next) }.as_bool() {
+            let mut pid = 0u32;
+            if unsafe { GetWindowThreadProcessId(next, Some(&mut pid)) } != 0 && pid == shell_pid {
+                bars.push(next);
+            }
         }
         h = next;
     }
@@ -235,7 +247,20 @@ pub fn keep_hidden() {
 }
 
 pub fn reset_appbar_registration() {
+    let _guard = APPBAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     APPBAR_HWND.store(0, Ordering::Release);
+}
+
+/// Clamp requested bottom AppBar reservation height against the monitor height so degenerate
+/// monitor rectangles or extreme DPI scales can never produce an inverted or full-screen AppBar.
+fn clamp_appbar_reserve_px(mon: RECT, reserve_px: i32) -> Option<i32> {
+    let mon_w = mon.right.saturating_sub(mon.left);
+    let mon_h = mon.bottom.saturating_sub(mon.top);
+    if reserve_px <= 0 || mon_w <= 0 || mon_h <= 0 {
+        return None;
+    }
+    let max_reserve = (mon_h / 2).max(1);
+    Some(reserve_px.min(max_reserve))
 }
 
 fn primary_monitor_info(mon: RECT) -> Option<(HMONITOR, RECT)> {
@@ -243,8 +268,8 @@ fn primary_monitor_info(mon: RECT) -> Option<(HMONITOR, RECT)> {
         return None;
     }
     let pt = POINT {
-        x: mon.left + (mon.right - mon.left) / 2,
-        y: mon.top + (mon.bottom - mon.top) / 2,
+        x: mon.left.saturating_add(mon.right.saturating_sub(mon.left) / 2),
+        y: mon.top.saturating_add(mon.bottom.saturating_sub(mon.top) / 2),
     };
     unsafe {
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
@@ -267,26 +292,30 @@ fn primary_work_area(mon: RECT) -> Option<RECT> {
 /// cleanly remove any stale registration first and re-register `ABM_NEW + ABM_SETPOS` so
 /// maximized windows never slide behind the Dock and AppBar handles never leak.
 pub fn ensure_bottom_reserved(owner: HWND, mon: RECT, reserve_px: i32, cb_msg: u32) {
-    if reserve_px <= 0 {
+    let Some(clamped_px) = clamp_appbar_reserve_px(mon, reserve_px) else {
         return;
-    }
+    };
     let Some(work) = primary_work_area(mon) else {
         return;
     };
-    if work.bottom > mon.bottom - reserve_px + 4 {
+    if work.bottom > mon.bottom.saturating_sub(clamped_px).saturating_add(4) {
         unreserve_bottom();
-        let _ = reserve_bottom(owner, mon, reserve_px, cb_msg);
+        let _ = reserve_bottom(owner, mon, clamped_px, cb_msg);
     }
 }
 
 pub fn reserve_bottom(owner: HWND, mon: RECT, reserve_px: i32, cb_msg: u32) -> bool {
-    if owner.0.is_null() || reserve_px <= 0 || mon.right <= mon.left || mon.bottom <= mon.top {
+    if owner.0.is_null() {
         return false;
     }
+    let Some(clamped_px) = clamp_appbar_reserve_px(mon, reserve_px) else {
+        return false;
+    };
+    let _guard = APPBAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let owner_raw = owner.0 as isize;
     let prev = APPBAR_HWND.load(Ordering::Acquire);
     if prev != 0 && prev != owner_raw {
-        unreserve_bottom();
+        unreserve_bottom_locked();
     }
     let mut abd = APPBARDATA {
         cbSize: std::mem::size_of::<APPBARDATA>() as u32,
@@ -295,7 +324,7 @@ pub fn reserve_bottom(owner: HWND, mon: RECT, reserve_px: i32, cb_msg: u32) -> b
         uEdge: ABE_BOTTOM,
         rc: RECT {
             left: mon.left,
-            top: mon.bottom - reserve_px,
+            top: mon.bottom.saturating_sub(clamped_px).max(mon.top),
             right: mon.right,
             bottom: mon.bottom,
         },
@@ -309,13 +338,13 @@ pub fn reserve_bottom(owner: HWND, mon: RECT, reserve_px: i32, cb_msg: u32) -> b
             APPBAR_HWND.store(owner_raw, Ordering::Release);
         }
         SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-        abd.rc.top = abd.rc.bottom - reserve_px;
+        abd.rc.top = abd.rc.bottom.saturating_sub(clamped_px).max(mon.top);
         SHAppBarMessage(ABM_SETPOS, &mut abd);
     }
     true
 }
 
-pub fn unreserve_bottom() {
+fn unreserve_bottom_locked() {
     let raw = APPBAR_HWND.swap(0, Ordering::AcqRel);
     if raw == 0 {
         return;
@@ -328,6 +357,11 @@ pub fn unreserve_bottom() {
     unsafe {
         SHAppBarMessage(ABM_REMOVE, &mut abd);
     }
+}
+
+pub fn unreserve_bottom() {
+    let _guard = APPBAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unreserve_bottom_locked();
 }
 
 pub fn restore(force: bool) -> bool {
@@ -391,6 +425,11 @@ fn is_fullscreen_candidate(
         return false;
     }
     if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return false;
+    }
+    // Reject click-through layered full-screen overlays (e.g. HUDs, wallpaper/widget layers).
+    let click_through_overlay = WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
+    if (ex_style & click_through_overlay) == click_through_overlay {
         return false;
     }
     let covers_primary = wr.left <= primary_mon.left + 2
@@ -536,7 +575,7 @@ unsafe fn maybe_clamp_window(
         return false;
     }
     let mut cls = [0u16; 64];
-    let n = GetClassNameW(h, &mut cls) as usize;
+    let n = (GetClassNameW(h, &mut cls) as usize).min(cls.len());
     let cls_name = String::from_utf16_lossy(&cls[..n]);
     let mut wr = RECT::default();
     if GetWindowRect(h, &mut wr).is_err() {
@@ -633,7 +672,7 @@ pub fn clamp_foreground_if_overhanging(primary_mon: RECT, own_pid: u32) -> bool 
 pub fn is_foreground_fullscreen(primary_mon: RECT, own_pid: u32) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+        if fg.0.is_null() || fg == GetShellWindow() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
             return false;
         }
         let mut pid = 0u32;
@@ -654,7 +693,7 @@ pub fn is_foreground_fullscreen(primary_mon: RECT, own_pid: u32) -> bool {
             return false;
         }
         let mut cls = [0u16; 64];
-        let n = GetClassNameW(fg, &mut cls) as usize;
+        let n = (GetClassNameW(fg, &mut cls) as usize).min(cls.len());
         let cls_name = String::from_utf16_lossy(&cls[..n]);
         let mut wr = RECT::default();
         if GetWindowRect(fg, &mut wr).is_err() {
@@ -905,5 +944,26 @@ mod tests {
             "Chrome_WidgetWin_1",
             2.0,
         ));
+    }
+
+    #[test]
+    fn appbar_reserve_clamp_and_click_through_overlay_edges() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let work = Some(RECT { left: 0, top: 0, right: 1920, bottom: 1014 });
+
+        // Degenerate or zero/negative reserve requests are rejected; oversized reserve clamps to half monitor.
+        assert_eq!(clamp_appbar_reserve_px(mon, 0), None);
+        assert_eq!(clamp_appbar_reserve_px(mon, -10), None);
+        assert_eq!(clamp_appbar_reserve_px(RECT { left: 10, top: 0, right: 10, bottom: 100 }, 60), None);
+        assert_eq!(clamp_appbar_reserve_px(mon, 66), Some(66));
+        assert_eq!(clamp_appbar_reserve_px(mon, 5000), Some(540));
+
+        // Transparent click-through layered overlay covering primary monitor must NOT trigger fullscreen hide.
+        let overlay_ex = WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0;
+        assert!(!is_fullscreen_candidate(mon, mon, work, 0, overlay_ex, "OverlayHud"));
+        // Normal layered (non-click-through) borderless fullscreen app still qualifies.
+        assert!(is_fullscreen_candidate(mon, mon, work, 0, WS_EX_LAYERED.0, "BorderlessPlayer"));
+        // Degenerate primary monitor never triggers fullscreen.
+        assert!(!is_fullscreen_candidate(mon, RECT { left: 0, top: 0, right: 0, bottom: 0 }, None, 0, 0, "Game"));
     }
 }

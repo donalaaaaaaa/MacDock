@@ -83,7 +83,11 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn has_rgb(data: &[u8]) -> bool {
-    data.chunks_exact(4).step_by(29).any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+    data.as_chunks::<4>()
+        .0
+        .iter()
+        .step_by(29)
+        .any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
 }
 
 fn average_luma(pm: &Pixmap) -> f32 {
@@ -91,7 +95,7 @@ fn average_luma(pm: &Pixmap) -> f32 {
     let mut sum = 0.0f64;
     let mut cnt = 0u64;
     // Pixmap stores premultiplied BGRA
-    for p in data.chunks_exact(4).step_by(17) {
+    for p in data.as_chunks::<4>().0.iter().step_by(17) {
         let b = p[0] as f64 / 255.0;
         let g = p[1] as f64 / 255.0;
         let r = p[2] as f64 / 255.0;
@@ -186,6 +190,7 @@ fn is_symlink_or_reparse(path: &std::path::Path) -> bool {
 }
 
 /// Deterministic FNV-1a 64-bit hash for frosted cache keys including monitor origin `(origin_x, origin_y)`.
+#[allow(clippy::too_many_arguments)]
 fn frosted_cache_key_with_fp(
     fp: u64,
     origin_x: i32,
@@ -216,6 +221,7 @@ fn frosted_cache_key_with_fp(
     h
 }
 
+#[allow(clippy::too_many_arguments)]
 fn frosted_cache_key(
     origin_x: i32,
     origin_y: i32,
@@ -551,7 +557,7 @@ fn desaturate_pixmap(pm: &mut Pixmap, amount: f32) {
         return;
     }
     let keep = 1.0 - amt;
-    for p in pm.data_mut().chunks_exact_mut(4) {
+    for p in pm.data_mut().as_chunks_mut::<4>().0 {
         let b = p[0] as f32;
         let g = p[1] as f32;
         let r = p[2] as f32;
@@ -596,7 +602,7 @@ pub fn capture_live_rect(rect: RECT, blur_radius: usize) -> Option<WallpaperStri
             let _ = GdiFlush();
             let res = if ok && !bits.is_null() {
                 let mut v = std::slice::from_raw_parts(bits as *const u8, byte_len).to_vec();
-                for p in v.chunks_exact_mut(4) {
+                for p in v.as_chunks_mut::<4>().0 {
                     p[3] = 255;
                 }
                 IntSize::from_wh(w, h)
@@ -628,142 +634,6 @@ pub fn capture_live_rect(rect: RECT, blur_radius: usize) -> Option<WallpaperStri
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn separable_blur_preserves_uniform_color_and_softens_sharp_edge() {
-        let mut pm = Pixmap::new(32, 32).unwrap();
-        for p in pm.data_mut().chunks_exact_mut(4) {
-            p.copy_from_slice(&[200, 150, 100, 255]);
-        }
-        blur_pixmap_separable(&mut pm, 4);
-        assert_eq!(&pm.data()[0..4], &[200, 150, 100, 255]);
-
-        // Sharp vertical black/white step should smooth smoothly without overshoot
-        let mut step = Pixmap::new(32, 16).unwrap();
-        for y in 0..16 {
-            for x in 0..32 {
-                let v = if x < 16 { 0u8 } else { 255u8 };
-                let idx = (y * 32 + x) * 4;
-                step.data_mut()[idx..idx + 4].copy_from_slice(&[v, v, v, 255]);
-            }
-        }
-        blur_pixmap_separable(&mut step, 4);
-        let mid_l = step.data()[(8 * 32 + 15) * 4];
-        let mid_r = step.data()[(8 * 32 + 16) * 4];
-        assert!(mid_l > 40 && mid_l < 215 && mid_r > 40 && mid_r < 215);
-    }
-
-    #[test]
-    fn checked_bgra_len_and_wallpaper_scale_prevent_overflow_and_oom() {
-        // Overflow / zero / oversized dimensions rejected
-        assert!(checked_bgra_len(0, 100).is_none());
-        assert!(checked_bgra_len(100, 0).is_none());
-        assert!(checked_bgra_len(u32::MAX, 2).is_none());
-        assert!(checked_bgra_len(20000, 20000).is_none());
-        assert_eq!(checked_bgra_len(1920, 1080), Some(1920 * 1080 * 4));
-
-        // Extreme aspect-ratio wallpaper (1x16000 scaled to 3840x2160 -> would OOM at 61M px tall) rejected
-        assert!(compute_wallpaper_scale(1, 16000, 3840, 2160).is_none());
-        assert!(compute_wallpaper_scale(32768, 32768, 1920, 1080).is_none());
-
-        // Normal 4K wallpaper on 1080p monitor scales cleanly
-        assert_eq!(compute_wallpaper_scale(3840, 2160, 1920, 1080), Some((1920, 1080)));
-    }
-
-    #[test]
-    fn desaturate_pixmap_moves_chroma_toward_neutral_luminance() {
-        let mut pm = Pixmap::new(4, 4).unwrap();
-        // Warm saturated orange-brown BGRA pixel (B=40, G=110, R=210, A=255)
-        for p in pm.data_mut().chunks_exact_mut(4) {
-            p.copy_from_slice(&[40, 110, 210, 255]);
-        }
-        let orig_luma = average_luma(&pm);
-        desaturate_pixmap(&mut pm, 0.65);
-        let p = &pm.data()[0..4];
-        assert_eq!(p[3], 255);
-        // Channel spread (R - B) reduced significantly from 170 to ~60
-        let spread = (p[2] as i32 - p[0] as i32).abs();
-        assert!(spread < 70 && spread > 45, "unexpected spread: {spread}");
-        assert!((average_luma(&pm) - orig_luma).abs() < 0.02);
-
-        // Full desaturation yields neutral grayscale
-        desaturate_pixmap(&mut pm, 1.0);
-        let g = &pm.data()[0..4];
-        assert_eq!(g[0], g[1]);
-        assert_eq!(g[1], g[2]);
-    }
-    #[test]
-    fn frosted_cache_roundtrips_and_rejects_corrupt_buffers() {
-        assert_eq!(frosted_target_dims(2560, 1600), (640, 400));
-        assert_eq!(frosted_target_dims(3840, 2160), (640, 480));
-        assert_eq!(frosted_target_dims(100, 100), (64, 64));
-
-        let mut pm = Pixmap::new(8, 6).unwrap();
-        for (i, p) in pm.data_mut().chunks_exact_mut(4).enumerate() {
-            p.copy_from_slice(&[(i * 3) as u8, (i * 5) as u8, (i * 7) as u8, 255]);
-        }
-        let encoded = serialize_frosted_cache(&pm, 0.37);
-        let (decoded, luma) = parse_frosted_cache_bytes(&encoded, 8, 6).expect("valid cache");
-        assert_eq!(decoded.data(), pm.data());
-        assert!((luma - 0.37).abs() < 1e-6);
-
-        // Wrong dimensions, truncated payload, bad magic, or NaN luma are rejected cleanly
-        assert!(parse_frosted_cache_bytes(&encoded, 8, 7).is_none());
-        assert!(parse_frosted_cache_bytes(&encoded[..encoded.len() - 1], 8, 6).is_none());
-        let mut bad_magic = encoded.clone();
-        bad_magic[0] = b'X';
-        assert!(parse_frosted_cache_bytes(&bad_magic, 8, 6).is_none());
-        let mut bad_luma = encoded;
-        bad_luma[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
-        assert!(parse_frosted_cache_bytes(&bad_luma, 8, 6).is_none());
-    }
-
-    #[test]
-    fn frosted_cache_dir_prefers_local_appdata_and_keys_include_monitor_origin() {
-        let local = std::path::PathBuf::from(r"C:\Users\Demo\AppData\Local");
-        let temp = std::path::PathBuf::from(r"C:\Temp");
-        assert_eq!(
-            frosted_cache_dir_from(Some(local.clone()), temp.clone()),
-            local.join("MacDock").join("BackdropCache")
-        );
-        assert_eq!(
-            frosted_cache_dir_from(None, temp.clone()),
-            temp.join("MacDock-BackdropCache")
-        );
-
-        let k_primary = frosted_cache_key_with_fp(0x1234, 0, 0, 1920, 1080, 480, 270, 24, 0.5);
-        let k_left = frosted_cache_key_with_fp(0x1234, -1920, 0, 1920, 1080, 480, 270, 24, 0.5);
-        assert_ne!(k_primary, k_left, "identical-size monitors at different origins must not collide");
-    }
-
-    #[test]
-    fn frosted_cache_bounded_reader_rejects_oversized_files_and_supports_atomic_overwrite() {
-        let dir = std::env::temp_dir().join(format!("macdock_bd_cache_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let big = dir.join("bd_big.bin");
-        std::fs::write(&big, vec![0u8; (MAX_FROSTED_CACHE_BYTES + 16) as usize]).unwrap();
-        assert!(read_frosted_cache_bounded(&big).is_none());
-
-        let path = dir.join("bd_ok.bin");
-        let pm1 = Pixmap::new(4, 4).unwrap();
-        save_frosted_cache(&path, &pm1, 0.25);
-        let raw1 = read_frosted_cache_bounded(&path).expect("first write");
-        assert!((parse_frosted_cache_bytes(&raw1, 4, 4).unwrap().1 - 0.25).abs() < 1e-6);
-
-        // Overwrite existing cache entry atomically without failing
-        save_frosted_cache(&path, &pm1, 0.75);
-        let raw2 = read_frosted_cache_bounded(&path).expect("second overwrite");
-        assert!((parse_frosted_cache_bytes(&raw2, 4, 4).unwrap().1 - 0.75).abs() < 1e-6);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 pub fn wallpaper_fingerprint() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -783,7 +653,10 @@ pub fn wallpaper_fingerprint() -> u64 {
             let mut v: Vec<_> = rd
                 .flatten()
                 .filter(|e| e.file_name().to_string_lossy().starts_with("Transcoded"))
-                .filter_map(|e| Some((e.file_name(), e.metadata().ok()?.len(), e.metadata().ok()?.modified().ok()?)))
+                .filter_map(|e| {
+                    let meta = e.metadata().ok()?;
+                    Some((e.file_name(), meta.len(), meta.modified().ok()?))
+                })
                 .collect();
             v.sort();
             v.hash(&mut h);
@@ -872,7 +745,7 @@ fn capture_via_progman(strip: RECT) -> Option<Pixmap> {
                     let d_off = row * dst_stride;
                     v[d_off..d_off + dst_stride].copy_from_slice(&src[s_off..s_off + dst_stride]);
                 }
-                for p in v.chunks_exact_mut(4) {
+                for p in v.as_chunks_mut::<4>().0 {
                     p[3] = 255;
                 }
                 has_rgb(&v).then(|| Pixmap::from_vec(v, IntSize::from_wh(cw, ch)?)).flatten()
@@ -988,6 +861,9 @@ fn capture_via_file(mw: u32, mh: u32, sx: i32, sy: i32, sw: u32, sh: u32) -> Opt
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;
         let (dw, dh) = compute_wallpaper_scale(w, h, mw, mh)?;
+        if sw > dw || sh > dh {
+            return None;
+        }
         let out_bytes = checked_bgra_len(sw, sh)?;
         let stride = sw.checked_mul(4)?;
         let sc = f.CreateBitmapScaler().ok()?;
@@ -1020,14 +896,176 @@ fn solid_background(w: u32, h: u32) -> Pixmap {
     let c = unsafe { GetSysColor(COLOR_BACKGROUND) };
     let w = w.clamp(1, MAX_WALLPAPER_DIM);
     let h = h.clamp(1, MAX_WALLPAPER_DIM);
-    let mut pm = Pixmap::new(w, h).unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 fallback pixmap"));
+    let mut pm = checked_bgra_len(w, h)
+        .and_then(|_| Pixmap::new(w, h))
+        .unwrap_or_else(|| Pixmap::new(1, 1).expect("1x1 fallback pixmap"));
     let (r, g, b) = ((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8);
     // BGRA buffer layout
-    for px in pm.data_mut().chunks_exact_mut(4) {
+    for px in pm.data_mut().as_chunks_mut::<4>().0 {
         px[0] = b;
         px[1] = g;
         px[2] = r;
         px[3] = 255;
     }
     pm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separable_blur_preserves_uniform_color_and_softens_sharp_edge() {
+        let mut pm = Pixmap::new(32, 32).unwrap();
+        for p in pm.data_mut().as_chunks_mut::<4>().0 {
+            p.copy_from_slice(&[200, 150, 100, 255]);
+        }
+        blur_pixmap_separable(&mut pm, 4);
+        assert_eq!(&pm.data()[0..4], &[200, 150, 100, 255]);
+
+        // Sharp vertical black/white step should smooth smoothly without overshoot
+        let mut step = Pixmap::new(32, 16).unwrap();
+        for y in 0..16 {
+            for x in 0..32 {
+                let v = if x < 16 { 0u8 } else { 255u8 };
+                let idx = (y * 32 + x) * 4;
+                step.data_mut()[idx..idx + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        blur_pixmap_separable(&mut step, 4);
+        let mid_l = step.data()[(8 * 32 + 15) * 4];
+        let mid_r = step.data()[(8 * 32 + 16) * 4];
+        assert!(mid_l > 40 && mid_l < 215 && mid_r > 40 && mid_r < 215);
+    }
+
+    #[test]
+    fn checked_bgra_len_and_wallpaper_scale_prevent_overflow_and_oom() {
+        // Overflow / zero / oversized dimensions rejected
+        assert!(checked_bgra_len(0, 100).is_none());
+        assert!(checked_bgra_len(100, 0).is_none());
+        assert!(checked_bgra_len(u32::MAX, 2).is_none());
+        assert!(checked_bgra_len(20000, 20000).is_none());
+        assert_eq!(checked_bgra_len(1920, 1080), Some(1920 * 1080 * 4));
+
+        // Extreme aspect-ratio wallpaper (1x16000 scaled to 3840x2160 -> would OOM at 61M px tall) rejected
+        assert!(compute_wallpaper_scale(1, 16000, 3840, 2160).is_none());
+        assert!(compute_wallpaper_scale(32768, 32768, 1920, 1080).is_none());
+
+        // Normal 4K wallpaper on 1080p monitor scales cleanly
+        assert_eq!(compute_wallpaper_scale(3840, 2160, 1920, 1080), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn degenerate_dimensions_are_handled_without_panics_or_oom() {
+        assert_eq!(frosted_target_dims(0, 0), (1, 1));
+        assert_eq!(frosted_target_dims(1, 1), (1, 1));
+        assert_eq!(frosted_target_dims(u32::MAX, u32::MAX), (640, 480));
+
+        // 1x1 blur is a safe no-op
+        let mut tiny = Pixmap::new(1, 1).unwrap();
+        tiny.data_mut().copy_from_slice(&[10, 20, 30, 255]);
+        blur_pixmap_separable(&mut tiny, 8);
+        assert_eq!(tiny.data(), &[10, 20, 30, 255]);
+
+        // Downsampling rejects 0x0 and >16384 targets, and handles 1x1 cleanly
+        assert!(downsample_pixmap_box(&tiny, 0, 1).is_none());
+        assert!(downsample_pixmap_box(&tiny, MAX_WALLPAPER_DIM + 1, 1).is_none());
+        let up = downsample_pixmap_box(&tiny, 2, 2).expect("1x1 -> 2x2 box");
+        assert_eq!((up.width(), up.height()), (2, 2));
+
+        // Oversized solid_background (> MAX_WALLPAPER_PIXELS) falls back to 1x1 instead of OOM
+        let safe_fb = solid_background(MAX_WALLPAPER_DIM, MAX_WALLPAPER_DIM);
+        assert_eq!((safe_fb.width(), safe_fb.height()), (1, 1));
+    }
+
+    #[test]
+    fn desaturate_pixmap_moves_chroma_toward_neutral_luminance() {
+        let mut pm = Pixmap::new(4, 4).unwrap();
+        // Warm saturated orange-brown BGRA pixel (B=40, G=110, R=210, A=255)
+        for p in pm.data_mut().as_chunks_mut::<4>().0 {
+            p.copy_from_slice(&[40, 110, 210, 255]);
+        }
+        let orig_luma = average_luma(&pm);
+        desaturate_pixmap(&mut pm, 0.65);
+        let p = &pm.data()[0..4];
+        assert_eq!(p[3], 255);
+        // Channel spread (R - B) reduced significantly from 170 to ~60
+        let spread = (p[2] as i32 - p[0] as i32).abs();
+        assert!(spread < 70 && spread > 45, "unexpected spread: {spread}");
+        assert!((average_luma(&pm) - orig_luma).abs() < 0.02);
+
+        // Full desaturation yields neutral grayscale
+        desaturate_pixmap(&mut pm, 1.0);
+        let g = &pm.data()[0..4];
+        assert_eq!(g[0], g[1]);
+        assert_eq!(g[1], g[2]);
+    }
+
+    #[test]
+    fn frosted_cache_roundtrips_and_rejects_corrupt_buffers() {
+        assert_eq!(frosted_target_dims(2560, 1600), (640, 400));
+        assert_eq!(frosted_target_dims(3840, 2160), (640, 480));
+        assert_eq!(frosted_target_dims(100, 100), (64, 64));
+
+        let mut pm = Pixmap::new(8, 6).unwrap();
+        for (i, p) in pm.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            p.copy_from_slice(&[(i * 3) as u8, (i * 5) as u8, (i * 7) as u8, 255]);
+        }
+        let encoded = serialize_frosted_cache(&pm, 0.37);
+        let (decoded, luma) = parse_frosted_cache_bytes(&encoded, 8, 6).expect("valid cache");
+        assert_eq!(decoded.data(), pm.data());
+        assert!((luma - 0.37).abs() < 1e-6);
+
+        // Wrong dimensions, truncated payload, bad magic, or NaN luma are rejected cleanly
+        assert!(parse_frosted_cache_bytes(&encoded, 8, 7).is_none());
+        assert!(parse_frosted_cache_bytes(&encoded[..encoded.len() - 1], 8, 6).is_none());
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert!(parse_frosted_cache_bytes(&bad_magic, 8, 6).is_none());
+        let mut bad_luma = encoded;
+        bad_luma[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(parse_frosted_cache_bytes(&bad_luma, 8, 6).is_none());
+    }
+
+    #[test]
+    fn frosted_cache_dir_prefers_local_appdata_and_keys_include_monitor_origin() {
+        let local = std::path::PathBuf::from(r"C:\Users\Demo\AppData\Local");
+        let temp = std::path::PathBuf::from(r"C:\Temp");
+        assert_eq!(
+            frosted_cache_dir_from(Some(local.clone()), temp.clone()),
+            local.join("MacDock").join("BackdropCache")
+        );
+        assert_eq!(
+            frosted_cache_dir_from(None, temp.clone()),
+            temp.join("MacDock-BackdropCache")
+        );
+
+        let k_primary = frosted_cache_key_with_fp(0x1234, 0, 0, 1920, 1080, 480, 270, 24, 0.5);
+        let k_left = frosted_cache_key_with_fp(0x1234, -1920, 0, 1920, 1080, 480, 270, 24, 0.5);
+        assert_ne!(k_primary, k_left, "identical-size monitors at different origins must not collide");
+    }
+
+    #[test]
+    fn frosted_cache_bounded_reader_rejects_oversized_files_and_supports_atomic_overwrite() {
+        let dir = std::env::temp_dir().join(format!("macdock_bd_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big = dir.join("bd_big.bin");
+        std::fs::write(&big, vec![0u8; (MAX_FROSTED_CACHE_BYTES + 16) as usize]).unwrap();
+        assert!(read_frosted_cache_bounded(&big).is_none());
+
+        let path = dir.join("bd_ok.bin");
+        let pm1 = Pixmap::new(4, 4).unwrap();
+        save_frosted_cache(&path, &pm1, 0.25);
+        let raw1 = read_frosted_cache_bounded(&path).expect("first write");
+        assert!((parse_frosted_cache_bytes(&raw1, 4, 4).unwrap().1 - 0.25).abs() < 1e-6);
+
+        // Overwrite existing cache entry atomically without failing
+        save_frosted_cache(&path, &pm1, 0.75);
+        let raw2 = read_frosted_cache_bounded(&path).expect("second overwrite");
+        assert!((parse_frosted_cache_bytes(&raw2, 4, 4).unwrap().1 - 0.75).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

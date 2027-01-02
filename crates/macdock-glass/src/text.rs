@@ -350,6 +350,10 @@ impl DirectWriteCache {
                 ages.push(e.last_tick);
             }
         }
+        if ages.is_empty() {
+            self.count = 0;
+            return;
+        }
         ages.sort_unstable();
         let cutoff = ages[ages.len().saturating_sub(max_keep)];
         let mut new_count = 0usize;
@@ -477,7 +481,7 @@ fn rasterize_uncached(face: &str, text: &str, px: u32, weight: i32, grayscale_on
     weight.hash(&mut hasher);
     grayscale_only.hash(&mut hasher);
 
-    let bgra = canvas.lock().unwrap_or_else(|e| e.into_inner()).bgra.split_off(0);
+    let bgra = std::mem::take(&mut canvas.lock().unwrap_or_else(|e| e.into_inner()).bgra);
     Some(GlyphMask {
         key: hasher.finish(),
         w: w as u32,
@@ -495,12 +499,12 @@ mod tests {
         let mut cache = DirectWriteCache::default();
         let zh = cache.get_or_rasterize("中", 21, 500).expect("zh glyph");
         assert!(zh.w >= 12 && zh.h >= 16);
-        let max_a = zh.bgra.chunks_exact(4).map(|p| p[3]).max().unwrap_or(0);
+        let max_a = zh.bgra.as_chunks::<4>().0.iter().map(|p| p[3]).max().unwrap_or(0);
         assert!(max_a >= 200, "expected crisp solid core, got {max_a}");
 
         let clk = cache.get_or_rasterize("16:18", 19, 600).expect("clock glyph");
         assert!(clk.w >= 30 && clk.h >= 14);
-        assert!(clk.bgra.chunks_exact(4).any(|p| p[0] != p[2]), "expected RGB subpixel coverage");
+        assert!(clk.bgra.as_chunks::<4>().0.iter().any(|p| p[0] != p[2]), "expected RGB subpixel coverage");
         let _ = cache.get_or_rasterize("2026/12/31", 11, 400).expect("date glyph");
         let _ = cache.get_or_rasterize("Wi-Fi", 12, 500).expect("wifi glyph");
         cache.trim_to(2);
@@ -515,6 +519,8 @@ mod tests {
     fn checked_rect_wh_rejects_inverted_and_oversized_rects() {
         assert!(checked_rect_wh(RECT { left: 10, top: 0, right: 10, bottom: 5 }).is_none());
         assert!(checked_rect_wh(RECT { left: i32::MIN, top: 0, right: i32::MAX, bottom: 5 }).is_none());
+        assert!(checked_rect_wh(RECT { left: 0, top: 0, right: MAX_GLYPH_MASK_DIM as i32 + 1, bottom: 1 }).is_none());
+        assert_eq!(checked_rect_wh(RECT { left: 0, top: 0, right: 1, bottom: 1 }), Some((1, 1)));
         assert_eq!(checked_rect_wh(RECT { left: -4, top: -2, right: 12, bottom: 14 }), Some((16, 16)));
     }
 }
