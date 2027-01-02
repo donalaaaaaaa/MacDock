@@ -4,10 +4,33 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_MORE_DATA;
 use windows::Win32::System::Services::{
     CloseServiceHandle, ControlService, EnumServicesStatusExW, OpenSCManagerW, OpenServiceW, StartServiceW,
-    ENUM_SERVICE_STATUS_PROCESSW, SC_ENUM_PROCESS_INFO, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
+    ENUM_SERVICE_STATUS_PROCESSW, SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
     SERVICE_CONTROL_STOP, SERVICE_PAUSED, SERVICE_RUNNING, SERVICE_START, SERVICE_STATE_ALL, SERVICE_STATUS,
     SERVICE_STOP, SERVICE_STOPPED, SERVICE_WIN32,
 };
+
+const MAX_SVC_BUF: usize = 16 * 1024 * 1024;
+const MAX_SVC_STR_UNITS: usize = 4096;
+
+/// RAII guard guaranteeing `CloseServiceHandle` is called on every exit/error/unwind path.
+struct ScHandleGuard(SC_HANDLE);
+
+impl Drop for ScHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseServiceHandle(self.0);
+            }
+            self.0 = SC_HANDLE::default();
+        }
+    }
+}
+
+pub(crate) fn bounded_service_init_len(needed: u32) -> usize {
+    (needed as usize)
+        .saturating_add(4096)
+        .clamp(64 * 1024, MAX_SVC_BUF)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceState {
@@ -52,7 +75,7 @@ fn read_pwstr_bounded(buf: &[u8], p: windows::core::PWSTR) -> String {
     }
     let rel = str_start - buf_start;
     let mut units = Vec::new();
-    for &chunk in buf[rel..].as_chunks::<2>().0 {
+    for &chunk in buf[rel..].as_chunks::<2>().0.iter().take(MAX_SVC_STR_UNITS) {
         let code = u16::from_ne_bytes(chunk);
         if code == 0 {
             break;
@@ -101,15 +124,17 @@ pub(crate) fn parse_service_entries(buf: &[u8], count: usize, out: &mut Vec<Serv
 pub fn list_services() -> Vec<ServiceEntry> {
     let mut out = Vec::new();
     unsafe {
-        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)
+        let Ok(scm_raw) =
+            OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE)
         else {
             return out;
         };
+        let scm = ScHandleGuard(scm_raw);
         let mut needed = 0u32;
         let mut count = 0u32;
         let mut resume = 0u32;
         let _ = EnumServicesStatusExW(
-            scm,
+            scm.0,
             SC_ENUM_PROCESS_INFO,
             SERVICE_WIN32,
             SERVICE_STATE_ALL,
@@ -119,7 +144,7 @@ pub fn list_services() -> Vec<ServiceEntry> {
             Some(&mut resume),
             PCWSTR::null(),
         );
-        let init_len = (needed as usize).saturating_add(4096).max(64 * 1024);
+        let init_len = bounded_service_init_len(needed);
         let mut buf = vec![0u8; init_len];
         resume = 0;
 
@@ -127,7 +152,7 @@ pub fn list_services() -> Vec<ServiceEntry> {
             needed = 0;
             count = 0;
             let res = EnumServicesStatusExW(
-                scm,
+                scm.0,
                 SC_ENUM_PROCESS_INFO,
                 SERVICE_WIN32,
                 SERVICE_STATE_ALL,
@@ -154,9 +179,9 @@ pub fn list_services() -> Vec<ServiceEntry> {
                 }
                 let target = (needed as usize).saturating_add(4096);
                 if target > buf.len() {
-                    buf.resize(target.min(16 * 1024 * 1024), 0);
+                    buf.resize(target.min(MAX_SVC_BUF), 0);
                 } else if count == 0 {
-                    let doubled = buf.len().saturating_mul(2).min(16 * 1024 * 1024);
+                    let doubled = buf.len().saturating_mul(2).min(MAX_SVC_BUF);
                     if doubled == buf.len() {
                         break;
                     }
@@ -166,7 +191,6 @@ pub fn list_services() -> Vec<ServiceEntry> {
                 break;
             }
         }
-        let _ = CloseServiceHandle(scm);
     }
     out.sort_by(|a, b| {
         let rank = |s: ServiceState| match s {
@@ -192,18 +216,15 @@ pub fn start_service(name: &str) -> bool {
     }
     let wname: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     unsafe {
-        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+        let Ok(scm_raw) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
             return false;
         };
-        let ok = OpenServiceW(scm, PCWSTR(wname.as_ptr()), SERVICE_START)
-            .map(|svc| {
-                let r = StartServiceW(svc, None).is_ok();
-                let _ = CloseServiceHandle(svc);
-                r
-            })
-            .unwrap_or(false);
-        let _ = CloseServiceHandle(scm);
-        ok
+        let scm = ScHandleGuard(scm_raw);
+        let Ok(svc_raw) = OpenServiceW(scm.0, PCWSTR(wname.as_ptr()), SERVICE_START) else {
+            return false;
+        };
+        let svc = ScHandleGuard(svc_raw);
+        StartServiceW(svc.0, None).is_ok()
     }
 }
 
@@ -213,19 +234,16 @@ pub fn stop_service(name: &str) -> bool {
     }
     let wname: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     unsafe {
-        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+        let Ok(scm_raw) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
             return false;
         };
-        let ok = OpenServiceW(scm, PCWSTR(wname.as_ptr()), SERVICE_STOP)
-            .map(|svc| {
-                let mut st = SERVICE_STATUS::default();
-                let r = ControlService(svc, SERVICE_CONTROL_STOP, &mut st).is_ok();
-                let _ = CloseServiceHandle(svc);
-                r
-            })
-            .unwrap_or(false);
-        let _ = CloseServiceHandle(scm);
-        ok
+        let scm = ScHandleGuard(scm_raw);
+        let Ok(svc_raw) = OpenServiceW(scm.0, PCWSTR(wname.as_ptr()), SERVICE_STOP) else {
+            return false;
+        };
+        let svc = ScHandleGuard(svc_raw);
+        let mut st = SERVICE_STATUS::default();
+        ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st).is_ok()
     }
 }
 
@@ -288,5 +306,24 @@ mod tests {
         assert!(!stop_service(""));
         assert!(!start_service("Spooler\0extra"));
         assert!(!stop_service("Spooler\0extra"));
+    }
+
+    #[test]
+    fn service_init_len_and_unterminated_pwstr_are_strictly_bounded() {
+        assert_eq!(bounded_service_init_len(0), 64 * 1024);
+        assert_eq!(bounded_service_init_len(u32::MAX), MAX_SVC_BUF);
+
+        // Out-of-bounds pointer outside buf returns empty string safely.
+        let buf = [0u8; 16];
+        let oob_ptr = windows::core::PWSTR(unsafe { buf.as_ptr().add(buf.len()) as *mut u16 });
+        assert_eq!(read_pwstr_bounded(&buf, oob_ptr), "");
+
+        // Unterminated UTF-16 string stops cleanly at buffer end (and caps at MAX_SVC_STR_UNITS).
+        let mut no_nul = vec![0u8; 12];
+        for i in 0..6 {
+            no_nul[i * 2..i * 2 + 2].copy_from_slice(&(b'A' as u16).to_ne_bytes());
+        }
+        let ptr = windows::core::PWSTR(no_nul.as_mut_ptr().cast::<u16>());
+        assert_eq!(read_pwstr_bounded(&no_nul, ptr), "AAAAAA");
     }
 }

@@ -111,7 +111,8 @@ fn decode_unicode_string_in_buf(buf: &[u8], us: UnicodeString) -> Option<String>
         return None;
     }
     let rel = str_start - buf_start;
-    let slice = buf.get(rel..rel + byte_len)?;
+    let rel_end = rel.checked_add(byte_len)?;
+    let slice = buf.get(rel..rel_end)?;
     let units: Vec<u16> = slice
         .as_chunks::<2>()
         .0
@@ -182,7 +183,13 @@ pub(crate) fn parse_system_process_buffer(buf: &[u8]) -> Vec<ParsedSystemProcess
         if info.next_entry_offset == 0 {
             break;
         }
-        let Some(next_off) = offset.checked_add(info.next_entry_offset as usize) else {
+        let step = info.next_entry_offset as usize;
+        // Reject overlapping/corrupt offsets (< entry_size) to guarantee strict non-overlapping
+        // forward progress and prevent cycles or O(buf.len()) DoS amplification.
+        if step < entry_size {
+            break;
+        }
+        let Some(next_off) = offset.checked_add(step) else {
             break;
         };
         if next_off <= offset || next_off >= buf.len() {
@@ -232,10 +239,65 @@ struct PrevProcSample {
 }
 
 #[derive(Clone, Copy)]
-struct PrevSysTimes {
-    idle: u64,
-    kernel: u64,
-    user: u64,
+pub(crate) struct PrevSysTimes {
+    pub(crate) idle: u64,
+    pub(crate) kernel: u64,
+    pub(crate) user: u64,
+}
+
+/// Overflow/underflow-safe system CPU utilization percentage from consecutive `GetSystemTimes` ticks.
+pub(crate) fn compute_sys_cpu_pct(prev: PrevSysTimes, curr: PrevSysTimes) -> f32 {
+    let d_idle = curr.idle.saturating_sub(prev.idle);
+    let d_kernel = curr.kernel.saturating_sub(prev.kernel);
+    let d_user = curr.user.saturating_sub(prev.user);
+    let total = d_kernel.saturating_add(d_user);
+    if total == 0 {
+        return 0.0;
+    }
+    let busy = total.saturating_sub(d_idle);
+    let pct = (busy as f64 / total as f64) * 100.0;
+    if pct.is_finite() {
+        pct.clamp(0.0, 100.0) as f32
+    } else {
+        0.0
+    }
+}
+
+/// Overflow/underflow/NaN-safe per-process CPU percentage and disk I/O bytes/sec deltas.
+pub(crate) fn compute_proc_deltas(
+    prev_cpu_100ns: u64,
+    curr_cpu_100ns: u64,
+    prev_io_bytes: u64,
+    curr_io_bytes: u64,
+    dt_secs: f64,
+    logical_cores: u32,
+    is_idle_pid: bool,
+) -> (f32, u64) {
+    if !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return (0.0, 0);
+    }
+    let d_cpu = curr_cpu_100ns.saturating_sub(prev_cpu_100ns);
+    let d_io = curr_io_bytes.saturating_sub(prev_io_bytes);
+    let dt_100ns_total = dt_secs * 10_000_000.0 * logical_cores.max(1) as f64;
+    let pct = if is_idle_pid || !dt_100ns_total.is_finite() || dt_100ns_total <= 0.0 {
+        0.0
+    } else {
+        let raw = (d_cpu as f64 / dt_100ns_total) * 100.0;
+        if raw.is_finite() {
+            raw.clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        }
+    };
+    let io_rate_f = (d_io as f64) / dt_secs;
+    let io_bps = if !io_rate_f.is_finite() || io_rate_f <= 0.0 {
+        0
+    } else if io_rate_f >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        io_rate_f as u64
+    };
+    (pct, io_bps)
 }
 
 fn ft_u64(ft: FILETIME) -> u64 {
@@ -290,20 +352,7 @@ impl SystemSampler {
             kernel: ft_u64(kernel),
             user: ft_u64(user),
         };
-        let pct = if let Some(prev) = self.prev_sys {
-            let d_idle = cur.idle.saturating_sub(prev.idle);
-            let d_kernel = cur.kernel.saturating_sub(prev.kernel);
-            let d_user = cur.user.saturating_sub(prev.user);
-            let total = d_kernel.saturating_add(d_user);
-            if total > 0 {
-                let busy = total.saturating_sub(d_idle);
-                ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
+        let pct = self.prev_sys.map_or(0.0, |prev| compute_sys_cpu_pct(prev, cur));
         self.prev_sys = Some(cur);
         pct
     }
@@ -315,7 +364,6 @@ impl SystemSampler {
             .prev_at
             .map(|t| now.duration_since(t).as_secs_f64().max(0.05))
             .unwrap_or(1.0);
-        let dt_100ns_total = dt_secs * 10_000_000.0 * self.logical_cores as f64;
 
         let cpu_pct = self.read_sys_cpu_pct();
 
@@ -381,14 +429,15 @@ impl SystemSampler {
                     let pid = info.pid;
                     let (p_cpu, p_io_bps) = if let Some(prev) = self.prev_procs.get(&pid) {
                         if prev.create_time == info.create_time {
-                            let d_cpu = info.cpu_100ns.saturating_sub(prev.cpu_100ns);
-                            let d_io = info.io_bytes.saturating_sub(prev.io_bytes);
-                            let pct = if pid == 0 || dt_100ns_total <= 0.0 {
-                                0.0
-                            } else {
-                                ((d_cpu as f64 / dt_100ns_total) * 100.0).clamp(0.0, 100.0) as f32
-                            };
-                            (pct, (d_io as f64 / dt_secs) as u64)
+                            compute_proc_deltas(
+                                prev.cpu_100ns,
+                                info.cpu_100ns,
+                                prev.io_bytes,
+                                info.io_bytes,
+                                dt_secs,
+                                self.logical_cores,
+                                pid == 0,
+                            )
                         } else {
                             (0.0, 0)
                         }
@@ -509,6 +558,9 @@ pub fn visible_window_pids() -> HashSet<u32> {
         let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid <= 4 {
             return BOOL(1);
+        }
+        if lp.0 == 0 {
+            return BOOL(0);
         }
         let ctx = &mut *(lp.0 as *mut Ctx);
         if ctx.pids.contains(&pid) {
@@ -650,10 +702,11 @@ pub fn group_processes(procs: &[ProcessEntry], visible_pids: &HashSet<u32>) -> V
             ProcessCategory::Background
         };
 
+        let safe_cpu = if p.cpu_pct.is_finite() { p.cpu_pct.max(0.0) } else { 0.0 };
         if let Some(&gi) = map.get(&key) {
             let g = &mut groups[gi];
             g.member_indices.push(idx);
-            g.total_cpu_pct += p.cpu_pct;
+            g.total_cpu_pct = (g.total_cpu_pct + safe_cpu).min(100.0);
             g.total_working_set_bytes = g.total_working_set_bytes.saturating_add(p.working_set_bytes);
             g.total_io_bytes_per_sec = g.total_io_bytes_per_sec.saturating_add(p.io_bytes_per_sec);
             g.total_threads = g.total_threads.saturating_add(p.threads);
@@ -672,7 +725,7 @@ pub fn group_processes(procs: &[ProcessEntry], visible_pids: &HashSet<u32>) -> V
                 category: cat,
                 primary_pid: p.pid,
                 member_indices: vec![idx],
-                total_cpu_pct: p.cpu_pct,
+                total_cpu_pct: safe_cpu,
                 total_working_set_bytes: p.working_set_bytes,
                 total_io_bytes_per_sec: p.io_bytes_per_sec,
                 total_threads: p.threads,
@@ -785,5 +838,94 @@ mod tests {
         assert!(!is_windows_system_process("", 1000));
         let long_name = format!("{}.exe", "a".repeat(80));
         assert!(!is_windows_system_process(&long_name, 1000));
+    }
+
+    #[test]
+    fn parse_system_process_buffer_rejects_overlapping_cyclic_and_overflow_offsets() {
+        let entry_size = std::mem::size_of::<SystemProcessInfo64>();
+
+        // 1. Overlapping offset (< entry_size) must terminate after first entry instead of looping.
+        let mut buf = vec![0u8; entry_size * 4];
+        let mut e0: SystemProcessInfo64 = unsafe { std::mem::zeroed() };
+        e0.unique_process_id = 100;
+        e0.next_entry_offset = 8; // smaller than entry_size!
+        unsafe {
+            std::ptr::write_unaligned(buf.as_mut_ptr().cast::<SystemProcessInfo64>(), e0);
+        }
+        let parsed = parse_system_process_buffer(&buf);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].pid, 100);
+
+        // 2. Overflow / out-of-bounds offset (u32::MAX) must terminate cleanly after entry 0.
+        let mut e1: SystemProcessInfo64 = unsafe { std::mem::zeroed() };
+        e1.unique_process_id = 100;
+        e1.next_entry_offset = u32::MAX;
+        unsafe {
+            std::ptr::write_unaligned(buf.as_mut_ptr().cast::<SystemProcessInfo64>(), e1);
+        }
+        let parsed_oob = parse_system_process_buffer(&buf);
+        assert_eq!(parsed_oob.len(), 1);
+        assert_eq!(parsed_oob[0].pid, 100);
+
+        // 3. Valid 2-entry chain followed by truncated third entry stops cleanly at 2 entries.
+        let mut buf2 = vec![0u8; entry_size * 2 + entry_size / 2];
+        let mut first: SystemProcessInfo64 = unsafe { std::mem::zeroed() };
+        first.unique_process_id = 200;
+        first.next_entry_offset = entry_size as u32;
+        let mut second: SystemProcessInfo64 = unsafe { std::mem::zeroed() };
+        second.unique_process_id = 300;
+        second.next_entry_offset = entry_size as u32; // points into truncated tail
+        unsafe {
+            std::ptr::write_unaligned(buf2.as_mut_ptr().cast::<SystemProcessInfo64>(), first);
+            std::ptr::write_unaligned(buf2.as_mut_ptr().add(entry_size).cast::<SystemProcessInfo64>(), second);
+        }
+        let parsed2 = parse_system_process_buffer(&buf2);
+        assert_eq!(parsed2.len(), 2);
+        assert_eq!(parsed2[0].pid, 200);
+        assert_eq!(parsed2[1].pid, 300);
+    }
+
+    #[test]
+    fn cpu_and_io_delta_math_is_saturating_and_nan_safe() {
+        // Underflow (decreasing kernel/user ticks) produces 0.0 without panic.
+        let prev = PrevSysTimes { idle: 500, kernel: 1000, user: 500 };
+        let curr = PrevSysTimes { idle: 100, kernel: 800, user: 200 };
+        assert_eq!(compute_sys_cpu_pct(prev, curr), 0.0);
+
+        // Normal 50% busy: d_kernel=1000 (includes d_idle=500), d_user=0 -> busy=500 / total=1000 = 50%
+        let p0 = PrevSysTimes { idle: 1000, kernel: 2000, user: 500 };
+        let p1 = PrevSysTimes { idle: 1500, kernel: 3000, user: 500 };
+        assert!((compute_sys_cpu_pct(p0, p1) - 50.0).abs() < 0.01);
+
+        // Extreme u64::MAX ticks do not overflow or produce NaN.
+        let p_max = PrevSysTimes { idle: 0, kernel: u64::MAX, user: u64::MAX };
+        let pct_max = compute_sys_cpu_pct(PrevSysTimes { idle: 0, kernel: 0, user: 0 }, p_max);
+        assert!(pct_max.is_finite() && (0.0..=100.0).contains(&pct_max));
+
+        // Process deltas: non-finite / zero dt returns (0.0, 0).
+        assert_eq!(compute_proc_deltas(0, 10_000_000, 0, 1024, 0.0, 4, false), (0.0, 0));
+        assert_eq!(compute_proc_deltas(0, 10_000_000, 0, 1024, f64::NAN, 4, false), (0.0, 0));
+        assert_eq!(compute_proc_deltas(0, 10_000_000, 0, 1024, -1.0, 4, false), (0.0, 0));
+
+        // Idle PID always reports 0% CPU even with positive ticks.
+        let (idle_cpu, idle_io) = compute_proc_deltas(0, 10_000_000, 0, 2048, 1.0, 4, true);
+        assert_eq!(idle_cpu, 0.0);
+        assert_eq!(idle_io, 2048);
+
+        // Extreme IO delta saturates cleanly at u64::MAX.
+        let (cpu_sat, io_sat) = compute_proc_deltas(0, u64::MAX, 0, u64::MAX, 0.05, 1, false);
+        assert_eq!(cpu_sat, 100.0);
+        assert_eq!(io_sat, u64::MAX);
+    }
+
+    #[test]
+    fn system_sampler_standby_shrink_clears_buffers_and_baselines() {
+        let mut s = SystemSampler::new();
+        let _ = s.sample();
+        s.shrink_for_standby();
+        assert!(s.buf.is_empty());
+        assert!(s.prev_procs.is_empty());
+        assert!(s.prev_sys.is_none());
+        assert!(s.prev_at.is_none());
     }
 }

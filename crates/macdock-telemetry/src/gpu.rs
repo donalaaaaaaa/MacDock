@@ -6,7 +6,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, HSTRING, PCSTR};
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LUID};
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, ERROR_SUCCESS, HANDLE, LUID};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
     DXGI_QUERY_VIDEO_MEMORY_INFO,
@@ -97,7 +97,10 @@ type D3dkmtQueryStatisticsFn = unsafe extern "system" fn(*mut D3dkmtQueryStatist
 static D3DKMT_QUERY_STATISTICS: LazyLock<Option<D3dkmtQueryStatisticsFn>> = LazyLock::new(|| unsafe {
     // Use LOAD_LIBRARY_SEARCH_SYSTEM32 to prevent DLL search-order hijacking (never unqualified LoadLibraryW).
     let gdi32 = LoadLibraryExW(w!("gdi32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-    let fp = GetProcAddress(gdi32, PCSTR(c"D3DKMTQueryStatistics".as_ptr().cast::<u8>()))?;
+    let Some(fp) = GetProcAddress(gdi32, PCSTR(c"D3DKMTQueryStatistics".as_ptr().cast::<u8>())) else {
+        let _ = FreeLibrary(gdi32);
+        return None;
+    };
     Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, D3dkmtQueryStatisticsFn>(fp))
 });
 
@@ -206,7 +209,7 @@ struct AdapterMemoryQuery {
 impl AdapterMemoryQuery {
     fn open(luid: LUID) -> Option<Self> {
         let mut query = 0;
-        if unsafe { PdhOpenQueryW(None, 0, &mut query) } != ERROR_SUCCESS.0 {
+        if unsafe { PdhOpenQueryW(None, 0, &mut query) } != ERROR_SUCCESS.0 || query == 0 {
             return None;
         }
         let mut counters = Self {
@@ -277,7 +280,7 @@ impl GpuTelemetry {
         self.memory_usage_available = usage.is_some();
         (self.dedicated_used_bytes, self.shared_used_bytes) = usage.unwrap_or_default();
         self.vram_pct = if self.dedicated_total_bytes > 0 {
-            (self.dedicated_used_bytes as f64 * 100.0 / self.dedicated_total_bytes as f64).min(100.0) as f32
+            (self.dedicated_used_bytes as f64 * 100.0 / self.dedicated_total_bytes as f64).clamp(0.0, 100.0) as f32
         } else {
             0.0
         };
@@ -328,7 +331,8 @@ impl GpuSampler {
             CreateDXGIFactory1::<IDXGIFactory1>().ok().and_then(|fac| {
                 let mut best: Option<(IDXGIAdapter3, String, u64, u64, LUID)> = None;
                 let mut idx = 0u32;
-                while let Ok(ad) = fac.EnumAdapters1(idx) {
+                while idx < 64 {
+                    let Ok(ad) = fac.EnumAdapters1(idx) else { break };
                     idx += 1;
                     let Ok(desc) = ad.GetDesc1() else { continue };
                     if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
@@ -362,12 +366,14 @@ impl GpuSampler {
         }
     }
 
-    /// Release PDH query handles and per-process GPU state while parked in standby.
+    /// Release PDH query handles, cached WDDM metadata, and per-process GPU state while parked in standby.
     pub fn release_standby_resources(&mut self) {
         if let Ok(mut state) = self.memory_query.lock() {
             state.query = None;
             state.backoff.record_success();
         }
+        self.d3dkmt_meta = None;
+        self.d3dkmt_backoff.record_success();
         self.prev_proc_running_100ns.clear();
         self.prev_proc_running_100ns.shrink_to_fit();
         self.last_proc_sample = None;
@@ -743,5 +749,30 @@ mod tests {
         // Success clears backoff so immediate queries resume.
         backoff.record_success();
         assert!(backoff.can_retry(t0));
+    }
+
+    #[test]
+    fn gpu_sampler_standby_release_clears_metadata_and_process_baselines() {
+        let now = Instant::now();
+        let mut gs = GpuSampler {
+            adapter: None,
+            adapter_luid: None,
+            memory_query: Mutex::new(PdhMemoryState::default()),
+            d3dkmt_meta: Some(D3dkmtAdapterMeta {
+                segment_is_aperture: vec![false, true],
+                node_count: 4,
+            }),
+            d3dkmt_backoff: D3dkmtRetryBackoff::default(),
+            prev_proc_running_100ns: HashMap::from([(1234, 5_000_000)]),
+            last_proc_sample: Some(now),
+        };
+        gs.d3dkmt_backoff.record_failure(now);
+        assert!(!gs.d3dkmt_backoff.can_retry(now));
+
+        gs.release_standby_resources();
+        assert!(gs.d3dkmt_meta.is_none());
+        assert!(gs.d3dkmt_backoff.can_retry(now));
+        assert!(gs.prev_proc_running_100ns.is_empty());
+        assert!(gs.last_proc_sample.is_none());
     }
 }

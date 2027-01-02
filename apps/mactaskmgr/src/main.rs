@@ -1185,10 +1185,7 @@ impl TaskMgrApp {
         } else {
             app.refresh_wallpaper_backdrop(true);
             app.cpu_hist.push(app.summary.cpu_pct);
-            let ram_init = app.summary.ram_pct;
-            for _ in 0..60 {
-                app.ram_hist.push(ram_init);
-            }
+            app.ram_hist.fill(app.summary.ram_pct);
             let io_mb = (app.summary.total_io_bytes_per_sec as f64 / (1024.0 * 1024.0)) as f32;
             app.io_hist.push(io_mb);
             app.rebuild_rows();
@@ -1290,6 +1287,8 @@ impl TaskMgrApp {
         self.groups.shrink_to_fit();
         self.rows.clear();
         self.rows.shrink_to_fit();
+        self.expanded_groups.clear();
+        self.expanded_groups.shrink_to_fit();
         self.filtered_details.clear();
         self.filtered_details.shrink_to_fit();
         self.detail_meta_cache.clear();
@@ -1308,10 +1307,20 @@ impl TaskMgrApp {
         self.hit_spots.shrink_to_fit();
         self.chevron_rects.clear();
         self.chevron_rects.shrink_to_fit();
+        self.summary = SystemSummary::default();
+        self.gpu_info = GpuTelemetry::default();
+        self.net_info = NetworkTelemetry::default();
+        self.mem_lists = None;
+        self.cpu_hist.reset();
+        self.ram_hist.reset();
+        self.gpu_hist.reset();
+        self.io_hist.reset();
         self.backdrop = None;
         self.backdrop_monitor = 0;
         self.sampler.shrink_for_standby();
         self.gpu_sampler.release_standby_resources();
+        self.net_sampler.reset_for_standby();
+        self.text.trim_to(0);
         self.surface.clear_texture_cache();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_TELEMETRY);
@@ -1347,6 +1356,7 @@ impl TaskMgrApp {
             self.services = list_services();
         }
         self.sample_telemetry_fast();
+        self.ram_hist.fill(self.summary.ram_pct);
         self.render();
         self.fast_first_tick_pending = true;
         unsafe {
@@ -4322,6 +4332,13 @@ fn lparam_xy(lp: LPARAM) -> (f32, f32) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        wndproc_inner(hwnd, msg, wp, lp)
+    }))
+    .unwrap_or(LRESULT(0))
+}
+
+unsafe fn wndproc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_CLOSE {
         let _ = DestroyWindow(hwnd);
         return LRESULT(0);
@@ -4440,31 +4457,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
             }
-            WM_MOUSEMOVE => {
+            WM_MOUSEMOVE if !app.standby => {
                 let (x, y) = lparam_xy(lp);
                 app.on_mouse_move(x, y);
             }
-            WM_MOUSELEAVE => {
+            WM_MOUSELEAVE if !app.standby => {
                 app.tracking_mouse = false;
                 app.hover_hit = None;
                 app.hover_row = None;
                 app.render();
             }
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN if !app.standby => {
                 let (x, y) = lparam_xy(lp);
                 app.on_left_down(x, y);
             }
-            WM_LBUTTONDBLCLK => {
+            WM_LBUTTONDBLCLK if !app.standby => {
                 let (x, y) = lparam_xy(lp);
                 app.on_double_click(x, y);
             }
-            WM_LBUTTONUP => {
+            WM_LBUTTONUP if !app.standby => {
                 app.on_left_up();
             }
             WM_CAPTURECHANGED => {
                 if app.scrollbar_dragging {
                     app.scrollbar_dragging = false;
-                    app.render();
+                    if !app.standby {
+                        app.render();
+                    }
                 }
             }
             WM_CANCELMODE => {
@@ -4474,21 +4493,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = ReleaseCapture();
                 }
                 let had_menu = app.ctx_menu.take().is_some();
-                if was_dragging || had_menu {
+                if (was_dragging || had_menu) && !app.standby {
                     app.render();
                 }
             }
-            WM_RBUTTONUP => {
+            WM_RBUTTONUP if !app.standby => {
                 let (x, y) = lparam_xy(lp);
                 app.on_right_click(x, y);
             }
-            WM_MOUSEWHEEL => {
+            WM_MOUSEWHEEL if !app.standby => {
                 app.ctx_menu = None;
                 let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
                 app.viewport.scroll_by(-delta / 120.0 * app.viewport.row_height * 3.0);
                 app.render();
             }
-            WM_CHAR => {
+            WM_CHAR if !app.standby => {
                 if let Some(ch) = char::from_u32(wp.0 as u32) {
                     if ch == '\u{1b}' && app.ctx_menu.take().is_some() {
                         app.render();
@@ -4499,7 +4518,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
             }
-            WM_KEYDOWN => {
+            WM_KEYDOWN if !app.standby => {
                 let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                 match wp.0 {
                     0x74 => {
@@ -5314,5 +5333,38 @@ mod tests {
         let (err_msg, is_err) = TaskMgrApp::format_rammap_outcome(&Err("已取消 UAC 提权授权".to_string()));
         assert!(is_err);
         assert_eq!(err_msg, "已取消 UAC 提权授权");
+    }
+
+    #[test]
+    fn standby_reset_and_wake_history_invariants_prevent_stale_spikes_and_nans() {
+        let mut cpu_hist = HistoryRing::new(60);
+        let mut ram_hist = HistoryRing::new(60);
+        let mut gpu_hist = HistoryRing::new(60);
+        let mut io_hist = HistoryRing::new(60);
+
+        cpu_hist.push(95.0);
+        ram_hist.fill(82.0);
+        gpu_hist.push(88.0);
+        io_hist.push(450.0);
+
+        // Standby reset clears all historical spikes cleanly.
+        cpu_hist.reset();
+        ram_hist.reset();
+        gpu_hist.reset();
+        io_hist.reset();
+        assert!(cpu_hist.as_slice().iter().all(|&v| v == 0.0));
+        assert!(ram_hist.as_slice().iter().all(|&v| v == 0.0));
+        assert!(gpu_hist.as_slice().iter().all(|&v| v == 0.0));
+        assert!(io_hist.as_slice().iter().all(|&v| v == 0.0));
+
+        // Wake re-seeds RAM smoothly and sanitizes non-finite values.
+        ram_hist.fill(54.5);
+        assert!(ram_hist.as_slice().iter().all(|&v| (v - 54.5).abs() < 1e-4));
+        cpu_hist.push(f32::NAN);
+        assert!(cpu_hist.as_slice().iter().all(|v| v.is_finite()));
+
+        // DirectWriteCache::trim_to(0) releases cached glyph entries cleanly.
+        let mut text = DirectWriteCache::with_capacity(64);
+        text.trim_to(0);
     }
 }
